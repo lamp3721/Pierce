@@ -1,0 +1,11 @@
+reference/
+rust/target/
+go/data/
+web/node_modules/
+web/dist/
+*.log
+.DS_Store
+/tmp/
+data/
+tmp-e2e/
+core.*

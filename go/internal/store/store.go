@@ -1,0 +1,265 @@
+// Package store is the SQLite persistence layer for pierced.
+// It uses modernc.org/sqlite (pure Go, no cgo).
+package store
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+	_ "modernc.org/sqlite"
+)
+
+// Sentinel errors used by the API layer.
+var (
+	ErrNotFound = errors.New("not found")
+	ErrConflict = errors.New("conflict")
+)
+
+// Store wraps the SQLite database.
+type Store struct {
+	db      *sql.DB
+	dataDir string
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS users (
+	id            INTEGER PRIMARY KEY AUTOINCREMENT,
+	username      TEXT NOT NULL UNIQUE,
+	password_hash TEXT NOT NULL,
+	created_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS clients (
+	id         TEXT PRIMARY KEY,
+	name       TEXT NOT NULL,
+	token      TEXT NOT NULL,
+	created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tunnels (
+	id          TEXT PRIMARY KEY,
+	name        TEXT NOT NULL UNIQUE,
+	client_id   TEXT NOT NULL,
+	mode        TEXT NOT NULL,
+	bind_port   INTEGER,
+	bind_addr   TEXT,
+	domains     TEXT NOT NULL,
+	path_prefix TEXT NOT NULL DEFAULT '',
+	local       TEXT NOT NULL,
+	enabled     INTEGER NOT NULL DEFAULT 1,
+	created_at  INTEGER NOT NULL,
+	updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tunnels_client ON tunnels(client_id);
+
+CREATE TABLE IF NOT EXISTS certs (
+	id         TEXT PRIMARY KEY,
+	domain     TEXT NOT NULL UNIQUE,
+	cert_pem   TEXT NOT NULL,
+	key_pem    TEXT NOT NULL,
+	not_after  INTEGER,
+	created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+`
+
+// Open creates the data directory, opens SQLite and applies the schema.
+func Open(dataDir string) (*Store, error) {
+	abs, err := filepath.Abs(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve data_dir: %w", err)
+	}
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		return nil, fmt.Errorf("create data_dir: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Join(abs, "certs"), 0o755); err != nil {
+		return nil, fmt.Errorf("create certs dir: %w", err)
+	}
+
+	dbPath := filepath.Join(abs, "pierced.db")
+	u := &url.URL{Scheme: "file", Path: dbPath}
+	q := url.Values{}
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	u.RawQuery = q.Encode()
+
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// A single connection keeps writes serialized and avoids SQLITE_BUSY.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+
+	s := &Store{db: db, dataDir: abs}
+	// Lightweight migrations for databases created by earlier versions.
+	if err := s.ensureColumn("tunnels", "bind_port", "INTEGER"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.ensureColumn("tunnels", "bind_addr", "TEXT"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.SetSetting("schema_version", "2"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) ensureColumn(table, column, decl string) error {
+	rows, err := s.db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return fmt.Errorf("inspect %s schema: %w", table, err)
+	}
+	found := false
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			ctype     string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dfltValue, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan %s schema: %w", table, err)
+		}
+		if name == column {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("inspect %s schema: %w", table, err)
+	}
+	_ = rows.Close()
+	if found {
+		return nil
+	}
+	if _, err := s.db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + decl); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
+	}
+	return nil
+}
+
+// Close closes the database.
+func (s *Store) Close() error { return s.db.Close() }
+
+// DataDir returns the absolute data directory.
+func (s *Store) DataDir() string { return s.dataDir }
+
+// DB exposes the underlying handle for tests/diagnostics.
+func (s *Store) DB() *sql.DB { return s.db }
+
+// EnsureAdmin seeds the initial admin account when the users table is empty.
+// It returns true when the account was created.
+func (s *Store) EnsureAdmin(username, password string) (bool, error) {
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
+		return false, fmt.Errorf("count users: %w", err)
+	}
+	if count > 0 {
+		return false, nil
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return false, fmt.Errorf("hash admin password: %w", err)
+	}
+	_, err = s.db.Exec(
+		`INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)`,
+		username, string(hash), nowUnix(),
+	)
+	if err != nil {
+		return false, fmt.Errorf("insert admin: %w", err)
+	}
+	return true, nil
+}
+
+// GetUser returns the bcrypt hash for username.
+func (s *Store) GetUser(username string) (string, bool, error) {
+	var hash string
+	err := s.db.QueryRow(`SELECT password_hash FROM users WHERE username = ?`, username).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("get user: %w", err)
+	}
+	return hash, true, nil
+}
+
+// GetSetting reads a settings value.
+func (s *Store) GetSetting(key string) (string, bool, error) {
+	var v string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("get setting %q: %w", key, err)
+	}
+	return v, true, nil
+}
+
+// SetSetting upserts a settings value.
+func (s *Store) SetSetting(key, value string) error {
+	_, err := s.db.Exec(
+		`INSERT INTO settings (key, value) VALUES (?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		key, value,
+	)
+	if err != nil {
+		return fmt.Errorf("set setting %q: %w", key, err)
+	}
+	return nil
+}
+
+// RandomHex returns n random bytes encoded as hex (2n characters).
+func RandomHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("read random: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// NewID returns a short random identifier (8 bytes hex).
+func NewID() (string, error) { return RandomHex(8) }
+
+// NewToken returns a client credential (32 bytes hex, 64 chars).
+func NewToken() (string, error) { return RandomHex(32) }
+
+func nowUnix() int64 { return time.Now().Unix() }
+
+func isUniqueErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "unique constraint")
+}

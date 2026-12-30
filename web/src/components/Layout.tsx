@@ -1,0 +1,92 @@
+import { useEffect, useState } from 'react';
+import { Outlet, useLocation } from 'react-router-dom';
+import { FlaskConical, LogOut, Menu } from 'lucide-react';
+import { Sidebar } from './Sidebar';
+import { StatusDot } from './StatusDot';
+import { EventsProvider, useEvents } from '../lib/events';
+import { api, getStoredUser, isMockActive } from '../lib/api';
+
+const PAGE_META: Record<string, { title: string; crumb: string }> = {
+  '/': { title: '概览', crumb: '实时监控' },
+  '/clients': { title: '客户端', crumb: '接入管理' },
+  '/tunnels': { title: '隧道', crumb: '路由配置' },
+  '/certs': { title: '证书', crumb: 'TLS 证书' },
+};
+
+interface LayoutProps {
+  onLogout: () => void;
+}
+
+export function Layout({ onLogout }: LayoutProps) {
+  return (
+    <EventsProvider>
+      <LayoutInner onLogout={onLogout} />
+    </EventsProvider>
+  );
+}
+
+function LayoutInner({ onLogout }: LayoutProps) {
+  const [navOpen, setNavOpen] = useState(false);
+  const [mock, setMock] = useState(false);
+  const { pathname } = useLocation();
+  const { status } = useEvents();
+  const user = getStoredUser();
+
+  useEffect(() => {
+    // 校验会话有效性；401 由统一处理跳转登录
+    api.me().catch(() => {});
+    isMockActive()
+      .then(setMock)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    setNavOpen(false);
+  }, [pathname]);
+
+  const meta = PAGE_META[pathname] ?? { title: 'Pierce', crumb: '' };
+  const live =
+    status === 'connected'
+      ? { state: 'on' as const, text: '实时连接' }
+      : status === 'connecting'
+        ? { state: 'warn' as const, text: '连接中…' }
+        : { state: 'err' as const, text: '重连中…' };
+
+  return (
+    <div className="app-shell">
+      <Sidebar open={navOpen} onNavigate={() => setNavOpen(false)} />
+      {navOpen && <div className="sidebar-backdrop" onClick={() => setNavOpen(false)} />}
+
+      <div className="main">
+        <header className="topbar">
+          <button type="button" className="icon-btn menu-btn" onClick={() => setNavOpen(true)} aria-label="打开导航">
+            <Menu size={18} />
+          </button>
+          <div className="topbar-title">{meta.title}</div>
+          <span className="topbar-crumb">/ {meta.crumb}</span>
+          <div className="topbar-right">
+            <span className="live-pill" title="SSE /api/events 实时推送">
+              <StatusDot state={live.state} />
+              {live.text}
+            </span>
+            <span className="pill pill--accent">{user?.username ?? 'admin'}</span>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onLogout}>
+              <LogOut size={14} />
+              退出
+            </button>
+          </div>
+        </header>
+
+        <main className="content">
+          {mock && (
+            <div className="banner">
+              <FlaskConical size={15} />
+              演示数据：未检测到控制面 API（/api/health），当前为 dev mock 预览模式。
+            </div>
+          )}
+          <Outlet />
+        </main>
+      </div>
+    </div>
+  );
+}

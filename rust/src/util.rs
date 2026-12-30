@@ -1,0 +1,254 @@
+//! Small helpers shared by server and client.
+
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::{Buf, Bytes};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+fn start() -> &'static Instant {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now)
+}
+
+/// Milliseconds since process start (monotonic, cheap).
+pub fn now_ms() -> u64 {
+    start().elapsed().as_millis() as u64
+}
+
+/// Seconds since the unix epoch.
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Pseudo-random u64 without pulling in an RNG crate.
+pub fn rand_u64() -> u64 {
+    static CTR: AtomicU64 = AtomicU64::new(0);
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(CTR.fetch_add(1, Ordering::Relaxed));
+    h.write_u64(now_ms());
+    h.write_u64(now_unix());
+    h.finish()
+}
+
+/// 16 hex chars, used as the `HELLO_OK.session` value.
+pub fn random_hex16() -> String {
+    format!("{:016x}", rand_u64())
+}
+
+/// `n` random bytes rendered as lowercase hex.
+pub fn random_hex(n: usize) -> String {
+    let mut out = String::with_capacity(n * 2);
+    while out.len() < n * 2 {
+        out.push_str(&format!("{:016x}", rand_u64()));
+    }
+    out.truncate(n * 2);
+    out
+}
+
+/// An `AsyncRead`/`AsyncWrite` that replays some already-consumed bytes before
+/// delegating to the real halves. Used after sniffing (gateway) or after the
+/// handshake (tunnel connection) so no byte is lost.
+pub struct PrefixedIo<R, W> {
+    prefix: Bytes,
+    r: R,
+    w: W,
+}
+
+impl<R, W> PrefixedIo<R, W> {
+    pub fn new(prefix: Bytes, r: R, w: W) -> PrefixedIo<R, W> {
+        PrefixedIo { prefix, r, w }
+    }
+}
+
+impl<R: AsyncRead + Unpin, W: Unpin> AsyncRead for PrefixedIo<R, W> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.prefix.is_empty() {
+            let n = buf.remaining().min(this.prefix.len());
+            buf.put_slice(&this.prefix[..n]);
+            this.prefix.advance(n);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.r).poll_read(cx, buf)
+    }
+}
+
+impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<R, W> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.w).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.w).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.w).poll_shutdown(cx)
+    }
+}
+
+/// Bind a TCP listener with a large backlog (and `SO_REUSEPORT` when asked).
+/// Falls back to tokio's resolver-based bind for non-literal addresses.
+pub fn bind_listener_socket(
+    addr: &str,
+    backlog: i32,
+    reuse_port: bool,
+) -> std::io::Result<tokio::net::TcpListener> {
+    use std::net::SocketAddr;
+    let sockaddr: SocketAddr = match addr.parse() {
+        Ok(a) => a,
+        Err(_) => {
+            let std_listener = std::net::TcpListener::bind(addr)?;
+            std_listener.set_nonblocking(true)?;
+            return tokio::net::TcpListener::from_std(std_listener);
+        }
+    };
+    use socket2::{Domain, Protocol, Socket, Type};
+    let domain = Domain::for_address(sockaddr);
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+    if reuse_port {
+        let _ = socket.set_reuse_port(true);
+    }
+    socket.bind(&sockaddr.into())?;
+    socket.listen(backlog)?;
+    socket.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(socket.into())
+}
+
+/// Best-effort `TCP_QUICKACK` (Linux only; not sticky, re-armed per socket).
+pub fn set_quickack(stream: &tokio::net::TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        let sref = socket2::SockRef::from(stream);
+        let _ = sref.set_tcp_quickack(true);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+    }
+}
+
+/// Copy `r` → `w` with a reused 64 KiB buffer, reporting progress via `act`.
+async fn copy_dir<R, W>(mut r: R, mut w: W, act: Arc<AtomicU64>) -> u64
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match r.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if w.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+        act.store(now_ms(), Ordering::Relaxed);
+        tracing::trace!(n, total, "copy_dir forwarded");
+        total += n as u64;
+    }
+    let _ = w.shutdown().await;
+    total
+}
+
+/// Bidirectional copy that stops as soon as `cancel` fires (or either side
+/// finishes). Used for raw passthrough tunnels.
+pub async fn copy_bidirectional_cancellable<A, B>(
+    a: A,
+    b: B,
+    cancel: tokio_util::sync::CancellationToken,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (ar, aw) = tokio::io::split(a);
+    let (br, bw) = tokio::io::split(b);
+    let act = Arc::new(AtomicU64::new(now_ms()));
+    let a1 = act.clone();
+    let a2 = act.clone();
+    let mut t1 = tokio::spawn(async move { copy_dir(ar, bw, a1).await });
+    let mut t2 = tokio::spawn(async move { copy_dir(br, aw, a2).await });
+    let mut a_to_b = 0u64;
+    let mut b_to_a = 0u64;
+    let mut cancelled = false;
+    tokio::select! {
+        r = &mut t1 => { a_to_b = r.unwrap_or(0); }
+        r = &mut t2 => { b_to_a = r.unwrap_or(0); }
+        _ = cancel.cancelled() => { cancelled = true; }
+    }
+    t1.abort();
+    t2.abort();
+    tracing::debug!(a_to_b, b_to_a, cancelled, "cancellable copy finished");
+    Ok((a_to_b, b_to_a))
+}
+
+/// Bidirectional copy with an idle timeout. Returns `(a_to_b, b_to_a)`.
+pub async fn copy_bidirectional_idle<A, B>(a: A, b: B, idle: Duration) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (ar, aw) = tokio::io::split(a);
+    let (br, bw) = tokio::io::split(b);
+    let activity = Arc::new(AtomicU64::new(now_ms()));
+    let a1 = activity.clone();
+    let a2 = activity.clone();
+    let mut t1 = tokio::spawn(async move { copy_dir(ar, bw, a1).await });
+    let mut t2 = tokio::spawn(async move { copy_dir(br, aw, a2).await });
+
+    let idle_ms = idle.as_millis() as u64;
+    let check = (idle_ms / 4).clamp(50, 5000);
+    let mut a_to_b = 0u64;
+    let mut b_to_a = 0u64;
+    loop {
+        tokio::select! {
+            r = &mut t1 => { a_to_b = r.unwrap_or(0); break; }
+            r = &mut t2 => { b_to_a = r.unwrap_or(0); break; }
+            _ = tokio::time::sleep(Duration::from_millis(check)) => {
+                if now_ms().saturating_sub(activity.load(Ordering::Relaxed)) > idle_ms {
+                    break;
+                }
+            }
+        }
+    }
+    t1.abort();
+    t2.abort();
+    Ok((a_to_b, b_to_a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_helpers() {
+        let a = random_hex16();
+        assert_eq!(a.len(), 16);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(random_hex(32).len(), 64);
+        assert_ne!(random_hex16(), random_hex16());
+    }
+}

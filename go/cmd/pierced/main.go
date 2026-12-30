@@ -1,0 +1,144 @@
+// Command pierced is the Go control plane for Pierce.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"pierce/pierced/internal/api"
+	"pierce/pierced/internal/auth"
+	"pierce/pierced/internal/config"
+	"pierce/pierced/internal/store"
+	"pierce/pierced/internal/supervisor"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "pierced: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	configPath := flag.String("config", "pierced.toml", "path to pierced TOML config")
+	flag.Parse()
+
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+
+	path := *configPath
+	if envPath := os.Getenv("PIERCE_CONFIG"); envPath != "" && (path == "pierced.toml" || path == "") {
+		path = envPath
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		return err
+	}
+	absDataDir, err := filepath.Abs(cfg.DataDir)
+	if err != nil {
+		return fmt.Errorf("resolve data_dir: %w", err)
+	}
+	cfg.DataDir = absDataDir
+
+	st, err := store.Open(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			logger.Warn("close store", "err", err)
+		}
+	}()
+
+	created, err := st.EnsureAdmin(cfg.AdminUser, cfg.AdminPassword)
+	if err != nil {
+		return err
+	}
+	if created {
+		logger.Info("seeded initial admin user", "username", cfg.AdminUser)
+	}
+
+	secret, err := auth.LoadOrCreateSecret(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	authMgr := auth.NewManager(secret, st)
+
+	provider := func() (supervisor.ServerConfig, error) {
+		return supervisor.BuildConfig(st, cfg)
+	}
+	sup := supervisor.New(supervisor.Options{
+		DataDir:       cfg.DataDir,
+		RustBin:       cfg.RustBin,
+		GatewayListen: cfg.GatewayListen,
+		TunnelListen:  cfg.TunnelListen,
+		Provider:      provider,
+		Logger:        logger,
+	})
+
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+
+	sup.Start(rootCtx)
+	apiSrv := api.New(cfg, st, authMgr, sup, logger)
+	httpSrv := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           apiSrv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return rootCtx
+		},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("pierced listening", "addr", cfg.Listen, "data_dir", cfg.DataDir, "web_dir", cfg.WebDir)
+		err := httpSrv.ListenAndServe()
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		errCh <- err
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	var serveErr error
+	select {
+	case sig := <-sigCh:
+		logger.Info("shutdown signal received", "signal", sig.String())
+	case err := <-errCh:
+		serveErr = err
+		if err != nil {
+			logger.Error("http server failed", "err", err)
+		}
+	}
+
+	rootCancel()
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("http shutdown", "err", err)
+	}
+
+	supCtx, supCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer supCancel()
+	if err := sup.Stop(supCtx); err != nil {
+		logger.Warn("supervisor shutdown", "err", err)
+	}
+
+	logger.Info("pierced stopped")
+	return serveErr
+}

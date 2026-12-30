@@ -1,0 +1,426 @@
+// dev 下 API 不可用时的本地 mock，仅用于界面预览（不参与生产构建逻辑）
+import { ApiError } from './errors';
+import type { Cert, Client, Overview, SeriesPoint, Tunnel, TunnelInput, TunnelMode } from './types';
+
+const rand = (min: number, max: number) => min + Math.random() * (max - min);
+const uid = (len = 8) =>
+  Array.from({ length: len }, () => '0123456789abcdef'[Math.floor(Math.random() * 16)]).join('');
+
+const now = () => Math.floor(Date.now() / 1000);
+
+function seedSeries(): SeriesPoint[] {
+  const t0 = now() - 118;
+  const out: SeriesPoint[] = [];
+  let rx = 420_000;
+  let tx = 180_000;
+  for (let i = 0; i < 60; i++) {
+    rx = Math.max(20_000, rx + rand(-90_000, 110_000));
+    tx = Math.max(10_000, tx + rand(-50_000, 60_000));
+    out.push({ t: t0 + i * 2, rx_bps: Math.round(rx), tx_bps: Math.round(tx), reqs: Math.round(rand(4, 40)) });
+  }
+  return out;
+}
+
+interface MockState {
+  username: string;
+  clients: Client[];
+  tunnels: Tunnel[];
+  certs: Cert[];
+  series: SeriesPoint[];
+  totals: { rx_bytes: number; tx_bytes: number; requests: number; errors: number };
+  startedAt: number;
+  active_streams: number;
+}
+
+function createState(): MockState {
+  const t = now();
+  const clients: Client[] = [
+    {
+      id: 'home',
+      name: 'home',
+      online: true,
+      remote_addr: '203.0.113.24:51422',
+      connected_at: t - 5400,
+      work_conns: 4,
+      idle_conns: 3,
+      version: '0.1.0',
+      created_at: t - 86400 * 6,
+    },
+    {
+      id: 'office-nas',
+      name: 'office-nas',
+      online: false,
+      remote_addr: '',
+      connected_at: null,
+      work_conns: 0,
+      idle_conns: 0,
+      version: '0.1.0',
+      created_at: t - 86400 * 2,
+    },
+  ];
+  const tunnels: Tunnel[] = [
+    {
+      id: 't-web1',
+      name: 'web1',
+      client_id: 'home',
+      mode: 'https',
+      bind_port: null,
+      domains: ['app.example.com', 'www.example.com'],
+      path_prefix: '',
+      local: '127.0.0.1:8080',
+      enabled: true,
+      created_at: t - 86400 * 6,
+      updated_at: t - 3600,
+      stats: { rx_bytes: 1_284_320, tx_bytes: 8_402_112, requests: 1284, errors: 3, active_streams: 2, online: true, error: '' },
+    },
+    {
+      id: 't-ssh',
+      name: 'ssh',
+      client_id: 'home',
+      mode: 'tcp',
+      bind_port: null,
+      domains: ['ssh.example.com'],
+      path_prefix: '',
+      local: '127.0.0.1:22',
+      enabled: true,
+      created_at: t - 86400 * 5,
+      updated_at: t - 7200,
+      stats: { rx_bytes: 88_120, tx_bytes: 402_998, requests: 0, errors: 0, active_streams: 1, online: true, error: '' },
+    },
+    {
+      id: 't-api',
+      name: 'api',
+      client_id: 'office-nas',
+      mode: 'http',
+      bind_port: null,
+      domains: ['api.example.com'],
+      path_prefix: '/v1',
+      local: '10.0.0.12:9000',
+      enabled: false,
+      created_at: t - 86400,
+      updated_at: t - 1800,
+      stats: { rx_bytes: 0, tx_bytes: 0, requests: 0, errors: 0, active_streams: 0, online: false, error: '' },
+    },
+    {
+      id: 't-nas-ssh',
+      name: 'nas-ssh',
+      client_id: 'home',
+      mode: 'port',
+      bind_port: 2222,
+      bind_addr: '',
+      domains: [],
+      path_prefix: '',
+      local: '127.0.0.1:22',
+      enabled: true,
+      created_at: t - 86400 * 3,
+      updated_at: t - 900,
+      stats: { rx_bytes: 42_880, tx_bytes: 19_204, requests: 0, errors: 0, active_streams: 1, online: true, error: '' },
+    },
+    {
+      id: 't-db',
+      name: 'db',
+      client_id: 'home',
+      mode: 'port',
+      bind_port: 3306,
+      bind_addr: '',
+      domains: [],
+      path_prefix: '',
+      local: '127.0.0.1:3306',
+      enabled: true,
+      created_at: t - 86400,
+      updated_at: t - 600,
+      stats: {
+        rx_bytes: 0,
+        tx_bytes: 0,
+        requests: 0,
+        errors: 0,
+        active_streams: 0,
+        online: false,
+        error: 'bind_failed: address in use',
+      },
+    },
+  ];
+  const certs: Cert[] = [
+    { id: 'c-1', domain: 'app.example.com', not_after: t + 86400 * 72, created_at: t - 86400 * 30 },
+    { id: 'c-2', domain: '*.example.com', not_after: t + 86400 * 12, created_at: t - 86400 * 60 },
+  ];
+  return {
+    username: 'admin',
+    clients,
+    tunnels,
+    certs,
+    series: seedSeries(),
+    totals: { rx_bytes: 1_372_440, tx_bytes: 8_805_110, requests: 1284, errors: 3 },
+    startedAt: t - 5400,
+    active_streams: 3,
+  };
+}
+
+let state: MockState = createState();
+
+let mockPromise: Promise<boolean> | null = null;
+
+/**
+ * 仅 dev 生效：探测 /api/health，不可用时启用 mock 预览。
+ * 也可通过 localStorage.setItem('pierce.mock','1') 强制开启。
+ */
+export function mockEnabled(): Promise<boolean> {
+  if (!import.meta.env.DEV) return Promise.resolve(false);
+  if (!mockPromise) {
+    mockPromise = (async () => {
+      try {
+        if (localStorage.getItem('pierce.mock') === '1') return true;
+        const ctl = new AbortController();
+        const timer = window.setTimeout(() => ctl.abort(), 1200);
+        const res = await fetch('/api/health', { signal: ctl.signal });
+        window.clearTimeout(timer);
+        return !res.ok;
+      } catch {
+        return true;
+      }
+    })();
+  }
+  return mockPromise;
+}
+
+export function mockTick() {
+  const last = state.series[state.series.length - 1];
+  const rx = Math.max(20_000, (last?.rx_bps ?? 400_000) + rand(-90_000, 110_000));
+  const tx = Math.max(10_000, (last?.tx_bps ?? 180_000) + rand(-50_000, 60_000));
+  const point: SeriesPoint = { t: now(), rx_bps: Math.round(rx), tx_bps: Math.round(tx), reqs: Math.round(rand(4, 40)) };
+  state.series = [...state.series.slice(-59), point];
+  state.totals.rx_bytes += Math.round(rx * 2);
+  state.totals.tx_bytes += Math.round(tx * 2);
+  state.totals.requests += point.reqs;
+  state.active_streams = Math.max(0, state.active_streams + (Math.random() < 0.35 ? 1 : Math.random() < 0.4 ? -1 : 0));
+
+  for (const client of state.clients) {
+    if (!client.online) {
+      client.idle_conns = 0;
+      continue;
+    }
+    // 连接池模式：空闲连接 = 总数 - 正在承载流的连接（近似）
+    client.idle_conns = Math.max(0, client.work_conns - Math.min(state.active_streams, client.work_conns));
+  }
+
+  for (const tunnel of state.tunnels) {
+    if (!tunnel.stats) continue;
+    if (!tunnel.enabled || !tunnel.stats.online) {
+      tunnel.stats = { ...tunnel.stats, active_streams: 0 };
+      continue;
+    }
+    const share = rand(0.1, 0.9);
+    tunnel.stats = {
+      ...tunnel.stats,
+      rx_bytes: tunnel.stats.rx_bytes + Math.round(rx * 2 * share),
+      tx_bytes: tunnel.stats.tx_bytes + Math.round(tx * 2 * share),
+      requests: tunnel.stats.requests + (tunnel.mode === 'http' ? Math.round(point.reqs * share) : 0),
+      active_streams: Math.max(0, tunnel.stats.active_streams + (Math.random() < 0.3 ? 1 : Math.random() < 0.3 ? -1 : 0)),
+    };
+  }
+}
+
+export function mockOverview(): Overview {
+  const online = state.clients.filter((c) => c.online).length;
+  const last = state.series[state.series.length - 1];
+  return {
+    server: {
+      uptime_sec: now() - state.startedAt,
+      gateway_listen: '0.0.0.0:8443',
+      tunnel_listen: '0.0.0.0:7000',
+      clients_online: online,
+      clients_total: state.clients.length,
+      tunnels_total: state.tunnels.length,
+      tunnels_enabled: state.tunnels.filter((t) => t.enabled).length,
+      active_streams: state.active_streams,
+      rx_bps: last?.rx_bps ?? 0,
+      tx_bps: last?.tx_bps ?? 0,
+    },
+    totals: { ...state.totals },
+    series: state.series.map((p) => ({ ...p })),
+    tunnels: state.tunnels.map((t) => ({ ...t, stats: t.stats ? { ...t.stats } : undefined })),
+  };
+}
+
+export function mockEvents(): Overview {
+  mockTick();
+  return mockOverview();
+}
+
+const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+
+const normMode = (m: unknown): TunnelMode =>
+  m === 'http' ? 'http' : m === 'tcp' ? 'tcp' : m === 'port' ? 'port' : 'https';
+
+/** 端口直达：校验 bind_port，并模拟「端口被别的隧道占用 → bind_failed」 */
+function normalizePortBinding(mode: TunnelMode, input: TunnelInput, selfId: string | null) {
+  if (mode !== 'port') return { bind_port: null as number | null, bind_addr: undefined as string | undefined, error: '' };
+  const bindPort = input.bind_port == null ? NaN : Number(input.bind_port);
+  if (!Number.isInteger(bindPort) || bindPort < 1 || bindPort > 65535)
+    throw new ApiError(400, 'bad_request', 'mode=port 必须指定 bind_port（1–65535）');
+  const clash = state.tunnels.some((t) => t.id !== selfId && t.mode === 'port' && t.bind_port === bindPort);
+  return {
+    bind_port: bindPort as number | null,
+    bind_addr: (input.bind_addr ?? '') as string | undefined,
+    error: clash ? 'bind_failed: address in use' : '',
+  };
+}
+
+function body<T>(input: unknown): T {
+  if (input == null || typeof input !== 'object') throw new ApiError(400, 'bad_request', '请求体无效');
+  return input as T;
+}
+
+export function mockRequest<T>(method: string, rawPath: string, input?: unknown): T {
+  const path = rawPath.split('?')[0].replace(/\/+$/, '') || '/';
+  const m = method.toUpperCase();
+  const seg = path.split('/').filter(Boolean); // ['api', ...]
+
+  if (m === 'POST' && path === '/api/auth/login') {
+    const b = body<{ username?: string; password?: string }>(input);
+    if (!b.username || !b.password) throw new ApiError(400, 'bad_request', '用户名和密码不能为空');
+    return { token: `mock.${uid(24)}`, user: { username: b.username } } as T;
+  }
+  if (m === 'GET' && path === '/api/auth/me') return { user: { username: state.username } } as T;
+  if (m === 'GET' && path === '/api/overview') return mockOverview() as T;
+  if (m === 'GET' && path === '/api/health') return { ok: true } as T;
+
+  if (path === '/api/tunnels') {
+    if (m === 'GET') return { tunnels: clone(state.tunnels) } as T;
+    if (m === 'POST') {
+      const b = body<TunnelInput>(input);
+      if (!b.name) throw new ApiError(400, 'bad_request', '名称不能为空');
+      if (state.tunnels.some((t) => t.name === b.name)) throw new ApiError(409, 'conflict', '隧道名称已存在');
+      const t = now();
+      const mode = normMode(b.mode);
+      const port = normalizePortBinding(mode, b, null);
+      const tunnel: Tunnel = {
+        id: `t-${uid(6)}`,
+        name: b.name,
+        client_id: b.client_id,
+        mode,
+        bind_port: port.bind_port,
+        bind_addr: port.bind_addr,
+        domains: mode === 'port' ? [] : b.domains ?? [],
+        path_prefix: b.path_prefix ?? '',
+        local: b.local ?? '',
+        enabled: !!b.enabled,
+        created_at: t,
+        updated_at: t,
+        stats: {
+          rx_bytes: 0,
+          tx_bytes: 0,
+          requests: 0,
+          errors: 0,
+          active_streams: 0,
+          online: mode === 'port' && !!b.enabled && !port.error,
+          error: port.error,
+        },
+      };
+      state.tunnels.push(tunnel);
+      return clone(tunnel) as T;
+    }
+  }
+
+  if (seg[1] === 'tunnels' && seg[2]) {
+    const id = decodeURIComponent(seg[2]);
+    const idx = state.tunnels.findIndex((t) => t.id === id);
+    if (idx < 0) throw new ApiError(404, 'not_found', '隧道不存在');
+    if (m === 'PUT') {
+      const b = body<TunnelInput>(input);
+      if (state.tunnels.some((t) => t.name === b.name && t.id !== id)) throw new ApiError(409, 'conflict', '隧道名称已存在');
+      const prev = state.tunnels[idx];
+      const mode = normMode(b.mode);
+      const port = normalizePortBinding(mode, b, id);
+      const prevStats = prev.stats ?? { rx_bytes: 0, tx_bytes: 0, requests: 0, errors: 0, active_streams: 0, online: false };
+      const updated: Tunnel = {
+        ...prev,
+        name: b.name,
+        client_id: b.client_id,
+        mode,
+        bind_port: port.bind_port,
+        bind_addr: port.bind_addr,
+        domains: mode === 'port' ? [] : b.domains ?? [],
+        path_prefix: b.path_prefix ?? '',
+        local: b.local ?? '',
+        enabled: !!b.enabled,
+        updated_at: now(),
+        stats: {
+          ...prevStats,
+          online: mode === 'port' ? !!b.enabled && !port.error : prevStats.online,
+          active_streams: mode === 'port' && port.error ? 0 : prevStats.active_streams,
+          error: port.error,
+        },
+      };
+      state.tunnels[idx] = updated;
+      return clone(updated) as T;
+    }
+    if (m === 'DELETE') {
+      state.tunnels.splice(idx, 1);
+      return undefined as T;
+    }
+  }
+
+  if (path === '/api/clients') {
+    if (m === 'GET') return { clients: clone(state.clients) } as T;
+    if (m === 'POST') {
+      const b = body<{ name?: string }>(input);
+      const name = (b.name ?? '').trim();
+      if (!name) throw new ApiError(400, 'bad_request', '名称不能为空');
+      if (state.clients.some((c) => c.name === name)) throw new ApiError(409, 'conflict', '客户端名称已存在');
+      const client: Client = {
+        id: `${name}-${uid(4)}`,
+        name,
+        online: false,
+        remote_addr: '',
+        connected_at: null,
+        work_conns: 0,
+        idle_conns: 0,
+        version: '',
+        created_at: now(),
+      };
+      state.clients.push(client);
+      return { client: clone(client), token: uid(64) } as T;
+    }
+  }
+
+  if (seg[1] === 'clients' && seg[2]) {
+    const id = decodeURIComponent(seg[2]);
+    const idx = state.clients.findIndex((c) => c.id === id);
+    if (idx < 0) throw new ApiError(404, 'not_found', '客户端不存在');
+    if (m === 'DELETE') {
+      state.clients.splice(idx, 1);
+      state.tunnels = state.tunnels.filter((t) => t.client_id !== id);
+      return undefined as T;
+    }
+  }
+
+  if (path === '/api/certs') {
+    if (m === 'GET') return { certs: clone(state.certs) } as T;
+    if (m === 'POST') {
+      const b = body<{ domain?: string; cert_pem?: string; key_pem?: string }>(input);
+      const domain = (b.domain ?? '').trim();
+      if (!domain) throw new ApiError(400, 'bad_request', '域名不能为空');
+      if (!(b.cert_pem ?? '').includes('-----BEGIN CERTIFICATE-----'))
+        throw new ApiError(400, 'bad_request', '证书 PEM 无效');
+      if (!(b.key_pem ?? '').includes('-----BEGIN')) throw new ApiError(400, 'bad_request', '私钥 PEM 无效');
+      const cert: Cert = { id: `c-${uid(6)}`, domain, not_after: now() + 86400 * 90, created_at: now() };
+      state.certs.push(cert);
+      return clone(cert) as T;
+    }
+  }
+
+  if (seg[1] === 'certs' && seg[2] && m === 'DELETE') {
+    const id = decodeURIComponent(seg[2]);
+    const idx = state.certs.findIndex((c) => c.id === id);
+    if (idx < 0) throw new ApiError(404, 'not_found', '证书不存在');
+    state.certs.splice(idx, 1);
+    return undefined as T;
+  }
+
+  throw new ApiError(404, 'not_found', `mock 未实现: ${m} ${path}`);
+}
+
+export function resetMock() {
+  state = createState();
+}

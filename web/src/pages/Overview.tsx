@@ -1,0 +1,202 @@
+import { Link } from 'react-router-dom';
+import { Activity, ArrowRight, Gauge, MonitorSmartphone, Waypoints } from 'lucide-react';
+import { Card, StatCard } from '../components/Card';
+import { LineChart } from '../components/LineChart';
+import { Table } from '../components/Table';
+import type { Column } from '../components/Table';
+import { StatusDot } from '../components/StatusDot';
+import { useEvents } from '../lib/events';
+import type { Tunnel } from '../lib/types';
+import { formatBps, formatBytes, formatClock, formatDuration, formatNumber } from '../lib/format';
+
+function tunnelMeta(t: Tunnel) {
+  const error = t.stats?.error?.trim();
+  if (error) return { state: 'err' as const, text: error.split(':')[0].trim(), title: error };
+  if (!t.enabled) return { state: 'off' as const, text: '已禁用', title: undefined };
+  if (t.stats?.online) return { state: 'on' as const, text: '在线', title: undefined };
+  return { state: 'warn' as const, text: '离线', title: undefined };
+}
+
+const columns: Column<Tunnel>[] = [
+  {
+    key: 'name',
+    title: '隧道',
+    render: (t) => (
+      <div className="cell-stack">
+        <span style={{ color: 'var(--text)', fontWeight: 550 }}>{t.name}</span>
+        <span className="cell-sub mono">
+          {t.mode === 'port' ? `端口 ${t.bind_port ?? '—'} · ${t.client_id}` : t.client_id}
+        </span>
+      </div>
+    ),
+  },
+  {
+    key: 'mode',
+    title: '模式',
+    width: 82,
+    render: (t) => <span className={`badge-mode ${t.mode}`}>{t.mode}</span>,
+  },
+  {
+    key: 'status',
+    title: '状态',
+    width: 108,
+    render: (t) => {
+      const m = tunnelMeta(t);
+      return (
+        <span className="inline" style={{ fontSize: 12.5 }} title={m.title}>
+          <StatusDot state={m.state} />
+          <span style={m.state === 'err' ? { color: '#fca5a5' } : undefined}>{m.text}</span>
+        </span>
+      );
+    },
+  },
+  {
+    key: 'rx',
+    title: '接收',
+    align: 'right',
+    render: (t) => <span className="num">{formatBytes(t.stats?.rx_bytes ?? 0)}</span>,
+  },
+  {
+    key: 'tx',
+    title: '发送',
+    align: 'right',
+    render: (t) => <span className="num">{formatBytes(t.stats?.tx_bytes ?? 0)}</span>,
+  },
+  {
+    key: 'requests',
+    title: '请求',
+    align: 'right',
+    render: (t) => <span className="num">{formatNumber(t.stats?.requests ?? 0)}</span>,
+  },
+  {
+    key: 'streams',
+    title: '活跃流',
+    align: 'right',
+    render: (t) => <span className="num">{t.stats?.active_streams ?? 0}</span>,
+  },
+  {
+    key: 'errors',
+    title: '错误',
+    align: 'right',
+    render: (t) => (
+      <span className="num" style={{ color: (t.stats?.errors ?? 0) > 0 ? 'var(--danger)' : undefined }}>
+        {formatNumber(t.stats?.errors ?? 0)}
+      </span>
+    ),
+  },
+];
+
+export function Overview() {
+  const { overview, status, lastUpdate } = useEvents();
+
+  if (!overview) {
+    return (
+      <Card>
+        <div className="loading-page" style={{ justifyContent: 'center', padding: '40px 0' }}>
+          <span className="spinner" />
+          {status === 'error' ? '无法连接控制面，正在自动重试…' : '正在加载概览数据…'}
+        </div>
+      </Card>
+    );
+  }
+
+  const { server, totals, series, tunnels } = overview;
+  const onlineTunnels = tunnels.filter((t) => t.stats?.online).length;
+
+  return (
+    <>
+      <div className="stat-grid">
+        <StatCard
+          label="在线客户端"
+          icon={<MonitorSmartphone size={15} />}
+          value={server.clients_online}
+          unit={`/ ${server.clients_total}`}
+          meta={<span>已注册 {server.clients_total} 个客户端</span>}
+        />
+        <StatCard
+          label="启用隧道"
+          icon={<Waypoints size={15} />}
+          value={server.tunnels_enabled}
+          unit={`/ ${server.tunnels_total}`}
+          meta={<span>当前在线 {onlineTunnels} 条</span>}
+        />
+        <StatCard
+          label="活跃流"
+          icon={<Activity size={15} />}
+          value={server.active_streams}
+          meta={<span>累计请求 {formatNumber(totals.requests)}</span>}
+        />
+        <StatCard label="实时上下行速率" icon={<Gauge size={15} />}>
+          <div className="stat-dual">
+            <div className="stat-dual-row">
+              <span className="dot-rx" />
+              <span className="tag">接收</span>
+              {formatBps(server.rx_bps)}
+            </div>
+            <div className="stat-dual-row">
+              <span className="dot-tx" />
+              <span className="tag">发送</span>
+              {formatBps(server.tx_bps)}
+            </div>
+          </div>
+          <div className="stat-meta">每 2 秒采样更新</div>
+        </StatCard>
+      </div>
+
+      <Card
+        title="近 120 秒速率趋势"
+        subtitle="接收 = 公网收进，发送 = 回传公网；共最近 60 个采样点"
+        actions={
+          <span className="pill">
+            {lastUpdate ? `更新于 ${formatClock(lastUpdate)}` : '等待数据'}
+          </span>
+        }
+      >
+        <LineChart
+          data={series}
+          height={260}
+          series={[
+            { key: 'rx_bps', label: '接收 rx', color: 'var(--rx)' },
+            { key: 'tx_bps', label: '发送 tx', color: 'var(--tx)' },
+          ]}
+        />
+        <div className="kv-row" style={{ margin: '14px -18px -18px' }}>
+          <span className="kv">
+            累计接收 <b>{formatBytes(totals.rx_bytes)}</b>
+          </span>
+          <span className="kv">
+            累计发送 <b>{formatBytes(totals.tx_bytes)}</b>
+          </span>
+          <span className="kv">
+            累计请求 <b>{formatNumber(totals.requests)}</b>
+          </span>
+          <span className="kv">
+            错误 <b style={{ color: totals.errors > 0 ? 'var(--danger)' : undefined }}>{formatNumber(totals.errors)}</b>
+          </span>
+          <span className="kv">
+            运行时长 <b>{formatDuration(server.uptime_sec)}</b>
+          </span>
+          <span className="kv">
+            网关 <b>{server.gateway_listen}</b>
+          </span>
+          <span className="kv">
+            隧道入口 <b>{server.tunnel_listen}</b>
+          </span>
+        </div>
+      </Card>
+
+      <Card
+        title="隧道流量"
+        subtitle="各隧道的实时累计流量与连接状态"
+        flush
+        actions={
+          <Link to="/tunnels" className="btn btn-ghost btn-sm">
+            管理隧道 <ArrowRight size={13} />
+          </Link>
+        }
+      >
+        <Table columns={columns} rows={tunnels} rowKey={(t) => t.id} emptyText="还没有配置隧道" />
+      </Card>
+    </>
+  );
+}

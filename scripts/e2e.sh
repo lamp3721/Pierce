@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# Pierce 端到端验收脚本
+#   起全栈：pierced(Go 控制面) + pierce-core server(Rust 数据面) + pierce-core client(Rust)
+#   四档模式：https(默认) / http(L7) / tcp(SNI 透传) / port(端口直达)
+# 用法：bash scripts/e2e.sh
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK="$ROOT/tmp-e2e"
+BIN="$WORK/bin"
+API="http://127.0.0.1:18080"
+GW="127.0.0.1:18443"
+TUNNEL="127.0.0.1:17000"
+PORT_TUNNEL=18081
+PASS=0; FAIL=0
+
+say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+check() { # check <描述> <期望子串> <实际>
+  if grep -qF -- "$2" <<<"$3"; then ok "$1"; else bad "$1（期望含: $2）实际: $(head -c 200 <<<"$3")"; fi
+}
+
+cleanup() {
+  pkill -f "$BIN/pierced" 2>/dev/null
+  pkill -f "pierce-core server --control unix:$WORK/data/control.sock" 2>/dev/null
+  pkill -f "pierce-core client --config $WORK/client.toml" 2>/dev/null
+  pkill -f "http.server 1900" 2>/dev/null
+  pgrep -x openssl | xargs -r kill 2>/dev/null
+}
+trap cleanup EXIT
+
+rm -rf "$WORK"; mkdir -p "$BIN" "$WORK/data" "$WORK/www1" "$WORK/www2" "$WORK/certs"
+echo '<h1>WEB1-OK</h1>' > "$WORK/www1/index.html"
+echo '<h1>WEB2-OK</h1>' > "$WORK/www2/index.html"
+
+say "0. 构建"
+( cd "$ROOT/go" && go build -o "$BIN/pierced" ./cmd/pierced ) || { echo "go build failed"; exit 1; }
+[ -x "$ROOT/rust/target/release/pierce-core" ] || ( cd "$ROOT/rust" && cargo build --release ) || exit 1
+[ -f "$ROOT/web/dist/index.html" ] || ( cd "$ROOT/web" && npm run build ) || exit 1
+echo "  pierced / pierce-core / web dist 就绪"
+
+say "1. 生成自签证书（app.example.com + *.example.com；ssh.example.com 给透传用）"
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=app.example.com" \
+  -addext "subjectAltName=DNS:app.example.com,DNS:*.example.com" \
+  -keyout "$WORK/certs/app.key" -out "$WORK/certs/app.crt" 2>/dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=ssh.example.com" \
+  -addext "subjectAltName=DNS:ssh.example.com" \
+  -keyout "$WORK/certs/ssh.key" -out "$WORK/certs/ssh.crt" 2>/dev/null
+echo "  ok"
+
+say "2. 起内网服务：19001(HTTP) 19002(HTTP) 19003(TLS，SNI 透传目标)"
+( cd "$WORK/www1" && python3 -m http.server 19001 --bind 127.0.0.1 >/dev/null 2>&1 & )
+( cd "$WORK/www2" && python3 -m http.server 19002 --bind 127.0.0.1 >/dev/null 2>&1 & )
+openssl s_server -accept 127.0.0.1:19003 -cert "$WORK/certs/ssh.crt" -key "$WORK/certs/ssh.key" -www -quiet >/dev/null 2>&1 &
+sleep 1
+curl -sf http://127.0.0.1:19001/ | grep -q WEB1-OK && echo "  19001 ok" || echo "  19001 FAIL"
+curl -sf http://127.0.0.1:19002/ | grep -q WEB2-OK && echo "  19002 ok" || echo "  19002 FAIL"
+
+say "3. 写配置并启动 pierced"
+cat > "$WORK/pierced.toml" <<EOF
+listen          = "127.0.0.1:18080"
+data_dir        = "$WORK/data"
+rust_bin        = "$ROOT/rust/target/release/pierce-core"
+gateway_listen  = "$GW"
+tunnel_listen   = "$TUNNEL"
+admin_user      = "admin"
+admin_password  = "admin123"
+transport       = "pool"
+pool_target     = 32
+pool_low        = 8
+pool_max        = 128
+http_idle_per_tunnel = 32
+port_range      = "18081-18090"
+web_dir         = "$ROOT/web/dist"
+EOF
+"$BIN/pierced" --config "$WORK/pierced.toml" > "$WORK/pierced.log" 2>&1 &
+for i in $(seq 1 50); do curl -sf "$API/api/health" >/dev/null 2>&1 && break; sleep 0.2; done
+curl -sf "$API/api/health" && echo "  health ok"
+
+say "4. 登录 → 建客户端 → 传证书 → 建四条隧道"
+TOKEN=$(curl -s -X POST "$API/api/auth/login" -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"admin123"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+[ -n "$TOKEN" ] && ok "登录拿到 JWT" || bad "登录失败"
+AUTH="Authorization: Bearer $TOKEN"
+
+CLIENT_JSON=$(curl -s -X POST "$API/api/clients" -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"home"}')
+CID=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["client"]["id"])' "$CLIENT_JSON")
+CTOKEN=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["token"])' "$CLIENT_JSON")
+echo "  client_id=$CID token=${CTOKEN:0:8}…"
+
+python3 -c 'import json,sys;print(json.dumps({"domain":"app.example.com","cert_pem":open(sys.argv[1]).read(),"key_pem":open(sys.argv[2]).read()}))' \
+  "$WORK/certs/app.crt" "$WORK/certs/app.key" > "$WORK/cert.json"
+curl -s -o "$WORK/cert.out" -w '%{http_code}' -X POST "$API/api/certs" -H "$AUTH" -H 'Content-Type: application/json' --data-binary @"$WORK/cert.json" | grep -q 201 \
+  && ok "上传证书 app.example.com" || bad "上传证书失败: $(cat "$WORK/cert.out")"
+
+mk() { curl -s -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' -d "$1"; }
+mk "{\"name\":\"web1\",\"client_id\":\"$CID\",\"mode\":\"https\",\"domains\":[\"app.example.com\"],\"path_prefix\":\"/\",\"local\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
+mk "{\"name\":\"api\",\"client_id\":\"$CID\",\"mode\":\"http\",\"domains\":[\"api.example.com\"],\"path_prefix\":\"/\",\"local\":\"127.0.0.1:19002\",\"enabled\":true}" >/dev/null
+mk "{\"name\":\"ssh\",\"client_id\":\"$CID\",\"mode\":\"tcp\",\"domains\":[\"ssh.example.com\"],\"local\":\"127.0.0.1:19003\",\"enabled\":true}" >/dev/null
+mk "{\"name\":\"nas-http\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":$PORT_TUNNEL,\"local\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
+curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c 'import sys,json;[print("  tunnel:",t["name"],t["mode"],t["bind_port"] or "",t["domains"]) for t in json.load(sys.stdin)["tunnels"]]'
+
+say "5. 启动 pierce-core client"
+cat > "$WORK/client.toml" <<EOF
+server    = "$TUNNEL"
+client_id = "$CID"
+token     = "$CTOKEN"
+transport = "pool"
+pool      = 32
+pool_max  = 128
+EOF
+"$ROOT/rust/target/release/pierce-core" client --config "$WORK/client.toml" > "$WORK/client.log" 2>&1 &
+sleep 2
+curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;c=json.load(sys.stdin)["clients"][0];print("  client online=%s work_conns=%s idle=%s"%(c["online"],c["work_conns"],c["idle_conns"]))'
+
+say "6. 四档模式验证（同一个网关端口 18443）"
+R=$(curl -sk --max-time 5 --resolve "app.example.com:18443:127.0.0.1" "https://app.example.com:18443/")
+check "https 模式：TLS 终止 + 直通 → WEB1" "WEB1-OK" "$R"
+
+R=$(curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18443/")
+check "http 模式：明文 Host 路由 + L7 转发 → WEB2" "WEB2-OK" "$R"
+
+R=$(curl -sk --max-time 5 --resolve "ssh.example.com:18443:127.0.0.1" "https://ssh.example.com:18443/" | head -c 200)
+check "tcp 模式：SNI 透传（TLS 由内网 s_server 终止）" "s_server" "$R"
+
+R=$(curl -s --max-time 5 "http://127.0.0.1:$PORT_TUNNEL/")
+check "port 模式：独占端口直达 → WEB1" "WEB1-OK" "$R"
+
+R=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H 'Host: unknown.example.com' "http://127.0.0.1:18443/")
+[ "$R" = "404" ] && ok "未知域名明文 HTTP 回 404" || bad "未知域名应回 404，实际 $R"
+
+say "7. 连接复用与统计"
+for i in 1 2 3; do curl -sk --max-time 5 --resolve "app.example.com:18443:127.0.0.1" "https://app.example.com:18443/" >/dev/null; done
+sleep 3   # 等 stats 事件（2s 一次）
+curl -s "$API/api/overview" -H "$AUTH" | python3 -c '
+import sys,json
+o=json.load(sys.stdin)
+print("  server: clients_online=%s tunnels=%s active=%s rx_bps=%s tx_bps=%s"%(
+  o["server"]["clients_online"],o["server"]["tunnels_total"],o["server"]["active_streams"],
+  o["server"]["rx_bps"],o["server"]["tx_bps"]))
+print("  totals: rx=%s tx=%s requests=%s errors=%s"%(o["totals"]["rx_bytes"],o["totals"]["tx_bytes"],o["totals"]["requests"],o["totals"]["errors"]))
+for t in o["tunnels"]:
+  s=t.get("stats") or {}
+  print("   %-10s %-6s online=%s rx=%s req=%s err=%s"%(t["name"],t["mode"],s.get("online"),s.get("rx_bytes"),s.get("requests"),s.get("error","")))
+'
+RX=$(curl -s "$API/api/overview" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["totals"]["rx_bytes"])')
+[ "${RX:-0}" -gt 0 ] && ok "统计有字节数（rx=$RX）" || bad "统计 rx_bytes 仍为 0"
+
+say "8. 控制台静态资源"
+R=$(curl -s -o /dev/null -w '%{http_code}' "$API/")
+[ "$R" = "200" ] && ok "GET / 返回控制台 index.html（$R）" || bad "控制台首页 $R"
+R=$(curl -s -o /dev/null -w '%{http_code}' "$API/tunnels")
+[ "$R" = "200" ] && ok "SPA 回退：/tunnels → 200" || bad "SPA 回退 $R"
+
+say "9. 热生效：新增一条 port 隧道（不重启）"
+mk "{\"name\":\"nas-http2\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":18082,\"local\":\"127.0.0.1:19002\",\"enabled\":true}" >/dev/null
+sleep 1
+R=$(curl -s --max-time 5 "http://127.0.0.1:18082/")
+check "热生效：新端口 18082 立刻可用 → WEB2" "WEB2-OK" "$R"
+
+say "10. 端口占用 → port_errors 只影响该隧道"
+curl -s -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"name\":\"clash\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":18081,\"local\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
+sleep 1
+curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c '
+import sys,json
+for t in json.load(sys.stdin)["tunnels"]:
+    if t["name"]=="clash":
+        s=t.get("stats") or {}
+        print("  clash online=%s error=%r"%(s.get("online"), s.get("error","")))
+'
+curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18443/" | grep -q WEB2-OK && ok "冲突隧道不影响其它隧道（api 仍 200）" || bad "冲突影响了其它隧道"
+
+say "11. 性能（环回，仅供参考）"
+dd if=/dev/zero of="$WORK/www1/big.bin" bs=1M count=200 2>/dev/null
+B0=$(curl -s -o /dev/null -w '%{speed_download}' "http://127.0.0.1:19001/big.bin")
+B1=$(curl -s -o /dev/null -w '%{speed_download}' "http://127.0.0.1:$PORT_TUNNEL/big.bin")
+B2=$(curl -sk -o /dev/null -w '%{speed_download}' --resolve "app.example.com:18443:127.0.0.1" "https://app.example.com:18443/big.bin")
+for i in $(seq 1 100); do
+  curl -sk -o /dev/null -w '%{time_starttransfer}\n' --resolve "app.example.com:18443:127.0.0.1" "https://app.example.com:18443/"
+done > "$WORK/lat.txt"
+python3 - "$B0" "$B1" "$B2" "$WORK/lat.txt" <<'PYEOF'
+import sys
+b0,b1,b2=[float(x)/1048576 for x in sys.argv[1:4]]
+lat=sorted(float(x)*1000 for x in open(sys.argv[4]) if x.strip())
+print("  吞吐: 直连 %.0f MB/s | port 模式 %.0f MB/s (%.0f%%) | https 模式 %.0f MB/s (%.0f%%)"%(
+  b0,b1,100*b1/b0,b2,100*b2/b0))
+print("  延迟(https, 小响应): p50 %.2f ms  p99 %.2f ms  (n=%d)"%(lat[len(lat)//2],lat[int(len(lat)*0.99)-1],len(lat)))
+PYEOF
+
+say "结果"
+echo "  PASS=$PASS FAIL=$FAIL"
+echo "  日志：$WORK/pierced.log  $WORK/client.log"
+[ "$FAIL" -eq 0 ]

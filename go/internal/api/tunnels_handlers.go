@@ -1,0 +1,293 @@
+package api
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"pierce/pierced/internal/store"
+)
+
+type tunnelInput struct {
+	Name       string   `json:"name"`
+	ClientID   string   `json:"client_id"`
+	Mode       string   `json:"mode"`
+	BindPort   *int     `json:"bind_port"`
+	BindAddr   string   `json:"bind_addr"`
+	Domains    []string `json:"domains"`
+	PathPrefix string   `json:"path_prefix"`
+	Local      string   `json:"local"`
+	Enabled    *bool    `json:"enabled"`
+}
+
+type tunnelFields struct {
+	name       string
+	clientID   string
+	mode       string
+	bindPort   *int
+	bindAddr   string
+	domains    []string
+	pathPrefix string
+	local      string
+}
+
+func (in *tunnelInput) normalize() (tunnelFields, error) {
+	var f tunnelFields
+	f.name = strings.TrimSpace(in.Name)
+	if f.name == "" {
+		return f, errors.New("name is required")
+	}
+	f.clientID = strings.TrimSpace(in.ClientID)
+	if f.clientID == "" {
+		return f, errors.New("client_id is required")
+	}
+	f.mode = strings.ToLower(strings.TrimSpace(in.Mode))
+	switch f.mode {
+	case "", "http", "https", "tcp", "port":
+	default:
+		return f, errors.New(`mode must be "http", "https", "tcp" or "port"`)
+	}
+	f.local = strings.TrimSpace(in.Local)
+	if f.local == "" {
+		return f, errors.New("local is required")
+	}
+	if in.BindPort != nil {
+		v := *in.BindPort
+		f.bindPort = &v
+	}
+	f.bindAddr = strings.TrimSpace(in.BindAddr)
+	seen := make(map[string]bool, len(in.Domains))
+	f.domains = make([]string, 0, len(in.Domains))
+	for _, d := range in.Domains {
+		d = strings.TrimSpace(d)
+		if d == "" || seen[strings.ToLower(d)] {
+			continue
+		}
+		seen[strings.ToLower(d)] = true
+		f.domains = append(f.domains, d)
+	}
+	if len(f.domains) == 0 && f.mode != "port" {
+		return f, errors.New("at least one domain is required")
+	}
+	f.pathPrefix = strings.TrimSpace(in.PathPrefix)
+	return f, nil
+}
+
+// applyDefaults fills the mode default (https), the http root path prefix and
+// validates mode=port's bind_port. Non-port modes ignore bind_port/bind_addr.
+func (f *tunnelFields) applyDefaults(defaultMode string) error {
+	if f.mode == "" {
+		f.mode = defaultMode
+	}
+	if f.mode == "http" && f.pathPrefix == "" {
+		f.pathPrefix = "/"
+	}
+	if f.mode == "port" {
+		if f.bindPort == nil {
+			return errors.New("bind_port is required for mode=port")
+		}
+		if *f.bindPort < 1 || *f.bindPort > 65535 {
+			return errors.New("bind_port must be between 1 and 65535")
+		}
+		f.pathPrefix = ""
+	} else {
+		f.bindPort = nil
+		f.bindAddr = ""
+	}
+	return nil
+}
+
+func (s *Server) handleListTunnels(w http.ResponseWriter, _ *http.Request) {
+	tunnels, err := s.store.ListTunnels()
+	if err != nil {
+		s.log.Error("list tunnels failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list tunnels")
+		return
+	}
+	state := s.supervisorState()
+	out := make([]TunnelDTO, 0, len(tunnels))
+	for _, t := range tunnels {
+		out = append(out, tunnelDTO(t, state.Stats.Tunnels))
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Tunnels []TunnelDTO `json:"tunnels"`
+	}{Tunnels: out})
+}
+
+func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
+	var in tunnelInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	f, err := in.normalize()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if err := f.applyDefaults("https"); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if f.mode == "port" && !s.portAllowed(*f.bindPort) {
+		writeError(w, http.StatusBadRequest, "port_not_allowed",
+			fmt.Sprintf("bind_port %d is not within port_range %q", *f.bindPort, s.effectivePortRange()))
+		return
+	}
+	status, msg := s.checkTunnelRefs(f.name, "")
+	if status != 0 {
+		code := "conflict"
+		if status == http.StatusInternalServerError {
+			code = "internal_error"
+		}
+		writeError(w, status, code, msg)
+		return
+	}
+
+	id, err := store.NewID()
+	if err != nil {
+		s.log.Error("generate tunnel id failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to generate id")
+		return
+	}
+	now := time.Now().Unix()
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	rec := store.Tunnel{
+		ID:         id,
+		Name:       f.name,
+		ClientID:   f.clientID,
+		Mode:       f.mode,
+		BindPort:   f.bindPort,
+		BindAddr:   f.bindAddr,
+		Domains:    f.domains,
+		PathPrefix: f.pathPrefix,
+		Local:      f.local,
+		Enabled:    enabled,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	if err := s.store.CreateTunnel(rec); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "conflict", "tunnel name already exists")
+			return
+		}
+		s.log.Error("create tunnel failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to create tunnel")
+		return
+	}
+	s.applyConfig()
+	s.writeTunnel(w, rec, http.StatusCreated)
+}
+
+func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, err := s.store.GetTunnel(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "tunnel not found")
+			return
+		}
+		s.log.Error("get tunnel failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load tunnel")
+		return
+	}
+	var in tunnelInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	f, err := in.normalize()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	existingMode := existing.Mode
+	if existingMode == "" {
+		existingMode = "https"
+	}
+	if err := f.applyDefaults(existingMode); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if f.mode == "port" && !s.portAllowed(*f.bindPort) {
+		writeError(w, http.StatusBadRequest, "port_not_allowed",
+			fmt.Sprintf("bind_port %d is not within port_range %q", *f.bindPort, s.effectivePortRange()))
+		return
+	}
+	status, msg := s.checkTunnelRefs(f.name, id)
+	if status != 0 {
+		code := "conflict"
+		if status == http.StatusInternalServerError {
+			code = "internal_error"
+		}
+		writeError(w, status, code, msg)
+		return
+	}
+	updated := existing
+	updated.Name = f.name
+	updated.ClientID = f.clientID
+	updated.Mode = f.mode
+	updated.BindPort = f.bindPort
+	updated.BindAddr = f.bindAddr
+	updated.Domains = f.domains
+	updated.PathPrefix = f.pathPrefix
+	updated.Local = f.local
+	if in.Enabled != nil {
+		updated.Enabled = *in.Enabled
+	}
+	updated.UpdatedAt = time.Now().Unix()
+	if err := s.store.UpdateTunnel(updated); err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, "not_found", "tunnel not found")
+		case errors.Is(err, store.ErrConflict):
+			writeError(w, http.StatusConflict, "conflict", "tunnel name already exists")
+		default:
+			s.log.Error("update tunnel failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to update tunnel")
+		}
+		return
+	}
+	s.applyConfig()
+	s.writeTunnel(w, updated, http.StatusOK)
+}
+
+func (s *Server) handleDeleteTunnel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.store.DeleteTunnel(id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "tunnel not found")
+			return
+		}
+		s.log.Error("delete tunnel failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to delete tunnel")
+		return
+	}
+	s.applyConfig()
+	writeNoContent(w)
+}
+
+func (s *Server) writeTunnel(w http.ResponseWriter, t store.Tunnel, status int) {
+	state := s.supervisorState()
+	writeJSON(w, status, tunnelDTO(t, state.Stats.Tunnels))
+}
+
+// checkTunnelRefs returns a non-zero HTTP status when the tunnel name is
+// already used. The client_id is not required to exist yet: tunnels can be
+// prepared before the client connects.
+func (s *Server) checkTunnelRefs(name, excludeID string) (int, string) {
+	taken, err := s.store.TunnelNameTaken(name, excludeID)
+	if err != nil {
+		s.log.Error("check tunnel name failed", "err", err)
+		return http.StatusInternalServerError, "failed to validate tunnel name"
+	}
+	if taken {
+		return http.StatusConflict, "tunnel name already exists"
+	}
+	return 0, ""
+}

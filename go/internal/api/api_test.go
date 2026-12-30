@@ -1,0 +1,923 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"log/slog"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"pierce/pierced/internal/api"
+	"pierce/pierced/internal/auth"
+	"pierce/pierced/internal/config"
+	"pierce/pierced/internal/store"
+	"pierce/pierced/internal/supervisor"
+)
+
+type testEnv struct {
+	t   *testing.T
+	srv *httptest.Server
+	st  *store.Store
+	cfg *config.Config
+	sup *supervisor.Supervisor
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	return newTestEnvWith(t, nil)
+}
+
+func newTestEnvWith(t *testing.T, mutate func(*config.Config)) *testEnv {
+	t.Helper()
+	dataDir := t.TempDir()
+	webDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte("<!doctype html><title>pierce-console</title>"), 0o644); err != nil {
+		t.Fatalf("write index.html: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(webDir, "app.js"), []byte("console.log('pierce')"), 0o644); err != nil {
+		t.Fatalf("write app.js: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.DataDir = dataDir
+	cfg.WebDir = webDir
+	// Point rust_bin at a path that does not exist: the API must keep working
+	// while the data plane is offline.
+	cfg.RustBin = filepath.Join(t.TempDir(), "missing-pierce-core")
+	if mutate != nil {
+		mutate(cfg)
+	}
+
+	st, err := store.Open(cfg.DataDir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if _, err := st.EnsureAdmin(cfg.AdminUser, cfg.AdminPassword); err != nil {
+		t.Fatalf("seed admin: %v", err)
+	}
+	secret, err := auth.LoadOrCreateSecret(cfg.DataDir)
+	if err != nil {
+		t.Fatalf("load jwt secret: %v", err)
+	}
+	authMgr := auth.NewManager(secret, st)
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	provider := func() (supervisor.ServerConfig, error) {
+		return supervisor.BuildConfig(st, cfg)
+	}
+	sup := supervisor.New(supervisor.Options{
+		DataDir:       cfg.DataDir,
+		RustBin:       cfg.RustBin,
+		GatewayListen: cfg.GatewayListen,
+		TunnelListen:  cfg.TunnelListen,
+		Provider:      provider,
+		Logger:        logger,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	sup.Start(ctx)
+
+	apiSrv := api.New(cfg, st, authMgr, sup, logger)
+	srv := httptest.NewServer(apiSrv.Handler())
+
+	t.Cleanup(func() {
+		srv.Close()
+		cancel()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stopCancel()
+		_ = sup.Stop(stopCtx)
+		_ = st.Close()
+	})
+
+	return &testEnv{t: t, srv: srv, st: st, cfg: cfg, sup: sup}
+}
+
+func (e *testEnv) do(method, path string, body any, token string) (*http.Response, []byte) {
+	e.t.Helper()
+	var reader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			e.t.Fatalf("marshal request: %v", err)
+		}
+		reader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, e.srv.URL+path, reader)
+	if err != nil {
+		e.t.Fatalf("new request: %v", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		e.t.Fatalf("read response: %v", err)
+	}
+	return resp, data
+}
+
+func (e *testEnv) login(username, password string) string {
+	e.t.Helper()
+	resp, body := e.do(http.MethodPost, "/api/auth/login", map[string]string{
+		"username": username,
+		"password": password,
+	}, "")
+	if resp.StatusCode != http.StatusOK {
+		e.t.Fatalf("login: status %d body %s", resp.StatusCode, body)
+	}
+	var out struct {
+		Token string `json:"token"`
+		User  struct {
+			Username string `json:"username"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		e.t.Fatalf("decode login: %v", err)
+	}
+	if out.Token == "" {
+		e.t.Fatalf("login: empty token")
+	}
+	if out.User.Username != username {
+		e.t.Fatalf("login: username = %q", out.User.Username)
+	}
+	return out.Token
+}
+
+func TestHealthAndLogin(t *testing.T) {
+	e := newTestEnv(t)
+
+	// /api/health is unauthenticated.
+	resp, body := e.do(http.MethodGet, "/api/health", nil, "")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"ok":true`) {
+		t.Fatalf("health: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Protected endpoint without token -> 401 with contract error shape.
+	resp, body = e.do(http.MethodGet, "/api/overview", nil, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("overview without token: status %d", resp.StatusCode)
+	}
+	var errEnv struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &errEnv); err != nil || errEnv.Error.Code != "unauthorized" || errEnv.Error.Message == "" {
+		t.Fatalf("overview unauthorized body: %s", body)
+	}
+
+	// Wrong password -> 401 invalid_credentials.
+	resp, body = e.do(http.MethodPost, "/api/auth/login", map[string]string{
+		"username": "admin",
+		"password": "wrong-password",
+	}, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("login wrong password: status %d body %s", resp.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &errEnv); err != nil || errEnv.Error.Code != "invalid_credentials" {
+		t.Fatalf("login wrong password body: %s", body)
+	}
+
+	// Unknown user -> 401 as well.
+	resp, _ = e.do(http.MethodPost, "/api/auth/login", map[string]string{
+		"username": "nobody",
+		"password": "whatever",
+	}, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("login unknown user: status %d", resp.StatusCode)
+	}
+
+	// Correct credentials -> token + user.
+	token := e.login("admin", "admin123")
+
+	resp, body = e.do(http.MethodGet, "/api/auth/me", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("me: status %d body %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), `"username":"admin"`) {
+		t.Fatalf("me body: %s", body)
+	}
+}
+
+func TestClientTokenReturnedOnce(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	resp, body := e.do(http.MethodPost, "/api/clients", map[string]string{"name": "home"}, token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create client: status %d body %s", resp.StatusCode, body)
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("decode create client: %v", err)
+	}
+	clientToken, _ := raw["token"].(string)
+	if len(clientToken) != 64 {
+		t.Fatalf("client token length = %d, want 64 hex chars (32 bytes)", len(clientToken))
+	}
+	clientObj, ok := raw["client"].(map[string]any)
+	if !ok {
+		t.Fatalf("create client: missing client object: %s", body)
+	}
+	if _, leaked := clientObj["token"]; leaked {
+		t.Fatalf("create client: client object must not contain token: %s", body)
+	}
+	clientID, _ := clientObj["id"].(string)
+	if clientID == "" {
+		t.Fatalf("create client: empty id")
+	}
+	if clientObj["name"] != "home" {
+		t.Fatalf("create client: name = %v", clientObj["name"])
+	}
+	if _, ok := clientObj["connected_at"]; !ok {
+		t.Fatalf("create client: connected_at missing: %s", body)
+	}
+	if _, ok := clientObj["idle_conns"]; !ok {
+		t.Fatalf("create client: idle_conns missing: %s", body)
+	}
+	if clientObj["online"] != false {
+		t.Fatalf("create client: online should be false while data plane is offline")
+	}
+
+	// Subsequent GET must not expose the token anywhere.
+	resp, body = e.do(http.MethodGet, "/api/clients", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list clients: status %d", resp.StatusCode)
+	}
+	if strings.Contains(string(body), clientToken) {
+		t.Fatalf("list clients leaked token: %s", body)
+	}
+	var list struct {
+		Clients []map[string]any `json:"clients"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatalf("decode list clients: %v", err)
+	}
+	if len(list.Clients) != 1 || list.Clients[0]["id"] != clientID {
+		t.Fatalf("list clients body: %s", body)
+	}
+	if _, leaked := list.Clients[0]["token"]; leaked {
+		t.Fatalf("list clients: client object contains token")
+	}
+}
+
+func TestTunnelCRUD(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	// Tunnel needs a client.
+	_, body := e.do(http.MethodPost, "/api/clients", map[string]string{"name": "home"}, token)
+	var createdClient struct {
+		Client struct {
+			ID string `json:"id"`
+		} `json:"client"`
+	}
+	if err := json.Unmarshal(body, &createdClient); err != nil {
+		t.Fatalf("decode client: %v", err)
+	}
+	clientID := createdClient.Client.ID
+
+	createBody := map[string]any{
+		"name":        "web1",
+		"client_id":   clientID,
+		"mode":        "http",
+		"domains":     []string{"app.example.com"},
+		"path_prefix": "/",
+		"local":       "127.0.0.1:8080",
+		"enabled":     true,
+	}
+	resp, body := e.do(http.MethodPost, "/api/tunnels", createBody, token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create tunnel: status %d body %s", resp.StatusCode, body)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("decode tunnel: %v", err)
+	}
+	for _, key := range []string{"id", "name", "client_id", "mode", "domains", "path_prefix", "local", "enabled", "created_at", "updated_at", "stats"} {
+		if _, ok := raw[key]; !ok {
+			t.Fatalf("tunnel response missing %q: %s", key, body)
+		}
+	}
+	statsObj, ok := raw["stats"].(map[string]any)
+	if !ok {
+		t.Fatalf("tunnel stats missing: %s", body)
+	}
+	for _, key := range []string{"rx_bytes", "tx_bytes", "requests", "errors", "active_streams", "online"} {
+		if _, ok := statsObj[key]; !ok {
+			t.Fatalf("tunnel stats missing %q: %s", key, body)
+		}
+	}
+	if statsObj["online"] != false {
+		t.Fatalf("tunnel stats online should be false without rust: %s", body)
+	}
+	id, _ := raw["id"].(string)
+	if id == "" {
+		t.Fatalf("tunnel id missing")
+	}
+	if raw["name"] != "web1" || raw["mode"] != "http" || raw["path_prefix"] != "/" {
+		t.Fatalf("unexpected tunnel fields: %s", body)
+	}
+	if raw["enabled"] != true {
+		t.Fatalf("tunnel enabled should be true")
+	}
+	domains, _ := raw["domains"].([]any)
+	if len(domains) != 1 || domains[0] != "app.example.com" {
+		t.Fatalf("domains: %v", raw["domains"])
+	}
+
+	// Duplicate name -> 409.
+	resp, body = e.do(http.MethodPost, "/api/tunnels", createBody, token)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate tunnel: status %d body %s", resp.StatusCode, body)
+	}
+
+	// List.
+	resp, body = e.do(http.MethodGet, "/api/tunnels", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list tunnels: status %d", resp.StatusCode)
+	}
+	var list struct {
+		Tunnels []map[string]any `json:"tunnels"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatalf("decode list tunnels: %v", err)
+	}
+	if len(list.Tunnels) != 1 || list.Tunnels[0]["id"] != id {
+		t.Fatalf("list tunnels body: %s", body)
+	}
+
+	// Update to tcp.
+	updateBody := map[string]any{
+		"name":        "web1",
+		"client_id":   clientID,
+		"mode":        "tcp",
+		"domains":     []string{"ssh.example.com"},
+		"path_prefix": "",
+		"local":       "127.0.0.1:22",
+		"enabled":     false,
+	}
+	resp, body = e.do(http.MethodPut, "/api/tunnels/"+id, updateBody, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update tunnel: status %d body %s", resp.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("decode updated tunnel: %v", err)
+	}
+	if raw["mode"] != "tcp" || raw["local"] != "127.0.0.1:22" || raw["enabled"] != false || raw["path_prefix"] != "" {
+		t.Fatalf("updated tunnel fields: %s", body)
+	}
+	updatedDomains, _ := raw["domains"].([]any)
+	if len(updatedDomains) != 1 || updatedDomains[0] != "ssh.example.com" {
+		t.Fatalf("updated domains: %v", raw["domains"])
+	}
+
+	// Update unknown -> 404.
+	resp, _ = e.do(http.MethodPut, "/api/tunnels/does-not-exist", updateBody, token)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("update unknown tunnel: status %d", resp.StatusCode)
+	}
+
+	// Delete -> 204, then gone.
+	resp, body = e.do(http.MethodDelete, "/api/tunnels/"+id, nil, token)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete tunnel: status %d body %s", resp.StatusCode, body)
+	}
+	resp, _ = e.do(http.MethodDelete, "/api/tunnels/"+id, nil, token)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("delete tunnel again: status %d", resp.StatusCode)
+	}
+	resp, body = e.do(http.MethodGet, "/api/tunnels", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list tunnels after delete: status %d", resp.StatusCode)
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatalf("decode list tunnels: %v", err)
+	}
+	if len(list.Tunnels) != 0 {
+		t.Fatalf("tunnels after delete: %s", body)
+	}
+}
+
+func TestOverviewWithoutRustProcess(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	// Seed one client and one tunnel so totals/counters are meaningful.
+	_, body := e.do(http.MethodPost, "/api/clients", map[string]string{"name": "home"}, token)
+	var createdClient struct {
+		Client struct {
+			ID string `json:"id"`
+		} `json:"client"`
+	}
+	if err := json.Unmarshal(body, &createdClient); err != nil {
+		t.Fatalf("decode client: %v", err)
+	}
+	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name":        "web1",
+		"client_id":   createdClient.Client.ID,
+		"mode":        "http",
+		"domains":     []string{"app.example.com"},
+		"path_prefix": "/",
+		"local":       "127.0.0.1:8080",
+		"enabled":     true,
+	}, token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create tunnel: status %d body %s", resp.StatusCode, body)
+	}
+
+	resp, body = e.do(http.MethodGet, "/api/overview", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("overview without rust: status %d body %s", resp.StatusCode, body)
+	}
+	var ov api.Overview
+	if err := json.Unmarshal(body, &ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if ov.Server.GatewayListen != e.cfg.GatewayListen || ov.Server.TunnelListen != e.cfg.TunnelListen {
+		t.Fatalf("overview listen addresses: %+v", ov.Server)
+	}
+	if ov.Server.ClientsTotal != 1 || ov.Server.ClientsOnline != 0 {
+		t.Fatalf("overview client counters: %+v", ov.Server)
+	}
+	if ov.Server.TunnelsTotal != 1 || ov.Server.TunnelsEnabled != 1 {
+		t.Fatalf("overview tunnel counters: %+v", ov.Server)
+	}
+	if ov.Server.ActiveStreams != 0 || ov.Server.UptimeSec != 0 || ov.Server.RxBps != 0 || ov.Server.TxBps != 0 {
+		t.Fatalf("overview should report offline data plane: %+v", ov.Server)
+	}
+	if ov.Series == nil {
+		t.Fatalf("overview series must be an array, not null")
+	}
+	if len(ov.Tunnels) != 1 || ov.Tunnels[0].Stats == nil || ov.Tunnels[0].Stats.Online {
+		t.Fatalf("overview tunnel should be offline: %s", body)
+	}
+	// Ensure snake_case wire names.
+	for _, key := range []string{`"uptime_sec"`, `"gateway_listen"`, `"tunnel_listen"`, `"clients_online"`, `"tunnels_enabled"`, `"active_streams"`, `"rx_bps"`, `"tx_bps"`, `"rx_bytes"`} {
+		if !strings.Contains(string(body), key) {
+			t.Fatalf("overview missing %s: %s", key, body)
+		}
+	}
+}
+
+func TestDeleteClientCascadesTunnels(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	_, body := e.do(http.MethodPost, "/api/clients", map[string]string{"name": "home"}, token)
+	var created struct {
+		Client struct {
+			ID string `json:"id"`
+		} `json:"client"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatalf("decode client: %v", err)
+	}
+	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name":        "web1",
+		"client_id":   created.Client.ID,
+		"mode":        "http",
+		"domains":     []string{"app.example.com"},
+		"path_prefix": "/",
+		"local":       "127.0.0.1:8080",
+		"enabled":     true,
+	}, token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create tunnel: status %d body %s", resp.StatusCode, body)
+	}
+
+	resp, body = e.do(http.MethodDelete, "/api/clients/"+created.Client.ID, nil, token)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete client: status %d body %s", resp.StatusCode, body)
+	}
+	resp, body = e.do(http.MethodGet, "/api/tunnels", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list tunnels: status %d", resp.StatusCode)
+	}
+	var list struct {
+		Tunnels []map[string]any `json:"tunnels"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatalf("decode tunnels: %v", err)
+	}
+	if len(list.Tunnels) != 0 {
+		t.Fatalf("client tunnels should be deleted, got: %s", body)
+	}
+}
+
+func TestTunnelModeValidationAndDefault(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	// mode omitted on create -> defaults to https.
+	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name":      "default-https",
+		"client_id": "home",
+		"domains":   []string{"app.example.com"},
+		"local":     "127.0.0.1:8080",
+		"enabled":   true,
+	}, token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create tunnel without mode: status %d body %s", resp.StatusCode, body)
+	}
+	var created map[string]any
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatalf("decode tunnel: %v", err)
+	}
+	if created["mode"] != "https" {
+		t.Fatalf("default mode = %v, want https", created["mode"])
+	}
+	id, _ := created["id"].(string)
+
+	// Explicit https is accepted.
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name":      "explicit-https",
+		"client_id": "home",
+		"mode":      "https",
+		"domains":   []string{"b.example.com"},
+		"local":     "127.0.0.1:8081",
+		"enabled":   true,
+	}, token)
+	if resp.StatusCode != http.StatusCreated || !strings.Contains(string(body), `"mode":"https"`) {
+		t.Fatalf("create https tunnel: status %d body %s", resp.StatusCode, body)
+	}
+
+	// tcp remains valid.
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name":      "tcp-tunnel",
+		"client_id": "home",
+		"mode":      "tcp",
+		"domains":   []string{"ssh.example.com"},
+		"local":     "127.0.0.1:22",
+		"enabled":   true,
+	}, token)
+	if resp.StatusCode != http.StatusCreated || !strings.Contains(string(body), `"mode":"tcp"`) {
+		t.Fatalf("create tcp tunnel: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Invalid mode -> 400.
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name":      "bad-mode",
+		"client_id": "home",
+		"mode":      "udp",
+		"domains":   []string{"bad.example.com"},
+		"local":     "127.0.0.1:9000",
+		"enabled":   true,
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"invalid_request"`) {
+		t.Fatalf("invalid mode: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Update to http: path_prefix defaults to "/" and mode is persisted.
+	resp, body = e.do(http.MethodPut, "/api/tunnels/"+id, map[string]any{
+		"name":      "default-https",
+		"client_id": "home",
+		"mode":      "http",
+		"domains":   []string{"app.example.com"},
+		"local":     "127.0.0.1:8080",
+		"enabled":   true,
+	}, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update to http: status %d body %s", resp.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatalf("decode updated tunnel: %v", err)
+	}
+	if created["mode"] != "http" || created["path_prefix"] != "/" {
+		t.Fatalf("updated mode/path_prefix = %v/%v", created["mode"], created["path_prefix"])
+	}
+}
+
+func TestPortModeTunnel(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	// bind_port is required for mode=port.
+	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name":      "nas-ssh",
+		"client_id": "home",
+		"mode":      "port",
+		"local":     "127.0.0.1:22",
+		"enabled":   true,
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"invalid_request"`) {
+		t.Fatalf("port tunnel without bind_port: status %d body %s", resp.StatusCode, body)
+	}
+
+	// bind_port must be within 1-65535.
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name":      "nas-ssh",
+		"client_id": "home",
+		"mode":      "port",
+		"bind_port": 70000,
+		"local":     "127.0.0.1:22",
+		"enabled":   true,
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("port tunnel with invalid bind_port: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Valid port tunnel; domains are optional for mode=port.
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name":      "nas-ssh",
+		"client_id": "home",
+		"mode":      "port",
+		"bind_port": 2222,
+		"bind_addr": "127.0.0.1",
+		"local":     "127.0.0.1:22",
+		"enabled":   true,
+	}, token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create port tunnel: status %d body %s", resp.StatusCode, body)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("decode port tunnel: %v", err)
+	}
+	if raw["mode"] != "port" || raw["bind_port"] != float64(2222) || raw["bind_addr"] != "127.0.0.1" {
+		t.Fatalf("port tunnel fields: %s", body)
+	}
+	if domains, ok := raw["domains"].([]any); !ok || len(domains) != 0 {
+		t.Fatalf("port tunnel domains should be []: %s", body)
+	}
+	statsObj, _ := raw["stats"].(map[string]any)
+	if statsObj == nil {
+		t.Fatalf("port tunnel missing stats: %s", body)
+	}
+	if _, ok := statsObj["error"]; !ok {
+		t.Fatalf("port tunnel stats missing error field: %s", body)
+	}
+	id, _ := raw["id"].(string)
+
+	// Update bind_port/bind_addr.
+	resp, body = e.do(http.MethodPut, "/api/tunnels/"+id, map[string]any{
+		"name":      "nas-ssh",
+		"client_id": "home",
+		"mode":      "port",
+		"bind_port": 2223,
+		"bind_addr": "0.0.0.0",
+		"local":     "127.0.0.1:22",
+		"enabled":   true,
+	}, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update port tunnel: status %d body %s", resp.StatusCode, body)
+	}
+	raw = nil
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("decode updated port tunnel: %v", err)
+	}
+	if raw["bind_port"] != float64(2223) || raw["bind_addr"] != "0.0.0.0" {
+		t.Fatalf("updated port tunnel fields: %s", body)
+	}
+
+	// Non-port modes ignore bind_port (response bind_port is null).
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name":      "web-ignore",
+		"client_id": "home",
+		"mode":      "https",
+		"bind_port": 2223,
+		"bind_addr": "127.0.0.1",
+		"domains":   []string{"app.example.com"},
+		"local":     "127.0.0.1:8080",
+		"enabled":   true,
+	}, token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create https tunnel: status %d body %s", resp.StatusCode, body)
+	}
+	raw = nil
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("decode https tunnel: %v", err)
+	}
+	if v, ok := raw["bind_port"]; !ok || v != nil {
+		t.Fatalf("non-port tunnel bind_port must be null: %s", body)
+	}
+	if _, ok := raw["bind_addr"]; ok {
+		t.Fatalf("non-port tunnel bind_addr should be ignored: %s", body)
+	}
+
+	// ServerConfig carries bind_port/bind_addr for the port tunnel.
+	sc, err := supervisor.BuildConfig(e.st, e.cfg)
+	if err != nil {
+		t.Fatalf("build config: %v", err)
+	}
+	if sc.PortRange != "" {
+		t.Fatalf("unexpected port_range: %q", sc.PortRange)
+	}
+	found := false
+	for _, tc := range sc.Tunnels {
+		if tc.Name == "nas-ssh" {
+			found = true
+			if tc.Mode != "port" || tc.BindPort == nil || *tc.BindPort != 2223 || tc.BindAddr != "0.0.0.0" {
+				t.Fatalf("server config port tunnel: %+v", tc)
+			}
+		}
+		if tc.Name == "web-ignore" && (tc.BindPort != nil || tc.BindAddr != "") {
+			t.Fatalf("server config non-port tunnel must not carry bind fields: %+v", tc)
+		}
+	}
+	if !found {
+		t.Fatalf("port tunnel missing from server config: %+v", sc.Tunnels)
+	}
+}
+
+func TestPortRangeRestriction(t *testing.T) {
+	e := newTestEnvWith(t, func(c *config.Config) { c.PortRange = "10000-20000" })
+	token := e.login("admin", "admin123")
+
+	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name":      "nas-ssh",
+		"client_id": "home",
+		"mode":      "port",
+		"bind_port": 2222,
+		"local":     "127.0.0.1:22",
+		"enabled":   true,
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"port_not_allowed"`) {
+		t.Fatalf("bind_port outside port_range: status %d body %s", resp.StatusCode, body)
+	}
+
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name":      "nas-ssh",
+		"client_id": "home",
+		"mode":      "port",
+		"bind_port": 15000,
+		"local":     "127.0.0.1:22",
+		"enabled":   true,
+	}, token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("bind_port inside port_range: status %d body %s", resp.StatusCode, body)
+	}
+	sc, err := supervisor.BuildConfig(e.st, e.cfg)
+	if err != nil {
+		t.Fatalf("build config: %v", err)
+	}
+	if sc.PortRange != "10000-20000" {
+		t.Fatalf("server config port_range = %q", sc.PortRange)
+	}
+
+	// settings.port_range is honored when config port_range is empty.
+	e2 := newTestEnv(t)
+	token2 := e2.login("admin", "admin123")
+	if err := e2.st.SetSetting("port_range", "30000-30010"); err != nil {
+		t.Fatalf("set port_range setting: %v", err)
+	}
+	resp, body = e2.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name":      "db",
+		"client_id": "home",
+		"mode":      "port",
+		"bind_port": 15000,
+		"local":     "127.0.0.1:3306",
+		"enabled":   true,
+	}, token2)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"port_not_allowed"`) {
+		t.Fatalf("settings port_range rejection: status %d body %s", resp.StatusCode, body)
+	}
+	resp, body = e2.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name":      "db",
+		"client_id": "home",
+		"mode":      "port",
+		"bind_port": 30005,
+		"local":     "127.0.0.1:3306",
+		"enabled":   true,
+	}, token2)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("settings port_range allow: status %d body %s", resp.StatusCode, body)
+	}
+	sc2, err := supervisor.BuildConfig(e2.st, e2.cfg)
+	if err != nil {
+		t.Fatalf("build config: %v", err)
+	}
+	if sc2.PortRange != "30000-30010" {
+		t.Fatalf("settings port_range in server config = %q", sc2.PortRange)
+	}
+}
+
+func TestCertsAndStaticFallback(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	certPEM, keyPEM := makeSelfSignedCert(t, "app.example.com")
+
+	// Invalid PEM -> 400.
+	resp, body := e.do(http.MethodPost, "/api/certs", map[string]string{
+		"domain":   "bad.example.com",
+		"cert_pem": "not a pem",
+		"key_pem":  "not a pem",
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid cert: status %d body %s", resp.StatusCode, body)
+	}
+
+	resp, body = e.do(http.MethodPost, "/api/certs", map[string]string{
+		"domain":   "app.example.com",
+		"cert_pem": certPEM,
+		"key_pem":  keyPEM,
+	}, token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create cert: status %d body %s", resp.StatusCode, body)
+	}
+	var cert api.CertDTO
+	if err := json.Unmarshal(body, &cert); err != nil {
+		t.Fatalf("decode cert: %v", err)
+	}
+	if cert.ID == "" || cert.Domain != "app.example.com" || cert.NotAfter == nil || *cert.NotAfter <= time.Now().Unix() {
+		t.Fatalf("unexpected cert: %+v body %s", cert, body)
+	}
+	if strings.Contains(string(body), "BEGIN CERTIFICATE") || strings.Contains(string(body), "PRIVATE KEY") {
+		t.Fatalf("cert response leaked PEM: %s", body)
+	}
+	if _, err := os.Stat(filepath.Join(e.cfg.DataDir, "certs", cert.ID+".crt")); err != nil {
+		t.Fatalf("cert file not written: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(e.cfg.DataDir, "certs", cert.ID+".key")); err != nil {
+		t.Fatalf("key file not written: %v", err)
+	}
+
+	// Config build points at the persisted files.
+	sc, err := supervisor.BuildConfig(e.st, e.cfg)
+	if err != nil {
+		t.Fatalf("build config: %v", err)
+	}
+	if sc.Transport != "pool" || sc.PoolTarget != 32 || sc.PoolLow != 8 || sc.PoolMax != 128 || sc.HTTPIdlePerTunnel != 32 {
+		t.Fatalf("server config transport/pool fields: %+v", sc)
+	}
+	if len(sc.Certs) != 1 || sc.Certs[0].Domain != "app.example.com" || !filepath.IsAbs(sc.Certs[0].CertFile) {
+		t.Fatalf("server config certs: %+v", sc.Certs)
+	}
+
+	resp, _ = e.do(http.MethodDelete, "/api/certs/"+cert.ID, nil, token)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete cert: status %d", resp.StatusCode)
+	}
+
+	// Static SPA fallback.
+	resp, body = e.do(http.MethodGet, "/", nil, "")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "pierce-console") {
+		t.Fatalf("GET /: status %d body %s", resp.StatusCode, body)
+	}
+	resp, body = e.do(http.MethodGet, "/tunnels/123", nil, "")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "pierce-console") {
+		t.Fatalf("SPA fallback: status %d body %s", resp.StatusCode, body)
+	}
+	resp, body = e.do(http.MethodGet, "/app.js", nil, "")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "pierce") {
+		t.Fatalf("static asset: status %d body %s", resp.StatusCode, body)
+	}
+	// Unknown /api path with auth -> JSON 404.
+	resp, body = e.do(http.MethodGet, "/api/nope", nil, token)
+	if resp.StatusCode != http.StatusNotFound || !strings.Contains(string(body), `"not_found"`) {
+		t.Fatalf("unknown api: status %d body %s", resp.StatusCode, body)
+	}
+}
+
+func makeSelfSignedCert(t *testing.T, domain string) (certPEM, keyPEM string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: domain},
+		DNSNames:              []string{domain},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	certPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	keyPEM = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
+	return certPEM, keyPEM
+}

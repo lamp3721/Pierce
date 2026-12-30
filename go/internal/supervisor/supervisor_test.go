@@ -1,0 +1,244 @@
+package supervisor
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
+	"testing"
+	"time"
+)
+
+func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	bindPort := 15000
+	provider := func() (ServerConfig, error) {
+		return ServerConfig{
+			GatewayListen:     "0.0.0.0:8443",
+			TunnelListen:      "0.0.0.0:7000",
+			Transport:         "pool",
+			PoolTarget:        32,
+			PoolLow:           8,
+			PoolMax:           128,
+			HTTPIdlePerTunnel: 32,
+			PortRange:         "10000-20000",
+			StreamWindow:      4194304,
+			HeartbeatSec:      15,
+			Certs:             []CertConfig{},
+			Clients:           []ClientCred{{ID: "home", Token: "tok"}},
+			Tunnels: []TunnelCfg{
+				{
+					Name: "web1", ClientID: "home", Mode: "https",
+					Domains: []string{"app.example.com"}, PathPrefix: "/",
+					Local: "127.0.0.1:8080", Enabled: true,
+				},
+				{
+					Name: "nas-ssh", ClientID: "home", Mode: "port",
+					BindPort: &bindPort, BindAddr: "127.0.0.1",
+					Domains: []string{}, Local: "127.0.0.1:22", Enabled: true,
+				},
+			},
+		}, nil
+	}
+	s := New(Options{
+		DataDir:       t.TempDir(),
+		RustBin:       "unused",
+		GatewayListen: "0.0.0.0:8443",
+		TunnelListen:  "0.0.0.0:7000",
+		Provider:      provider,
+		Logger:        logger,
+	})
+
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	lines := make(chan []byte, 64)
+	go func() {
+		r := bufio.NewReader(server)
+		for {
+			line, err := r.ReadBytes('\n')
+			if len(line) > 0 {
+				lines <- line
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	nextLine := func() map[string]any {
+		t.Helper()
+		select {
+		case raw := <-lines:
+			var m map[string]any
+			if err := json.Unmarshal(raw, &m); err != nil {
+				t.Fatalf("decode line %q: %v", raw, err)
+			}
+			return m
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for control line")
+			return nil
+		}
+	}
+
+	s.attach(client)
+	s.onConnected(client)
+
+	// First op is the full apply, second asks for an immediate stats snapshot.
+	apply := nextLine()
+	if apply["op"] != "apply" {
+		t.Fatalf("first op = %v, want apply", apply["op"])
+	}
+	cfg, ok := apply["config"].(map[string]any)
+	if !ok {
+		t.Fatalf("apply missing config: %v", apply)
+	}
+	if cfg["gateway_listen"] != "0.0.0.0:8443" || cfg["tunnel_listen"] != "0.0.0.0:7000" {
+		t.Fatalf("apply config listen: %v", cfg)
+	}
+	if cfg["transport"] != "pool" || cfg["pool_target"] != float64(32) || cfg["pool_low"] != float64(8) ||
+		cfg["pool_max"] != float64(128) || cfg["http_idle_per_tunnel"] != float64(32) {
+		t.Fatalf("apply config transport/pool fields: %v", cfg)
+	}
+	if cfg["port_range"] != "10000-20000" {
+		t.Fatalf("apply config port_range = %v", cfg["port_range"])
+	}
+	tunnels, _ := cfg["tunnels"].([]any)
+	if len(tunnels) != 2 {
+		t.Fatalf("apply config tunnels: %v", cfg["tunnels"])
+	}
+	if t0, ok := tunnels[0].(map[string]any); !ok || t0["mode"] != "https" {
+		t.Fatalf("apply config tunnel mode: %v", tunnels[0])
+	}
+	if t1, ok := tunnels[1].(map[string]any); !ok || t1["mode"] != "port" ||
+		t1["bind_port"] != float64(15000) || t1["bind_addr"] != "127.0.0.1" {
+		t.Fatalf("apply config port tunnel: %v", tunnels[1])
+	}
+	statsOp := nextLine()
+	if statsOp["op"] != "stats" {
+		t.Fatalf("second op = %v, want stats", statsOp["op"])
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	readDone := make(chan struct{})
+	go func() {
+		_ = s.readLoop(ctx, client, nil)
+		close(readDone)
+	}()
+
+	push := func(stats StatsSnapshot) {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{"event": "stats", "stats": stats})
+		if err != nil {
+			t.Fatalf("marshal stats: %v", err)
+		}
+		b = append(b, '\n')
+		if _, err := server.Write(b); err != nil {
+			t.Fatalf("write stats: %v", err)
+		}
+	}
+	snap := func(ts, rx, tx, req int64) StatsSnapshot {
+		return StatsSnapshot{
+			Ts: ts, UptimeSec: 42, GatewayListen: "0.0.0.0:8443", TunnelListen: "0.0.0.0:7000",
+			ActiveStreams: 3,
+			Clients:       map[string]ClientStats{"home": {Online: true, RemoteAddr: "1.2.3.4:5555", ConnectedAt: 100, WorkConns: 4, IdleConns: 3, Version: "0.1.0"}},
+			Tunnels:       map[string]TunnelStats{"web1": {RxBytes: rx, TxBytes: tx, Requests: req, Errors: 1, ActiveStreams: 1, Online: true}},
+		}
+	}
+
+	push(snap(1000, 1000, 2000, 5))
+	waitFor(t, func() bool { return len(s.State().Series) == 1 })
+	push(snap(1002, 3000, 4000, 9))
+	waitFor(t, func() bool { return len(s.State().Series) == 2 })
+
+	st := s.State()
+	if !st.Connected {
+		t.Fatalf("state should be connected")
+	}
+	if st.RxBps != 1000 || st.TxBps != 1000 {
+		t.Fatalf("rates = %d/%d, want 1000/1000", st.RxBps, st.TxBps)
+	}
+	if st.Series[1].Reqs != 4 {
+		t.Fatalf("series reqs delta = %d, want 4", st.Series[1].Reqs)
+	}
+	if st.Stats.ActiveStreams != 3 || !st.Stats.Tunnels["web1"].Online {
+		t.Fatalf("stats not applied: %+v", st.Stats)
+	}
+	if st.Stats.Clients["home"].IdleConns != 3 {
+		t.Fatalf("idle_conns not parsed: %+v", st.Stats.Clients["home"])
+	}
+
+	// apply response port_errors -> tunnel runtime error, online=false.
+	portErr, err := json.Marshal(map[string]any{
+		"ok": true, "op": "apply",
+		"port_errors": map[string]string{"nas-ssh": "bind_failed: address in use"},
+	})
+	if err != nil {
+		t.Fatalf("marshal port_errors: %v", err)
+	}
+	if _, err := server.Write(append(portErr, '\n')); err != nil {
+		t.Fatalf("write port_errors: %v", err)
+	}
+	waitFor(t, func() bool {
+		ts, ok := s.State().Stats.Tunnels["nas-ssh"]
+		return ok && !ts.Online && ts.Error == "bind_failed: address in use"
+	})
+
+	// stats event tunnels[t].error is parsed as well.
+	errSnap := snap(1004, 3000, 4000, 9)
+	ws := errSnap.Tunnels["web1"]
+	ws.Error = "upstream dial failed"
+	errSnap.Tunnels["web1"] = ws
+	push(errSnap)
+	waitFor(t, func() bool {
+		return s.State().Stats.Tunnels["web1"].Error == "upstream dial failed"
+	})
+
+	// Ring buffer keeps at most 60 points.
+	for i := int64(0); i < 70; i++ {
+		s.handleStats(snap(2000+i*2, 3000+i, 4000+i, 9+i))
+	}
+	series := s.State().Series
+	if len(series) != 60 {
+		t.Fatalf("series length = %d, want 60", len(series))
+	}
+	if series[len(series)-1].T != 2000+69*2 {
+		t.Fatalf("series tail = %+v", series[len(series)-1])
+	}
+
+	// Graceful shutdown: cancelling ctx sends the shutdown op.
+	cancel()
+	shutdown := nextLine()
+	if shutdown["op"] != "shutdown" {
+		t.Fatalf("shutdown op = %v", shutdown)
+	}
+	select {
+	case <-readDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("readLoop did not stop")
+	}
+
+	s.detach(client)
+	off := s.State()
+	if off.Connected || off.RxBps != 0 || off.TxBps != 0 || off.Stats.ActiveStreams != 0 {
+		t.Fatalf("offline state not cleared: %+v", off)
+	}
+	if off.Stats.Tunnels["web1"].Online {
+		t.Fatalf("tunnel should be offline")
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("condition not met in time")
+}

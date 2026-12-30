@@ -1,0 +1,316 @@
+# Pierce v1 接口契约（四方共同遵守，改动必须由 lead 更新本文件）
+
+Pierce = 单端口网关式内网穿透。
+公开侧**只暴露一个端口**（默认 `:8443`，也支持纯 HTTP `:8080`），按 **Host / SNI** 把请求路由到内网服务；
+客户端出站连接服务端（默认 `:7000`）建立多路复用隧道。
+
+技术栈：Rust 数据面 `pierce-core`（server + client 同一二进制）、Go 控制面 `pierced`、React 控制台 `pierce-console`。
+
+---
+
+## 0. 进程与端口
+
+| 进程 | 语言 | 职责 | 监听 |
+|---|---|---|---|
+| `pierced` | Go | 控制面：REST+JWT、SQLite、托管 React 产物、拉起并监督 `pierce-core server` | 控制台/API `:8080` |
+| `pierce-core server` | Rust | 数据面：公开网关（HTTP/HTTPS vhost + SNI 透传）、隧道接入、多路复用 | 网关 `:8443`、隧道 `:7000`、控制口 unix socket |
+| `pierce-core client` | Rust | 数据面：出站连服务端，按服务端下发的隧道表拨本地目标 | 无（出站） |
+
+`pierced` 启动 `pierce-core server`：
+```
+pierce-core server --control unix:/<data_dir>/control.sock
+```
+`pierced` 连上控制口后立即下发 `apply`（完整配置），之后配置变更再下发 `apply`。
+
+---
+
+## 1. 隧道线协议（TCP，隧道端口 :7000）
+
+两种传输模式（`transport`，**默认 `pool`**）：
+
+- **`pool`（默认，用了就补的连接池）**：一条 work 连接承载一条连接；无分帧、无跨连接队头阻塞、可零拷贝（splice）、内核公平调度。
+- **`mux`（可选）**：work 连接上做流多路复用，保留给「连接数受限 / 高 RTT 突发并发」场景。
+
+control 连接两种模式都需要，帧格式相同。
+
+### 1.1 帧格式（大端）
+```
++--------+--------+-----------+-----------+------------------+
+| type:1 | flags:1| stream:u32| length:u32| payload[length]  |
++--------+--------+-----------+-----------+------------------+
+```
+固定头 10 字节。`stream=0` 表示连接级帧。`DATA` 单帧 payload ≤ 32768 字节。
+
+| type | 名称 | 模式 | 方向 | payload |
+|---|---|---|---|---|
+| 0x01 | HELLO | 共用 | client→server | JSON `{"magic":"PIERCE","version":1,"client_id":"home","token":"...","role":"control"\|"work","tunnel":"web1"}`（`tunnel` 可选：仅绑定直连模式带） |
+| 0x02 | HELLO_OK | 共用 | server→client | JSON `{"session":"<hex16>","heartbeat_sec":15,"transport":"pool","pool_target":32,"stream_window":4194304}` |
+| 0x03 | HELLO_ERR | 共用 | server→client | JSON `{"code":"auth_failed"\|"bad_request"\|"too_many","message":"..."}`，随后断开 |
+| 0x14 | PING | 共用 | 双向 | 8 字节任意 |
+| 0x15 | PONG | 共用 | 双向 | 原样回填 |
+| 0x16 | GOAWAY | 共用 | 双向 | JSON `{"reason":"..."}`，优雅关闭整条连接 |
+| 0x20 | CONFIG | 共用 | server→client（仅 control） | JSON `{"tunnels":[{"name":"web1","mode":"https","local":"127.0.0.1:8080"}]}`（`mode` 缺省 `https`） |
+| 0x21 | STATS | 共用 | client→server（仅 control） | JSON `{"tunnels":{"web1":{"rx_bytes":1,"tx_bytes":1,"dial_errors":0}}}` |
+| 0x30 | ATTACH | pool | server→client（work 连接上，**单向**，不等确认） | JSON `{"tunnel":"web1","mode":"https"}` |
+| 0x31/0x32 | （保留，已删除 ATTACH_OK/ATTACH_ERR） | — | — | 不再使用 |
+| 0x33 | NEED_WORK | pool | server→client（仅 control） | JSON `{"count":4}`，客户端立刻补建 work 连接 |
+| 0x10 | OPEN | mux | server→client | JSON `{"tunnel":"web1","proto":"http"}`，`stream` = 新流 ID |
+| 0x11 | DATA | mux | 双向 | 流数据 |
+| 0x12 | WINDOW | mux | 双向 | 4 字节大端无符号增量 |
+| 0x13 | CLOSE | mux | 双向 | 可选 UTF-8 原因（半关闭） |
+
+### 1.2 pool 模式（默认）生命周期 —— **直连优先，零握手**
+
+**A. 绑定直连（客户端只有 1 条隧道时自动启用，或 client TOML `direct = true`）**
+- 客户端 HELLO 带 `"tunnel":"web1"`；HELLO_OK 后**立即 dial local**，成功即进入「就绪池」（已绑定该隧道）。
+- 网关：浏览器连接到达 → 取一条就绪 work 连接 → **直接双向转发（splice），零帧、零握手**。
+- 失败（对端已关 / 写错）→ 丢弃该连接，取池中下一条重试一次（仅当首包尚未发出）；无可用则关浏览器连接。
+- 补池：客户端预建 `pool_target` 条并逐条预拨 local；local 不可达则关闭并退避，不进入就绪池。
+- 空闲就绪连接 55s 无活动发 PING 保活、90s 关闭（客户端自动补）。
+
+**B. 乐观附着（多隧道客户端）**
+- 网关取空闲 work 连接 → 写 `ATTACH{tunnel,mode}` → **不等确认，立刻转发浏览器首包**（不流水线等待）。
+- 客户端收 ATTACH → 并行 dial local（超时 5s）→ dial 完成前到达的字节先缓冲（≤64 KiB）→ 成功即 flush 并双向转发；失败（dial 失败/未知隧道）→ 关闭该 work 连接（网关侧表现为 EOF：`mode=http` 回 502，直通模式关浏览器连接）。
+- **没有 ATTACH_OK / ATTACH_ERR**（0x31/0x32 保留不用）。
+- 补池：服务端空闲池 < `pool_low`(8) → control 发 `NEED_WORK{count}`（`count = pool_target - idle`，去抖 ≤1 次/秒，`idle+inflight ≤ pool_max`）；客户端本地也保证空闲池 ≥ `pool_target`。
+- 心跳与重连：control 每 `heartbeat_sec`(15s) PING，45s（3×）无 PONG 判死并重连；重连退避 1s→2s→…→30s；同 `client_id` 新 control 登录**抢占**旧连接（旧连接收 `GOAWAY{reason:"replaced"}`）；work 连接数超 `pool_max` 回 `HELLO_ERR{code:"too_many"}`。
+- 空闲 work 连接 55s 无活动 → 服务端 PING 保活；90s 无活动 → 关闭（客户端自动补）。**只适用于未附着连接**；已附着连接不再有帧、不再有 PING。
+
+**C. HTTP 复用（仅 `mode=http`）**
+- 网关对该隧道维护「已附着、内网侧 keep-alive 仍有效」的连接池（上限 `http_idle_per_tunnel` 默认 32，空闲 60s 回收）。响应结束且内网侧未关闭（HTTP/1.1 默认长连接或 `Connection: keep-alive`）→ work 连接回该隧道复用池，**下一个请求直接复用，内网 TCP 都不重拨**。
+- `mode=https` / `mode=tcp` 是 1:1 直通：一条用户连接借一条 work 连接，随该连接结束而关闭，不回池；keep-alive 由浏览器↔内网端到端保持，不需要这层池。
+
+### 1.3 mux 模式（可选，`transport="mux"`）
+- work 连接即 mux 会话，服务端开流（流 ID 每连接从 1 递增）；每流每方向窗口默认 4 MiB（WINDOW 增量，消费 ≥1 MiB 或半窗回 WINDOW）；CLOSE 半关闭。
+- `pool_target` 语义变为 mux 会话条数（默认 2）。其余帧（OPEN/DATA/WINDOW/CLOSE）仅此模式使用。
+
+### 1.4 为什么默认 pool（结论，细节见 docs/design.md）
+frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connector.go:141-149`：有 muxSession 时 `Connect()` 直接 `OpenStream()`）；而 frp 的 HTTP 代理每个请求都取一条 work 连接、由客户端现拨内网（`server/proxy/proxy.go:154`、`server/proxy/http.go:109`），内网侧不复用连接。
+我们默认 pool 的理由：① 无跨连接 TCP 队头阻塞（丢包只影响一条请求，mux 会把整页 30 个请求一起卡住）；② 大文件下载与页面请求互相不排队（mux 需自研公平调度才能避免饿死）；③ 1:1 裸转发可 splice 零拷贝，mux 两端都要用户态拷贝与分帧；④ 连接池预热带 keep-alive 复用，握手成本为 0；⑤ 一条连接死只影响一条请求。mux 保留给「海量小客户端 / 连接数受限」场景。
+
+---
+
+## 2. 网关（服务端 :8443 单端口）
+
+原则：**边缘只做「嗅探 → 路由 → 搬字节」**，默认**不解析 HTTP**。终止 TLS 是可选项，L7 解析只在 `mode=http` 时启用。
+
+接入后按首字节分类：
+- `0x16` → TLS：解析 ClientHello 取 **SNI** 与 **ALPN**。
+  - ALPN 含 `pierce/1` → **客户端隧道接入**（可选：同一端口兼作隧道入口，TLS 之内跑 §1 协议，证书用 `default_cert` 或自签）。
+  - 否则按 SNI 路由到隧道：
+    - `mode=tcp` → **TLS 透传**（端到端加密，证书在内网）：借一条 work 连接，裸字节双向转发。
+    - `mode=https` → 用托管证书**终止 TLS**（ALPN 只宣告 `http/1.1`），随后**裸字节直通**内网（不解析 HTTP）。
+    - `mode=http` → 终止 TLS（ALPN 宣告 `h2`、`http/1.1`），进入 **L7 解析转发**。
+  - 未知 SNI：有 `default_cert` 则用它终止后按 Host 路由，否则断开。
+- 其它 → 明文 HTTP：读请求行与 `Host` 后路由：
+  - `mode=http` → L7 转发；`mode=https` / `mode=tcp` → 裸字节直通（已读的首包一并转发）。
+- 都不匹配 → 明文 HTTP 回 `404`；TLS 直接断开。
+
+### 三种隧道模式（`tunnels[].mode`）
+
+| mode | 边缘做什么 | 内网侧 | 浏览器侧 | 适用 |
+|---|---|---|---|---|
+| `tcp` | 嗅探 SNI 后透传 | 自带证书的 HTTPS / 任意 TLS 协议 | 端到端 h2/h1/任意 | 内网服务自己有 TLS：最安全、最快 |
+| `https`（**默认**） | 托管证书终止 TLS，然后字节直通 | 明文 HTTP | h1.1 keep-alive（浏览器并行 6 连接） | 内网只有 HTTP、要对外 HTTPS：省 CPU、实现最简 |
+| `http` | 终止 TLS + 解析 HTTP，h2/h1 终止 | HTTP/1.1（复用池） | h2 / h1 | 需要 path 路由、X-Forwarded-*、h2 时 |
+| `port`（端口直达） | **独占绑定一个公开端口**（`bind_port`），accept 后直接搬字节 | 任意 TCP 端口（80/443/22/3306…） | 任意 | 只要「公网端口 → 内网端口」1:1 映射：SSH、数据库、RDP、裸 80/443 |
+
+路由匹配：域名忽略大小写、去端口、支持 `*.example.com`（最长后缀优先）；同一域名多条时取最长 `path_prefix`（仅 `mode=http` 生效）。
+
+### `mode=https` / `mode=tcp`（直通）规则
+- 每条浏览器连接借一条 work 连接（绑定直连：就绪池取 → 直接转发；多隧道：空闲池取 → 发 ATTACH 后**不等确认**立即转发），之后**双向裸字节转发**（Linux 优先 splice），不改写任何字节。
+- keep-alive 由浏览器 ↔ 内网端到端保持：浏览器连接开着，work 连接就跟着复用；任一侧关闭/出错 → 关闭 work 连接（客户端自动补池）。
+- 不设空闲超时（长连接由两端自行决定生命周期）。
+- 统计：只统计字节与并发连接数；`requests` 记 0。
+
+### `mode=http`（L7）规则
+- 终止浏览器侧连接（h1 keep-alive 或 h2），向该隧道借 work 连接并**以 HTTP/1.1 转发**到 `local`：补 `X-Forwarded-For` / `X-Forwarded-Proto` / `X-Forwarded-Host` / `Via: pierce`，去 hop-by-hop 头；响应流式回传，保留状态码与头。
+- 复用池：响应结束且内网侧未关（HTTP/1.1 默认长连接或 `Connection: keep-alive`）→ work 连接回该隧道复用池（上限 `http_idle_per_tunnel`=32，空闲 60s 回收），下个请求直接复用，不重拨内网。
+- 无请求体的幂等请求（GET/HEAD）遇流已死重试一次；101 Upgrade 后该连接退化为裸字节转发。
+
+### `mode=port`（端口直达，独占端口）
+
+- 服务端为该隧道**独占绑定**一个公开端口 `bind_port`（1–65535，缺省监听 `0.0.0.0`，可用 `bind_addr` 指定某个地址）。**不嗅探、不解析、不路由**：accept 到连接 → 借一条 work 连接 → 双向裸字节转发（splice）。这是全系统最快的一条路径。
+- `port` 隧道**不参与** 8443 端口的 SNI/Host 路由；`bind_port` 与 `gateway_listen` / `tunnel_listen` / 其它隧道端口冲突时，该隧道 `bind_failed`，**不影响**其它隧道。
+- `local` 是客户端拨号目标（如 `127.0.0.1:80`、`127.0.0.1:443`、`127.0.0.1:22`）。
+- `apply` 热生效：新增/删除隧道或改 `bind_port` → 关旧监听、开新监听，**在途连接不断**。
+- 绑定失败（端口占用 / 无权限 <1024 / 非法端口）→ `apply` 仍返回 `ok:true`，但在 `port_errors` 里回报；该隧道统计 `online:false, error:"bind_failed: ..."`（见 §3）。
+- 统计：字节、并发连接数；`requests` 记 0。
+- 可选限制：`ServerConfig.port_range`（如 `"10000-20000"`）非空时，`bind_port` 必须落在范围内，否则 `port_errors` 回报 `port_not_allowed`。
+
+### 快路径硬要求（“用尽一切办法加快传输速度”）
+1. **零握手**：绑定直连 = 0 帧直通；多隧道 = 乐观 ATTACH，不等确认即转发首包。
+2. **零拷贝**：Linux 上双向 `splice(2)`（网关：浏览器 socket ↔ work 连接；客户端：work 连接 ↔ local socket），不经用户态缓冲；非 Linux 用 `copy_buf` + 64 KiB 复用缓冲。
+3. **socket 调优**：`TCP_NODELAY`、`TCP_QUICKACK`、listen backlog ≥ 4096、`SO_REUSEPORT` 每核一个 accept loop；不写死 SO_SNDBUF/RCVBUF（交给内核自动调优）。
+4. **TLS**：TLS 1.3 + session tickets；`mode=https` 只宣告 `http/1.1`；可选 kTLS（路线图，让加密连接也能 splice）。
+5. **不在数据路径上的东西**：不做 HTTP 解析（默认）、Go 控制面不碰字节、统计用原子计数不拿锁、空闲连接不预分配缓冲。
+6. **池预热**：启动即建满 `pool_target`；客户端补池与业务转发并行。
+
+### 性能硬要求（“网页打开快”）
+- `TCP_NODELAY` 全开；读写缓冲 ≥ 64 KiB 并复用（bytes 池）；大流量用 `copy_buf` / vectored / splice。
+- 并发请求的 work 连接选择：pool 模式取空闲连接（每连接只承载 1 个请求）；mux 模式按在飞流数最少选择。
+- TLS 会话复用开启（session cache / tickets），减少重复握手。
+- 响应体**不整包缓冲**，边收边发；请求体同样流式。
+- 工作连接预热：客户端启动即建满 pool，新连接/新请求不付建连 RTT。
+
+---
+
+## 3. 控制口（unix socket，NDJSON，Go ↔ Rust）
+
+一行一个 JSON。
+
+**Go → Rust**
+```json
+{"op":"apply","config":{ ...ServerConfig... }}       → {"ok":true,"op":"apply","port_errors":{"nas-ssh":"bind_failed: address in use"}}
+{"op":"stats"}                                        → {"ok":true,"stats":{ ...StatsSnapshot... }}
+{"op":"ping"}                                         → {"ok":true,"pong":true}
+{"op":"shutdown"}                                     → {"ok":true}
+```
+失败：`{"ok":false,"op":"apply","error":{"code":"...","message":"..."}}`
+
+**Rust → Go（主动推送，每 2s）**
+```json
+{"event":"stats","stats":{ ...StatsSnapshot... }}
+{"event":"log","level":"info","msg":"..."}
+```
+
+### ServerConfig
+```json
+{
+  "gateway_listen": "0.0.0.0:8443",
+  "tunnel_listen": "0.0.0.0:7000",
+  "transport": "pool",
+  "pool_target": 32,
+  "pool_low": 8,
+  "pool_max": 128,
+  "http_idle_per_tunnel": 32,
+  "stream_window": 4194304,
+  "heartbeat_sec": 15,
+  "default_cert": {"cert_file":"/abs/a.crt","key_file":"/abs/a.key"},
+  "certs": [{"domain":"app.example.com","cert_file":"/abs/a.crt","key_file":"/abs/a.key"}],
+  "clients": [{"id":"home","token":"<随机 32 字节 hex>"}],
+  "tunnels": [
+    {"name":"web1","client_id":"home","mode":"https","domains":["app.example.com"],
+     "path_prefix":"/","local":"127.0.0.1:8080","enabled":true},
+    {"name":"api","client_id":"home","mode":"http","domains":["api.example.com"],
+     "path_prefix":"/v1","local":"127.0.0.1:9000","enabled":true},
+    {"name":"ssh","client_id":"home","mode":"tcp","domains":["ssh.example.com"],
+     "path_prefix":"","local":"127.0.0.1:22","enabled":true},
+    {"name":"nas-ssh","client_id":"home","mode":"port","bind_port":2222,
+     "local":"127.0.0.1:22","enabled":true}
+  ],
+  "port_range": ""
+}
+```
+`default_cert` / `certs` / `port_range` 可为 `null` 或缺省。`mode=port` 的隧道必须带 `bind_port`。`apply` 必须**热生效**：新增/删除/改端口、域名、证书都无需重启进程。
+
+### StatsSnapshot
+```json
+{
+  "ts": 1767225600,
+  "uptime_sec": 1234,
+  "gateway_listen": "0.0.0.0:8443",
+  "tunnel_listen": "0.0.0.0:7000",
+  "active_streams": 3,
+  "clients": {
+    "home": {"online": true, "remote_addr":"1.2.3.4:5555", "connected_at":1767225000,
+             "work_conns":4, "idle_conns":3, "version":"0.1.0"}
+  },
+  "tunnels": {
+    "web1": {"rx_bytes":1024,"tx_bytes":2048,"requests":12,"errors":0,"active_streams":1,"online":true,"error":""},
+    "nas-ssh": {"rx_bytes":0,"tx_bytes":0,"requests":0,"errors":0,"active_streams":0,"online":false,"error":"bind_failed: address in use"}
+  }
+}
+```
+`rx_bytes` = 从浏览器/公网收进；`tx_bytes` = 发回公网。
+
+---
+
+## 4. REST API（Go，前缀 `/api`，JSON，除登录外都要 `Authorization: Bearer <jwt>`）
+
+错误统一 `{"error":{"code":"...","message":"..."}}` + 合适状态码（400/401/404/409/500）。
+
+| 方法 | 路径 | 请求 | 响应 |
+|---|---|---|---|
+| POST | `/api/auth/login` | `{username,password}` | `{token, user:{username}}` |
+| GET | `/api/auth/me` | | `{user:{username}}` |
+| GET | `/api/overview` | | 见下 |
+| GET | `/api/tunnels` | | `{tunnels:[Tunnel]}` |
+| POST | `/api/tunnels` | Tunnel 输入（`mode` 缺省 `https`） | `Tunnel` 201 |
+| PUT | `/api/tunnels/{id}` | Tunnel 输入 | `Tunnel` |
+| DELETE | `/api/tunnels/{id}` | | 204 |
+| GET | `/api/clients` | | `{clients:[Client]}` |
+| POST | `/api/clients` | `{name}` | `{client:Client, token:"..."}` 201（token 只此一次返回） |
+| DELETE | `/api/clients/{id}` | | 204 |
+| GET | `/api/certs` | | `{certs:[Cert]}` |
+| POST | `/api/certs` | `{domain, cert_pem, key_pem}` | `Cert` 201 |
+| DELETE | `/api/certs/{id}` | | 204 |
+| GET | `/api/events` | | SSE，`event: stats`，data = Overview，每 2s |
+| GET | `/api/health` | | `{ok:true}` |
+
+```ts
+Tunnel = { id:string, name:string, client_id:string, mode:"http"|"https"|"tcp"|"port", bind_port:number|null, domains:string[],
+           path_prefix:string, local:string, enabled:boolean, created_at:number, updated_at:number,
+           stats?:{rx_bytes:number,tx_bytes:number,requests:number,errors:number,active_streams:number,online:boolean} }
+Client = { id:string, name:string, online:boolean, remote_addr:string, connected_at:number|null,
+           work_conns:number, version:string, created_at:number }
+Cert   = { id:string, domain:string, not_after:number|null, created_at:number }
+Overview = { server:{uptime_sec:number, gateway_listen:string, tunnel_listen:string,
+                     clients_online:number, clients_total:number, tunnels_total:number,
+                     tunnels_enabled:number, active_streams:number, rx_bps:number, tx_bps:number},
+             totals:{rx_bytes:number, tx_bytes:number, requests:number, errors:number},
+             series:[{t:number, rx_bps:number, tx_bps:number, reqs:number}],   // 最近 60 点，2s 间隔
+             tunnels:[Tunnel] }
+```
+
+静态资源：`GET /` 及非 `/api` 路径返回 `web/dist`（SPA 回退 index.html）。
+
+---
+
+## 5. 配置文件
+
+### `go/pierced.toml`（`pierced --config`，字段也支持同名环境变量 `PIERCE_*`）
+```toml
+listen          = "0.0.0.0:8080"   # 控制台 + API
+data_dir        = "./data"          # SQLite、证书、控制口 socket
+rust_bin        = "../rust/target/release/pierce-core"
+gateway_listen  = "0.0.0.0:8443"
+tunnel_listen   = "0.0.0.0:7000"
+admin_user      = "admin"
+admin_password  = "admin123"        # 首次启动写入 SQLite（bcrypt），之后改密码走 API
+transport       = "pool"             # pool(默认) | mux
+pool_target     = 32
+pool_low        = 8
+pool_max        = 128
+http_idle_per_tunnel = 32
+stream_window   = 4194304
+heartbeat_sec   = 15
+web_dir         = "../web/dist"
+```
+
+### `pierce-core client` 的 TOML（本地兜底配置，服务端 CONFIG 帧优先）
+```toml
+server    = "127.0.0.1:7000"
+client_id = "home"
+token     = "..."
+transport = "pool"      # pool(默认) | mux
+pool      = 32          # 空闲池目标（pool 模式）；mux 模式下是 mux 会话数
+pool_max  = 128
+[[tunnels]]
+name  = "web1"
+mode  = "https"     # http | https | tcp
+local = "127.0.0.1:8080"
+```
+
+---
+
+## 6. 仓库布局
+```
+/workspace/pierce
+├─ docs/            frp-analysis.md  design.md  protocol.md  contracts.md(本文件)  e2e.md
+├─ rust/            pierce-core（单 crate，lib+bin）
+├─ go/              module pierce/pierced
+├─ web/             Vite + React + TS
+├─ scripts/         启动与联调脚本
+└─ reference/frp/   frp 上游源码（只读参考，不入库）
+```
