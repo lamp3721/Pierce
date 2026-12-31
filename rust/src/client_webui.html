@@ -124,7 +124,7 @@
         <label class="field full">
           <span class="lbl">服务器地址 <em style="color:var(--danger);font-style:normal">*</em></span>
           <input id="server" type="text" class="mono" placeholder="1.2.3.4:7000（服务端隧道端口），或网关端口 + 打开 TLS">
-          <span class="hint">服务端地址：<code>IP:7000</code>；若服务端只开放 8443 网关，则填 <code>域名/IP:8443</code> 并打开下面的 TLS</span>
+          <span class="hint">看端口选：填 <code>服务器IP:7000</code>（明文隧道端口）→ 下面的 TLS <b>关</b>；填 <code>域名/IP:8443</code>（网关端口，和浏览器共用）→ 下面的 TLS <b>开</b></span>
         </label>
 
         <label class="field">
@@ -140,7 +140,7 @@
         <div class="switch full">
           <div class="txt">
             <b>TLS 连接（ALPN pierce/1）</b>
-            <span class="hint">连接网关端口时打开；连接明文隧道端口 7000 时关闭</span>
+            <span class="hint">跟上面服务器地址的端口对应：<code>:7000</code> 明文隧道端口 → <b>关</b>；<code>:8443</code> 网关端口 → <b>开</b>。填错会握手失败、连不上</span>
           </div>
           <label class="toggle"><input id="tls" type="checkbox"><span></span></label>
         </div>
