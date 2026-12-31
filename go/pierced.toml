@@ -4,7 +4,7 @@
 
 listen          = "0.0.0.0:8080"   # console + REST API
 data_dir        = "./data"          # SQLite, certs, JWT secret, control socket
-rust_bin        = "../rust/target/release/pierce-core"
+rust_bin        = "../rust/target/release/pierce-server"
 gateway_listen  = "0.0.0.0:8443"
 tunnel_listen   = "0.0.0.0:7000"
 admin_user      = "admin"

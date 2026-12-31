@@ -59,7 +59,7 @@ jobs:
         with:
           workspaces: rust
 
-      - name: 构建 pierce-core（Rust 数据面）
+      - name: 构建 pierce-server / pierce-client（Rust 数据面）
         run: cargo build --release --locked --target ${{ matrix.target }}
         working-directory: rust
 
@@ -77,7 +77,8 @@ jobs:
         run: |
           mkdir -p dist
           ( cd go && go build -trimpath -ldflags "-s -w" -o "$GITHUB_WORKSPACE/dist/pierced${{ matrix.ext }}" ./cmd/pierced )
-          cp "rust/target/${{ matrix.target }}/release/pierce-core${{ matrix.ext }}" "dist/pierce-core${{ matrix.ext }}"
+          cp "rust/target/${{ matrix.target }}/release/pierce-server${{ matrix.ext }}" "dist/pierce-server${{ matrix.ext }}"
+          cp "rust/target/${{ matrix.target }}/release/pierce-client${{ matrix.ext }}" "dist/pierce-client${{ matrix.ext }}"
           ls -la dist
 
       - uses: actions/upload-artifact@v4
@@ -97,21 +98,28 @@ jobs:
         with:
           path: artifacts
 
-      - name: 组装发布包
+      - name: 组装发布包（服务端 / 客户端分开）
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME:-dev}"
           mkdir -p out dist
           for d in artifacts/bin-*; do
             target="${d#artifacts/bin-}"
-            staging="out/pierce-${VERSION}-${target}"
-            mkdir -p "$staging/web"
-            cp -r "$d"/. "$staging"/
-            cp -r artifacts/web-dist/. "$staging/web/"
-            cp README.md "$staging"/
-            cp deploy/pierced.toml.example "$staging/pierced.toml.example"
-            cp deploy/client.toml.example "$staging/client.toml.example"
-            tar -czf "dist/pierce-${VERSION}-${target}.tar.gz" -C out "$(basename "$staging")"
+            # 服务端包：pierced + pierce-server + 控制台产物 + 服务端配置
+            srv="out/pierce-server-${VERSION}-${target}"
+            mkdir -p "$srv/web"
+            cp "$d/pierced" "$d/pierce-server" "$srv/"
+            cp -r artifacts/web-dist/. "$srv/web/"
+            cp README.md "$srv/"
+            cp deploy/pierced.toml.example "$srv/pierced.toml.example"
+            tar -czf "dist/pierce-server-${VERSION}-${target}.tar.gz" -C out "$(basename "$srv")"
+            # 客户端包：只有 pierce-client + 客户端配置
+            cli="out/pierce-client-${VERSION}-${target}"
+            mkdir -p "$cli"
+            cp "$d/pierce-client" "$cli/"
+            cp README.md "$cli/"
+            cp deploy/client.toml.example "$cli/client.toml.example"
+            tar -czf "dist/pierce-client-${VERSION}-${target}.tar.gz" -C out "$(basename "$cli")"
           done
           ls -la dist
           ( cd dist && sha256sum *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt )

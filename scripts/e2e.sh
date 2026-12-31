@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pierce 端到端验收脚本
-#   起全栈：pierced(Go 控制面) + pierce-core server(Rust 数据面) + pierce-core client(Rust)
+#   起全栈：pierced(Go 控制面) + pierce-server(Rust 服务端数据面) + pierce-client(Rust 客户端)
 #   四档模式：https(默认) / http(L7) / tcp(SNI 透传) / port(端口直达)
 # 用法：bash scripts/e2e.sh
 set -uo pipefail
@@ -23,8 +23,8 @@ check() { # check <描述> <期望子串> <实际>
 
 cleanup() {
   pkill -f "$BIN/pierced" 2>/dev/null
-  pkill -f "pierce-core server --control unix:$WORK/data/control.sock" 2>/dev/null
-  pkill -f "pierce-core client --config $WORK/client.toml" 2>/dev/null
+  pkill -f "pierce-server --control unix:$WORK/data/control.sock" 2>/dev/null
+  pkill -f "pierce-client --config $WORK/client.toml" 2>/dev/null
   pkill -f "http.server 1900" 2>/dev/null
   pgrep -x openssl | xargs -r kill 2>/dev/null
 }
@@ -36,9 +36,9 @@ echo '<h1>WEB2-OK</h1>' > "$WORK/www2/index.html"
 
 say "0. 构建"
 ( cd "$ROOT/go" && go build -o "$BIN/pierced" ./cmd/pierced ) || { echo "go build failed"; exit 1; }
-[ -x "$ROOT/rust/target/release/pierce-core" ] || ( cd "$ROOT/rust" && cargo build --release ) || exit 1
+[ -x "$ROOT/rust/target/release/pierce-server" ] && [ -x "$ROOT/rust/target/release/pierce-client" ] || ( cd "$ROOT/rust" && cargo build --release ) || exit 1
 [ -f "$ROOT/web/dist/index.html" ] || ( cd "$ROOT/web" && npm run build ) || exit 1
-echo "  pierced / pierce-core / web dist 就绪"
+echo "  pierced / pierce-server / pierce-client / web dist 就绪"
 
 say "1. 生成自签证书（app.example.com + *.example.com；ssh.example.com 给透传用）"
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=app.example.com" \
@@ -61,7 +61,7 @@ say "3. 写配置并启动 pierced"
 cat > "$WORK/pierced.toml" <<EOF
 listen          = "127.0.0.1:18080"
 data_dir        = "$WORK/data"
-rust_bin        = "$ROOT/rust/target/release/pierce-core"
+rust_bin        = "$ROOT/rust/target/release/pierce-server"
 gateway_listen  = "$GW"
 tunnel_listen   = "$TUNNEL"
 admin_user      = "admin"
@@ -100,7 +100,7 @@ mk "{\"name\":\"ssh\",\"client_id\":\"$CID\",\"mode\":\"tcp\",\"domains\":[\"ssh
 mk "{\"name\":\"nas-http\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":$PORT_TUNNEL,\"local\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
 curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c 'import sys,json;[print("  tunnel:",t["name"],t["mode"],t["bind_port"] or "",t["domains"]) for t in json.load(sys.stdin)["tunnels"]]'
 
-say "5. 启动 pierce-core client"
+say "5. 启动 pierce-client"
 cat > "$WORK/client.toml" <<EOF
 server    = "$TUNNEL"
 client_id = "$CID"
@@ -108,7 +108,7 @@ token     = "$CTOKEN"
 pool      = 32
 pool_max  = 128
 EOF
-"$ROOT/rust/target/release/pierce-core" client --config "$WORK/client.toml" > "$WORK/client.log" 2>&1 &
+"$ROOT/rust/target/release/pierce-client" --config "$WORK/client.toml" > "$WORK/client.log" 2>&1 &
 CLIENT_PID=$!
 sleep 2
 curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;c=json.load(sys.stdin)["clients"][0];print("  client online=%s work_conns=%s idle=%s"%(c["online"],c["work_conns"],c["idle_conns"]))'
@@ -203,7 +203,7 @@ token     = "$CTOKEN"
 pool      = 32
 pool_max  = 128
 EOF
-"$ROOT/rust/target/release/pierce-core" client --config "$WORK/client.toml" > "$WORK/client-alpn.log" 2>&1 &
+"$ROOT/rust/target/release/pierce-client" --config "$WORK/client.toml" > "$WORK/client-alpn.log" 2>&1 &
 CLIENT_PID=$!
 sleep 3
 curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;c=json.load(sys.stdin)["clients"][0];print("  client(ALPN 18443) online=%s work_conns=%s idle=%s"%(c["online"],c["work_conns"],c["idle_conns"]))'

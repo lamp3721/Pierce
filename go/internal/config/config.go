@@ -34,7 +34,7 @@ func Default() *Config {
 	return &Config{
 		Listen:            "0.0.0.0:8080",
 		DataDir:           "./data",
-		RustBin:           "../rust/target/release/pierce-core",
+		RustBin:           "../rust/target/release/pierce-server",
 		GatewayListen:     "0.0.0.0:8443",
 		TunnelListen:      "0.0.0.0:7000",
 		AdminUser:         "admin",

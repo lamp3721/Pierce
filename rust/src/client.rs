@@ -1,4 +1,4 @@
-//! pierce-core client: outbound control connection + warm work-connection pool.
+//! pierce-client: outbound control connection + warm work-connection pool.
 //!
 //! One transport (the pool). The client keeps `pool_target` work connections
 //! ready; in bound direct mode (a single tunnel) each of them is already
@@ -34,7 +34,7 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Handshake timeout (§10 ruling 5).
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// `pierce-core client --config <toml>` (§5).
+/// `pierce-client --config <toml>` (§5).
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClientFileConfig {
     pub server: String,

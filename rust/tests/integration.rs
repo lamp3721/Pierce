@@ -1,5 +1,5 @@
-//! End-to-end integration tests: each test spawns a real `pierce-core server`
-//! and `pierce-core client` process on random ports in a temp directory.
+//! End-to-end integration tests: each test spawns a real `pierce-server`
+//! and `pierce-client` process on random ports in a temp directory.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -19,8 +19,12 @@ use tokio::time::timeout;
 
 const T: Duration = Duration::from_secs(10);
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_pierce-core")
+fn server_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_pierce-server")
+}
+
+fn client_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_pierce-client")
 }
 
 fn test_stdio() -> Stdio {
@@ -80,9 +84,8 @@ impl Drop for ServerProc {
 
 async fn start_server(dir: &Path) -> ServerProc {
     let control = dir.join("control.sock");
-    let child = Command::new(bin())
+    let child = Command::new(server_bin())
         .args([
-            "server",
             "--control",
             &format!("unix:{}", control.display()),
             "--log-level",
@@ -92,7 +95,7 @@ async fn start_server(dir: &Path) -> ServerProc {
         .stderr(test_stdio())
         .kill_on_drop(true)
         .spawn()
-        .expect("spawn pierce-core server");
+        .expect("spawn pierce-server");
     let deadline = tokio::time::Instant::now() + T;
     loop {
         if UnixStream::connect(&control).await.is_ok() {
@@ -202,9 +205,8 @@ impl Drop for ClientProc {
 }
 
 fn spawn_client(cfg_path: &Path) -> ClientProc {
-    let child = Command::new(bin())
+    let child = Command::new(client_bin())
         .args([
-            "client",
             "--config",
             &cfg_path.to_string_lossy(),
             "--log-level",
@@ -214,7 +216,7 @@ fn spawn_client(cfg_path: &Path) -> ClientProc {
         .stderr(test_stdio())
         .kill_on_drop(true)
         .spawn()
-        .expect("spawn pierce-core client");
+        .expect("spawn pierce-client");
     ClientProc { child }
 }
 

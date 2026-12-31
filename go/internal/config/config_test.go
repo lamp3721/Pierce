@@ -40,7 +40,7 @@ gateway_listen = "127.0.0.1:8443"
 		t.Fatalf("toml gateway_listen = %q", cfg.GatewayListen)
 	}
 	// Defaults for fields absent from TOML.
-	if cfg.RustBin != "../rust/target/release/pierce-core" {
+	if cfg.RustBin != "../rust/target/release/pierce-server" {
 		t.Fatalf("default rust_bin = %q", cfg.RustBin)
 	}
 	if cfg.TunnelListen != "0.0.0.0:7000" {

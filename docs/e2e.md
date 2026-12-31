@@ -1,7 +1,7 @@
 # Pierce 端到端验收记录
 
 - 日期：2026-12-31（v1.1 复测）
-- 环境：本机环回，12 核，Linux 容器；`pierce-core` release、`pierced`、`web/dist` 均为当前 HEAD 构建
+- 环境：本机环回，12 核，Linux 容器；`pierce-server` / `pierce-client` release、`pierced`、`web/dist` 均为当前 HEAD 构建
 - 复现：`bash scripts/e2e.sh`（或 `make e2e`），退出码 0 = 全过
 - 截图：`docs/shots/`（Chromium 无头实拍：登录 / 概览 / 隧道 / 新建隧道抽屉 / 客户端 / 证书 / 设置）
 
@@ -9,8 +9,8 @@
 
 ```
 curl ──:18443（SNI/Host 网关）──┐
-curl ──:18081（mode=port 独占）─┤   pierce-core server ──:17000（或 :18443 + ALPN pierce/1）── pierce-core client ──▶ 19001/19002/19003
-pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierce-core server
+curl ──:18081（mode=port 独占）─┤   pierce-server ──:17000（或 :18443 + ALPN pierce/1）── pierce-client ──▶ 19001/19002/19003
+pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierce-server
 ```
 
 四条隧道（同一客户端，`pool_target=32`）：
@@ -65,7 +65,7 @@ Rust 侧 `cargo test`：**38 单测 + 16 集成全绿**（新增 splice 4MiB 逐
   `data plane relay path splice=<bool> pipe_capacity=<n>`（本机：`splice=false pipe_capacity=8192`）。
 - 门控后 port 模式回到 1867–2578 MB/s；剩余差距来自**环回 hop 数**（浏览器 → 网关 → 客户端 → 内网，3 跳），
   同一台机器上自写的最小 2-hop 中继对照也在同一区间 → **P11「与裸转发差距 ≤5%」在环回上不成立，需在带宽受限的真实链路上复测**。
-- 在 pipe ≥64 KiB 的常规主机上 `splice=true`，此时零拷贝生效（200 MB 传输两个 pierce-core 进程 CPU ≈ 0.1–0.2 s）。
+- 在 pipe ≥64 KiB 的常规主机上 `splice=true`，此时零拷贝生效（200 MB 传输两个 pierce 数据面进程 CPU ≈ 0.1–0.2 s）。
 
 ## 4. 与 spec 指标的差距（如实记录）
 

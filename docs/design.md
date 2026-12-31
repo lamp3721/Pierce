@@ -19,12 +19,12 @@
 ┌───────────────────────────────▼──────────────────────────────────────┐
 │  pierced (go/, Go 控制面)                                             │
 │  REST+JWT · SQLite(clients/tunnels/certs/users) · bcrypt · SPA 托管   │
-│  拉起并监督 pierce-core server，崩溃重启 · 维护期望配置                │
+│  拉起并监督 pierce-server，崩溃重启 · 维护期望配置                │
 │  unix socket NDJSON：apply / stats / ping / shutdown  ←→  stats 事件  │
 └───────────────────────────────┬──────────────────────────────────────┘
                                 │ unix:/<data_dir>/control.sock（NDJSON）
 ┌───────────────────────────────▼──────────────────────────────────────┐
-│  pierce-core server (rust/, Rust 数据面)                              │
+│  pierce-server (rust/, Rust 数据面)                              │
 │  网关 :8443（嗅探 → SNI/ALPN/Host 路由 → 借 work 连接 → 搬字节）       │
 │  port 隧道：各自独占 bind_port（不嗅探，accept 即 splice）              │
 │  隧道 :7000（control + Pool（就绪/空闲/复用三态）+ 统计）              │
@@ -32,7 +32,7 @@
 └───────────────────────────────▲──────────────────────────────────────┘
                                 │ TCP :7000 出站（client 主动连）
 ┌───────────────────────────────┴──────────────────────────────────────┐
-│  pierce-core client (同一二进制，另一角色)                             │
+│  pierce-client (独立二进制，客户端程序)                          │
 │  control + 预建 pool_target(32) 条 work 连接；单隧道 HELLO 带 tunnel   │
 │  → 预拨 local（就绪池，网关零帧直通）；多隧道收单向 ATTACH 才拨 local   │
 └──────────────────────────────────────────────────────────────────────┘
@@ -41,11 +41,11 @@
 | 组件 | 语言 | 监听 | 职责边界 |
 |---|---|---|---|
 | `pierced` | Go | `:8080` | 控制面。**不碰数据面字节**；只管配置、认证、持久化、进程生命周期 |
-| `pierce-core server` | Rust | `:8443`、`:7000`、unix socket | 数据面。**不碰持久化**；配置只来自 `apply` |
-| `pierce-core client` | Rust | 无（出站） | 绑定直连预拨本地 / 多隧道按 `ATTACH` 拨本地；本地 TOML 只是兜底（`CONFIG` 帧优先） |
+| `pierce-server` | Rust | `:8443`、`:7000`、unix socket | 数据面。**不碰持久化**；配置只来自 `apply` |
+| `pierce-client` | Rust | 无（出站） | 绑定直连预拨本地 / 多隧道按 `ATTACH` 拨本地；本地 TOML 只是兜底（`CONFIG` 帧优先） |
 | `pierce-console` | React/TS | — | 只消费 REST + SSE，产物放 `web/dist` 由 Go 托管 |
 
-`pierced` 启动 `pierce-core server --control unix:/<data_dir>/control.sock`，连上控制口后**立即下发一次 `apply`（完整配置）**，之后配置变更再下发 `apply`（契约 §0/§3）。配置的唯一真相在 SQLite，Rust 侧状态全在内存，重启后由 `apply` 重建。
+`pierced` 启动 `pierce-server --control unix:/<data_dir>/control.sock`，连上控制口后**立即下发一次 `apply`（完整配置）**，之后配置变更再下发 `apply`（契约 §0/§3）。配置的唯一真相在 SQLite，Rust 侧状态全在内存，重启后由 `apply` 重建。
 
 **配置的唯一入口是控制台**（契约 §4）：`pierced.toml` 只留启动最小项（`listen`、`data_dir`、`rust_bin`、`web_dir`、首次启动的 `admin_*`）；运行参数（`gateway_listen`、`tunnel_listen`、池参数、`port_range`、`heartbeat_sec`）存在 SQLite 的 **`settings` 表**，在控制台「设置」里经 `GET/PUT /api/settings` 读写；`pierced.toml` 的同名字段只作为首启默认值（settings 表为空时采用）。改密码走 `POST /api/auth/password`（bcrypt，`users` 表）。
 **热生效链路**：控制台保存 → `pierced` 校验并写 SQLite（`settings` / `tunnels` / `clients` / `certs`）→ 组装完整 `ServerConfig` → 控制口 `apply` → Rust 原子替换路由/证书/池快照（`pool_target` 变更重建池；端口/证书变更先开新后关旧，在途连接不断）；失败则保留旧配置并回报错误（`apply` 返回 `ok:false` 或 `port_errors`）。`apply` 下发 `pool_target`/`pool_low`/`pool_max`/`http_idle_per_tunnel`/`heartbeat_sec`/`port_range`/`certs`/`tunnels[].mode`（契约 §3）。
@@ -346,7 +346,7 @@ v1.0 曾保留 `transport="mux"` 作为可选档（一条 work 连接上多路�
 | `apply` 校验失败 | 控制口 `ok:false` | 旧配置继续生效，API 报错 | 无感 |
 | `apply` 改 `pool_target` / `pool_max` | `apply` 成功 | 重建池（在途 work 连接全断），路由快照原子替换 | 瞬时 502 |
 | 配置热更新（域名/证书/端口/mode） | `apply` 成功 | 原子替换路由与证书表；端口变化先绑新监听再关旧监听（失败回滚保旧） | 无感 |
-| `pierce-core` 崩溃 | `pierced` waitpid | 拉起 + 重放 `apply`；期间网关不可用 | 连接失败 |
+| `pierce-server` 崩溃 | `pierced` waitpid | 拉起 + 重放 `apply`；期间网关不可用 | 连接失败 |
 | 降级：`http` 模式 ALPN 无 h2 | 协商只有 `http/1.1` | 走 h1 路径，其余不变 | 正常 |
 | 降级：`https` 模式浏览器只认 h2 | 浏览器最终仍会发 h1（ALPN 只给 http/1.1） | 无需处理 | 正常 |
 
@@ -374,7 +374,7 @@ v1.0 曾保留 `transport="mux"` 作为可选档（一条 work 连接上多路�
 
 ### 为什么 Go / Rust / React 这么分
 
-- **Rust 数据面（`pierce-core`）**：每连接热路径，要无 GC 抖动、可预测尾延迟；要精确控制缓冲复用、`TCP_NODELAY`、`splice` 零拷贝与（`http` 模式的）h2 终止；`rustls` + `hyper` 同时给出 TLS 会话复用与 h2。默认 `https` 模式下热路径就是「TLS 收字节 → splice → 写」，Rust 能把它压到接近内核拷贝的上限。server 与 client 同一二进制（契约 §0），共用帧编解码与池实现。
+- **Rust 数据面（`pierce-server` / `pierce-client`）**：每连接热路径，要无 GC 抖动、可预测尾延迟；要精确控制缓冲复用、`TCP_NODELAY`、`splice` 零拷贝与（`http` 模式的）h2 终止；`rustls` + `hyper` 同时给出 TLS 会话复用与 h2。默认 `https` 模式下热路径就是「TLS 收字节 → splice → 写」，Rust 能把它压到接近内核拷贝的上限。服务端与客户端是两个独立二进制 `pierce-server` / `pierce-client`（契约 §0，参考 frps/frpc），共用同一个 lib 的帧编解码与池实现。
 - **Go 控制面（`pierced`）**：CRUD + JWT + SQLite + SSE + 子进程监督 + 静态托管，典型 IO/业务型服务，生态成熟、开发快；2s 一次 stats 汇聚不需要极致性能。分进程的收益：控制面重启不影响在途流量，数据面崩溃可被拉起并重放 `apply`。
 - **React 控制台**：只做展示（SSE 每 2s 推 `Overview`）与表单；Vite 产物由 Go 静态托管，同源免 CORS。
 - **边界**：Go↔Rust 只走 `docs/contracts.md` §3 的 NDJSON 控制口；数据面任何路径都不回调 Go。

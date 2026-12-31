@@ -1,7 +1,7 @@
 # Pierce 服务端最小配置（其余运行参数在控制台「设置」里改）
 listen          = "0.0.0.0:8080"   # 控制台 + REST API
 data_dir        = "./data"          # SQLite、证书、JWT 密钥、控制口 socket
-rust_bin        = "./pierce-core"   # 数据面二进制
+rust_bin        = "./pierce-server"  # 数据面服务端二进制
 gateway_listen  = "0.0.0.0:8443"   # 公开网关端口（按 SNI/Host 路由）
 tunnel_listen   = "0.0.0.0:7000"   # 客户端接入端口（也可用 8443 + ALPN pierce/1）
 admin_user      = "admin"

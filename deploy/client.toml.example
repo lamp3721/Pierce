@@ -1,4 +1,4 @@
-# Pierce 客户端配置（内网机器上跑：pierce-core client --config client.toml）
+# Pierce 客户端配置（内网机器上跑：pierce-client --config client.toml）
 server    = "1.2.3.4:7000"     # 服务端隧道端口；也可写网关端口 + tls = true 走 ALPN pierce/1
 client_id = "home"              # 控制台「客户端」里新建后得到的 id
 token     = "在控制台里生成的一次性 token"

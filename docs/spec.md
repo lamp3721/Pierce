@@ -21,22 +21,22 @@
 | R2 | **四档隧道模式**：`port`(端口直达，独占端口) / `tcp`(SNI 透传) / `https`(终止后字节直通，默认) / `http`(L7 转发) | 四档各有一条端到端用例 |
 | R3 | **网页打开快**：无多余握手、连接复用、零拷贝、流式转发 | 见 §7 指标，全部实测记录在 `docs/e2e.md` |
 | R4 | **管理面**：登录、客户端、隧道、证书、实时流量 | React 控制台全流程可用，SSE 2s 刷新 |
-| R5 | **部署简单**：客户端单二进制 + TOML；服务端 `pierced` 拉起 `pierce-core server` | 两条命令起全栈 |
+| R5 | **部署简单**：服务端 `pierced` 拉起 `pierce-server`；客户端单二进制 `pierce-client` + TOML | 两条命令起全栈 |
 | R6 | **安全**：控制面 JWT+bcrypt；隧道 token；TLS 证书可托管在边缘或留在内网 | 未授权访问被拒；私钥可不出内网（`mode=tcp`） |
 | R7 | **热生效**：改隧道/客户端/证书不需要重启进程 | 控制台改配置后 1s 内生效 |
 
 ## 3. 架构与模块边界
 
 ```
-React 控制台 (web/)  ──REST+SSE──▶  pierced (go/)  ──unix NDJSON──▶  pierce-core server (rust/)
+React 控制台 (web/)  ──REST+SSE──▶  pierced (go/)  ──unix NDJSON──▶  pierce-server (rust/)
                                                                           ▲  TCP :7000（client 出站）
-                                                                   pierce-core client (rust/) ──▶ 内网服务
+                                                                   pierce-client (rust/) ──▶ 内网服务
 ```
 
 | 组件 | 边界 |
 |---|---|
-| `pierce-core server` (Rust) | 只做数据面：嗅探 → 路由 → 借连接 → 搬字节；状态全在内存；配置只来自 `apply` |
-| `pierce-core client` (Rust) | 只做出站：control + 空闲 work 池；收 `ATTACH` 才 dial local |
+| `pierce-server` (Rust) | 只做数据面：嗅探 → 路由 → 借连接 → 搬字节；状态全在内存；配置只来自 `apply` |
+| `pierce-client` (Rust) | 只做出站：control + 空闲 work 池；收 `ATTACH` 才 dial local |
 | `pierced` (Go) | 只做控制面：SQLite 是唯一真相、JWT、进程监督、统计聚合、托管静态产物 |
 | `pierce-console` (React) | 只消费 REST + SSE，无业务逻辑 |
 
@@ -77,7 +77,7 @@ React 控制台 (web/)  ──REST+SSE──▶  pierced (go/)  ──unix NDJSO
 
 ## 7. 性能指标与验收（实测记录到 `docs/e2e.md`）
 
-测量环境：本机环回（12 核），`pierce-core` release 构建，`mode=https` 与 `mode=http` 各测一遍。
+测量环境：本机环回（12 核），`pierce-server` / `pierce-client` release 构建，`mode=https` 与 `mode=http` 各测一遍。
 
 | 编号 | 指标 | 目标 |
 |---|---|---|
@@ -121,7 +121,7 @@ React 控制台 (web/)  ──REST+SSE──▶  pierced (go/)  ──unix NDJSO
 | 里程碑 | 产出 | 状态 |
 |---|---|---|
 | M1 分析与设计 | `docs/frp-analysis.md`、`design.md`、`protocol.md`、`contracts.md`、本文件 | 完成 |
-| M2 Rust 数据面 | `rust/pierce-core`（server/client、三档模式、控制口、集成测试） | 进行中 |
+| M2 Rust 数据面 | `rust/`（`pierce-server` / `pierce-client` 两个二进制、四档模式、控制口、集成测试） | 进行中 |
 | M3 Go 控制面 | `go/pierced`（REST+JWT+SQLite+supervisor+SSE） | 完成（build/test/race 通过） |
 | M4 React 控制台 | `web/pierce-console`（登录/概览/客户端/隧道/证书） | 进行中 |
 | M5 端到端验收 | `scripts/e2e.sh`、`docs/e2e.md`、P1–P8 实测 | 待 M2/M4 |

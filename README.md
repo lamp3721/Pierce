@@ -2,7 +2,7 @@
 
 **一个公开端口跑网关，按域名 / SNI 把流量路由到内网多个服务，网页打开要快。**
 
-Rust 数据面（`pierce-core`，server + client 同一二进制）+ Go 控制面（`pierced`）+ React 控制台（`pierce-console`）。
+服务端：Rust 数据面 `pierce-server` + Go 控制面 `pierced` + React 控制台 `pierce-console`；客户端：`pierce-client`（参考 frps / frpc，**服务端和客户端是两个独立程序、两个独立镜像、两个独立发布包**）。
 
 ---
 
@@ -21,15 +21,15 @@ Rust 数据面（`pierce-core`，server + client 同一二进制）+ Go 控制�
  浏览器 ──:8443（SNI/Host 路由）────┐
  浏览器 ──:bind_port（mode=port）───┤
  client ──:8443 + ALPN pierce/1 ───┤   ┌───────────────────────────────────────────┐
- client ──:7000（明文隧道入口）─────┴──▶│  pierce-core server（Rust 数据面）        │
+ client ──:7000（明文隧道入口）─────┴──▶│  pierce-server（Rust 数据面，服务端）    │
                                        │  嗅探 → 路由 → 借 work 连接 → splice 搬字节│
                                        └──────────────▲────────────────────────────┘
                                                       │ TCP :7000（client 出站）
                                        ┌──────────────┴────────────┐
-                                       │  pierce-core client（Rust）│──▶ 内网服务
+                                       │  pierce-client（Rust，客户端）│──▶ 内网服务
                                        └───────────────────────────┘
 
- pierce-console ──REST/SSE──▶ pierced（Go，:8080）──unix NDJSON──▶ pierce-core server
+ pierce-console ──REST/SSE──▶ pierced（Go，:8080）──unix NDJSON──▶ pierce-server
    React + Vite / web/dist     SQLite · JWT · 监督进程 · 托管静态产物
 ```
 
@@ -57,7 +57,7 @@ make dev      # 开发模式：起 pierced（:8080）+ 前端 vite（:5173，代
 ```bash
 # 1) 构建
 cd web && npm ci && npm run build && cd ..
-cd rust && cargo build --release && cd ..          # → rust/target/release/pierce-core
+cd rust && cargo build --release && cd ..          # → rust/target/release/pierce-server + pierce-client
 cd go && go build -o ../bin/pierced ./cmd/pierced && cd ..
 
 # 2) 起控制面（在 go/ 下执行，配置里的相对路径以它为基准）
@@ -65,7 +65,7 @@ cd go && ../bin/pierced --config pierced.toml      # 控制台 http://127.0.0.1:
 #    打开浏览器进控制台，在「设置 / 隧道 / 客户端 / 证书」里点点点配完即可——不用手改 TOML
 
 # 3) 起客户端（token 从控制台「客户端」页或 POST /api/clients 拿）
-./rust/target/release/pierce-core client --config client.toml
+./rust/target/release/pierce-client --config client.toml
 
 # 4) 端到端验收（自动起全栈、跑完清理）
 bash scripts/e2e.sh
@@ -75,36 +75,54 @@ bash scripts/e2e.sh
 
 ## 部署
 
-### Docker（推荐）
+### Docker（推荐，两个镜像）
+
+| 镜像 | 内容 | 装在哪 |
+|---|---|---|
+| `ghcr.io/lamp3721/pierce-server:latest` | `pierced`（控制面）+ `pierce-server`（数据面）+ 控制台静态产物 | 公网服务器 |
+| `ghcr.io/lamp3721/pierce-client:latest` | 只有 `pierce-client` 一个二进制 | 内网机器（可选，也可以直接跑二进制） |
 
 ```bash
-# 方式 A：直接用 GHCR 镜像（每次 push main 自动构建，tag 走版本号）
-docker run -d --name pierce \
+# 服务端
+docker run -d --name pierce-server \
   -p 8080:8080 -p 8443:8443 -p 7000:7000 \
   -v $PWD/data:/data \
   -e PIERCE_ADMIN_PASSWORD=change-me \
-  ghcr.io/lamp3721/pierce:latest
+  ghcr.io/lamp3721/pierce-server:latest
 # 或：docker compose up -d   （见 docker-compose.yml）
 
-# 方式 B：本地构建（多阶段：node 构建前端 → rust 构建数据面 → go 构建控制面 → debian-slim 运行）
-docker build -t pierce:local .
+# 客户端：写好 client.toml（server / client_id / token）后
+docker run -d --name pierce-client \
+  -v $PWD/client.toml:/etc/pierce/client.toml:ro \
+  ghcr.io/lamp3721/pierce-client:latest
+# 或：docker compose --profile client up -d pierce-client
+
+# 本地构建（Dockerfile.server / Dockerfile.client 各自多阶段构建）
+docker build -f Dockerfile.server -t pierce-server:local .
+docker build -f Dockerfile.client -t pierce-client:local .
 ```
 
-镜像里三件套齐活：`/usr/local/bin/pierced`、`/usr/local/bin/pierce-core`、`/app/web`（控制台产物），配置在 `/etc/pierce/pierced.toml`，数据卷 `/data`。
+服务端镜像里：`/usr/local/bin/pierced`、`/usr/local/bin/pierce-server`、`/app/web`（控制台产物），配置 `/etc/pierce/pierced.toml`，数据卷 `/data`。
 端口：`8080` 控制台 / `8443` 公开网关 / `7000` 客户端接入；`mode=port` 的独占端口按需再映射（如 `-p 2222:2222`）。
 
-### 二进制发布版
+### 二进制发布版（两个包）
 
-打 `v*` 标签自动出 `pierce-<version>-<target>.tar.gz` + `SHA256SUMS.txt`（**目前只发 amd64**，其它平台可自行构建或用 Docker 镜像）：
+打 `v*` 标签自动出两个包 + `SHA256SUMS.txt`（**目前只发 amd64**）：
 
-| target | 平台 |
-|---|---|
-| `x86_64-unknown-linux-gnu` | Linux x64 |
+| 包 | 内含 | 给谁 |
+|---|---|---|
+| `pierce-server-<version>-x86_64-unknown-linux-gnu.tar.gz` | `pierced`、`pierce-server`、`web/`、`pierced.toml.example`、`README.md` | 公网服务器 |
+| `pierce-client-<version>-x86_64-unknown-linux-gnu.tar.gz` | `pierce-client`、`client.toml.example`、`README.md` | 内网机器 |
 
 ```bash
-tar xzf pierce-v1.1.0-x86_64-unknown-linux-gnu.tar.gz
-cd pierce-v1.1.0-x86_64-unknown-linux-gnu     # 内含 pierce-core、pierced、web/、两个 toml 示例
+# 服务端
+tar xzf pierce-server-v1.1.0-x86_64-unknown-linux-gnu.tar.gz && cd pierce-server-v1.1.0-x86_64-unknown-linux-gnu
 ./pierced --config pierced.toml.example       # 控制台 http://127.0.0.1:8080
+
+# 客户端（内网机器）
+tar xzf pierce-client-v1.1.0-x86_64-unknown-linux-gnu.tar.gz && cd pierce-client-v1.1.0-x86_64-unknown-linux-gnu
+cp client.toml.example client.toml            # 填 server / client_id / token
+./pierce-client --config client.toml
 ```
 
 ### 工作流
@@ -112,8 +130,8 @@ cd pierce-v1.1.0-x86_64-unknown-linux-gnu     # 内含 pierce-core、pierced、w
 | 工作流 | 触发 | 做什么 |
 |---|---|---|
 | `.github/workflows/ci.yml` | push main / PR | 构建检查：Rust（fmt + clippy + release build）、Go（gofmt + vet + build）、Web（tsc + build）；**不跑测试** |
-| `.github/workflows/docker.yml` | push main / tag / 改到相关路径 | 构建镜像并推 `ghcr.io/lamp3721/pierce`（`latest`、`main`、`sha-xxxx`、版本 tag） |
-| `.github/workflows/release.yml` | 推 `v*` 标签 | 5 个平台编译打包 + GitHub Release + SHA256SUMS |
+| `.github/workflows/docker.yml` | push main / tag / 改到相关路径 | 构建并推两个镜像：`ghcr.io/lamp3721/pierce-server`、`ghcr.io/lamp3721/pierce-client`（`latest`、`main`、`sha-xxxx`、版本 tag） |
+| `.github/workflows/release.yml` | 推 `v*` 标签 | 编译 `pierce-server` / `pierce-client` / `pierced`，打服务端包 + 客户端包 + SHA256SUMS |
 
 ## 最小配置
 
@@ -122,7 +140,7 @@ cd pierce-v1.1.0-x86_64-unknown-linux-gnu     # 内含 pierce-core、pierced、w
 ```toml
 listen          = "0.0.0.0:8080"   # 控制台 + REST API
 data_dir        = "./data"          # SQLite、证书、控制口 socket
-rust_bin        = "../rust/target/release/pierce-core"
+rust_bin        = "../rust/target/release/pierce-server"
 web_dir         = "../web/dist"
 admin_user      = "admin"           # 仅首次启动写入 SQLite（bcrypt）；改密码走 POST /api/auth/password
 admin_password  = "admin123"
@@ -185,8 +203,8 @@ curl -s -X POST http://127.0.0.1:8080/api/auth/password -H "Authorization: Beare
 ## 目录与文档
 
 ```
-rust/      pierce-core：数据面（server + client 同一二进制，pool 连接池、四档模式、控制口）
-go/        pierced：控制面（REST+JWT、SQLite、监督 pierce-core、托管 web/dist）
+rust/      pierce-server / pierce-client：数据面两个独立二进制（pool 连接池、四档模式、控制口）
+go/        pierced：控制面（REST+JWT、SQLite、监督 pierce-server、托管 web/dist）
 web/       pierce-console：React + Vite + TS 控制台
 scripts/   e2e.sh：起全栈 → 建客户端/隧道/证书 → 四档模式 + 热生效 + 端口冲突验收
 docs/      contracts.md · spec.md · design.md · protocol.md · frp-analysis.md · e2e.md · shots/

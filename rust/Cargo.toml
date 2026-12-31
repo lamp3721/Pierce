@@ -8,8 +8,12 @@ name = "pierce_core"
 path = "src/lib.rs"
 
 [[bin]]
-name = "pierce-core"
-path = "src/bin/pierce-core.rs"
+name = "pierce-server"
+path = "src/bin/pierce-server.rs"
+
+[[bin]]
+name = "pierce-client"
+path = "src/bin/pierce-client.rs"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

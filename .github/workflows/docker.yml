@@ -6,7 +6,8 @@ on:
     tags: ['v*']
   pull_request:
     paths:
-      - Dockerfile
+      - Dockerfile.server
+      - Dockerfile.client
       - .dockerignore
       - docker-compose.yml
       - .github/workflows/docker.yml
@@ -26,8 +27,17 @@ concurrency:
 
 jobs:
   image:
-    name: 构建镜像并推送 GHCR
+    name: 构建 ${{ matrix.name }} 镜像并推送 GHCR
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 两个镜像分开：服务端（控制台 + 控制面 + 数据面）/ 客户端（只有 pierce-client）
+          - name: pierce-server
+            dockerfile: Dockerfile.server
+          - name: pierce-client
+            dockerfile: Dockerfile.client
     steps:
       - uses: actions/checkout@v4
 
@@ -45,7 +55,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/pierce
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
@@ -57,9 +67,10 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          file: ${{ matrix.dockerfile }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
           platforms: linux/amd64

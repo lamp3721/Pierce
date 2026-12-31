@@ -1,4 +1,4 @@
-//! pierce-core: the Rust data plane for Pierce.
+//! pierce_core: the Rust data plane for Pierce (binaries `pierce-server` / `pierce-client`).
 //!
 //! * [`proto`] — 10-byte header frame codec for the tunnel wire protocol.
 //! * [`io`] — one boxed stream type for every tunnel-side socket.

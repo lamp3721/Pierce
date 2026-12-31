@@ -1,4 +1,4 @@
-//! The pierce-core server: public gateway, tunnel listener and unix control port.
+//! The pierce-server: public gateway, tunnel listener and unix control port.
 
 pub mod control;
 pub mod gateway;

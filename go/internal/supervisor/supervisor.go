@@ -296,7 +296,7 @@ func (s *Supervisor) spawn() (*generation, error) {
 	// A stale socket from a previous crash must not block the new process.
 	_ = os.Remove(s.sockPath)
 
-	cmd := exec.Command(s.rustBin, "server", "--control", "unix:"+s.sockPath)
+	cmd := exec.Command(s.rustBin, "--control", "unix:"+s.sockPath)
 	cmd.Stdout = &logWriter{log: s.log, level: slog.LevelInfo, prefix: "rust.stdout"}
 	cmd.Stderr = &logWriter{log: s.log, level: slog.LevelWarn, prefix: "rust.stderr"}
 	if err := cmd.Start(); err != nil {

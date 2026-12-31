@@ -4,21 +4,27 @@ Pierce = 单端口网关式内网穿透。
 公开侧**只暴露一个端口**（默认 `:8443`，也支持纯 HTTP `:8080`），按 **Host / SNI** 把请求路由到内网服务；
 客户端出站连接服务端（默认 `:7000`）建立多路复用隧道。
 
-技术栈：Rust 数据面 `pierce-core`（server + client 同一二进制）、Go 控制面 `pierced`、React 控制台 `pierce-console`。
+技术栈：Rust 数据面（**两个独立二进制**：服务端 `pierce-server`、客户端 `pierce-client`，参考 frps / frpc）、Go 控制面 `pierced`、React 控制台 `pierce-console`。
+
+**产物与镜像是分开的**：服务端包/镜像 = `pierced` + `pierce-server` + 控制台产物；客户端包/镜像 = `pierce-client` 一个二进制。
 
 ---
 
 ## 0. 进程与端口
 
-| 进程 | 语言 | 职责 | 监听 |
-|---|---|---|---|
-| `pierced` | Go | 控制面：REST+JWT、SQLite、托管 React 产物、拉起并监督 `pierce-core server` | 控制台/API `:8080` |
-| `pierce-core server` | Rust | 数据面：公开网关（HTTP/HTTPS vhost + SNI 透传）、隧道接入、多路复用 | 网关 `:8443`、隧道 `:7000`、控制口 unix socket |
-| `pierce-core client` | Rust | 数据面：出站连服务端，按服务端下发的隧道表拨本地目标 | 无（出站） |
+| 进程 | 语言 | 职责 | 监听 | 归属 |
+|---|---|---|---|---|
+| `pierced` | Go | 控制面：REST+JWT、SQLite、托管 React 产物、拉起并监督 `pierce-server` | 控制台/API `:8080` | 服务端 |
+| `pierce-server` | Rust | 数据面服务端：公开网关（SNI/Host 路由）、隧道接入、连接池 | 网关 `:8443`、隧道 `:7000`、控制口 unix socket | 服务端 |
+| `pierce-client` | Rust | 数据面客户端：出站连服务端，按隧道表拨本地目标 | 无（出站） | 客户端 |
 
-`pierced` 启动 `pierce-core server`：
+`pierced` 启动 `pierce-server`：
 ```
-pierce-core server --control unix:/<data_dir>/control.sock
+pierce-server --control unix:/<data_dir>/control.sock
+```
+客户端：
+```
+pierce-client --config client.toml
 ```
 `pierced` 连上控制口后立即下发 `apply`（完整配置），之后配置变更再下发 `apply`。
 

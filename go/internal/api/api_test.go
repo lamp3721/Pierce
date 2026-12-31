@@ -57,7 +57,7 @@ func newTestEnvWith(t *testing.T, mutate func(*config.Config)) *testEnv {
 	cfg.WebDir = webDir
 	// Point rust_bin at a path that does not exist: the API must keep working
 	// while the data plane is offline.
-	cfg.RustBin = filepath.Join(t.TempDir(), "missing-pierce-core")
+	cfg.RustBin = filepath.Join(t.TempDir(), "missing-pierce-server")
 	if mutate != nil {
 		mutate(cfg)
 	}
