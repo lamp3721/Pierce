@@ -49,6 +49,10 @@ type ClientDTO struct {
 	IdleConns   int    `json:"idle_conns"`
 	Version     string `json:"version"`
 	CreatedAt   int64  `json:"created_at"`
+	// Server-managed overrides pushed to the client (null = inherit / auto).
+	PoolTarget *int  `json:"pool_target"`
+	PoolMax    *int  `json:"pool_max"`
+	Direct     *bool `json:"direct"`
 }
 
 // CertDTO matches the contract Cert type (PEMs are never returned).
@@ -129,10 +133,13 @@ func tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelStats) TunnelDT
 func clientDTO(c store.Client, stats map[string]supervisor.ClientStats) ClientDTO {
 	st, ok := stats[c.ID]
 	dto := ClientDTO{
-		ID:        c.ID,
-		Name:      c.Name,
-		Online:    ok && st.Online,
-		CreatedAt: c.CreatedAt,
+		ID:         c.ID,
+		Name:       c.Name,
+		Online:     ok && st.Online,
+		CreatedAt:  c.CreatedAt,
+		PoolTarget: c.PoolTarget,
+		PoolMax:    c.PoolMax,
+		Direct:     c.Direct,
 	}
 	if dto.Online {
 		dto.RemoteAddr = st.RemoteAddr

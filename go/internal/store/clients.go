@@ -7,12 +7,16 @@ import (
 )
 
 // Client is a tunnel client credential record. Token is secret and never
-// exposed by the REST API.
+// exposed by the REST API. PoolTarget/PoolMax/Direct are per-client overrides
+// pushed to the client over CONFIG (nil = inherit the global setting / auto).
 type Client struct {
-	ID        string
-	Name      string
-	Token     string
-	CreatedAt int64
+	ID         string
+	Name       string
+	Token      string
+	CreatedAt  int64
+	PoolTarget *int
+	PoolMax    *int
+	Direct     *bool
 }
 
 // CreateClient inserts a client.
@@ -33,17 +37,44 @@ func (s *Store) CreateClient(c Client) error {
 	return nil
 }
 
+const clientColumns = `id, name, token, created_at, pool_target, pool_max, direct`
+
+func scanClient(scan func(dest ...any) error) (Client, error) {
+	var (
+		c          Client
+		poolTarget sql.NullInt64
+		poolMax    sql.NullInt64
+		direct     sql.NullBool
+	)
+	if err := scan(&c.ID, &c.Name, &c.Token, &c.CreatedAt, &poolTarget, &poolMax, &direct); err != nil {
+		return c, err
+	}
+	if poolTarget.Valid {
+		v := int(poolTarget.Int64)
+		c.PoolTarget = &v
+	}
+	if poolMax.Valid {
+		v := int(poolMax.Int64)
+		c.PoolMax = &v
+	}
+	if direct.Valid {
+		v := direct.Bool
+		c.Direct = &v
+	}
+	return c, nil
+}
+
 // ListClients returns all clients ordered by creation time.
 func (s *Store) ListClients() ([]Client, error) {
-	rows, err := s.db.Query(`SELECT id, name, token, created_at FROM clients ORDER BY created_at, id`)
+	rows, err := s.db.Query(`SELECT ` + clientColumns + ` FROM clients ORDER BY created_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list clients: %w", err)
 	}
 	defer rows.Close()
 	out := make([]Client, 0)
 	for rows.Next() {
-		var c Client
-		if err := rows.Scan(&c.ID, &c.Name, &c.Token, &c.CreatedAt); err != nil {
+		c, err := scanClient(rows.Scan)
+		if err != nil {
 			return nil, fmt.Errorf("scan client: %w", err)
 		}
 		out = append(out, c)
@@ -53,9 +84,7 @@ func (s *Store) ListClients() ([]Client, error) {
 
 // GetClient returns a client by id.
 func (s *Store) GetClient(id string) (Client, error) {
-	var c Client
-	err := s.db.QueryRow(`SELECT id, name, token, created_at FROM clients WHERE id = ?`, id).
-		Scan(&c.ID, &c.Name, &c.Token, &c.CreatedAt)
+	c, err := scanClient(s.db.QueryRow(`SELECT `+clientColumns+` FROM clients WHERE id = ?`, id).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return c, ErrNotFound
 	}
@@ -63,6 +92,25 @@ func (s *Store) GetClient(id string) (Client, error) {
 		return c, fmt.Errorf("get client: %w", err)
 	}
 	return c, nil
+}
+
+// UpdateClientConfig replaces the per-client overrides (nil = inherit/auto).
+func (s *Store) UpdateClientConfig(id string, poolTarget, poolMax *int, direct *bool) error {
+	res, err := s.db.Exec(
+		`UPDATE clients SET pool_target = ?, pool_max = ?, direct = ? WHERE id = ?`,
+		poolTarget, poolMax, direct, id,
+	)
+	if err != nil {
+		return fmt.Errorf("update client config: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update client rows: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // DeleteClient removes a client and its tunnels.

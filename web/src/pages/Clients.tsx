@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Plus, Trash2 } from 'lucide-react';
+import { Plus, Settings2, Trash2 } from 'lucide-react';
 import { Card } from '../components/Card';
 import { CodeBlock } from '../components/CodeBlock';
 import { Table } from '../components/Table';
@@ -24,10 +24,52 @@ export function Clients() {
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState('');
   const [issued, setIssued] = useState<{ client: Client; token: string } | null>(null);
-  const [connect, setConnect] = useState({ server: `${window.location.hostname}:7000`, pool: 32 });
+  const [connect, setConnect] = useState({ server: `${window.location.hostname}:7000` });
 
   const [pendingDelete, setPendingDelete] = useState<Client | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  // 服务端下发配置（每客户端覆盖）：pool_target / pool_max / direct
+  const [editing, setEditing] = useState<Client | null>(null);
+  const [cfgTarget, setCfgTarget] = useState('');
+  const [cfgMax, setCfgMax] = useState('');
+  const [cfgDirect, setCfgDirect] = useState<'auto' | 'on' | 'off'>('auto');
+  const [cfgSaving, setCfgSaving] = useState(false);
+  const [cfgError, setCfgError] = useState('');
+
+  const openConfig = (c: Client) => {
+    setEditing(c);
+    setCfgTarget(c.pool_target == null ? '' : String(c.pool_target));
+    setCfgMax(c.pool_max == null ? '' : String(c.pool_max));
+    setCfgDirect(c.direct == null ? 'auto' : c.direct ? 'on' : 'off');
+    setCfgError('');
+  };
+
+  const submitConfig = async () => {
+    if (!editing) return;
+    const t = cfgTarget.trim();
+    const m = cfgMax.trim();
+    if ((t && !/^\d+$/.test(t)) || (m && !/^\d+$/.test(m))) {
+      setCfgError('连接池必须是正整数，留空表示继承全局');
+      return;
+    }
+    setCfgSaving(true);
+    setCfgError('');
+    try {
+      await api.updateClient(editing.id, {
+        pool_target: t ? Number(t) : null,
+        pool_max: m ? Number(m) : null,
+        direct: cfgDirect === 'auto' ? null : cfgDirect === 'on',
+      });
+      toast.success(`已下发配置到 ${editing.name}`);
+      setEditing(null);
+      void reload(true);
+    } catch (e) {
+      setCfgError(e instanceof ApiError ? e.message : '保存失败');
+    } finally {
+      setCfgSaving(false);
+    }
+  };
 
   const openCreate = () => {
     setName('');
@@ -54,7 +96,7 @@ export function Clients() {
         const { settings } = await api.settings();
         const [host, port] = settings.tunnel_listen.split(':');
         const serverHost = !host || host === '0.0.0.0' || host === '::' ? window.location.hostname : host;
-        setConnect({ server: `${serverHost}:${port || '7000'}`, pool: settings.pool_target });
+        setConnect({ server: `${serverHost}:${port || '7000'}` });
       } catch {
         /* 设置读不到就用默认值 */
       }
@@ -123,6 +165,24 @@ export function Clients() {
       },
     },
     {
+      key: 'pool',
+      title: '连接池（下发）',
+      width: 140,
+      render: (c) => {
+        const custom = c.pool_target != null || c.pool_max != null || c.direct != null;
+        const parts = [c.pool_target ?? '—', c.pool_max ?? '—'].join(' / ');
+        return (
+          <div className="cell-stack">
+            <span className="mono">{parts}</span>
+            <span className="cell-sub">
+              {custom ? '自定义 · 服务端下发' : '继承全局'}
+              {c.direct == null ? '' : c.direct ? ' · 强制直连' : ' · 禁用直连'}
+            </span>
+          </div>
+        );
+      },
+    },
+    {
       key: 'version',
       title: '版本',
       width: 92,
@@ -145,9 +205,12 @@ export function Clients() {
       key: 'actions',
       title: '',
       align: 'right',
-      width: 64,
+      width: 96,
       render: (c) => (
         <div className="row-actions">
+          <button type="button" className="btn btn-icon" title="客户端配置（服务端下发）" onClick={() => openConfig(c)}>
+            <Settings2 size={15} />
+          </button>
           <button type="button" className="btn btn-icon danger" title="删除客户端" onClick={() => setPendingDelete(c)}>
             <Trash2 size={15} />
           </button>
@@ -222,7 +285,7 @@ export function Clients() {
 
             <CodeBlock
               title="client.toml（可直接保存使用）"
-              code={`server    = "${connect.server}"\nclient_id = "${issued.client.id}"\ntoken     = "${issued.token}"\npool      = ${connect.pool}`}
+              code={`server    = "${connect.server}"\nclient_id = "${issued.client.id}"\ntoken     = "${issued.token}"`}
               copiedText="client.toml 已复制"
             />
 
@@ -251,6 +314,62 @@ export function Clients() {
             {formError && <div className="error-text">{formError}</div>}
           </div>
         )}
+      </Modal>
+
+      <Modal
+        open={!!editing}
+        title={`客户端配置${editing ? ` · ${editing.name}` : ''}`}
+        subtitle="保存后通过控制连接下发给客户端并热生效，自动写回客户端本地配置文件；留空 = 继承全局设置"
+        onClose={() => setEditing(null)}
+        width={520}
+        footer={
+          <>
+            <button type="button" className="btn btn-ghost" onClick={() => setEditing(null)} disabled={cfgSaving}>
+              取消
+            </button>
+            <button type="button" className="btn btn-primary" onClick={() => void submitConfig()} disabled={cfgSaving}>
+              {cfgSaving && <span className="spinner" />}
+              保存并下发
+            </button>
+          </>
+        }
+      >
+        <div className="form-stack">
+          <div className="field">
+            <label htmlFor="cfg-target">空闲连接池 pool_target</label>
+            <input
+              id="cfg-target"
+              className="input mono"
+              inputMode="numeric"
+              value={cfgTarget}
+              onChange={(e) => setCfgTarget(e.target.value.replace(/[^\d]/g, '').slice(0, 5))}
+              placeholder="留空 = 继承全局"
+            />
+            <span className="hint">客户端预建的空闲 work 连接数（1–1024）</span>
+          </div>
+          <div className="field">
+            <label htmlFor="cfg-max">连接池上限 pool_max</label>
+            <input
+              id="cfg-max"
+              className="input mono"
+              inputMode="numeric"
+              value={cfgMax}
+              onChange={(e) => setCfgMax(e.target.value.replace(/[^\d]/g, '').slice(0, 5))}
+              placeholder="留空 = 继承全局"
+            />
+            <span className="hint">该客户端 work 连接总数上限（1–4096，需 ≥ pool_target）</span>
+          </div>
+          <div className="field">
+            <label htmlFor="cfg-direct">绑定直连 direct</label>
+            <select id="cfg-direct" className="input" value={cfgDirect} onChange={(e) => setCfgDirect(e.target.value as 'auto' | 'on' | 'off')}>
+              <option value="auto">自动（单隧道时启用绑定直连）</option>
+              <option value="on">强制开启</option>
+              <option value="off">强制关闭</option>
+            </select>
+            <span className="hint">隧道本身在「隧道」页管理，同样由服务端下发</span>
+          </div>
+          {cfgError && <div className="error-text">{cfgError}</div>}
+        </div>
       </Modal>
 
       <ConfirmDialog

@@ -107,7 +107,7 @@
       <div class="logo">P</div>
       <div>
         <h1>Pierce 客户端</h1>
-        <div class="sub">在这里填好配置即可，保存后自动写入配置文件并热生效</div>
+        <div class="sub">这里只填接入信息；隧道、连接池等运行配置由服务端控制台管理，连接后自动下发并热生效</div>
       </div>
     </div>
     <div id="pill" class="pill"><span class="dot"></span><span id="pillText">加载中…</span></div>
@@ -115,7 +115,7 @@
 
   <div class="card">
     <div class="card-head">
-      <h2>连接配置</h2>
+      <h2>接入信息</h2>
       <span>保存即热生效，无需重启</span>
     </div>
     <div id="banner" class="banner"></div>
@@ -145,15 +145,12 @@
           <label class="toggle"><input id="tls" type="checkbox"><span></span></label>
         </div>
 
-        <label class="field">
-          <span class="lbl">空闲连接池 <span class="hint">pool</span></span>
-          <input id="pool" type="number" min="1" max="1024" placeholder="32">
-        </label>
-
-        <label class="field">
-          <span class="lbl">连接池上限 <span class="hint">pool_max</span></span>
-          <input id="pool_max" type="number" min="1" max="4096" placeholder="128">
-        </label>
+        <div class="switch full" style="align-items:flex-start">
+          <div class="txt">
+            <b>服务端下发的运行配置（只读）</b>
+            <span class="hint" id="managed">连上服务端后，隧道、连接池等由服务端控制台管理：保存即通过控制连接下发，客户端热生效并写回本文件</span>
+          </div>
+        </div>
       </div>
 
       <div class="actions">
@@ -191,8 +188,10 @@ async function loadConfig() {
     $('client_id').value = c.client_id || '';
     $('token').value = c.token || '';
     $('tls').checked = !!c.tls;
-    $('pool').value = c.pool == null ? '' : c.pool;
-    $('pool_max').value = c.pool_max == null ? '' : c.pool_max;
+    const pool = c.pool == null ? '默认 32' : c.pool;
+    const poolMax = c.pool_max == null ? '默认 128' : c.pool_max;
+    const tun = (c.tunnels || []);
+    $('managed').textContent = `连接池 ${pool} / ${poolMax} · 隧道 ${tun.length} 条${tun.length ? '（' + tun.join('、') + '）' : ''} —— 由服务端控制台管理，自动下发并写回本文件`;
     if (!c.configured) {
       showBanner('还没有配置文件：填好下面的内容点「保存并应用」，会自动生成配置文件并立即连接。', 'info');
     }
@@ -232,8 +231,6 @@ form.addEventListener('submit', async (ev) => {
     client_id: $('client_id').value.trim(),
     token: $('token').value.trim(),
     tls: $('tls').checked,
-    pool: $('pool').value ? Number($('pool').value) : null,
-    pool_max: $('pool_max').value ? Number($('pool_max').value) : null,
   };
   if (!payload.server || !payload.client_id) {
     msg.textContent = '服务器地址和客户端 ID 必填';

@@ -7,6 +7,7 @@
 //! ALPN `pierce/1` so one public port serves both browsers and the tunnel.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -100,13 +101,29 @@ pub struct ClientStatus {
 
 pub type SharedStatus = Arc<RwLock<ClientStatus>>;
 
+/// Atomically replace `path` with `text` (write temp + rename in same dir).
+pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "client.toml".to_string());
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
 /// Render a client config back to TOML (used by the local WebUI when saving).
 pub fn render_client_toml(cfg: &ClientFileConfig) -> String {
     fn q(s: &str) -> String {
         toml::Value::String(s.to_string()).to_string()
     }
     let mut out = String::new();
-    out.push_str("# Written by the Pierce client WebUI; hot-reloaded on save.\n");
+    out.push_str("# Managed by pierce-client: bootstrap edited in the local WebUI,\n# tunnels / pool pushed by the server console. Hot-reloaded on change.\n");
     out.push_str(&format!("server    = {}\n", q(&cfg.server)));
     out.push_str(&format!("client_id = {}\n", q(&cfg.client_id)));
     out.push_str(&format!("token     = {}\n", q(&cfg.token)));
@@ -172,19 +189,28 @@ struct State {
     generation_id: AtomicU64,
     /// Cancelled when this client run is stopped (config reload / shutdown).
     shutdown: CancellationToken,
+    /// Forced bound-direct mode pushed by the server (`None` = auto).
+    direct_override: RwLock<Option<bool>>,
+    /// Where the server-pushed config is persisted (`--config`), if known.
+    config_path: Option<PathBuf>,
 }
 
 impl State {
     #[cfg(test)]
     fn new(cfg: ClientFileConfig) -> Arc<State> {
-        Self::with_shutdown(cfg, CancellationToken::new())
+        Self::with_shutdown(cfg, CancellationToken::new(), None)
     }
 
-    fn with_shutdown(cfg: ClientFileConfig, shutdown: CancellationToken) -> Arc<State> {
+    fn with_shutdown(
+        cfg: ClientFileConfig,
+        shutdown: CancellationToken,
+        config_path: Option<PathBuf>,
+    ) -> Arc<State> {
         let mut tunnels = HashMap::new();
         for t in &cfg.tunnels {
             tunnels.insert(t.name.clone(), t.clone());
         }
+        let direct_override = cfg.direct;
         Arc::new(State {
             pool_target: AtomicU32::new(cfg.pool.unwrap_or(32).max(1)),
             pool_max: AtomicU32::new(cfg.pool_max.unwrap_or(128).max(1)),
@@ -201,6 +227,8 @@ impl State {
             generation: RwLock::new(CancellationToken::new()),
             generation_id: AtomicU64::new(0),
             shutdown,
+            direct_override: RwLock::new(direct_override),
+            config_path,
         })
     }
 
@@ -211,7 +239,11 @@ impl State {
         if map.is_empty() {
             return None;
         }
-        if map.len() == 1 || self.cfg.direct == Some(true) {
+        let forced = *self
+            .direct_override
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() == 1 || forced == Some(true) {
             map.keys().next().cloned()
         } else {
             None
@@ -288,6 +320,68 @@ impl State {
         self.config_seen.store(true, Ordering::Release);
         if changed {
             self.work_notify.notify_waiters();
+        }
+    }
+
+    /// Apply a server-pushed `CONFIG`: tunnel table, pool sizes and forced
+    /// bound-direct mode. Everything is hot; the merged result is written back
+    /// to the local config file so a restart comes up with the same config.
+    fn apply_config(&self, payload: ConfigPayload) {
+        if let Some(t) = payload.pool_target {
+            self.pool_target.store(t.max(1), Ordering::Relaxed);
+        }
+        if let Some(m) = payload.pool_max {
+            self.pool_max.store(m.max(1), Ordering::Relaxed);
+        }
+        {
+            let mut d = self
+                .direct_override
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *d = payload.direct;
+        }
+        self.set_tunnels(payload.tunnels);
+        self.persist_config();
+    }
+
+    /// Write the server-managed fields (tunnels, pool, direct) back into the
+    /// local TOML file, keeping the bootstrap fields (server / client_id /
+    /// token / tls / ca_file) untouched. No-op when the file already matches.
+    fn persist_config(&self) {
+        let Some(path) = &self.config_path else {
+            return;
+        };
+        let mut tunnels: Vec<ClientTunnelCfg> = self
+            .tunnels
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        tunnels.sort_by(|a, b| a.name.cmp(&b.name));
+        let direct = *self
+            .direct_override
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let cfg = ClientFileConfig {
+            server: self.cfg.server.clone(),
+            client_id: self.cfg.client_id.clone(),
+            token: self.cfg.token.clone(),
+            tls: self.cfg.tls,
+            ca_file: self.cfg.ca_file.clone(),
+            pool: Some(self.pool_target.load(Ordering::Relaxed)),
+            pool_max: Some(self.pool_max.load(Ordering::Relaxed)),
+            direct,
+            tunnels,
+        };
+        let text = render_client_toml(&cfg);
+        if std::fs::read_to_string(path).ok().as_deref() == Some(text.as_str()) {
+            return;
+        }
+        if let Err(e) = write_atomic(path, &text) {
+            tracing::warn!(error = %e, path = %path.display(), "persist client config failed");
+        } else {
+            tracing::info!(path = %path.display(), "client config written from server push");
         }
     }
 
@@ -491,7 +585,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 /// Run the client forever: control connection + work connection pool.
 pub async fn run(cfg: ClientFileConfig) -> Result<()> {
     let status: SharedStatus = Arc::new(RwLock::new(ClientStatus::default()));
-    run_until(cfg, CancellationToken::new(), status).await
+    run_until(cfg, CancellationToken::new(), status, None).await
 }
 
 /// Run the client until `cancel` fires. Every state owned by this run (control
@@ -501,8 +595,9 @@ pub async fn run_until(
     cfg: ClientFileConfig,
     cancel: CancellationToken,
     status: SharedStatus,
+    config_path: Option<PathBuf>,
 ) -> Result<()> {
-    let state = State::with_shutdown(cfg, cancel.clone());
+    let state = State::with_shutdown(cfg, cancel.clone(), config_path);
     tracing::info!(
         server = %state.cfg.server,
         client_id = %state.cfg.client_id,
@@ -621,8 +716,14 @@ async fn control_once(state: Arc<State>, status: SharedStatus) -> Result<()> {
                     match frame.typ {
                         FrameType::Config => {
                             let p: ConfigPayload = frame.json_payload()?;
-                            tracing::info!(tunnels = p.tunnels.len(), "received CONFIG");
-                            state.set_tunnels(p.tunnels);
+                            tracing::info!(
+                                tunnels = p.tunnels.len(),
+                                pool_target = ?p.pool_target,
+                                pool_max = ?p.pool_max,
+                                direct = ?p.direct,
+                                "received CONFIG (server-managed)"
+                            );
+                            state.apply_config(p);
                         }
                         FrameType::NeedWork => {
                             let p: NeedWorkPayload = frame.json_payload()?;

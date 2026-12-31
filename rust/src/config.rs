@@ -51,6 +51,15 @@ pub struct ClientCfg {
     pub id: String,
     #[serde(default)]
     pub token: String,
+    /// Per-client override of the idle pool target (None = global).
+    #[serde(default)]
+    pub pool_target: Option<u32>,
+    /// Per-client override of the pool upper bound (None = global).
+    #[serde(default)]
+    pub pool_max: Option<u32>,
+    /// Per-client forced bound-direct mode (None = auto).
+    #[serde(default)]
+    pub direct: Option<bool>,
 }
 
 /// One tunnel in `ServerConfig.tunnels`.

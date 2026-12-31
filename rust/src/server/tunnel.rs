@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::io::Stream;
 use crate::proto::{
-    write_frame, AttachPayload, ConfigPayload, ConfigTunnel, Frame, FrameReader, FrameType,
-    HelloErrPayload, HelloOkPayload, HelloPayload, StatsPayload,
+    write_frame, AttachPayload, Frame, FrameReader, FrameType, HelloErrPayload, HelloOkPayload,
+    HelloPayload, StatsPayload,
 };
 use crate::server::pool::{RawWorkConn, WorkCmd};
 use crate::server::{ActiveConfig, ServerState};
@@ -125,7 +125,7 @@ pub async fn serve_tunnel(io: Box<dyn Stream>, peer: SocketAddr, state: Arc<Serv
         &HelloOkPayload {
             session: random_hex16(),
             heartbeat_sec: active.heartbeat_sec,
-            pool_target: active.pool_target,
+            pool_target: active.pool_target_for(&hello.client_id),
         },
     ) {
         Ok(f) => f,
@@ -138,7 +138,7 @@ pub async fn serve_tunnel(io: Box<dyn Stream>, peer: SocketAddr, state: Arc<Serv
     }
 
     // §10 ruling 9: more than `pool_max` work connections -> HELLO_ERR too_many.
-    if state.pool.work_conns(&hello.client_id) >= active.pool_max {
+    if state.pool.work_conns(&hello.client_id) >= active.pool_max_for(&hello.client_id) {
         tracing::warn!(client = %hello.client_id, %peer, "too many work connections");
         reject(&mut wr, "too_many", "too many work connections").await;
         return;
@@ -167,17 +167,7 @@ async fn run_control(
     });
 
     let _ = tx.send(hello_ok);
-    let tunnels: Vec<ConfigTunnel> = active
-        .tunnels
-        .iter()
-        .filter(|t| t.client_id == client_id && t.enabled)
-        .map(|t| ConfigTunnel {
-            name: t.name.clone(),
-            mode: t.mode.clone(),
-            local: t.local.clone(),
-        })
-        .collect();
-    if let Ok(frame) = Frame::json(FrameType::Config, 0, &ConfigPayload { tunnels }) {
+    if let Ok(frame) = Frame::json(FrameType::Config, 0, &active.config_payload_for(&client_id)) {
         let _ = tx.send(frame);
     }
 

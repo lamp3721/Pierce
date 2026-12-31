@@ -372,6 +372,16 @@ fn default_https_mode() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct ConfigPayload {
     pub tunnels: Vec<ConfigTunnel>,
+    /// Effective idle pool target for this client (server-managed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_target: Option<u32>,
+    /// Effective pool upper bound for this client (server-managed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_max: Option<u32>,
+    /// `Some(true|false)` forces bound-direct on/off; `None` = auto
+    /// (single tunnel enables bound direct). Server-managed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<bool>,
 }
 
 /// Per-tunnel counters pushed by the client via `STATS`.
@@ -689,6 +699,7 @@ mod tests {
                             mode: "https".into(),
                             local: "127.0.0.1:8080".into(),
                         }],
+                        ..Default::default()
                     },
                 )
                 .unwrap(),

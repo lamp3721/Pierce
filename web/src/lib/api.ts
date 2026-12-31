@@ -128,6 +128,8 @@ export const api = {
 
   clients: () => request<{ clients: Client[] }>('GET', '/api/clients'),
   createClient: (name: string) => request<{ client: Client; token: string }>('POST', '/api/clients', { name }),
+  updateClient: (id: string, body: { pool_target: number | null; pool_max: number | null; direct: boolean | null }) =>
+    request<{ client: Client }>('PUT', `/api/clients/${encodeURIComponent(id)}`, body),
   deleteClient: (id: string) => request<void>('DELETE', `/api/clients/${encodeURIComponent(id)}`),
 
   settings: () => request<{ settings: Settings }>('GET', '/api/settings'),

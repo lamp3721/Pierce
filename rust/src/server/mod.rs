@@ -63,6 +63,55 @@ impl ActiveConfig {
         self.tunnels.iter().find(|t| t.name == name)
     }
 
+    /// Effective idle pool target for a client (per-client override or global).
+    pub fn pool_target_for(&self, client_id: &str) -> u32 {
+        self.cfg
+            .clients
+            .iter()
+            .find(|c| c.id == client_id)
+            .and_then(|c| c.pool_target)
+            .unwrap_or(self.pool_target)
+            .max(1)
+    }
+
+    /// Effective pool upper bound for a client (per-client override or global).
+    pub fn pool_max_for(&self, client_id: &str) -> u32 {
+        self.cfg
+            .clients
+            .iter()
+            .find(|c| c.id == client_id)
+            .and_then(|c| c.pool_max)
+            .unwrap_or(self.pool_max)
+            .max(1)
+    }
+
+    /// The complete client-managed config pushed over `CONFIG`: tunnels plus
+    /// the effective pool settings and the forced-direct override.
+    pub fn config_payload_for(&self, client_id: &str) -> ConfigPayload {
+        let tunnels = self
+            .tunnels
+            .iter()
+            .filter(|t| t.client_id == client_id && t.enabled)
+            .map(|t| ConfigTunnel {
+                name: t.name.clone(),
+                mode: t.mode.clone(),
+                local: t.local.clone(),
+            })
+            .collect();
+        let direct = self
+            .cfg
+            .clients
+            .iter()
+            .find(|c| c.id == client_id)
+            .and_then(|c| c.direct);
+        ConfigPayload {
+            tunnels,
+            pool_target: Some(self.pool_target_for(client_id)),
+            pool_max: Some(self.pool_max_for(client_id)),
+            direct,
+        }
+    }
+
     pub fn tunnel_online(&self, pool: &Pool, name: &str) -> bool {
         self.tunnel(name)
             .map(|t| t.enabled && pool.is_online(&t.client_id))
@@ -465,24 +514,10 @@ impl ServerState {
 
         // --- push CONFIG to connected clients -----------------------------
         for c in &cfg.clients {
-            let tunnels: Vec<ConfigTunnel> = cfg
-                .tunnels
-                .iter()
-                .filter(|t| t.client_id == c.id && t.enabled)
-                .map(|t| ConfigTunnel {
-                    name: t.name.clone(),
-                    mode: t.mode.clone(),
-                    local: t.local.clone(),
-                })
-                .collect();
             if let Some(tx) = self.pool.control_tx(&c.id) {
-                if let Ok(frame) = Frame::json(
-                    FrameType::Config,
-                    0,
-                    &ConfigPayload {
-                        tunnels: tunnels.clone(),
-                    },
-                ) {
+                if let Ok(frame) =
+                    Frame::json(FrameType::Config, 0, &active.config_payload_for(&c.id))
+                {
                     let _ = tx.send(frame);
                 }
             }
@@ -547,13 +582,14 @@ impl ServerState {
     pub fn maybe_replenish(&self, client_id: &str, force: bool) {
         let active = self.active();
         let idle = self.pool.idle_count(client_id);
+        let pool_target = active.pool_target_for(client_id);
         if !force && idle >= active.pool_low {
             return;
         }
-        if idle >= active.pool_target && !force {
+        if idle >= pool_target && !force {
             return;
         }
-        let count = active.pool_target.saturating_sub(idle);
+        let count = pool_target.saturating_sub(idle);
         if count == 0 {
             return;
         }

@@ -63,6 +63,10 @@ export interface Client {
   idle_conns: number;
   version: string;
   created_at: number;
+  /** 服务端下发给客户端的覆盖值（null = 继承全局 / 自动） */
+  pool_target: number | null;
+  pool_max: number | null;
+  direct: boolean | null;
 }
 
 export interface Cert {

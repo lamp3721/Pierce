@@ -1,10 +1,11 @@
 //! Local WebUI for `pierce-client`: configure the client in the browser.
 //!
 //! The page is embedded in the binary (no build step, no separate assets).
-//! Saving writes the TOML config file and hot-applies it: the running client
-//! is cancelled and restarted with the new config — no process restart.
+//! It only edits the bootstrap (how to reach the server + identity); the
+//! tunnels / pool settings are managed on the server console and pushed over
+//! `CONFIG` — the client applies them hot and writes them back into this file.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -42,6 +43,8 @@ pub struct Webui {
     tx: watch::Sender<Option<ClientFileConfig>>,
 }
 
+/// Bootstrap fields editable from the local WebUI. Server-managed fields
+/// (tunnels / pool / pool_max / direct) are never edited here.
 #[derive(Debug, Deserialize)]
 struct ConfigInput {
     server: String,
@@ -52,10 +55,6 @@ struct ConfigInput {
     tls: bool,
     #[serde(default)]
     ca_file: Option<String>,
-    #[serde(default)]
-    pool: Option<u32>,
-    #[serde(default)]
-    pool_max: Option<u32>,
 }
 
 impl Webui {
@@ -93,7 +92,10 @@ impl Webui {
             let mut run = {
                 let cancel = cancel.clone();
                 let status = self.status.clone();
-                tokio::spawn(async move { client::run_until(cfg, cancel, status).await })
+                let path = self.config_path.clone();
+                tokio::spawn(
+                    async move { client::run_until(cfg, cancel, status, Some(path)).await },
+                )
             };
             tokio::select! {
                 r = &mut run => {
@@ -160,12 +162,20 @@ impl Webui {
         }
     }
 
+    /// Current on-disk config (server pushes rewrite the file, so the file is
+    /// the freshest view of the server-managed fields).
+    fn disk_config(&self) -> Option<ClientFileConfig> {
+        client::load_client_config(&self.config_path.to_string_lossy()).ok()
+    }
+
     fn config_json(&self) -> serde_json::Value {
-        let cfg = self
+        let disk = self.disk_config();
+        let mem = self
             .config
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let cfg = disk.or(mem);
         match cfg {
             Some(c) => json!({
                 "configured": true,
@@ -176,6 +186,8 @@ impl Webui {
                 "ca_file": c.ca_file,
                 "pool": c.pool,
                 "pool_max": c.pool_max,
+                "direct": c.direct,
+                "tunnels": c.tunnels.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
                 "config_path": self.config_path,
             }),
             None => json!({
@@ -187,6 +199,8 @@ impl Webui {
                 "ca_file": null,
                 "pool": null,
                 "pool_max": null,
+                "direct": null,
+                "tunnels": [],
                 "config_path": self.config_path,
             }),
         }
@@ -198,11 +212,12 @@ impl Webui {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let configured = self
-            .config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
+        let configured = self.config_path.exists()
+            || self
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
         json!({
             "online": st.online,
             "last_error": st.last_error,
@@ -216,11 +231,14 @@ impl Webui {
             Ok(v) => v,
             Err(e) => return err_json(400, &format!("请求格式错误: {e}")),
         };
-        let old = self
-            .config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        // Server-managed fields (tunnels / pool / direct) are owned by the
+        // server console: keep whatever is on disk (last server push).
+        let old = self.disk_config().or_else(|| {
+            self.config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        });
         let cfg = ClientFileConfig {
             server: input.server.trim().to_string(),
             client_id: input.client_id.trim().to_string(),
@@ -230,8 +248,8 @@ impl Webui {
                 .ca_file
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
-            pool: input.pool.filter(|v| *v > 0),
-            pool_max: input.pool_max.filter(|v| *v > 0),
+            pool: old.as_ref().and_then(|c| c.pool),
+            pool_max: old.as_ref().and_then(|c| c.pool_max),
             direct: old.as_ref().and_then(|c| c.direct),
             tunnels: old.map(|c| c.tunnels).unwrap_or_default(),
         };
@@ -239,7 +257,7 @@ impl Webui {
         if let Err(e) = client::parse_client_config(&text) {
             return err_json(400, &e.to_string());
         }
-        if let Err(e) = write_atomic(&self.config_path, &text) {
+        if let Err(e) = client::write_atomic(&self.config_path, &text) {
             return err_json(500, &format!("写入配置文件失败: {e}"));
         }
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = Some(cfg.clone());
@@ -251,21 +269,6 @@ impl Webui {
         tracing::info!(config = %self.config_path.display(), "client config saved, hot-applying");
         json_resp(200, &json!({"ok": true, "config_path": self.config_path}))
     }
-}
-
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "client.toml".to_string());
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
 }
 
 fn html(body: &'static str) -> Response<Full<Bytes>> {

@@ -112,7 +112,13 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 		return ServerConfig{}, fmt.Errorf("list clients: %w", err)
 	}
 	for _, c := range clients {
-		sc.Clients = append(sc.Clients, ClientCred{ID: c.ID, Token: c.Token})
+		sc.Clients = append(sc.Clients, ClientCred{
+			ID:         c.ID,
+			Token:      c.Token,
+			PoolTarget: c.PoolTarget,
+			PoolMax:    c.PoolMax,
+			Direct:     c.Direct,
+		})
 	}
 
 	tunnels, err := st.ListTunnels()

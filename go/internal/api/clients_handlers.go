@@ -86,3 +86,64 @@ func (s *Server) handleDeleteClient(w http.ResponseWriter, r *http.Request) {
 	s.applyConfig()
 	writeNoContent(w)
 }
+
+// handleUpdateClient replaces the per-client config overrides that the server
+// pushes to the client over CONFIG (pool sizes and forced bound-direct).
+// Omitted/null fields mean "inherit the global setting" / "auto".
+func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var in struct {
+		PoolTarget *int  `json:"pool_target"`
+		PoolMax    *int  `json:"pool_max"`
+		Direct     *bool `json:"direct"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	if in.PoolTarget != nil && (*in.PoolTarget < 1 || *in.PoolTarget > 1024) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "pool_target must be between 1 and 1024")
+		return
+	}
+	if in.PoolMax != nil && (*in.PoolMax < 1 || *in.PoolMax > 4096) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "pool_max must be between 1 and 4096")
+		return
+	}
+	rs, err := s.effectiveSettings()
+	if err != nil {
+		s.log.Error("load settings failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load settings")
+		return
+	}
+	target, max := rs.PoolTarget, rs.PoolMax
+	if in.PoolTarget != nil {
+		target = *in.PoolTarget
+	}
+	if in.PoolMax != nil {
+		max = *in.PoolMax
+	}
+	if max < target {
+		writeError(w, http.StatusBadRequest, "invalid_request", "pool_max must be >= pool_target")
+		return
+	}
+	if err := s.store.UpdateClientConfig(id, in.PoolTarget, in.PoolMax, in.Direct); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "client not found")
+			return
+		}
+		s.log.Error("update client config failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update client config")
+		return
+	}
+	s.applyConfig()
+	rec, err := s.store.GetClient(id)
+	if err != nil {
+		s.log.Error("load client failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load client")
+		return
+	}
+	state := s.supervisorState()
+	writeJSON(w, http.StatusOK, struct {
+		Client ClientDTO `json:"client"`
+	}{Client: clientDTO(rec, state.Stats.Clients)})
+}

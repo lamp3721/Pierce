@@ -53,6 +53,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("DELETE /api/tunnels/{id}", s.handleDeleteTunnel)
 	protected.HandleFunc("GET /api/clients", s.handleListClients)
 	protected.HandleFunc("POST /api/clients", s.handleCreateClient)
+	protected.HandleFunc("PUT /api/clients/{id}", s.handleUpdateClient)
 	protected.HandleFunc("DELETE /api/clients/{id}", s.handleDeleteClient)
 	protected.HandleFunc("GET /api/certs", s.handleListCerts)
 	protected.HandleFunc("POST /api/certs", s.handleCreateCert)

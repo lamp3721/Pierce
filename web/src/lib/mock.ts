@@ -59,6 +59,9 @@ function createState(): MockState {
       idle_conns: 3,
       version: '0.1.0',
       created_at: t - 86400 * 6,
+      pool_target: null,
+      pool_max: null,
+      direct: null,
     },
     {
       id: 'office-nas',
@@ -70,6 +73,9 @@ function createState(): MockState {
       idle_conns: 0,
       version: '0.1.0',
       created_at: t - 86400 * 2,
+      pool_target: null,
+      pool_max: null,
+      direct: null,
     },
   ];
   const tunnels: Tunnel[] = [
@@ -424,6 +430,9 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
         idle_conns: 0,
         version: '',
         created_at: now(),
+        pool_target: null,
+        pool_max: null,
+        direct: null,
       };
       state.clients.push(client);
       return { client: clone(client), token: uid(64) } as T;
@@ -434,6 +443,14 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
     const id = decodeURIComponent(seg[2]);
     const idx = state.clients.findIndex((c) => c.id === id);
     if (idx < 0) throw new ApiError(404, 'not_found', '客户端不存在');
+    if (m === 'PUT') {
+      const b = body<{ pool_target?: number | null; pool_max?: number | null; direct?: boolean | null }>(input);
+      const c = state.clients[idx];
+      c.pool_target = b.pool_target ?? null;
+      c.pool_max = b.pool_max ?? null;
+      c.direct = b.direct ?? null;
+      return { client: clone(c) } as T;
+    }
     if (m === 'DELETE') {
       state.clients.splice(idx, 1);
       state.tunnels = state.tunnels.filter((t) => t.client_id !== id);

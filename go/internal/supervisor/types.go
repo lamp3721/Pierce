@@ -29,8 +29,11 @@ type CertConfig struct {
 
 // ClientCred is a tunnel client credential.
 type ClientCred struct {
-	ID    string `json:"id"`
-	Token string `json:"token"`
+	ID         string `json:"id"`
+	Token      string `json:"token"`
+	PoolTarget *int   `json:"pool_target,omitempty"`
+	PoolMax    *int   `json:"pool_max,omitempty"`
+	Direct     *bool  `json:"direct,omitempty"`
 }
 
 // TunnelCfg describes a tunnel forwarded to the data plane.

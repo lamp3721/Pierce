@@ -175,6 +175,20 @@ sleep 1
 R=$(curl -s --max-time 5 "http://127.0.0.1:$HOT_PORT/")
 check "热生效：新端口 $HOT_PORT 立刻可用 → WEB2" "WEB2-OK" "$R"
 
+say "9b. 服务端下发配置：改客户端连接池并写回客户端本地 client.toml"
+R=$(curl -s -o "$WORK/push.out" -w '%{http_code}' -X PUT "$API/api/clients/$CID" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"pool_target":16,"pool_max":64,"direct":null}')
+sleep 2
+if [ "$R" = "200" ] && grep -q "^pool      = 16$" "$WORK/client.toml" && grep -q "^pool_max  = 64$" "$WORK/client.toml" \
+  && grep -q '^\[\[tunnels\]\]$' "$WORK/client.toml"; then
+  ok "服务端下发 pool_target=16/pool_max=64 → 客户端热生效并写回 client.toml（含隧道表）"
+else
+  bad "服务端下发配置未写回 client.toml（HTTP $R）: $(cat "$WORK/push.out")"
+fi
+R=$(curl -s -o "$WORK/push-bad.out" -w '%{http_code}' -X PUT "$API/api/clients/$CID" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"pool_target":100,"pool_max":10,"direct":null}')
+if [ "$R" = "400" ] && grep -q "pool_max must be" "$WORK/push-bad.out"; then ok "下发配置校验：pool_max < pool_target 被拒（400）"; else bad "非法下发配置应被拒，实际 $R $(cat "$WORK/push-bad.out")"; fi
+
 say "10. 端口占用 → port_errors 只影响该隧道"
 curl -s -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
   -d "{\"name\":\"clash\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":18081,\"local\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null

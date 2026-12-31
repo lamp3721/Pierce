@@ -39,10 +39,13 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 CREATE TABLE IF NOT EXISTS clients (
-	id         TEXT PRIMARY KEY,
-	name       TEXT NOT NULL,
-	token      TEXT NOT NULL,
-	created_at INTEGER NOT NULL
+	id          TEXT PRIMARY KEY,
+	name        TEXT NOT NULL,
+	token       TEXT NOT NULL,
+	created_at  INTEGER NOT NULL,
+	pool_target INTEGER,
+	pool_max    INTEGER,
+	direct      INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS tunnels (
@@ -124,7 +127,19 @@ func Open(dataDir string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	if err := s.SetSetting("schema_version", "2"); err != nil {
+	if err := s.ensureColumn("clients", "pool_target", "INTEGER"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.ensureColumn("clients", "pool_max", "INTEGER"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.ensureColumn("clients", "direct", "INTEGER"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.SetSetting("schema_version", "3"); err != nil {
 		_ = db.Close()
 		return nil, err
 	}

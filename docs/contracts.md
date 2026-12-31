@@ -56,7 +56,7 @@ pierce-client --config client.toml [--webui-listen 0.0.0.0:8081]
 | 0x14 | PING | 共用 | 双向 | 8 字节任意 |
 | 0x15 | PONG | 共用 | 双向 | 原样回填 |
 | 0x16 | GOAWAY | 共用 | 双向 | JSON `{"reason":"..."}`，优雅关闭整条连接 |
-| 0x20 | CONFIG | 共用 | server→client（仅 control） | JSON `{"tunnels":[{"name":"web1","mode":"https","local":"127.0.0.1:8080"}]}`（`mode` 缺省 `https`） |
+| 0x20 | CONFIG | 共用 | server→client（仅 control） | JSON `{"tunnels":[{"name":"web1","mode":"https","local":"127.0.0.1:8080"}],"pool_target":32,"pool_max":128,"direct":null}`（`mode` 缺省 `https`；`pool_target`/`pool_max` 为该客户端生效值，`direct` 为 `true/false` 强制或 `null` 自动——全部由服务端控制台管理） |
 | 0x21 | STATS | 共用 | client→server（仅 control） | JSON `{"tunnels":{"web1":{"rx_bytes":1,"tx_bytes":1,"dial_errors":0}}}` |
 | 0x30 | ATTACH | pool | server→client（work 连接上，**单向**，不等确认） | JSON `{"tunnel":"web1","mode":"https"}` |
 | 0x31/0x32 | （保留，已删除 ATTACH_OK/ATTACH_ERR） | — | — | 不再使用 |
@@ -254,6 +254,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 | DELETE | `/api/tunnels/{id}` | | 204 |
 | GET | `/api/clients` | | `{clients:[Client]}` |
 | POST | `/api/clients` | `{name}` | `{client:Client, token:"..."}` 201（token 只此一次返回） |
+| PUT | `/api/clients/{id}` | `{pool_target?:number\|null, pool_max?:number\|null, direct?:boolean\|null}` | `{client:Client}` 200；null/缺省 = 继承全局 / 自动；保存即 `apply` 下发 CONFIG |
 | DELETE | `/api/clients/{id}` | | 204 |
 | GET | `/api/certs` | | `{certs:[Cert]}` |
 | POST | `/api/certs` | `{domain, cert_pem, key_pem}` | `Cert` 201 |
@@ -269,7 +270,8 @@ Tunnel = { id:string, name:string, client_id:string, mode:"http"|"https"|"tcp"|"
            path_prefix:string, local:string, enabled:boolean, created_at:number, updated_at:number,
            stats?:{rx_bytes:number,tx_bytes:number,requests:number,errors:number,active_streams:number,online:boolean} }
 Client = { id:string, name:string, online:boolean, remote_addr:string, connected_at:number|null,
-           work_conns:number, version:string, created_at:number }
+           work_conns:number, version:string, created_at:number,
+           pool_target:number|null, pool_max:number|null, direct:boolean|null }   // 每客户端下发覆盖（null = 继承全局 / 自动）
 Cert   = { id:string, domain:string, not_after:number|null, created_at:number }
 Settings = { gateway_listen:string, tunnel_listen:string, vhost_http_listen:string, vhost_https_listen:string,
              pool_target:number, pool_low:number, pool_max:number, http_idle_per_tunnel:number,
@@ -309,7 +311,9 @@ heartbeat_sec   = 15
 web_dir         = "../web/dist"
 ```
 
-### `pierce-client` 的 TOML（本地兜底配置，服务端 CONFIG 帧优先）
+### `pierce-client` 的 TOML（接入信息 + 服务端下发的运行配置）
+- **接入信息（bootstrap，本地 WebUI 唯一编辑的部分）**：`server`、`client_id`、`token`、`tls`、`ca_file`。
+- **运行配置（服务端所有、下发并写回）**：`[[tunnels]]`、`pool`、`pool_max`、`direct`——客户端收到 `CONFIG` 后热生效，并原子写回本文件；断线/重启时用文件里上次下发的值兜底。本地 WebUI 不再编辑这些字段（只读展示）。
 ```toml
 server    = "127.0.0.1:7000"   # 明文隧道入口；也可填网关端口 + tls = true 走 ALPN pierce/1
 client_id = "home"
