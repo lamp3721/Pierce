@@ -20,17 +20,17 @@
 ```
  浏览器 ──:8443（SNI/Host 路由）────┐
  浏览器 ──:bind_port（mode=port）───┤
- client ──:8443 + ALPN pierce/1 ───┤   ┌───────────────────────────────────────────┐
- client ──:7000（明文隧道入口）─────┴──▶│  pierce-server（Rust 数据面，服务端）    │
-                                       │  嗅探 → 路由 → 借 work 连接 → splice 搬字节│
-                                       └──────────────▲────────────────────────────┘
-                                                      │ TCP :7000（client 出站）
-                                       ┌──────────────┴────────────┐
-                                       │  pierce-client（Rust，客户端）│──▶ 内网服务
-                                       └───────────────────────────┘
+ client  ──:8443 + ALPN pierce/1 ──┤
+ client  ──:7000（明文隧道入口）────┴──▶┌─────────────────────────────────────────────────┐
+                                        │ pierce-server（Rust 数据面 · 服务端）           │
+                                        │ 嗅探 → 路由 → 借 work 连接 → splice 搬字节      │
+                                                                 ▲ TCP :7000 出站（client 主动连）
+                                        ┌─────────────────────────────────────────────────┐
+                                        │ pierce-client（Rust · 客户端）                  │──▶ 内网服务
+                                        │ 纯出站：control + pool_target(32) 条 work 连接  │
 
  pierce-console ──REST/SSE──▶ pierced（Go，:8080）──unix NDJSON──▶ pierce-server
-   React + Vite / web/dist     SQLite · JWT · 监督进程 · 托管静态产物
+   React + Vite / web/dist     SQLite · JWT · 监督 pierce-server · 托管静态产物
 ```
 
 ## 四档模式
@@ -81,6 +81,8 @@ bash scripts/e2e.sh
 |---|---|---|
 | `ghcr.io/lamp3721/pierce-server:latest` | `pierced`（控制面）+ `pierce-server`（数据面）+ 控制台静态产物 | 公网服务器 |
 | `ghcr.io/lamp3721/pierce-client:latest` | 只有 `pierce-client` 一个二进制 | 内网机器（可选，也可以直接跑二进制） |
+
+**为什么分两个二进制 / 两个镜像**：服务端要装三样东西——控制台静态产物、Go 控制面（`pierced`）和 Rust 数据面（`pierce-server`），只有公网那台机器需要；内网机器只需要一个**纯出站**的 `pierce-client`，不装 Go 控制面、不占 8080、不跑 SQLite/前端。分开打包后：内网机器的最小依赖只有一个二进制（镜像 ~几十 MB），攻击面与升级面都小；两边的发布节奏互不影响。
 
 ```bash
 # 服务端
@@ -207,6 +209,8 @@ rust/      pierce-server / pierce-client：数据面两个独立二进制（pool
 go/        pierced：控制面（REST+JWT、SQLite、监督 pierce-server、托管 web/dist）
 web/       pierce-console：React + Vite + TS 控制台
 scripts/   e2e.sh：起全栈 → 建客户端/隧道/证书 → 四档模式 + 热生效 + 端口冲突验收
+deploy/    pierced.toml.example · client.toml.example · pierced.docker.toml
+构建/发布  Dockerfile.server · Dockerfile.client · docker-compose.yml · .github/workflows/{ci,docker,release}.yml
 docs/      contracts.md · spec.md · design.md · protocol.md · frp-analysis.md · e2e.md · shots/
 reference/ frp 上游源码（只读参考，不入库）
 ```

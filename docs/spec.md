@@ -41,7 +41,7 @@ React 控制台 (web/)  ──REST+SSE──▶  pierced (go/)  ──unix NDJSO
 | `pierce-console` (React) | 只消费 REST + SSE，无业务逻辑 |
 
 数据面抽象只有一个：**`open(tunnel) -> Conn`**（socket 工厂）+ 借还池（空闲 / 已附着可复用）。
-三档模式只是「拿到这条 Conn 之后怎么用」：透传、终止后直通、解析后转发。
+四档模式只是「拿到这条 Conn 之后怎么用」：端口直达、透传、终止后直通、解析后转发。
 
 ## 4. 接口
 

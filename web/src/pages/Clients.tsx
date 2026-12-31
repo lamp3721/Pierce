@@ -228,7 +228,7 @@ export function Clients() {
 
             <CodeBlock
               title="启动客户端"
-              code={`pierce-core client --config client.toml`}
+              code={`pierce-client --config client.toml`}
               copiedText="启动命令已复制"
             />
           </div>

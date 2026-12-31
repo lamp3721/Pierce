@@ -284,7 +284,7 @@ Overview = { server:{uptime_sec:number, gateway_listen:string, tunnel_listen:str
 ```toml
 listen          = "0.0.0.0:8080"   # 控制台 + API
 data_dir        = "./data"          # SQLite、证书、控制口 socket
-rust_bin        = "../rust/target/release/pierce-core"
+rust_bin        = "../rust/target/release/pierce-server"
 gateway_listen  = "0.0.0.0:8443"
 tunnel_listen   = "0.0.0.0:7000"
 admin_user      = "admin"
@@ -297,7 +297,7 @@ heartbeat_sec   = 15
 web_dir         = "../web/dist"
 ```
 
-### `pierce-core client` 的 TOML（本地兜底配置，服务端 CONFIG 帧优先）
+### `pierce-client` 的 TOML（本地兜底配置，服务端 CONFIG 帧优先）
 ```toml
 server    = "127.0.0.1:7000"   # 明文隧道入口；也可填网关端口 + tls = true 走 ALPN pierce/1
 client_id = "home"
@@ -318,7 +318,7 @@ local = "127.0.0.1:8080"
 ```
 /workspace/pierce
 ├─ docs/            frp-analysis.md  design.md  protocol.md  contracts.md(本文件)  e2e.md
-├─ rust/            pierce-core（单 crate，lib+bin）
+├─ rust/            pierce-server / pierce-client（单 crate，lib + 两个 bin）
 ├─ go/              module pierce/pierced
 ├─ web/             Vite + React + TS
 ├─ scripts/         启动与联调脚本

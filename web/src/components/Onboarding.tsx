@@ -35,7 +35,7 @@ export function Onboarding({ clientsTotal, clientsOnline, tunnelsTotal, tunnelLi
       done: clientsOnline > 0,
       title: '启动客户端',
       desc: '把 client.toml 放到内网机器上，执行：',
-      code: 'pierce-core client --config client.toml',
+      code: 'pierce-client --config client.toml',
     },
   ];
 

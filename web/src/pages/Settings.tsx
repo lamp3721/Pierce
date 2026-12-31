@@ -71,7 +71,7 @@ const GROUPS: GroupDef[] = [
         key: 'tunnel_listen',
         kind: 'text',
         example: '0.0.0.0:7000',
-        hint: '客户端接入端口，pierce-core client 配置里的 server 填它',
+        hint: '客户端接入端口，pierce-client 配置里的 server 填它',
         validate: listenErr,
       },
     ],
