@@ -18,19 +18,17 @@
 ## 架构
 
 ```
- 浏览器 ──:8443（SNI/Host 路由）────┐
- 浏览器 ──:bind_port（mode=port）───┤
- client  ──:8443 + ALPN pierce/1 ──┤
- client  ──:7000（明文隧道入口）────┴──▶┌─────────────────────────────────────────────────┐
-                                        │ pierce-server（Rust 数据面 · 服务端）           │
-                                        │ 嗅探 → 路由 → 借 work 连接 → splice 搬字节      │
-                                                                 ▲ TCP :7000 出站（client 主动连）
-                                        ┌─────────────────────────────────────────────────┐
-                                        │ pierce-client（Rust · 客户端）                  │──▶ 内网服务
-                                        │ 纯出站：control + pool_target(32) 条 work 连接  │
+公网侧（一台机器 / pierce-server 镜像：控制台 + 控制面 + 数据面）
+  浏览器 ──:8443（SNI/Host 路由）──────┐
+  client  ──:8443 + ALPN pierce/1 ────┤
+  任意    ──:bind_port（mode=port）───┴──▶  pierce-server（Rust 数据面）
+  client  ──:7000（明文隧道入口）─────┘         ▲
+                                              │ TCP :7000 出站
+  pierce-console ──REST/SSE──▶ pierced（Go，:8080）──unix NDJSON──▶ pierce-server
+                  SQLite · JWT · 监督 pierce-server · 托管 web/dist
 
- pierce-console ──REST/SSE──▶ pierced（Go，:8080）──unix NDJSON──▶ pierce-server
-   React + Vite / web/dist     SQLite · JWT · 监督 pierce-server · 托管静态产物
+内网侧（每台内网机器只装 pierce-client，纯出站，不装 Go 控制面）
+  pierce-client（Rust）──▶ 内网服务
 ```
 
 ## 四档模式

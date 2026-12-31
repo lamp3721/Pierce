@@ -324,6 +324,22 @@ func TestApplySendsLatestProviderConfig(t *testing.T) {
 	}
 }
 
+func TestSpawnArgsHaveNoServerSubcommand(t *testing.T) {
+	s := New(Options{
+		DataDir: t.TempDir(),
+		RustBin: "/usr/local/bin/pierce-server",
+	})
+	args := s.commandArgs()
+	if len(args) != 2 || args[0] != "--control" || args[1] != "unix:"+s.SocketPath() {
+		t.Fatalf("commandArgs = %v", args)
+	}
+	for _, arg := range args {
+		if arg == "server" {
+			t.Fatalf("argv must not contain the removed 'server' subcommand: %v", args)
+		}
+	}
+}
+
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
