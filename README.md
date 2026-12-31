@@ -73,6 +73,52 @@ bash scripts/e2e.sh
 
 开发前端：`cd web && npm run dev`（`/api` 已代理到 `http://localhost:8080`）。
 
+## 部署
+
+### Docker（推荐）
+
+```bash
+# 方式 A：直接用 GHCR 镜像（每次 push main 自动构建，tag 走版本号）
+docker run -d --name pierce \
+  -p 8080:8080 -p 8443:8443 -p 7000:7000 \
+  -v $PWD/data:/data \
+  -e PIERCE_ADMIN_PASSWORD=change-me \
+  ghcr.io/lamp3721/pierce:latest
+# 或：docker compose up -d   （见 docker-compose.yml）
+
+# 方式 B：本地构建（多阶段：node 构建前端 → rust 构建数据面 → go 构建控制面 → debian-slim 运行）
+docker build -t pierce:local .
+```
+
+镜像里三件套齐活：`/usr/local/bin/pierced`、`/usr/local/bin/pierce-core`、`/app/web`（控制台产物），配置在 `/etc/pierce/pierced.toml`，数据卷 `/data`。
+端口：`8080` 控制台 / `8443` 公开网关 / `7000` 客户端接入；`mode=port` 的独占端口按需再映射（如 `-p 2222:2222`）。
+
+### 二进制发布版
+
+打 `v*` 标签自动出 5 个平台的包（`pierce-<version>-<target>.tar.gz` + `SHA256SUMS.txt`）：
+
+| target | 平台 |
+|---|---|
+| `x86_64-unknown-linux-gnu` | Linux x64 |
+| `aarch64-unknown-linux-gnu` | Linux arm64 |
+| `x86_64-apple-darwin` | macOS Intel |
+| `aarch64-apple-darwin` | macOS Apple Silicon |
+| `x86_64-pc-windows-msvc` | Windows x64 |
+
+```bash
+tar xzf pierce-v1.1.0-x86_64-unknown-linux-gnu.tar.gz
+cd pierce-v1.1.0-x86_64-unknown-linux-gnu     # 内含 pierce-core、pierced、web/、两个 toml 示例
+./pierced --config pierced.toml.example       # 控制台 http://127.0.0.1:8080
+```
+
+### 工作流
+
+| 工作流 | 触发 | 做什么 |
+|---|---|---|
+| `.github/workflows/ci.yml` | push main / PR | 构建检查：Rust（fmt + clippy + release build）、Go（gofmt + vet + build）、Web（tsc + build）；**不跑测试** |
+| `.github/workflows/docker.yml` | push main / tag / 改到相关路径 | 构建镜像并推 `ghcr.io/lamp3721/pierce`（`latest`、`main`、`sha-xxxx`、版本 tag） |
+| `.github/workflows/release.yml` | 推 `v*` 标签 | 5 个平台编译打包 + GitHub Release + SHA256SUMS |
+
 ## 最小配置
 
 **`pierced.toml` 只留启动最小项**（控制面；字段也支持 `PIERCE_*` 环境变量）：

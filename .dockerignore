@@ -1,0 +1,13 @@
+.git
+.github
+docs
+reference
+tmp-e2e
+bin
+rust/target
+web/node_modules
+web/dist
+go/data
+data
+*.log
+core.*

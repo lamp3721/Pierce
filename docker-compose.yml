@@ -1,0 +1,18 @@
+# 最简部署：docker compose up -d
+# 控制台 http://<host>:8080   （默认 admin / admin123，登录后请改密码）
+services:
+  pierce:
+    image: ghcr.io/lamp3721/pierce:latest
+    # 也可以本地构建：build: .
+    container_name: pierce
+    restart: unless-stopped
+    ports:
+      - "8080:8080"   # 控制台 + REST API
+      - "8443:8443"   # 公开网关（SNI/Host 路由；也可作 ALPN pierce/1 隧道入口）
+      - "7000:7000"   # 客户端接入
+      # mode=port 的独占端口按需再映射，例如 "2222:2222"
+    volumes:
+      - ./data:/data  # SQLite、证书、JWT 密钥、控制口 socket
+    environment:
+      # 覆盖 pierced.toml 的同名字段（PIERCE_<FIELD>）
+      PIERCE_ADMIN_PASSWORD: "change-me"

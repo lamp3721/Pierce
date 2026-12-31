@@ -1,0 +1,9 @@
+# Pierce 服务端配置（容器内路径）
+listen          = "0.0.0.0:8080"   # 控制台 + REST API
+data_dir        = "/data"           # SQLite、证书、JWT 密钥、控制口 socket
+rust_bin        = "/usr/local/bin/pierce-core"
+gateway_listen  = "0.0.0.0:8443"   # 公开网关端口（按 SNI/Host 路由）
+tunnel_listen   = "0.0.0.0:7000"   # 客户端接入端口（也可用 8443 + ALPN pierce/1）
+admin_user      = "admin"
+admin_password  = "admin123"        # 首次启动写入 SQLite，登录后请在控制台改密码
+web_dir         = "/app/web"
