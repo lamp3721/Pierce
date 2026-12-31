@@ -9,4 +9,4 @@ web/dist/
 data/
 tmp-e2e/
 core.*
-bin/
+/bin/
