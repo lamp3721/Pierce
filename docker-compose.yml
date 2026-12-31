@@ -1,5 +1,5 @@
 # 服务端：docker compose up -d      控制台 http://<host>:8080（默认 admin / admin123，登录后请改密码）
-# 客户端（可选，单独一台内网机器）：把 client.toml 放好，再 docker compose --profile client up -d pierce-client
+# 客户端（可选，单独一台内网机器）：docker compose --profile client up -d pierce-client，然后打开 http://<host>:8081 配置
 services:
   pierce-server:
     image: ghcr.io/lamp3721/pierce-server:latest
@@ -22,5 +22,7 @@ services:
     container_name: pierce-client
     restart: unless-stopped
     profiles: ["client"]
+    ports:
+      - "8081:8081"   # 客户端本地配置 WebUI（第一次打开它填服务器 / 客户端 ID / Token）
     volumes:
-      - ./client.toml:/etc/pierce/client.toml:ro
+      - ./client-data:/etc/pierce   # WebUI 保存时自动生成 ./client-data/client.toml

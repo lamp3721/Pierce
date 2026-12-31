@@ -18,6 +18,7 @@ use bytes::Buf;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
 
 use crate::io::{PrefixedStream, Stream};
 use crate::proto::{
@@ -90,6 +91,49 @@ pub fn load_client_config(path: &str) -> Result<ClientFileConfig> {
     parse_client_config(&text)
 }
 
+/// Live connection status of the client, shared with the local WebUI.
+#[derive(Debug, Clone, Default)]
+pub struct ClientStatus {
+    pub online: bool,
+    pub last_error: Option<String>,
+}
+
+pub type SharedStatus = Arc<RwLock<ClientStatus>>;
+
+/// Render a client config back to TOML (used by the local WebUI when saving).
+pub fn render_client_toml(cfg: &ClientFileConfig) -> String {
+    fn q(s: &str) -> String {
+        toml::Value::String(s.to_string()).to_string()
+    }
+    let mut out = String::new();
+    out.push_str("# Written by the Pierce client WebUI; hot-reloaded on save.\n");
+    out.push_str(&format!("server    = {}\n", q(&cfg.server)));
+    out.push_str(&format!("client_id = {}\n", q(&cfg.client_id)));
+    out.push_str(&format!("token     = {}\n", q(&cfg.token)));
+    out.push_str(&format!("tls       = {}\n", cfg.tls));
+    if let Some(ca) = &cfg.ca_file {
+        out.push_str(&format!("ca_file   = {}\n", q(ca)));
+    }
+    if let Some(p) = cfg.pool {
+        out.push_str(&format!("pool      = {p}\n"));
+    }
+    if let Some(p) = cfg.pool_max {
+        out.push_str(&format!("pool_max  = {p}\n"));
+    }
+    if let Some(d) = cfg.direct {
+        out.push_str(&format!("direct    = {d}\n"));
+    }
+    for t in &cfg.tunnels {
+        out.push_str(&format!(
+            "\n[[tunnels]]\nname  = {}\nmode  = {}\nlocal = {}\n",
+            q(&t.name),
+            q(&t.mode),
+            q(&t.local)
+        ));
+    }
+    out
+}
+
 #[derive(Debug, Default)]
 pub struct ClientTunnelStats {
     pub rx_bytes: AtomicU64,
@@ -126,10 +170,17 @@ struct State {
     /// existing work connections (bound tunnel appears/disappears).
     generation: RwLock<tokio_util::sync::CancellationToken>,
     generation_id: AtomicU64,
+    /// Cancelled when this client run is stopped (config reload / shutdown).
+    shutdown: CancellationToken,
 }
 
 impl State {
+    #[cfg(test)]
     fn new(cfg: ClientFileConfig) -> Arc<State> {
+        Self::with_shutdown(cfg, CancellationToken::new())
+    }
+
+    fn with_shutdown(cfg: ClientFileConfig, shutdown: CancellationToken) -> Arc<State> {
         let mut tunnels = HashMap::new();
         for t in &cfg.tunnels {
             tunnels.insert(t.name.clone(), t.clone());
@@ -147,8 +198,9 @@ impl State {
             ready_notify: tokio::sync::Notify::new(),
             work_notify: tokio::sync::Notify::new(),
             binding: RwLock::new(None),
-            generation: RwLock::new(tokio_util::sync::CancellationToken::new()),
+            generation: RwLock::new(CancellationToken::new()),
             generation_id: AtomicU64::new(0),
+            shutdown,
         })
     }
 
@@ -239,7 +291,13 @@ impl State {
         }
     }
 
-    fn generation_token(&self) -> tokio_util::sync::CancellationToken {
+    fn cancel_generation(&self) {
+        let mut g = self.generation.write().unwrap_or_else(|e| e.into_inner());
+        g.cancel();
+        *g = CancellationToken::new();
+    }
+
+    fn generation_token(&self) -> CancellationToken {
         self.generation
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -263,10 +321,11 @@ impl State {
 
     async fn wait_ready(&self) {
         loop {
-            if self.ready.load(Ordering::Acquire) {
+            if self.ready.load(Ordering::Acquire) || self.shutdown.is_cancelled() {
                 return;
             }
             tokio::select! {
+                _ = self.shutdown.cancelled() => return,
                 _ = self.ready_notify.notified() => {}
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {}
             }
@@ -431,7 +490,19 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 
 /// Run the client forever: control connection + work connection pool.
 pub async fn run(cfg: ClientFileConfig) -> Result<()> {
-    let state = State::new(cfg);
+    let status: SharedStatus = Arc::new(RwLock::new(ClientStatus::default()));
+    run_until(cfg, CancellationToken::new(), status).await
+}
+
+/// Run the client until `cancel` fires. Every state owned by this run (control
+/// loop, pool supervisor, work connections) is torn down before returning, so
+/// the caller can immediately start a new run with a fresh config.
+pub async fn run_until(
+    cfg: ClientFileConfig,
+    cancel: CancellationToken,
+    status: SharedStatus,
+) -> Result<()> {
+    let state = State::with_shutdown(cfg, cancel.clone());
     tracing::info!(
         server = %state.cfg.server,
         client_id = %state.cfg.client_id,
@@ -440,26 +511,51 @@ pub async fn run(cfg: ClientFileConfig) -> Result<()> {
         "pierce client starting"
     );
 
+    // Cancelling the run also invalidates the current work-connection
+    // generation, which is what idle/bound work loops select on.
     {
         let st = state.clone();
-        tokio::spawn(async move { pool_supervisor(st).await });
+        tokio::spawn(async move {
+            st.shutdown.cancelled().await;
+            st.cancel_generation();
+            st.work_notify.notify_waiters();
+        });
     }
+    let pool = {
+        let st = state.clone();
+        tokio::spawn(async move { pool_supervisor(st).await })
+    };
 
     let mut backoff = 1u64;
     loop {
-        match control_once(state.clone()).await {
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => break,
+            r = control_once(state.clone(), status.clone()) => r,
+        };
+        match outcome {
             Ok(()) => {
                 backoff = 1;
                 tracing::debug!("control connection closed, reconnecting");
             }
-            Err(e) => tracing::warn!(error = %e, "control connection failed"),
+            Err(e) => {
+                tracing::warn!(error = %e, "control connection failed");
+                if let Ok(mut st) = status.write() {
+                    st.online = false;
+                    st.last_error = Some(e.to_string());
+                }
+            }
         }
-        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+        }
         backoff = (backoff * 2).min(30);
     }
+    pool.abort();
+    Ok(())
 }
 
-async fn control_once(state: Arc<State>) -> Result<()> {
+async fn control_once(state: Arc<State>, status: SharedStatus) -> Result<()> {
     let io = connect_tunnel(&state).await?;
     let (rd, mut wr) = tokio::io::split(io);
     let mut reader = FrameReader::new(rd);
@@ -482,6 +578,10 @@ async fn control_once(state: Arc<State>) -> Result<()> {
             state.update_from_hello_ok(&ok);
             state.mark_ready();
             state.work_notify.notify_waiters();
+            if let Ok(mut st) = status.write() {
+                st.online = true;
+                st.last_error = None;
+            }
         }
         FrameType::HelloErr => {
             let e: HelloErrPayload = frame.json_payload().unwrap_or_else(|_| HelloErrPayload {
@@ -503,6 +603,7 @@ async fn control_once(state: Arc<State>) -> Result<()> {
 
     loop {
         tokio::select! {
+            _ = state.shutdown.cancelled() => return Ok(()),
             _ = hb_ticker.tick() => {
                 if now_ms().saturating_sub(last_rx) > dead_after_ms {
                     bail!("heartbeat timeout");
@@ -632,6 +733,7 @@ async fn pool_worker_supervisor(state: Arc<State>) {
         }
 
         tokio::select! {
+            _ = state.shutdown.cancelled() => return,
             _ = state.work_notify.notified() => {}
             _ = tokio::time::sleep(Duration::from_millis(200)) => {}
         }

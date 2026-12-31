@@ -16,7 +16,7 @@ Pierce = 单端口网关式内网穿透。
 |---|---|---|---|---|
 | `pierced` | Go | 控制面：REST+JWT、SQLite、托管 React 产物、拉起并监督 `pierce-server` | 控制台/API `:8080` | 服务端 |
 | `pierce-server` | Rust | 数据面服务端：公开网关（SNI/Host 路由）、隧道接入、连接池 | 网关 `:8443`、隧道 `:7000`、控制口 unix socket | 服务端 |
-| `pierce-client` | Rust | 数据面客户端：出站连服务端，按隧道表拨本地目标 | 无（出站） | 客户端 |
+| `pierce-client` | Rust | 数据面客户端：本地配置 WebUI（主配置入口）+ 出站连服务端，按隧道表拨本地目标；无配置文件也能启动 | 本地 WebUI `:8081`（`--webui-listen` 可改） | 客户端 |
 
 `pierced` 启动 `pierce-server`：
 ```
@@ -24,8 +24,9 @@ pierce-server --control unix:/<data_dir>/control.sock
 ```
 客户端：
 ```
-pierce-client --config client.toml
+pierce-client --config client.toml [--webui-listen 0.0.0.0:8081]
 ```
+没有配置文件（或读不了）也能启动：先起本地 WebUI，在页面里填 `server` / `client_id` / `token` 等；保存时写回 `--config` 指向的 TOML（若该路径是目录则写 `<dir>/client.toml`）并热生效（取消旧运行、按新配置重连，不重启进程）。
 `pierced` 连上控制口后立即下发 `apply`（完整配置），之后配置变更再下发 `apply`。
 
 ---

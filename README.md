@@ -62,7 +62,8 @@ cd go && go build -o ../bin/pierced ./cmd/pierced && cd ..
 cd go && ../bin/pierced --config pierced.toml      # 控制台 http://127.0.0.1:8080，admin / admin123
 #    打开浏览器进控制台，在「设置 / 隧道 / 客户端 / 证书」里点点点配完即可——不用手改 TOML
 
-# 3) 起客户端（token 从控制台「客户端」页或 POST /api/clients 拿）
+# 3) 起客户端：没有配置文件也能启动，打开 http://127.0.0.1:8081 在 WebUI 里填服务器 / 客户端 ID / Token
+#    （ID 和 token 在控制台「客户端」页新建后得到）；保存即写入 client.toml 并热生效
 ./rust/target/release/pierce-client --config client.toml
 
 # 4) 端到端验收（自动起全栈、跑完清理）
@@ -78,22 +79,21 @@ bash scripts/e2e.sh
 | 镜像 | 内容 | 装在哪 |
 |---|---|---|
 | `ghcr.io/lamp3721/pierce-server:latest` | `pierced`（控制面）+ `pierce-server`（数据面）+ 控制台静态产物 | 公网服务器 |
-| `ghcr.io/lamp3721/pierce-client:latest` | 只有 `pierce-client` 一个二进制 | 内网机器（可选，也可以直接跑二进制） |
-
-**为什么分两个二进制 / 两个镜像**：服务端要装三样东西——控制台静态产物、Go 控制面（`pierced`）和 Rust 数据面（`pierce-server`），只有公网那台机器需要；内网机器只需要一个**纯出站**的 `pierce-client`，不装 Go 控制面、不占 8080、不跑 SQLite/前端。分开打包后：内网机器的最小依赖只有一个二进制（镜像 ~几十 MB），攻击面与升级面都小；两边的发布节奏互不影响。
+| `ghcr.io/lamp3721/pierce-client:latest` | 只有 `pierce-client` 一个二进制 + 本地配置 WebUI | 内网机器（可选，也可以直接跑二进制） |
 
 ```bash
 # 服务端
 docker run -d --name pierce-server \
   -p 8080:8080 -p 8443:8443 -p 7000:7000 \
-  -v $PWD/data:/data \
+  -v /opt/pierce-server/data:/data \
   -e PIERCE_ADMIN_PASSWORD=change-me \
   ghcr.io/lamp3721/pierce-server:latest
 # 或：docker compose up -d   （见 docker-compose.yml）
 
-# 客户端：写好 client.toml（server / client_id / token）后
+# 客户端：不需要预先准备配置文件，直接起，然后打开 http://<host>:8081 在 WebUI 里配置
 docker run -d --name pierce-client \
-  -v $PWD/client.toml:/etc/pierce/client.toml:ro \
+  -p 8081:8081 \
+  -v /opt/pierce-client:/etc/pierce \
   ghcr.io/lamp3721/pierce-client:latest
 # 或：docker compose --profile client up -d pierce-client
 
@@ -102,8 +102,10 @@ docker build -f Dockerfile.server -t pierce-server:local .
 docker build -f Dockerfile.client -t pierce-client:local .
 ```
 
+> Portainer 里没有 shell 的 `$PWD`，请把 `-v` 左边写成宿主机绝对路径（如 `/opt/pierce-server/data:/data`、`/opt/pierce-client:/etc/pierce`），或改用命名卷。
+
 服务端镜像里：`/usr/local/bin/pierced`、`/usr/local/bin/pierce-server`、`/app/web`（控制台产物），配置 `/etc/pierce/pierced.toml`，数据卷 `/data`。
-端口：`8080` 控制台 / `8443` 公开网关 / `7000` 客户端接入；`mode=port` 的独占端口按需再映射（如 `-p 2222:2222`）。
+端口：`8080` 控制台 / `8443` 公开网关 / `7000` 客户端接入 / 客户端 `8081` 本地配置 WebUI；`mode=port` 的独占端口按需再映射（如 `-p 2222:2222`）。
 
 ### 二进制发布版（两个包）
 
@@ -119,10 +121,9 @@ docker build -f Dockerfile.client -t pierce-client:local .
 tar xzf pierce-server-v1.1.0-x86_64-unknown-linux-gnu.tar.gz && cd pierce-server-v1.1.0-x86_64-unknown-linux-gnu
 ./pierced --config pierced.toml.example       # 控制台 http://127.0.0.1:8080
 
-# 客户端（内网机器）
+# 客户端（内网机器）：无配置也能起，浏览器打开 http://<host>:8081 配置，保存即生成 client.toml 并热生效
 tar xzf pierce-client-v1.1.0-x86_64-unknown-linux-gnu.tar.gz && cd pierce-client-v1.1.0-x86_64-unknown-linux-gnu
-cp client.toml.example client.toml            # 填 server / client_id / token
-./pierce-client --config client.toml
+./pierce-client --config client.toml          # 默认 WebUI 监听 0.0.0.0:8081（--webui-listen 可改）
 ```
 
 ### 工作流

@@ -209,6 +209,8 @@ fn spawn_client(cfg_path: &Path) -> ClientProc {
         .args([
             "--config",
             &cfg_path.to_string_lossy(),
+            "--webui-listen",
+            "127.0.0.1:0",
             "--log-level",
             test_log_level(),
         ])

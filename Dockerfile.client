@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 # Pierce 客户端镜像：只含 pierce-client 一个二进制（参考 frpc）
-# 用法：docker run -d -v $PWD/client.toml:/etc/pierce/client.toml:ro ghcr.io/lamp3721/pierce-client:latest
+# 用法：docker run -d -p 8081:8081 -v /opt/pierce-client:/etc/pierce ghcr.io/lamp3721/pierce-client:latest
+#       然后浏览器打开 http://<host>:8081 填配置（保存即写入 /etc/pierce/client.toml 并热生效）
 
 FROM rust:1.85-bookworm AS rust
 WORKDIR /src/rust
@@ -15,5 +16,9 @@ RUN apt-get update \
 COPY --from=rust /src/rust/target/release/pierce-client /usr/local/bin/pierce-client
 COPY deploy/client.toml.example /etc/pierce/client.toml.example
 
+# 8081 = 本地配置 WebUI（没有配置文件也能启动，在页面里填服务器/ID/Token）
+EXPOSE 8081
+VOLUME ["/etc/pierce"]
+
 ENTRYPOINT ["/usr/local/bin/pierce-client"]
-CMD ["--config", "/etc/pierce/client.toml"]
+CMD ["--config", "/etc/pierce/client.toml", "--webui-listen", "0.0.0.0:8081"]
