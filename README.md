@@ -95,15 +95,11 @@ docker build -t pierce:local .
 
 ### 二进制发布版
 
-打 `v*` 标签自动出 5 个平台的包（`pierce-<version>-<target>.tar.gz` + `SHA256SUMS.txt`）：
+打 `v*` 标签自动出 `pierce-<version>-<target>.tar.gz` + `SHA256SUMS.txt`（**目前只发 amd64**，其它平台可自行构建或用 Docker 镜像）：
 
 | target | 平台 |
 |---|---|
 | `x86_64-unknown-linux-gnu` | Linux x64 |
-| `aarch64-unknown-linux-gnu` | Linux arm64 |
-| `x86_64-apple-darwin` | macOS Intel |
-| `aarch64-apple-darwin` | macOS Apple Silicon |
-| `x86_64-pc-windows-msvc` | Windows x64 |
 
 ```bash
 tar xzf pierce-v1.1.0-x86_64-unknown-linux-gnu.tar.gz
