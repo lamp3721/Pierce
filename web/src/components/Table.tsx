@@ -15,7 +15,7 @@ interface TableProps<T> {
   rows: T[];
   rowKey: (row: T, index: number) => string;
   loading?: boolean;
-  emptyText?: string;
+  emptyText?: ReactNode;
   skeletonRows?: number;
 }
 

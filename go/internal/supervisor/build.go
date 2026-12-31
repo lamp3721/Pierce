@@ -18,10 +18,6 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 		return ServerConfig{}, fmt.Errorf("create certs dir: %w", err)
 	}
 
-	transport := cfg.Transport
-	if transport == "" {
-		transport = "pool"
-	}
 	poolTarget := cfg.PoolTarget
 	if poolTarget <= 0 {
 		poolTarget = 32
@@ -38,24 +34,40 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	if httpIdle <= 0 {
 		httpIdle = 32
 	}
-	portRange := cfg.PortRange
-	if portRange == "" {
-		if v, ok, err := st.GetSetting("port_range"); err == nil && ok {
-			portRange = v
-		}
+	heartbeat := cfg.HeartbeatSec
+	if heartbeat <= 0 {
+		heartbeat = 15
 	}
-
-	sc := ServerConfig{
+	defaults := store.RuntimeSettings{
 		GatewayListen:     cfg.GatewayListen,
 		TunnelListen:      cfg.TunnelListen,
-		Transport:         transport,
 		PoolTarget:        poolTarget,
 		PoolLow:           poolLow,
 		PoolMax:           poolMax,
 		HTTPIdlePerTunnel: httpIdle,
-		PortRange:         portRange,
-		StreamWindow:      cfg.StreamWindow,
-		HeartbeatSec:      cfg.HeartbeatSec,
+		PortRange:         cfg.PortRange,
+		HeartbeatSec:      heartbeat,
+	}
+	if defaults.GatewayListen == "" {
+		defaults.GatewayListen = "0.0.0.0:8443"
+	}
+	if defaults.TunnelListen == "" {
+		defaults.TunnelListen = "0.0.0.0:7000"
+	}
+	rs, err := st.EffectiveSettings(defaults)
+	if err != nil {
+		return ServerConfig{}, fmt.Errorf("resolve settings: %w", err)
+	}
+
+	sc := ServerConfig{
+		GatewayListen:     rs.GatewayListen,
+		TunnelListen:      rs.TunnelListen,
+		PoolTarget:        rs.PoolTarget,
+		PoolLow:           rs.PoolLow,
+		PoolMax:           rs.PoolMax,
+		HTTPIdlePerTunnel: rs.HTTPIdlePerTunnel,
+		PortRange:         rs.PortRange,
+		HeartbeatSec:      rs.HeartbeatSec,
 		DefaultCert:       nil,
 		Certs:             make([]CertConfig, 0),
 		Clients:           make([]ClientCred, 0),

@@ -1,6 +1,6 @@
 import { ApiError } from './errors';
 import { mockEnabled, mockEvents, mockRequest } from './mock';
-import type { Cert, Client, LoginResponse, Overview, Tunnel, TunnelInput, User } from './types';
+import type { Cert, Client, LoginResponse, Overview, Settings, Tunnel, TunnelInput, User } from './types';
 
 const TOKEN_KEY = 'pierce.token';
 const USER_KEY = 'pierce.user';
@@ -96,8 +96,11 @@ export async function request<T>(method: string, path: string, body?: unknown): 
   const errBody = (data as { error?: { code?: string; message?: string } } | null)?.error;
 
   if (res.status === 401) {
-    // 登录接口的 401 属于凭证错误，交给页面提示，不做会话失效跳转
-    if (path !== '/api/auth/login') handleUnauthorized();
+    // 登录 / 改密码接口的 401 属于凭证错误，交给页面提示，不做会话失效跳转
+    const credentialError =
+      path === '/api/auth/login' ||
+      (path === '/api/auth/password' && /密码|password/i.test(errBody?.message ?? ''));
+    if (!credentialError) handleUnauthorized();
     throw new ApiError(401, errBody?.code ?? 'unauthorized', errBody?.message || '登录已失效，请重新登录');
   }
 
@@ -126,6 +129,11 @@ export const api = {
   clients: () => request<{ clients: Client[] }>('GET', '/api/clients'),
   createClient: (name: string) => request<{ client: Client; token: string }>('POST', '/api/clients', { name }),
   deleteClient: (id: string) => request<void>('DELETE', `/api/clients/${encodeURIComponent(id)}`),
+
+  settings: () => request<{ settings: Settings }>('GET', '/api/settings'),
+  updateSettings: (patch: Partial<Settings>) => request<{ settings: Settings }>('PUT', '/api/settings', patch),
+  changePassword: (old_password: string, new_password: string) =>
+    request<void>('POST', '/api/auth/password', { old_password, new_password }),
 
   certs: () => request<{ certs: Cert[] }>('GET', '/api/certs'),
   createCert: (domain: string, cert_pem: string, key_pem: string) =>

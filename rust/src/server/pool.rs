@@ -1,5 +1,15 @@
-//! Connected clients: control connections, the idle work-connection pool
-//! (pool transport) and optional mux sessions.
+//! The one connection pool of the data plane.
+//!
+//! A work connection is always in exactly one of three states:
+//! * **ready**  — bound to a tunnel and already dialed to `local` (direct mode),
+//! * **idle**   — unattached, generic (needs an optimistic `ATTACH`),
+//! * **reuse**  — attached, keep-alive still valid (`mode=http` upstream reuse).
+//!
+//! Everything else (control connections, session tokens, stats snapshots) hangs
+//! off the same structure because they share the per-client lock.
+//!
+//! The single entry point is [`Pool::borrow`] plus [`Pool::put_reuse`] /
+//! [`Pool::take_reuse`] for the third state.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -7,14 +17,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::io::{ReadHalf, WriteHalf};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ClientSnapshot;
-use crate::mux::MuxCtl;
+use crate::error::PierceError;
+use crate::io::{PrefixedStream, Stream};
 use crate::proto::{Frame, FrameType};
+use crate::server::gateway::forward::HttpSender;
 use crate::util::now_unix;
 
 /// How long the server waits for `ATTACH_OK` after sending `ATTACH`.
@@ -22,8 +32,7 @@ pub const ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A work connection handed to the gateway in raw (unframed) byte mode.
 pub struct RawWorkConn {
-    pub rd: ReadHalf<TcpStream>,
-    pub wr: WriteHalf<TcpStream>,
+    pub io: Box<dyn Stream>,
     /// Bytes already read from the socket that must be replayed first.
     pub leftover: Bytes,
 }
@@ -56,20 +65,10 @@ pub enum WorkCmd {
     Close,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum AttachError {
-    #[error("no idle work connection")]
-    NoIdle,
-    #[error("attach refused: {0:?}")]
-    Refused(AttachFailure),
-    #[error("attach timed out")]
-    Timeout,
-}
-
 /// Owns the registry entry of an attached work connection; dropping it frees
 /// the slot (the socket itself is closed when the io handle is dropped).
 pub struct WorkLease {
-    registry: Arc<Registry>,
+    registry: Arc<Pool>,
     client_id: String,
     work_id: u64,
 }
@@ -80,11 +79,12 @@ impl Drop for WorkLease {
     }
 }
 
-pub struct AttachedWork {
+/// One borrowed work connection, ready for raw bytes.
+pub struct Borrowed {
+    pub io: PrefixedStream,
     pub lease: WorkLease,
-    pub conn: RawWorkConn,
     /// Cancelled when the owning client's control connection goes away.
-    pub session_cancel: CancellationToken,
+    pub cancel: CancellationToken,
 }
 
 #[derive(Clone)]
@@ -114,7 +114,6 @@ struct ClientSlot {
     works: Vec<WorkEntry>,
     idle: VecDeque<u64>,
     ready: VecDeque<u64>,
-    mux: Vec<(u64, MuxCtl)>,
     remote_addr: String,
     connected_at: u64,
     version: String,
@@ -131,7 +130,6 @@ impl Default for ClientSlot {
             works: Vec::new(),
             idle: VecDeque::new(),
             ready: VecDeque::new(),
-            mux: Vec::new(),
             remote_addr: String::new(),
             connected_at: 0,
             version: String::new(),
@@ -151,17 +149,27 @@ impl ClientSlot {
         let works = &self.works;
         self.idle.retain(|id| works.iter().any(|w| w.id == *id));
         self.ready.retain(|id| works.iter().any(|w| w.id == *id));
-        self.mux.retain(|(_, c)| !c.is_closed());
     }
 }
 
 #[derive(Default)]
-pub struct Registry {
+pub struct Pool {
     inner: Mutex<HashMap<String, ClientSlot>>,
+    /// Attached `mode=http` connections whose local side kept the connection
+    /// alive, keyed by tunnel name (state three: reuse).
+    reuse: Mutex<HashMap<String, Vec<ReuseEntry>>>,
     next_id: AtomicU64,
 }
 
-impl Registry {
+struct ReuseEntry {
+    sender: HttpSender,
+    since: std::time::Instant,
+}
+
+/// Keep-alive upstream connections idle longer than this are dropped.
+const REUSE_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl Pool {
     fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -183,7 +191,7 @@ impl Registry {
             tx,
             alive: Arc::new(AtomicBool::new(true)),
         };
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slot = map.entry(client_id.to_string()).or_default();
         if let Some(old) = slot.control.take() {
             // §10 ruling 9: preempt the old control connection.
@@ -198,10 +206,7 @@ impl Registry {
             let _ = w.cmd.send(WorkCmd::Close);
         }
         slot.idle.clear();
-        for (_, c) in slot.mux.drain(..) {
-            c.goaway("replaced");
-            c.abort();
-        }
+        slot.ready.clear();
         slot.control = Some(handle.clone());
         slot.remote_addr = remote_addr.to_string();
         slot.connected_at = now_unix();
@@ -214,7 +219,7 @@ impl Registry {
     /// Remove the control connection if it is still the current one, and tear
     /// down every work connection of that client (§1.2.8).
     pub fn unregister_control(&self, client_id: &str, control_id: u64) {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = map.get_mut(client_id) {
             let is_current = slot
                 .control
@@ -231,16 +236,13 @@ impl Registry {
                     let _ = w.cmd.send(WorkCmd::Close);
                 }
                 slot.idle.clear();
-                for (_, c) in slot.mux.drain(..) {
-                    c.goaway("control_closed");
-                    c.abort();
-                }
+                slot.ready.clear();
             }
         }
     }
 
     pub fn control_tx(&self, client_id: &str) -> Option<mpsc::UnboundedSender<Frame>> {
-        let map = self.inner.lock().unwrap();
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slot = map.get(client_id)?;
         let c = slot.control.as_ref()?;
         if !c.alive.load(Ordering::Acquire) {
@@ -251,12 +253,12 @@ impl Registry {
 
     /// Token cancelled when this client's control connection goes away.
     pub fn session_token(&self, client_id: &str) -> Option<CancellationToken> {
-        let map = self.inner.lock().unwrap();
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         map.get(client_id).map(|s| s.session_cancel.clone())
     }
 
     pub fn is_online(&self, client_id: &str) -> bool {
-        let map = self.inner.lock().unwrap();
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match map.get(client_id) {
             Some(slot) => slot
                 .control
@@ -279,7 +281,7 @@ impl Registry {
     ) -> (u64, mpsc::UnboundedReceiver<WorkCmd>) {
         let id = self.next_id();
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slot = map.entry(client_id.to_string()).or_default();
         match bound {
             Some(tunnel) => {
@@ -304,7 +306,7 @@ impl Registry {
 
     /// Drop a work connection from the registry (closed, refused or finished).
     pub fn work_closed(&self, client_id: &str, work_id: u64) {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = map.get_mut(client_id) {
             slot.works.retain(|w| w.id != work_id);
             slot.idle.retain(|id| *id != work_id);
@@ -317,13 +319,15 @@ impl Registry {
         client_id: &str,
         tunnel: &str,
     ) -> Option<(u64, mpsc::UnboundedSender<WorkCmd>)> {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slot = map.get_mut(client_id)?;
         let found = slot.ready.iter().position(|id| {
             slot.works
                 .iter()
                 .find(|w| w.id == *id)
-                .map(|w| matches!(&w.state, WorkState::Ready(t) if t == tunnel) && !w.cmd.is_closed())
+                .map(|w| {
+                    matches!(&w.state, WorkState::Ready(t) if t == tunnel) && !w.cmd.is_closed()
+                })
                 .unwrap_or(false)
         })?;
         let id = slot.ready.remove(found)?;
@@ -336,7 +340,7 @@ impl Registry {
     }
 
     fn pop_idle(&self, client_id: &str) -> Option<(u64, mpsc::UnboundedSender<WorkCmd>)> {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slot = map.get_mut(client_id)?;
         while let Some(id) = slot.idle.pop_front() {
             let closed = slot
@@ -360,28 +364,28 @@ impl Registry {
     /// Borrow one work connection for `tunnel`: a bound ready connection
     /// (zero frames) if there is one, otherwise a generic idle connection that
     /// gets an optimistic `ATTACH`.
-    pub async fn acquire(
+    pub async fn borrow(
         self: &Arc<Self>,
         client_id: &str,
         tunnel: &str,
         mode: &str,
-    ) -> Result<AttachedWork, AttachError> {
+    ) -> Result<Borrowed, PierceError> {
         if let Some((work_id, cmd)) = self.pop_ready(client_id, tunnel) {
             let (rtx, rrx) = oneshot::channel();
             if cmd.send(WorkCmd::Take { reply: rtx }).is_ok() {
                 match tokio::time::timeout(HANDOVER_TIMEOUT, rrx).await {
-                    Ok(Ok(conn)) => return Ok(self.lease(client_id, work_id, conn)),
+                    Ok(Ok(conn)) => return Ok(self.borrowed(client_id, work_id, conn)),
                     _ => {
                         self.work_closed(client_id, work_id);
-                        return Err(AttachError::Timeout);
+                        return Err(PierceError::NoIdle);
                     }
                 }
             }
             self.work_closed(client_id, work_id);
-            return Err(AttachError::NoIdle);
+            return Err(PierceError::NoIdle);
         }
         let Some((work_id, cmd)) = self.pop_idle(client_id) else {
-            return Err(AttachError::NoIdle);
+            return Err(PierceError::NoIdle);
         };
         let (rtx, rrx) = oneshot::channel();
         if cmd
@@ -393,38 +397,68 @@ impl Registry {
             .is_err()
         {
             self.work_closed(client_id, work_id);
-            return Err(AttachError::NoIdle);
+            return Err(PierceError::NoIdle);
         }
         match tokio::time::timeout(HANDOVER_TIMEOUT, rrx).await {
-            Ok(Ok(conn)) => Ok(self.lease(client_id, work_id, conn)),
+            Ok(Ok(conn)) => Ok(self.borrowed(client_id, work_id, conn)),
             _ => {
                 self.work_closed(client_id, work_id);
-                Err(AttachError::Timeout)
+                Err(PierceError::NoIdle)
             }
         }
     }
 
-    fn lease(self: &Arc<Self>, client_id: &str, work_id: u64, conn: RawWorkConn) -> AttachedWork {
-        let session_cancel = {
-            let map = self.inner.lock().unwrap();
+    fn borrowed(self: &Arc<Self>, client_id: &str, work_id: u64, conn: RawWorkConn) -> Borrowed {
+        let cancel = {
+            let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             map.get(client_id)
                 .map(|s| s.session_cancel.clone())
                 .unwrap_or_default()
         };
-        AttachedWork {
+        Borrowed {
+            io: PrefixedStream::new(conn.leftover, conn.io),
             lease: WorkLease {
                 registry: self.clone(),
                 client_id: client_id.to_string(),
                 work_id,
             },
-            conn,
-            session_cancel,
+            cancel,
+        }
+    }
+
+    // ---- state three: attached keep-alive connections (mode=http) --------
+
+    /// Take a reusable upstream connection for `tunnel`, if one is still good.
+    pub fn take_reuse(&self, tunnel: &str) -> Option<HttpSender> {
+        let mut map = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
+        let list = map.get_mut(tunnel)?;
+        while let Some(entry) = list.pop() {
+            if entry.since.elapsed() < REUSE_IDLE && !entry.sender.is_closed() {
+                return Some(entry.sender);
+            }
+        }
+        None
+    }
+
+    /// Return an upstream connection to the reuse pool (bounded per tunnel).
+    pub fn put_reuse(&self, tunnel: &str, sender: HttpSender, max: usize) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut map = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
+        let list = map.entry(tunnel.to_string()).or_default();
+        list.retain(|e| e.since.elapsed() < REUSE_IDLE && !e.sender.is_closed());
+        if list.len() < max.max(1) {
+            list.push(ReuseEntry {
+                sender,
+                since: std::time::Instant::now(),
+            });
         }
     }
 
     /// Rate-limit NEED_WORK to at most once per `min_interval_ms` per client.
     pub fn allow_need_work(&self, client_id: &str, now: u64, min_interval_ms: u64) -> bool {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slot = map.entry(client_id.to_string()).or_default();
         if now.saturating_sub(slot.last_need_ms) < min_interval_ms {
             return false;
@@ -435,7 +469,7 @@ impl Registry {
 
     /// Unattached connections: generic idle + bound ready.
     pub fn idle_count(&self, client_id: &str) -> u32 {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match map.get_mut(client_id) {
             Some(slot) => {
                 slot.prune();
@@ -446,19 +480,19 @@ impl Registry {
     }
 
     pub fn work_conns(&self, client_id: &str) -> u32 {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match map.get_mut(client_id) {
             Some(slot) => {
                 slot.prune();
-                (slot.works.len() + slot.mux.len()) as u32
+                slot.works.len() as u32
             }
             None => 0,
         }
     }
 
-    /// Connections currently in use (attached work conns + active mux streams).
+    /// Connections currently in use (attached work conns).
     pub fn active_streams(&self, client_id: &str) -> u32 {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match map.get_mut(client_id) {
             Some(slot) => {
                 slot.prune();
@@ -467,47 +501,7 @@ impl Registry {
                     .iter()
                     .filter(|w| matches!(w.state, WorkState::Attached))
                     .count();
-                let mux: usize = slot.mux.iter().map(|(_, c)| c.active_streams()).sum();
-                (attached + mux) as u32
-            }
-            None => 0,
-        }
-    }
-
-    // ---- mux-mode sessions ----------------------------------------------
-
-    pub fn add_mux_conn(&self, client_id: &str, ctl: MuxCtl) -> u64 {
-        let id = self.next_id();
-        let mut map = self.inner.lock().unwrap();
-        let slot = map.entry(client_id.to_string()).or_default();
-        slot.mux.push((id, ctl));
-        id
-    }
-
-    pub fn remove_mux_conn(&self, client_id: &str, id: u64) {
-        let mut map = self.inner.lock().unwrap();
-        if let Some(slot) = map.get_mut(client_id) {
-            slot.mux.retain(|(i, _)| *i != id);
-        }
-    }
-
-    /// Pick the live mux session with the fewest in-flight streams (§2).
-    pub fn pick_mux(&self, client_id: &str) -> Option<MuxCtl> {
-        let mut map = self.inner.lock().unwrap();
-        let slot = map.get_mut(client_id)?;
-        slot.mux.retain(|(_, c)| !c.is_closed());
-        slot.mux
-            .iter()
-            .min_by_key(|(_, c)| c.active_streams())
-            .map(|(_, c)| c.clone())
-    }
-
-    pub fn mux_conn_count(&self, client_id: &str) -> u32 {
-        let mut map = self.inner.lock().unwrap();
-        match map.get_mut(client_id) {
-            Some(slot) => {
-                slot.mux.retain(|(_, c)| !c.is_closed());
-                slot.mux.len() as u32
+                attached as u32
             }
             None => 0,
         }
@@ -517,7 +511,7 @@ impl Registry {
 
     /// Snapshot for `StatsSnapshot.clients`, including configured-but-offline clients.
     pub fn snapshot(&self, configured: &[String]) -> BTreeMap<String, ClientSnapshot> {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for slot in map.values_mut() {
             slot.prune();
         }
@@ -546,11 +540,7 @@ fn snapshot_of(slot: Option<&ClientSlot>) -> ClientSnapshot {
                 online,
                 remote_addr: slot.remote_addr.clone(),
                 connected_at: slot.connected_at,
-                work_conns: if online {
-                    (slot.works.len() + slot.mux.len()) as u32
-                } else {
-                    0
-                },
+                work_conns: if online { slot.works.len() as u32 } else { 0 },
                 idle_conns: if online {
                     (slot.idle.len() + slot.ready.len()) as u32
                 } else {

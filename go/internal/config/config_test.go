@@ -20,8 +20,6 @@ gateway_listen = "127.0.0.1:8443"
 	}
 	t.Setenv("PIERCE_LISTEN", "127.0.0.1:7777")
 	t.Setenv("PIERCE_HEARTBEAT_SEC", "30")
-	t.Setenv("PIERCE_STREAM_WINDOW", "1048576")
-	t.Setenv("PIERCE_TRANSPORT", "mux")
 	t.Setenv("PIERCE_POOL_TARGET", "8")
 	t.Setenv("PIERCE_POOL_LOW", "2")
 	t.Setenv("PIERCE_POOL_MAX", "32")
@@ -54,12 +52,12 @@ gateway_listen = "127.0.0.1:8443"
 	if cfg.WebDir != "../web/dist" {
 		t.Fatalf("default web_dir = %q", cfg.WebDir)
 	}
-	if cfg.HeartbeatSec != 30 || cfg.StreamWindow != 1048576 {
-		t.Fatalf("env numeric overrides = %d/%d", cfg.HeartbeatSec, cfg.StreamWindow)
+	if cfg.HeartbeatSec != 30 {
+		t.Fatalf("env heartbeat_sec override = %d", cfg.HeartbeatSec)
 	}
-	if cfg.Transport != "mux" || cfg.PoolTarget != 8 || cfg.PoolLow != 2 || cfg.PoolMax != 32 || cfg.HTTPIdlePerTunnel != 16 {
-		t.Fatalf("env transport/pool overrides = %q/%d/%d/%d/%d",
-			cfg.Transport, cfg.PoolTarget, cfg.PoolLow, cfg.PoolMax, cfg.HTTPIdlePerTunnel)
+	if cfg.PoolTarget != 8 || cfg.PoolLow != 2 || cfg.PoolMax != 32 || cfg.HTTPIdlePerTunnel != 16 {
+		t.Fatalf("env pool overrides = %d/%d/%d/%d",
+			cfg.PoolTarget, cfg.PoolLow, cfg.PoolMax, cfg.HTTPIdlePerTunnel)
 	}
 	if cfg.PortRange != "10000-20000" {
 		t.Fatalf("env port_range override = %q", cfg.PortRange)
@@ -71,10 +69,10 @@ func TestLoadMissingFileUsesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load missing: %v", err)
 	}
-	if cfg.Listen != "0.0.0.0:8080" || cfg.StreamWindow != 4194304 {
+	if cfg.Listen != "0.0.0.0:8080" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
-	if cfg.Transport != "pool" || cfg.PoolTarget != 32 || cfg.PoolLow != 8 || cfg.PoolMax != 128 || cfg.HTTPIdlePerTunnel != 32 {
+	if cfg.PoolTarget != 32 || cfg.PoolLow != 8 || cfg.PoolMax != 128 || cfg.HTTPIdlePerTunnel != 32 {
 		t.Fatalf("unexpected pool defaults: %+v", cfg)
 	}
 	if cfg.PortRange != "" {

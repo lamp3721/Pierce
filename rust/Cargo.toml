@@ -28,11 +28,11 @@ hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1", "http2", "client", "client-legacy"] }
 http-body-util = "0.1"
 socket2 = "0.6"
+rcgen = "0.13"
 anyhow = "1"
 thiserror = "1"
-
-[dev-dependencies]
-rcgen = "0.13"
+ring = "0.17"
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

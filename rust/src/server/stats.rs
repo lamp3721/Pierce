@@ -26,12 +26,21 @@ impl TunnelStats {
             rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
             tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
             requests: self.requests.load(Ordering::Relaxed),
-            errors: self.errors.load(Ordering::Relaxed)
-                + self.dial_errors.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed) + self.dial_errors.load(Ordering::Relaxed),
             active_streams: self.active_streams.load(Ordering::Relaxed).max(0) as u32,
             online,
             error: error.to_string(),
         }
+    }
+}
+
+impl crate::relay::ByteCounter for TunnelStats {
+    fn add_rx(&self, n: u64) {
+        self.rx_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn add_tx(&self, n: u64) {
+        self.tx_bytes.fetch_add(n, Ordering::Relaxed);
     }
 }
 
@@ -62,19 +71,23 @@ pub struct StatsStore {
 
 impl StatsStore {
     pub fn get_or_create(&self, name: &str) -> Arc<TunnelStats> {
-        let mut map = self.tunnels.lock().unwrap();
+        let mut map = self.tunnels.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(name.to_string())
             .or_insert_with(|| Arc::new(TunnelStats::default()))
             .clone()
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<TunnelStats>> {
-        self.tunnels.lock().unwrap().get(name).cloned()
+        self.tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
     }
 
     /// Ensure every configured tunnel has a counter and drop removed ones.
     pub fn sync(&self, names: &[String]) {
-        let mut map = self.tunnels.lock().unwrap();
+        let mut map = self.tunnels.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|k, _| names.iter().any(|n| n == k));
         for n in names {
             map.entry(n.clone())
@@ -83,8 +96,11 @@ impl StatsStore {
     }
 
     /// `meta(name)` returns `(online, error)` for that tunnel.
-    pub fn snapshot(&self, meta: &dyn Fn(&str) -> (bool, String)) -> BTreeMap<String, TunnelSnapshot> {
-        let map = self.tunnels.lock().unwrap();
+    pub fn snapshot(
+        &self,
+        meta: &dyn Fn(&str) -> (bool, String),
+    ) -> BTreeMap<String, TunnelSnapshot> {
+        let map = self.tunnels.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = BTreeMap::new();
         for (name, st) in map.iter() {
             let (online, error) = meta(name);

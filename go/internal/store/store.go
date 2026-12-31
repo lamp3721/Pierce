@@ -214,6 +214,22 @@ func (s *Store) GetUser(username string) (string, bool, error) {
 	return hash, true, nil
 }
 
+// UpdatePassword replaces the bcrypt hash for username.
+func (s *Store) UpdatePassword(username, passwordHash string) error {
+	res, err := s.db.Exec(`UPDATE users SET password_hash = ? WHERE username = ?`, passwordHash, username)
+	if err != nil {
+		return fmt.Errorf("update password: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update password rows: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // GetSetting reads a settings value.
 func (s *Store) GetSetting(key string) (string, bool, error) {
 	var v string

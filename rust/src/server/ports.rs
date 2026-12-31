@@ -8,9 +8,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::server::gateway::{open_tunnel_io, CountingStream};
+use crate::io::PrefixedStream;
+use crate::relay::relay;
 use crate::server::ServerState;
-use crate::util::copy_bidirectional_cancellable;
 
 pub struct PortListener {
     pub addr: String,
@@ -98,9 +98,10 @@ async fn handle_conn(
     let _ = stream.set_nodelay(true);
     crate::util::set_quickack(&stream);
     let stats = state.stats.get_or_create(&tunnel);
-    let guard = stats.stream_guard();
-    let io = match open_tunnel_io(&state, &client_id, &tunnel, "port").await {
-        Ok(io) => io,
+    let _guard = stats.stream_guard();
+    // Exclusive port: no sniffing, no routing — borrow and splice.
+    let borrowed = match state.pool.borrow(&client_id, &tunnel, "port").await {
+        Ok(b) => b,
         Err(e) => {
             stats.errors.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(error = %e, tunnel = %tunnel, "port attach failed");
@@ -108,11 +109,9 @@ async fn handle_conn(
         }
     };
     state.maybe_replenish(&client_id, false);
-    let cancel = state
-        .registry
-        .session_token(&client_id)
-        .unwrap_or_default();
-    let counted = CountingStream::new(io, stats.clone(), guard);
-    let _ = copy_bidirectional_cancellable(stream, counted, cancel).await;
+    let crate::server::pool::Borrowed { io, lease, cancel } = borrowed;
+    let public = PrefixedStream::boxed(Box::new(stream));
+    let _ = relay(public, io, cancel, stats.clone()).await;
+    drop(lease);
     state.maybe_replenish(&client_id, false);
 }

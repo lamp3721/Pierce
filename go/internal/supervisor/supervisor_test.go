@@ -18,13 +18,11 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 		return ServerConfig{
 			GatewayListen:     "0.0.0.0:8443",
 			TunnelListen:      "0.0.0.0:7000",
-			Transport:         "pool",
 			PoolTarget:        32,
 			PoolLow:           8,
 			PoolMax:           128,
 			HTTPIdlePerTunnel: 32,
 			PortRange:         "10000-20000",
-			StreamWindow:      4194304,
 			HeartbeatSec:      15,
 			Certs:             []CertConfig{},
 			Clients:           []ClientCred{{ID: "home", Token: "tok"}},
@@ -99,9 +97,15 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 	if cfg["gateway_listen"] != "0.0.0.0:8443" || cfg["tunnel_listen"] != "0.0.0.0:7000" {
 		t.Fatalf("apply config listen: %v", cfg)
 	}
-	if cfg["transport"] != "pool" || cfg["pool_target"] != float64(32) || cfg["pool_low"] != float64(8) ||
+	if cfg["pool_target"] != float64(32) || cfg["pool_low"] != float64(8) ||
 		cfg["pool_max"] != float64(128) || cfg["http_idle_per_tunnel"] != float64(32) {
-		t.Fatalf("apply config transport/pool fields: %v", cfg)
+		t.Fatalf("apply config pool fields: %v", cfg)
+	}
+	if _, ok := cfg["transport"]; ok {
+		t.Fatalf("apply config must not contain transport: %v", cfg)
+	}
+	if _, ok := cfg["stream_window"]; ok {
+		t.Fatalf("apply config must not contain stream_window: %v", cfg)
 	}
 	if cfg["port_range"] != "10000-20000" {
 		t.Fatalf("apply config port_range = %v", cfg["port_range"])
@@ -228,6 +232,95 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 	}
 	if off.Stats.Tunnels["web1"].Online {
 		t.Fatalf("tunnel should be offline")
+	}
+}
+
+func TestApplySendsLatestProviderConfig(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	current := ServerConfig{
+		GatewayListen:     "0.0.0.0:8443",
+		TunnelListen:      "0.0.0.0:7000",
+		PoolTarget:        32,
+		PoolLow:           8,
+		PoolMax:           128,
+		HTTPIdlePerTunnel: 32,
+		HeartbeatSec:      15,
+		Certs:             []CertConfig{},
+		Clients:           []ClientCred{},
+		Tunnels:           []TunnelCfg{},
+	}
+	provider := func() (ServerConfig, error) { return current, nil }
+	s := New(Options{
+		DataDir:       t.TempDir(),
+		RustBin:       "unused",
+		GatewayListen: "0.0.0.0:8443",
+		TunnelListen:  "0.0.0.0:7000",
+		Provider:      provider,
+		Logger:        logger,
+	})
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	lines := make(chan []byte, 16)
+	go func() {
+		r := bufio.NewReader(server)
+		for {
+			line, err := r.ReadBytes('\n')
+			if len(line) > 0 {
+				lines <- line
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	next := func() map[string]any {
+		t.Helper()
+		select {
+		case raw := <-lines:
+			var m map[string]any
+			if err := json.Unmarshal(raw, &m); err != nil {
+				t.Fatalf("decode line %q: %v", raw, err)
+			}
+			return m
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for control line")
+			return nil
+		}
+	}
+
+	s.attach(client)
+	s.onConnected(client)
+	if op := next(); op["op"] != "apply" {
+		t.Fatalf("onConnected first op = %v, want apply", op["op"])
+	}
+	if op := next(); op["op"] != "stats" {
+		t.Fatalf("onConnected second op = %v, want stats", op["op"])
+	}
+
+	// Settings changed in SQLite -> provider returns new values -> Apply pushes them.
+	current.GatewayListen = "127.0.0.1:9443"
+	current.PoolTarget = 64
+	current.PoolLow = 16
+	current.PoolMax = 192
+	current.HTTPIdlePerTunnel = 48
+	current.HeartbeatSec = 20
+	if err := s.Apply(); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	line := next()
+	if line["op"] != "apply" {
+		t.Fatalf("apply op = %v", line["op"])
+	}
+	cfg, ok := line["config"].(map[string]any)
+	if !ok {
+		t.Fatalf("apply missing config: %v", line)
+	}
+	if cfg["gateway_listen"] != "127.0.0.1:9443" || cfg["pool_target"] != float64(64) ||
+		cfg["pool_low"] != float64(16) || cfg["pool_max"] != float64(192) ||
+		cfg["http_idle_per_tunnel"] != float64(48) || cfg["heartbeat_sec"] != float64(20) {
+		t.Fatalf("apply config did not pick up new settings: %v", cfg)
 	}
 }
 

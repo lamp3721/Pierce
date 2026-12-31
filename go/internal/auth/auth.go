@@ -19,14 +19,16 @@ import (
 var (
 	ErrInvalidCredentials = errors.New("invalid credentials")
 	ErrInvalidToken       = errors.New("invalid token")
+	ErrWeakPassword       = errors.New("password too short")
 )
 
 // A bcrypt hash used to keep timing similar for unknown usernames.
 const dummyHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
 
-// UserStore is the subset of the store needed for login.
+// UserStore is the subset of the store needed for login and password changes.
 type UserStore interface {
 	GetUser(username string) (hash string, ok bool, err error)
+	UpdatePassword(username, passwordHash string) error
 }
 
 // Manager issues and verifies HS256 JWTs.
@@ -108,6 +110,33 @@ func (m *Manager) IssueToken(username string) (string, error) {
 		return "", fmt.Errorf("sign token: %w", err)
 	}
 	return signed, nil
+}
+
+// ChangePassword verifies the old password and stores a bcrypt hash of the
+// new one. The new password must be at least 8 characters.
+func (m *Manager) ChangePassword(username, oldPassword, newPassword string) error {
+	if len(newPassword) < 8 {
+		return ErrWeakPassword
+	}
+	hash, ok, err := m.users.GetUser(username)
+	if err != nil {
+		return fmt.Errorf("lookup user: %w", err)
+	}
+	if !ok {
+		_ = bcrypt.CompareHashAndPassword([]byte(dummyHash), []byte(oldPassword))
+		return ErrInvalidCredentials
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(oldPassword)); err != nil {
+		return ErrInvalidCredentials
+	}
+	newHash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("hash new password: %w", err)
+	}
+	if err := m.users.UpdatePassword(username, string(newHash)); err != nil {
+		return fmt.Errorf("update password: %w", err)
+	}
+	return nil
 }
 
 // ParseToken validates a token and returns its subject (username).

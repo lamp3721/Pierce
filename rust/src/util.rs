@@ -88,7 +88,11 @@ impl<R: AsyncRead + Unpin, W: Unpin> AsyncRead for PrefixedIo<R, W> {
 }
 
 impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<R, W> {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         Pin::new(&mut this.w).poll_write(cx, buf)
     }

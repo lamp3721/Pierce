@@ -72,6 +72,17 @@ export interface Cert {
   created_at: number;
 }
 
+export interface Settings {
+  gateway_listen: string;
+  tunnel_listen: string;
+  pool_target: number;
+  pool_low: number;
+  pool_max: number;
+  http_idle_per_tunnel: number;
+  port_range: string;
+  heartbeat_sec: number;
+}
+
 export interface OverviewServer {
   uptime_sec: number;
   gateway_listen: string;

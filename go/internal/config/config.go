@@ -20,13 +20,11 @@ type Config struct {
 	TunnelListen      string `toml:"tunnel_listen"`
 	AdminUser         string `toml:"admin_user"`
 	AdminPassword     string `toml:"admin_password"`
-	Transport         string `toml:"transport"`
 	PoolTarget        int    `toml:"pool_target"`
 	PoolLow           int    `toml:"pool_low"`
 	PoolMax           int    `toml:"pool_max"`
 	HTTPIdlePerTunnel int    `toml:"http_idle_per_tunnel"`
 	PortRange         string `toml:"port_range"`
-	StreamWindow      int64  `toml:"stream_window"`
 	HeartbeatSec      int    `toml:"heartbeat_sec"`
 	WebDir            string `toml:"web_dir"`
 }
@@ -41,13 +39,11 @@ func Default() *Config {
 		TunnelListen:      "0.0.0.0:7000",
 		AdminUser:         "admin",
 		AdminPassword:     "admin123",
-		Transport:         "pool",
 		PoolTarget:        32,
 		PoolLow:           8,
 		PoolMax:           128,
 		HTTPIdlePerTunnel: 32,
 		PortRange:         "",
-		StreamWindow:      4194304,
 		HeartbeatSec:      15,
 		WebDir:            "../web/dist",
 	}
@@ -69,7 +65,6 @@ func Load(path string) (*Config, error) {
 	if err := applyEnv(cfg); err != nil {
 		return nil, err
 	}
-	cfg.Transport = strings.ToLower(strings.TrimSpace(cfg.Transport))
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -81,16 +76,6 @@ func applyEnv(cfg *Config) error {
 		if v, ok := os.LookupEnv(key); ok && v != "" {
 			*dst = v
 		}
-	}
-	int64Val := func(key string, dst *int64) error {
-		if v, ok := os.LookupEnv(key); ok && strings.TrimSpace(v) != "" {
-			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-			if err != nil {
-				return fmt.Errorf("invalid %s: %w", key, err)
-			}
-			*dst = n
-		}
-		return nil
 	}
 	intVal := func(key string, dst *int) error {
 		if v, ok := os.LookupEnv(key); ok && strings.TrimSpace(v) != "" {
@@ -110,7 +95,6 @@ func applyEnv(cfg *Config) error {
 	str("PIERCE_TUNNEL_LISTEN", &cfg.TunnelListen)
 	str("PIERCE_ADMIN_USER", &cfg.AdminUser)
 	str("PIERCE_ADMIN_PASSWORD", &cfg.AdminPassword)
-	str("PIERCE_TRANSPORT", &cfg.Transport)
 	str("PIERCE_PORT_RANGE", &cfg.PortRange)
 	str("PIERCE_WEB_DIR", &cfg.WebDir)
 	if err := intVal("PIERCE_POOL_TARGET", &cfg.PoolTarget); err != nil {
@@ -123,9 +107,6 @@ func applyEnv(cfg *Config) error {
 		return err
 	}
 	if err := intVal("PIERCE_HTTP_IDLE_PER_TUNNEL", &cfg.HTTPIdlePerTunnel); err != nil {
-		return err
-	}
-	if err := int64Val("PIERCE_STREAM_WINDOW", &cfg.StreamWindow); err != nil {
 		return err
 	}
 	if err := intVal("PIERCE_HEARTBEAT_SEC", &cfg.HeartbeatSec); err != nil {
@@ -148,9 +129,6 @@ func (c *Config) Validate() error {
 	if c.TunnelListen == "" {
 		return fmt.Errorf("tunnel_listen must not be empty")
 	}
-	if c.Transport != "pool" && c.Transport != "mux" {
-		return fmt.Errorf(`transport must be "pool" or "mux"`)
-	}
 	if c.PoolTarget <= 0 {
 		return fmt.Errorf("pool_target must be > 0")
 	}
@@ -170,9 +148,6 @@ func (c *Config) Validate() error {
 		if _, err := ParsePortRanges(c.PortRange); err != nil {
 			return fmt.Errorf("port_range: %w", err)
 		}
-	}
-	if c.StreamWindow <= 0 {
-		return fmt.Errorf("stream_window must be > 0")
 	}
 	if c.HeartbeatSec <= 0 {
 		return fmt.Errorf("heartbeat_sec must be > 0")

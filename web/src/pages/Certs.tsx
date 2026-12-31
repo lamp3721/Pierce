@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { FileUp, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { FileUp, Plus, ShieldCheck, Trash2 } from 'lucide-react';
 import { Card } from '../components/Card';
 import { Table } from '../components/Table';
 import type { Column } from '../components/Table';
 import { ConfirmDialog, Modal } from '../components/Modal';
+import { ErrorBanner, RefreshButton } from '../components/State';
 import { useToast } from '../components/Toast';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
 import type { Cert } from '../lib/types';
 import { daysUntil, formatDate } from '../lib/format';
+import { useLoader } from '../lib/useLoader';
 
 const CERT_PLACEHOLDER = `-----BEGIN CERTIFICATE-----
 MIID...（粘贴完整 PEM 证书链）
@@ -22,15 +24,14 @@ function expiryBadge(cert: Cert) {
   const days = daysUntil(cert.not_after);
   if (days == null) return <span className="pill">未提供</span>;
   if (days < 0) return <span className="pill pill--err">已过期</span>;
-  if (days <= 30) return <span className="pill pill--warn">剩余 {days} 天</span>;
+  if (days < 15) return <span className="pill pill--warn">剩余 {days} 天</span>;
   return <span className="pill pill--ok">剩余 {days} 天</span>;
 }
 
 export function Certs() {
   const toast = useToast();
-  const [certs, setCerts] = useState<Cert[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const { data, loading, error, reload, setData } = useLoader(api.certs, '加载证书失败');
+  const certs = data?.certs ?? [];
 
   const [open, setOpen] = useState(false);
   const [domain, setDomain] = useState('');
@@ -43,23 +44,6 @@ export function Certs() {
 
   const certFileRef = useRef<HTMLInputElement>(null);
   const keyFileRef = useRef<HTMLInputElement>(null);
-
-  const load = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
-    try {
-      const res = await api.certs();
-      setCerts(res.certs);
-      setError('');
-    } catch (e) {
-      setError(e instanceof ApiError ? e.message : '加载证书失败');
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
 
   const openUpload = () => {
     setDomain('');
@@ -90,10 +74,9 @@ export function Certs() {
     setFormError('');
     try {
       const created = await api.createCert(d, certPem.trim(), keyPem.trim());
-      setCerts((list) => [...list, created]);
+      setData((prev) => (prev ? { certs: [...prev.certs, created] } : prev));
       toast.success(`证书 ${created.domain} 已上传`);
       setOpen(false);
-      void load(true);
     } catch (e) {
       setFormError(e instanceof ApiError ? e.message : '上传失败');
     } finally {
@@ -106,7 +89,7 @@ export function Certs() {
     setDeleting(true);
     try {
       await api.deleteCert(pendingDelete.id);
-      setCerts((list) => list.filter((c) => c.id !== pendingDelete.id));
+      setData((prev) => (prev ? { certs: prev.certs.filter((c) => c.id !== pendingDelete.id) } : prev));
       toast.success(`已删除证书 ${pendingDelete.domain}`);
       setPendingDelete(null);
     } catch (e) {
@@ -168,14 +151,11 @@ export function Certs() {
     <>
       <Card
         title="TLS 证书"
-        subtitle="http 模式的域名需要证书才能终止 TLS；tcp 模式为 SNI 透传，不需要证书"
+        subtitle="https / http 模式在边缘终止 TLS 需要证书；tcp 透传与 port 直达不需要证书"
         flush
         actions={
           <>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void load()} disabled={loading}>
-              <RefreshCw size={14} />
-              刷新
-            </button>
+            <RefreshButton onClick={() => void reload()} loading={loading} />
             <button type="button" className="btn btn-primary btn-sm" onClick={openUpload}>
               <Plus size={15} />
               上传证书
@@ -184,11 +164,17 @@ export function Certs() {
         }
       >
         {error && (
-          <div className="banner" style={{ margin: 14 }}>
-            {error}
+          <div className="banner-embed">
+            <ErrorBanner message={error} onRetry={() => void reload()} retrying={loading} />
           </div>
         )}
-        <Table columns={columns} rows={certs} rowKey={(c) => c.id} loading={loading} emptyText="还没有证书，点击「上传证书」粘贴 PEM" />
+        <Table
+          columns={columns}
+          rows={certs}
+          rowKey={(c) => c.id}
+          loading={loading}
+          emptyText="暂无证书 — https / http 模式的域名需要证书，点击右上角「上传证书」粘贴 PEM"
+        />
       </Card>
 
       <Modal

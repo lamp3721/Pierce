@@ -45,12 +45,21 @@ func (s *Server) buildOverview() (Overview, error) {
 
 	gatewayListen := stats.GatewayListen
 	tunnelListen := stats.TunnelListen
-	if s.cfg != nil {
-		if gatewayListen == "" {
-			gatewayListen = s.cfg.GatewayListen
-		}
-		if tunnelListen == "" {
-			tunnelListen = s.cfg.TunnelListen
+	if !state.Connected || gatewayListen == "" || tunnelListen == "" {
+		if rs, err := s.effectiveSettings(); err == nil {
+			if !state.Connected || gatewayListen == "" {
+				gatewayListen = rs.GatewayListen
+			}
+			if !state.Connected || tunnelListen == "" {
+				tunnelListen = rs.TunnelListen
+			}
+		} else if s.cfg != nil {
+			if gatewayListen == "" {
+				gatewayListen = s.cfg.GatewayListen
+			}
+			if tunnelListen == "" {
+				tunnelListen = s.cfg.TunnelListen
+			}
 		}
 	}
 

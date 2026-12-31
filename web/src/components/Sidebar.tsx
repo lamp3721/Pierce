@@ -1,11 +1,20 @@
 import { NavLink } from 'react-router-dom';
-import { LayoutDashboard, MonitorSmartphone, ShieldCheck, Waypoints, Waves } from 'lucide-react';
+import { LayoutDashboard, MonitorSmartphone, ShieldCheck, SlidersHorizontal, Waypoints, Waves } from 'lucide-react';
 
-export const NAV_ITEMS = [
-  { to: '/', label: '概览', icon: LayoutDashboard, end: true },
-  { to: '/clients', label: '客户端', icon: MonitorSmartphone, end: false },
-  { to: '/tunnels', label: '隧道', icon: Waypoints, end: false },
-  { to: '/certs', label: '证书', icon: ShieldCheck, end: false },
+export const NAV_GROUPS = [
+  {
+    title: '管理',
+    items: [
+      { to: '/', label: '概览', icon: LayoutDashboard, end: true },
+      { to: '/clients', label: '客户端', icon: MonitorSmartphone, end: false },
+      { to: '/tunnels', label: '隧道', icon: Waypoints, end: false },
+      { to: '/certs', label: '证书', icon: ShieldCheck, end: false },
+    ],
+  },
+  {
+    title: '系统',
+    items: [{ to: '/settings', label: '设置', icon: SlidersHorizontal, end: false }],
+  },
 ];
 
 interface SidebarProps {
@@ -27,18 +36,22 @@ export function Sidebar({ open, onNavigate }: SidebarProps) {
       </div>
 
       <nav className="nav">
-        <div className="nav-section">管理</div>
-        {NAV_ITEMS.map((item) => (
-          <NavLink
-            key={item.to}
-            to={item.to}
-            end={item.end}
-            onClick={onNavigate}
-            className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}
-          >
-            <item.icon size={16} strokeWidth={1.9} />
-            {item.label}
-          </NavLink>
+        {NAV_GROUPS.map((group) => (
+          <div key={group.title} className="nav-group">
+            <div className="nav-section">{group.title}</div>
+            {group.items.map((item) => (
+              <NavLink
+                key={item.to}
+                to={item.to}
+                end={item.end}
+                onClick={onNavigate}
+                className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}
+              >
+                <item.icon size={16} strokeWidth={1.9} />
+                {item.label}
+              </NavLink>
+            ))}
+          </div>
         ))}
       </nav>
 

@@ -1,6 +1,6 @@
 // dev 下 API 不可用时的本地 mock，仅用于界面预览（不参与生产构建逻辑）
 import { ApiError } from './errors';
-import type { Cert, Client, Overview, SeriesPoint, Tunnel, TunnelInput, TunnelMode } from './types';
+import type { Cert, Client, Overview, SeriesPoint, Settings, Tunnel, TunnelInput, TunnelMode } from './types';
 
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
 const uid = (len = 8) =>
@@ -21,8 +21,20 @@ function seedSeries(): SeriesPoint[] {
   return out;
 }
 
+const DEFAULT_SETTINGS: Settings = {
+  gateway_listen: '0.0.0.0:8443',
+  tunnel_listen: '0.0.0.0:7000',
+  pool_target: 32,
+  pool_low: 8,
+  pool_max: 128,
+  http_idle_per_tunnel: 32,
+  port_range: '',
+  heartbeat_sec: 15,
+};
+
 interface MockState {
   username: string;
+  settings: Settings;
   clients: Client[];
   tunnels: Tunnel[];
   certs: Cert[];
@@ -146,6 +158,7 @@ function createState(): MockState {
   ];
   return {
     username: 'admin',
+    settings: { ...DEFAULT_SETTINGS },
     clients,
     tunnels,
     certs,
@@ -157,6 +170,7 @@ function createState(): MockState {
 }
 
 let state: MockState = createState();
+let mockPassword = 'admin123';
 
 let mockPromise: Promise<boolean> | null = null;
 
@@ -226,8 +240,8 @@ export function mockOverview(): Overview {
   return {
     server: {
       uptime_sec: now() - state.startedAt,
-      gateway_listen: '0.0.0.0:8443',
-      tunnel_listen: '0.0.0.0:7000',
+      gateway_listen: state.settings.gateway_listen,
+      tunnel_listen: state.settings.tunnel_listen,
       clients_online: online,
       clients_total: state.clients.length,
       tunnels_total: state.tunnels.length,
@@ -284,6 +298,36 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
   if (m === 'GET' && path === '/api/auth/me') return { user: { username: state.username } } as T;
   if (m === 'GET' && path === '/api/overview') return mockOverview() as T;
   if (m === 'GET' && path === '/api/health') return { ok: true } as T;
+
+  if (path === '/api/settings') {
+    if (m === 'GET') return { settings: { ...state.settings } } as T;
+    if (m === 'PUT') {
+      const b = body<Partial<Settings>>(input);
+      const next: Record<string, unknown> = { ...state.settings };
+      for (const key of Object.keys(state.settings) as (keyof Settings)[]) {
+        const v = (b as Record<string, unknown>)[key];
+        if (v === undefined) continue;
+        if (typeof state.settings[key] === 'number') {
+          const n = Number(v);
+          if (!Number.isFinite(n)) throw new ApiError(400, 'bad_request', `${key} 必须是数字`);
+          next[key] = Math.round(n);
+        } else {
+          next[key] = String(v);
+        }
+      }
+      state.settings = next as unknown as Settings;
+      return { settings: { ...state.settings } } as T;
+    }
+  }
+
+  if (m === 'POST' && path === '/api/auth/password') {
+    const b = body<{ old_password?: string; new_password?: string }>(input);
+    if (!b.old_password) throw new ApiError(400, 'bad_request', '旧密码不能为空');
+    if (b.old_password !== mockPassword) throw new ApiError(400, 'bad_request', '旧密码不正确');
+    if (!b.new_password || b.new_password.length < 6) throw new ApiError(400, 'bad_request', '新密码至少 6 位');
+    mockPassword = b.new_password;
+    return undefined as T;
+  }
 
   if (path === '/api/tunnels') {
     if (m === 'GET') return { tunnels: clone(state.tunnels) } as T;

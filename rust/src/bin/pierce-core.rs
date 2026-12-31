@@ -11,7 +11,11 @@ use pierce_core::client;
 use pierce_core::server::{control, ServerState};
 
 #[derive(Parser, Debug)]
-#[command(name = "pierce-core", version, about = "Pierce data plane (gateway + tunnel)")]
+#[command(
+    name = "pierce-core",
+    version,
+    about = "Pierce data plane (gateway + tunnel)"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

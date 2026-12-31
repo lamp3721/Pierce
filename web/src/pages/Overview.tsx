@@ -4,6 +4,8 @@ import { Card, StatCard } from '../components/Card';
 import { LineChart } from '../components/LineChart';
 import { Table } from '../components/Table';
 import type { Column } from '../components/Table';
+import { Onboarding } from '../components/Onboarding';
+import { LoadingState } from '../components/State';
 import { StatusDot } from '../components/StatusDot';
 import { useEvents } from '../lib/events';
 import type { Tunnel } from '../lib/types';
@@ -92,10 +94,7 @@ export function Overview() {
   if (!overview) {
     return (
       <Card>
-        <div className="loading-page" style={{ justifyContent: 'center', padding: '40px 0' }}>
-          <span className="spinner" />
-          {status === 'error' ? '无法连接控制面，正在自动重试…' : '正在加载概览数据…'}
-        </div>
+        <LoadingState text={status === 'error' ? '无法连接控制面，正在自动重试…' : '正在加载概览数据…'} />
       </Card>
     );
   }
@@ -103,8 +102,19 @@ export function Overview() {
   const { server, totals, series, tunnels } = overview;
   const onlineTunnels = tunnels.filter((t) => t.stats?.online).length;
 
+  const showOnboarding = server.clients_total === 0 || server.tunnels_total === 0;
+
   return (
     <>
+      {showOnboarding && (
+        <Onboarding
+          clientsTotal={server.clients_total}
+          clientsOnline={server.clients_online}
+          tunnelsTotal={server.tunnels_total}
+          tunnelListen={server.tunnel_listen}
+        />
+      )}
+
       <div className="stat-grid">
         <StatCard
           label="在线客户端"
@@ -145,7 +155,7 @@ export function Overview() {
 
       <Card
         title="近 120 秒速率趋势"
-        subtitle="接收 = 公网收进，发送 = 回传公网；共最近 60 个采样点"
+        subtitle="接收 = 公网收进，发送 = 回传公网 · 每 2 秒采样，最近 60 点"
         actions={
           <span className="pill">
             {lastUpdate ? `更新于 ${formatClock(lastUpdate)}` : '等待数据'}
@@ -195,7 +205,16 @@ export function Overview() {
           </Link>
         }
       >
-        <Table columns={columns} rows={tunnels} rowKey={(t) => t.id} emptyText="还没有配置隧道" />
+        <Table
+          columns={columns}
+          rows={tunnels}
+          rowKey={(t) => t.id}
+          emptyText={
+            <span>
+              暂无隧道 — <Link to="/tunnels">前往「隧道」页新建</Link>
+            </span>
+          }
+        />
       </Card>
     </>
   );

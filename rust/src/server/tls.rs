@@ -13,6 +13,10 @@ use crate::config::{CertFiles, ServerConfig};
 use crate::server::routing::normalize_host;
 
 /// Install the process-wide crypto provider exactly once.
+///
+/// `ring` is deprecated upstream in favour of `aws-lc-rs`, but ring keeps the
+/// dependency tree small (no C/asm build) and is the provider this crate ships.
+#[allow(deprecated)]
 pub fn init_crypto_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -40,6 +44,7 @@ fn load_key(path: &str) -> Result<PrivateKeyDer<'static>> {
         .ok_or_else(|| anyhow!("no private key found in {path}"))
 }
 
+#[allow(deprecated)] // `ServerConfig::builder()` resolves the installed provider
 fn build_base(cert_file: &str, key_file: &str) -> Result<TlsServerConfig> {
     init_crypto_provider();
     let certs = load_certs(cert_file)?;
@@ -52,32 +57,77 @@ fn build_base(cert_file: &str, key_file: &str) -> Result<TlsServerConfig> {
     cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(256);
     match rustls::crypto::ring::Ticketer::new() {
         Ok(t) => cfg.ticketer = t,
-        Err(e) => tracing::warn!(error = %e, "tls ticketer unavailable, TLS1.3 resumption disabled"),
+        Err(e) => {
+            tracing::warn!(error = %e, "tls ticketer unavailable, TLS1.3 resumption disabled")
+        }
     }
     Ok(cfg)
 }
 
-/// One certificate, two ALPN profiles:
+/// One certificate, three ALPN profiles:
 /// * `l7` advertises `h2` + `http/1.1` (used by `mode=http`, where the edge
 ///   parses HTTP and can speak h2 to the browser).
 /// * `h1` advertises only `http/1.1` (used by `mode=https` / default cert,
 ///   where the decrypted bytes are passed through verbatim to the backend).
+/// * `tunnel` advertises only `pierce/1`: the connection is a tunnel entry and
+///   speaks the §1 frame protocol inside TLS.
 #[derive(Clone)]
 pub struct CertPair {
     pub l7: Arc<TlsServerConfig>,
     pub h1: Arc<TlsServerConfig>,
+    pub tunnel: Arc<TlsServerConfig>,
+}
+
+fn profiles(base: TlsServerConfig) -> CertPair {
+    let mut l7 = base.clone();
+    l7.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let mut h1 = base.clone();
+    h1.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let mut tunnel = base;
+    tunnel.alpn_protocols = vec![crate::proto::ALPN_TUNNEL.as_bytes().to_vec()];
+    CertPair {
+        l7: Arc::new(l7),
+        h1: Arc::new(h1),
+        tunnel: Arc::new(tunnel),
+    }
 }
 
 fn build_config(cert_file: &str, key_file: &str) -> Result<CertPair> {
-    let base = build_base(cert_file, key_file)?;
-    let mut l7 = base.clone();
-    l7.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let mut h1 = base;
-    h1.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(CertPair {
-        l7: Arc::new(l7),
-        h1: Arc::new(h1),
-    })
+    Ok(profiles(build_base(cert_file, key_file)?))
+}
+
+/// Self-signed fallback so a fresh install can serve the ALPN `pierce/1` tunnel
+/// entry (and default-cert TLS) without any certificate on disk (§2).
+#[allow(deprecated)] // see `init_crypto_provider`
+fn self_signed() -> Result<CertPair> {
+    init_crypto_provider();
+    let ck = rcgen::generate_simple_self_signed(vec![
+        "pierce.local".to_string(),
+        "localhost".to_string(),
+    ])
+    .map_err(|e| anyhow!("generate self-signed certificate: {e}"))?;
+    let der = ck.cert.der().to_vec();
+    let fingerprint = ring::digest::digest(&ring::digest::SHA256, &der);
+    let hex: String = fingerprint
+        .as_ref()
+        .iter()
+        .fold(String::new(), |mut acc, b| {
+            acc.push_str(&format!("{b:02x}"));
+            acc
+        });
+    tracing::info!(fingerprint = %hex, "generated self-signed certificate (no default_cert configured)");
+    let key = PrivateKeyDer::try_from(ck.key_pair.serialize_der())
+        .map_err(|e| anyhow!("self-signed key: {e}"))?;
+    let certs = vec![CertificateDer::from(der)];
+    let mut base = TlsServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("self-signed cert rejected")?;
+    base.session_storage = rustls::server::ServerSessionMemoryCache::new(256);
+    if let Ok(t) = rustls::crypto::ring::Ticketer::new() {
+        base.ticketer = t;
+    }
+    Ok(profiles(base))
 }
 
 #[derive(Default, Clone)]
@@ -103,7 +153,9 @@ impl CertStore {
                 cert_file,
                 key_file,
             }) => Some(build_config(cert_file, key_file).context("default_cert")?),
-            None => None,
+            // §2: with no `default_cert` we still need *some* certificate for
+            // the ALPN `pierce/1` tunnel entry on the gateway port.
+            None => Some(self_signed()?),
         };
         Ok(CertStore { by_domain, default })
     }
@@ -126,6 +178,11 @@ impl CertStore {
 
     pub fn default_config(&self) -> Option<CertPair> {
         self.default.clone()
+    }
+
+    /// Certificate profile used for the ALPN `pierce/1` tunnel entry.
+    pub fn tunnel_profile(&self, domain: &str) -> Option<CertPair> {
+        self.for_domain(domain).or_else(|| self.default.clone())
     }
 
     pub fn has_domain(&self, domain: &str) -> bool {

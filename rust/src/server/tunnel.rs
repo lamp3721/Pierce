@@ -1,5 +1,5 @@
 //! Tunnel listener (:7000): HELLO handshake, control connections and work
-//! connections (pool = raw 1:1 relay, mux = multiplexed sessions).
+//! connections (raw 1:1 relay over the shared [`crate::server::pool::Pool`]).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -11,23 +11,20 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use crate::mux::{self, MuxConfig};
+use crate::io::Stream;
 use crate::proto::{
     write_frame, AttachPayload, ConfigPayload, ConfigTunnel, Frame, FrameReader, FrameType,
     HelloErrPayload, HelloOkPayload, HelloPayload, StatsPayload,
 };
-use crate::server::registry::{RawWorkConn, WorkCmd};
+use crate::server::pool::{RawWorkConn, WorkCmd};
 use crate::server::{ActiveConfig, ServerState};
-use crate::util::{now_ms, rand_u64, random_hex16, PrefixedIo};
+use crate::util::{now_ms, rand_u64, random_hex16};
 
 /// Handshake must complete within this long (§10 ruling 5).
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Idle work connection: keep-alive PING after 55s, close after 90s (§1.2.5).
 const IDLE_PING_MS: u64 = 55_000;
 const IDLE_MAX_MS: u64 = 90_000;
-/// mux mode: number of mux sessions requested by default (§1.3).
-const MUX_SESSIONS: u32 = 2;
-
 pub async fn run_tunnel(listener: TcpListener, state: Arc<ServerState>, cancel: CancellationToken) {
     loop {
         tokio::select! {
@@ -65,8 +62,15 @@ async fn reject<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, code: &str, messag
 
 async fn handle_conn(stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
     let _ = stream.set_nodelay(true);
-    let (rd, mut wr) = tokio::io::split(stream);
-    let mut reader = FrameReader::new(rd);
+    crate::util::set_quickack(&stream);
+    serve_tunnel(Box::new(stream), peer, state).await;
+}
+
+/// Entry point for both tunnel forms: the plaintext `tunnel_listen` socket and
+/// the gateway port after a TLS handshake that negotiated ALPN `pierce/1`.
+pub async fn serve_tunnel(io: Box<dyn Stream>, peer: SocketAddr, state: Arc<ServerState>) {
+    let (rd, mut wr) = tokio::io::split(io);
+    let mut reader: FrameReader<ReadHalf<Box<dyn Stream>>> = FrameReader::new(rd);
 
     let frame = match timeout(HELLO_TIMEOUT, reader.read_frame()).await {
         Ok(Ok(f)) => f,
@@ -115,20 +119,13 @@ async fn handle_conn(stream: TcpStream, peer: SocketAddr, state: Arc<ServerState
         }
     }
 
-    let mux_mode = active.transport == "mux";
     let hello_ok = match Frame::json(
         FrameType::HelloOk,
         0,
         &HelloOkPayload {
             session: random_hex16(),
             heartbeat_sec: active.heartbeat_sec,
-            transport: active.transport.clone(),
-            pool_target: if mux_mode {
-                MUX_SESSIONS
-            } else {
-                active.pool_target
-            },
-            stream_window: active.stream_window,
+            pool_target: active.pool_target,
         },
     ) {
         Ok(f) => f,
@@ -141,31 +138,24 @@ async fn handle_conn(stream: TcpStream, peer: SocketAddr, state: Arc<ServerState
     }
 
     // §10 ruling 9: more than `pool_max` work connections -> HELLO_ERR too_many.
-    if state.registry.work_conns(&hello.client_id) >= active.pool_max {
+    if state.pool.work_conns(&hello.client_id) >= active.pool_max {
         tracing::warn!(client = %hello.client_id, %peer, "too many work connections");
         reject(&mut wr, "too_many", "too many work connections").await;
         return;
     }
 
-    if mux_mode {
-        run_mux_work(reader, wr, state, active, hello, hello_ok).await;
-    } else {
-        run_pool_work(reader, wr, state, active, hello, hello_ok).await;
-    }
+    run_pool_work(reader, wr, state, active, hello, hello_ok).await;
 }
 
-async fn run_control<R, W>(
-    mut reader: FrameReader<R>,
-    mut wr: W,
+async fn run_control(
+    mut reader: FrameReader<ReadHalf<Box<dyn Stream>>>,
+    mut wr: WriteHalf<Box<dyn Stream>>,
     state: Arc<ServerState>,
     active: Arc<ActiveConfig>,
     hello: HelloPayload,
     hello_ok: Frame,
     peer: SocketAddr,
-) where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
+) {
     let client_id = hello.client_id.clone();
     let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
     tokio::spawn(async move {
@@ -191,9 +181,12 @@ async fn run_control<R, W>(
         let _ = tx.send(frame);
     }
 
-    let handle = state
-        .registry
-        .register_control(&client_id, &peer.to_string(), &hello.client_version, tx.clone());
+    let handle = state.pool.register_control(
+        &client_id,
+        &peer.to_string(),
+        &hello.client_version,
+        tx.clone(),
+    );
     tracing::info!(client = %client_id, %peer, "control connection established");
 
     let heartbeat = Duration::from_secs(active.heartbeat_sec.max(1));
@@ -246,7 +239,7 @@ async fn run_control<R, W>(
         }
     }
 
-    state.registry.unregister_control(&client_id, handle.id);
+    state.pool.unregister_control(&client_id, handle.id);
     tracing::info!(client = %client_id, "control connection closed");
 }
 
@@ -260,7 +253,7 @@ fn apply_client_stats(state: &ServerState, payload: &StatsPayload) {
 }
 
 // ---------------------------------------------------------------------------
-// pool transport: idle work connection
+// idle work connection (pool)
 // ---------------------------------------------------------------------------
 
 enum WorkEvent {
@@ -272,8 +265,8 @@ enum WorkEvent {
 /// Before handing a raw socket to the gateway, make sure no PONG is still in
 /// flight (a PONG arriving after handover would be forwarded as payload).
 async fn drain_pending_pong(
-    reader: &mut FrameReader<ReadHalf<TcpStream>>,
-    wr: &mut WriteHalf<TcpStream>,
+    reader: &mut FrameReader<ReadHalf<Box<dyn Stream>>>,
+    wr: &mut WriteHalf<Box<dyn Stream>>,
     outstanding: &mut bool,
 ) {
     if !*outstanding {
@@ -298,8 +291,8 @@ async fn drain_pending_pong(
 }
 
 async fn run_pool_work(
-    mut reader: FrameReader<ReadHalf<TcpStream>>,
-    mut wr: WriteHalf<TcpStream>,
+    mut reader: FrameReader<ReadHalf<Box<dyn Stream>>>,
+    mut wr: WriteHalf<Box<dyn Stream>>,
     state: Arc<ServerState>,
     _active: Arc<ActiveConfig>,
     hello: HelloPayload,
@@ -310,7 +303,7 @@ async fn run_pool_work(
     if write_frame(&mut wr, &hello_ok).await.is_err() {
         return;
     }
-    let (work_id, mut cmd_rx) = state.registry.register_work(&client_id, bound.clone());
+    let (work_id, mut cmd_rx) = state.pool.register_work(&client_id, bound.clone());
     tracing::debug!(client = %client_id, work_id, bound = ?bound, "work connection in pool");
 
     let mut last_activity = now_ms();
@@ -422,40 +415,13 @@ async fn run_pool_work(
     }
 
     if let Some(reply) = handoff {
-        // Raw byte mode from here on: hand the socket halves to the gateway.
+        // Raw byte mode from here on: hand the whole socket to the gateway.
         let (rd, leftover) = reader.into_parts();
-        let _ = reply.send(RawWorkConn { rd, wr, leftover });
+        let io = rd.unsplit(wr);
+        let _ = reply.send(RawWorkConn { io, leftover });
         return;
     }
 
-    state.registry.work_closed(&client_id, work_id);
+    state.pool.work_closed(&client_id, work_id);
     state.maybe_replenish(&client_id, false);
-}
-
-// ---------------------------------------------------------------------------
-// mux transport (optional)
-// ---------------------------------------------------------------------------
-
-async fn run_mux_work<R, W>(
-    reader: FrameReader<R>,
-    mut wr: W,
-    state: Arc<ServerState>,
-    active: Arc<ActiveConfig>,
-    hello: HelloPayload,
-    hello_ok: Frame,
-) where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    if write_frame(&mut wr, &hello_ok).await.is_err() {
-        return;
-    }
-    let (rd, leftover) = reader.into_parts();
-    let io = PrefixedIo::new(leftover, rd, wr);
-    let (ctl, _incoming) = mux::spawn(io, MuxConfig::server(active.stream_window));
-    let work_id = state.registry.add_mux_conn(&hello.client_id, ctl.clone());
-    tracing::debug!(client = %hello.client_id, work_id, "mux work connection established");
-    ctl.wait_closed().await;
-    state.registry.remove_mux_conn(&hello.client_id, work_id);
-    tracing::debug!(client = %hello.client_id, work_id, "mux work connection closed");
 }

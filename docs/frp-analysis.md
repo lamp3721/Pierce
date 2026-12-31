@@ -1,7 +1,7 @@
 # frp 机制分析（对照 Pierce）
 
 范围：`reference/frp`（module `github.com/fatedier/frp`，go 1.26）。**行号均对应本仓库该目录**。
-一句话结论：frp = 「control 连接 + 按需 work 连接池 + yamux 多路复用 + vhost 域名分流」。功能全，但**默认 `tcpMux` 把全部流塞进一条 TCP**，且**冷路径上每新建一条后端连接都要走控制面往返 + 客户端现拨内网**——Pierce 默认 `transport="pool"`（用了就补的连接池、1:1 裸转发）正是针对这两点。
+一句话结论：frp = 「control 连接 + 按需 work 连接池 + yamux 多路复用 + vhost 域名分流」。功能全，但**默认 `tcpMux` 把全部流塞进一条 TCP**，且**冷路径上每新建一条后端连接都要走控制面往返 + 客户端现拨内网**——Pierce 只用 pool（用了就补的连接池、1:1 裸转发）正是针对这两点；v1.1 更是把 mux 直接删掉。
 
 ---
 
@@ -20,7 +20,7 @@
 - frp 的 work 连接是**一次性消耗品**：一条 work 连接默认只承载一个用户连接（未开 TCPMux 时），所以"并发度 ≈ 预建连接数"。池的作用是把建连成本提前付掉。
 - 一次冷建连要付三段：control 往返 `ReqWorkConn` → 客户端 TCP/TLS 建连到服务端 → `NewWorkConn` / `StartWorkConn` 两条消息（`client/control.go:148-181`）。首个请求命中这条慢路径，就是"网页打开慢"的典型来源。
 - 池很小：客户端 `poolCount` 默认 1（`pkg/config/v1/client.go:155`），服务端 `MaxPoolCount` 默认 5（`pkg/config/v1/server.go:191`）。并发突增时每次取不到都要重走上面三段；`GetWorkConnFromPool` 还会循环 `poolCount+1` 次重试（`server/proxy/proxy.go:151-201`）。
-- 语义对照：frp 的池是「取走即消耗、靠补货维持」，Pierce 的 **pool 模式同样是「用了就补」**（契约 §1.2），区别在规模与预热：`pool_target` 32 / `pool_low` 8 / `pool_max` 128，且低水位由 `NEED_WORK` **主动**补（不等请求）；HTTP 侧另有一层「已附着、内网 keep-alive 有效」的复用池（`http_idle_per_tunnel` 32）。Pierce 的 `mux` 模式才是「一条连接多路复用」，且为可选。
+- 语义对照：frp 的池是「取走即消耗、靠补货维持」，Pierce 的 **pool 模式同样是「用了就补」**（契约 §1.2），区别在规模与预热：`pool_target` 32 / `pool_low` 8 / `pool_max` 128，且低水位由 `NEED_WORK` **主动**补（不等请求）；HTTP 侧另有一层「已附着、内网 keep-alive 有效」的复用池（`http_idle_per_tunnel` 32）。Pierce v1.1 起**不做多路复用**（mux 已删除），并发靠多条连接 + 预热池。
 
 ### 1.3 心跳
 
@@ -67,7 +67,7 @@
   - `KeepAliveInterval = TCPMuxKeepaliveInterval`，`KeepAliveTimeout` 压到 interval（:36-38）；
   - `ConnectionWriteTimeout` 默认 10s（yamux `mux.go:70`）。
 - 开销：帧头 12 字节（version1 + type1 + flags2 + stream4 + length4，yamux `const.go:145-150`）；所有流的 DATA 与 WINDOW_UPDATE 共用同一个 session 写锁；**只有每流窗口，没有 session 级窗口**——慢流不会饿死别的流，但共享 TCP 的队头阻塞与拥塞丢包是全流共担的。
-- 关键结论：`TCPMux` 默认 true（`pkg/config/v1/client.go:155`），所以一个客户端所有并发流共用**一条 TCP 连接**，这是 frp 延迟抖动最大的来源。Pierce 默认 `transport="pool"`（一条 work 连接只跑一条请求连接、不分帧、无跨连接队头阻塞），`mux` 只作为可选（`transport="mux"`，见 design.md 的取舍章节）。
+- 关键结论：`TCPMux` 默认 true（`pkg/config/v1/client.go:155`），所以一个客户端所有并发流共用**一条 TCP 连接**，这是 frp 延迟抖动最大的来源。Pierce 只有 pool（一条 work 连接只跑一条请求连接、不分帧、无跨连接队头阻塞）；v1.1 删除了 mux，理由见 design.md §7。
 
 ### 2.2 传输差异
 
@@ -129,8 +129,8 @@ HTTP CONNECT 复用：`TCPMuxHTTPConnectMuxer.Listen`（`server/proxy/tcpmux.go:
 
 1. **HTTP 转发是否复用后端连接：是**。全局单个 `http.Transport`（`pkg/util/vhost/http.go:58-84`），池键 = route 前缀 + endpoint（:88-128），`IdleConnTimeout 60s`（:60）、`MaxIdleConnsPerHost 64`（:62）、`MaxIdleConns 512`（:61）。同一条流会继续发下一个请求，local 侧 keep-alive 被保留。→ Pierce 保留复用，但做成**显式的按隧道附着复用池**（`http_idle_per_tunnel` 32、空闲 60s 回收，契约 §1.2.C），而不是只靠 transport 的空闲池。
 2. **新建一条后端连接的代价高**：control 往返 + 客户端建连 + 两条消息 + 客户端现拨内网；默认 `poolCount=1`，高并发下频繁走这条慢路径。→ Pierce：pool 模式预建 `pool_target` 32 条空闲 work 连接，低水位 8 触发 `NEED_WORK` **主动**补池；附着过的连接回池后下一个请求连 `ATTACH` 都不用。
-3. **yamux 初始窗口 512 KiB / 最大 6 MiB**（`stream.go:32-33`）：窗口涨起来之前吞吐被 BDP 卡住（50 ms RTT 下 512 KiB ≈ 10 MB/s）。→ Pierce 的 mux 模式初始 4 MiB、`WINDOW` 随消费推进；默认 pool 模式不涉及窗口。
-4. **队头阻塞**：TCPMux 默认开 → 所有流共用一条 TCP + 一个 session 写锁，大响应抬高高优先级小请求的延迟。→ Pierce 默认 pool 模式一条 work 连接只跑一条请求连接，无跨连接队头阻塞；mux 只在「连接数/FD 受限」时启用（契约 §1.4）。
+3. **yamux 初始窗口 512 KiB / 最大 6 MiB**（`stream.go:32-33`）：窗口涨起来之前吞吐被 BDP 卡住（50 ms RTT 下 512 KiB ≈ 10 MB/s）。→ Pierce 不做 mux（v1.1 删除），没有应用层窗口；大响应靠多条 TCP + 内核流控。
+4. **队头阻塞**：TCPMux 默认开 → 所有流共用一条 TCP + 一个 session 写锁，大响应抬高高优先级小请求的延迟。→ Pierce 一条 work 连接只跑一条请求连接，无跨连接队头阻塞；v1.1 直接把 mux 删掉（design.md §7），要多流就换 QUIC。
 5. **h2 支持**：明文 vhost 开了 h2c（`server/service.go:336`），但浏览器不对明文用 h2c；HTTPS 是透传，h2 端到端，网关看不到请求边界 → **无法把一条 h2 连接里的并发请求拆开**。→ Pierce 四档：`port` 独占端口（不嗅探）/ `tcp` 透传 / `https`（默认）终止后字节直通（同样不解析，但 h2 也就用不上）/ `http` 才终止 h2 并按请求借 work 连接。默认不解析 HTTP，解析是按需升档。
 6. **每请求额外开销**：路由查找（每次 map + 有序切片扫描，`router.go:117-160`）、往 ctx 塞 RouteInfo/RouteConfig（`http.go:311-314`）、`X-Forwarded-*` 生成、ReverseProxy 头复制。小请求（HTML/API）时这些就是主要成本。
 7. **缓冲偏小**：golib `io.Join` 用 16 KiB 缓冲（golib `io/io.go:34`），ReverseProxy 32 KiB（`http.go:138`）。→ Pierce 64 KiB 复用。
@@ -145,11 +145,11 @@ HTTP CONNECT 复用：`TCPMuxHTTPConnectMuxer.Listen`（`server/proxy/tcpmux.go:
 | 维度 | frp 现状（引用） | Pierce 取舍 |
 |---|---|---|
 | 连接角色 | control + work，靠 `Login`/`ReqWorkConn`/`NewWorkConn`/`StartWorkConn` 四种消息 | control + work，合并为 `HELLO`/`HELLO_OK` + 单向 `ATTACH` + `NEED_WORK`；单隧道时 HELLO 带 `tunnel` 走绑定直连（连 `ATTACH` 都不要） |
-| 传输模式 | 只有 `tcpMux` 一个开关，默认开即全部多路复用（`client.go:155`） | `transport`：`pool`（默认，1:1 裸转发）｜`mux`（可选，10B 头帧 + 流 + 窗口） |
+| 传输模式 | 只有 `tcpMux` 一个开关，默认开即全部多路复用（`client.go:155`） | **只有 pool**（1:1 裸转发）；v1.1 删除 mux，`transport`/`stream_window` 字段删除，帧 0x10–0x13 保留不用 |
 | work 连接池 | 消耗式池，默认 1、最大 5，用完补货（`server/control.go:451-473,641-694`） | pool 模式同样用了就补，但规模 32 / 低水位 8 / 上限 128，`NEED_WORK` 主动补（契约 §1.2.B） |
 | 建立一条转发连接 | 池空 → 控制面往返 + 新建 TCP/TLS（或开流）+ 2 条消息 + 客户端拨内网 | 绑定直连：就绪池取一条**零帧直通**（内网连接已预拨）；多隧道：单向 `ATTACH` 后**不等确认**立即转发；复用池命中 0 RTT |
-| 多路复用 | yamux over 单条 TCP（`client/connector.go:122-152`），默认开 → 队头阻塞 | 默认 pool 不 multiplex；`transport="mux"` 时才有多路复用与每流窗口 |
-| 流控 | yamux 每流窗口，初始 512 KiB / 上限 6 MiB | pool：内核 TCP 流控，无应用层窗口；mux：每流每方向 4 MiB，`WINDOW` 增量显式推进 |
+| 多路复用 | yamux over 单条 TCP（`client/connector.go:122-152`），默认开 → 队头阻塞 | 不做多路复用（v1.1 删除 mux）；并发靠多条连接，要多流用 QUIC |
+| 流控 | yamux 每流窗口，初始 512 KiB / 上限 6 MiB | 内核 TCP 流控，无应用层窗口、无 `WINDOW` 帧 |
 | 单端口分流 | golib mux 按首字节/前缀（`server/service.go:259-386`）+ 独立 vhost 端口 | 单端口首字节分类：`0x16` → TLS（SNI/ALPN），否则明文 HTTP（契约 §2） |
 | 端口映射（frp `type=tcp`） | `TCPProxy.Run` 用 `TCPPortManager.Acquire` 独占端口 + `net.Listen`（`server/proxy/tcp.go:49-88`），accept 后每次 `GetWorkConnFromPool`（`server/proxy/proxy.go:307-340`） | `mode=port`：同样独占 `bind_port`（`bind_addr` 可指定地址、`port_range` 可限制），accept 即从预热池取连接 splice；绑定失败进 `port_errors`，只影响本隧道 |
 | HTTPS 处理 | 只做 SNI 透传，不终止 TLS（`pkg/util/vhost/https.go:38-50`） | 四档：`port` 独占端口 / `tcp` 透传 / `https`（默认）终止后字节直通 / `http` L7 转发；证书可托管（`certs[]`）也可留在内网（`tcp`） |

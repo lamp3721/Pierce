@@ -1,13 +1,14 @@
-//! pierce-core client: outbound control connection + work connection pool.
+//! pierce-core client: outbound control connection + warm work-connection pool.
 //!
-//! Default transport is `pool`: the client keeps `pool_target` idle work
-//! connections ready; the server takes one, sends `ATTACH`, waits for
-//! `ATTACH_OK` and from then on the socket carries raw bytes (§1.2).
-//! `transport = "mux"` keeps the older multiplexed sessions.
+//! One transport (the pool). The client keeps `pool_target` work connections
+//! ready; in bound direct mode (a single tunnel) each of them is already
+//! dialed to `local`, so the server can forward bytes with zero frames.
+//! `tls = true` in the TOML connects to the *gateway* port instead, negotiating
+//! ALPN `pierce/1` so one public port serves both browsers and the tunnel.
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -18,18 +19,20 @@ use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-use crate::mux::{self, IncomingStream, MuxConfig};
+use crate::io::{PrefixedStream, Stream};
 use crate::proto::{
     write_frame, AttachPayload, ConfigPayload, ConfigTunnel, Frame, FrameReader, FrameType,
     HelloErrPayload, HelloOkPayload, HelloPayload, NeedWorkPayload, StatsPayload, StatsTunnel,
+    ALPN_TUNNEL,
 };
-use crate::util::{copy_bidirectional_cancellable, copy_bidirectional_idle, now_ms, rand_u64, PrefixedIo};
+use crate::relay::relay;
+use crate::util::{now_ms, rand_u64};
 use crate::VERSION;
 
-/// A borrowed work connection has no idle timeout.
-const FOREVER: Duration = Duration::from_secs(365 * 24 * 3600);
-/// Local dial timeout after `ATTACH` (§1.2.3).
+/// Local dial timeout after `ATTACH` (§1.2.B).
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Handshake timeout (§10 ruling 5).
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `pierce-core client --config <toml>` (§5).
 #[derive(Debug, Clone, Deserialize)]
@@ -38,9 +41,14 @@ pub struct ClientFileConfig {
     pub client_id: String,
     #[serde(default)]
     pub token: String,
+    /// Connect to `server` over TLS with ALPN `pierce/1` (same-port entry).
     #[serde(default)]
-    pub transport: Option<String>,
-    /// Idle pool target (pool) / number of mux sessions (mux).
+    pub tls: bool,
+    /// Optional PEM file to verify the server certificate. Without it the
+    /// certificate is not verified (self-signed by default, §2).
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    /// Idle pool target.
     #[serde(default)]
     pub pool: Option<u32>,
     #[serde(default)]
@@ -55,7 +63,7 @@ pub struct ClientFileConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClientTunnelCfg {
     pub name: String,
-    /// `http` | `https` | `tcp` (defaults to `https`, matching the server).
+    /// `http` | `https` | `tcp` | `port` (defaults to `https`).
     #[serde(default = "default_mode")]
     pub mode: String,
     pub local: String,
@@ -89,25 +97,30 @@ pub struct ClientTunnelStats {
     pub dial_errors: AtomicU64,
 }
 
-const TRANSPORT_POOL: u8 = 0;
-const TRANSPORT_MUX: u8 = 1;
+impl crate::relay::ByteCounter for ClientTunnelStats {
+    fn add_rx(&self, n: u64) {
+        self.rx_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn add_tx(&self, n: u64) {
+        self.tx_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+}
 
 struct State {
     cfg: ClientFileConfig,
     tunnels: RwLock<HashMap<String, ClientTunnelCfg>>,
-    transport: AtomicU8,
     pool_target: AtomicU32,
     pool_max: AtomicU32,
     /// Work connections currently attached (borrowed by the server).
     attached: AtomicU32,
-    stream_window: AtomicU32,
     heartbeat_sec: AtomicU64,
     stats: RwLock<HashMap<String, Arc<ClientTunnelStats>>>,
     ready: AtomicBool,
+    config_seen: AtomicBool,
     ready_notify: tokio::sync::Notify,
     work_notify: tokio::sync::Notify,
     /// Bound-direct decision used by the current generation of work conns.
-    config_seen: AtomicBool,
     binding: RwLock<Option<String>>,
     /// Cancelled when the tunnel table changes in a way that invalidates the
     /// existing work connections (bound tunnel appears/disappears).
@@ -121,45 +134,40 @@ impl State {
         for t in &cfg.tunnels {
             tunnels.insert(t.name.clone(), t.clone());
         }
-        let mux_mode = cfg
-            .transport
-            .as_deref()
-            .map(|t| t.eq_ignore_ascii_case("mux"))
-            .unwrap_or(false);
-        let st = Arc::new(State {
+        Arc::new(State {
             pool_target: AtomicU32::new(cfg.pool.unwrap_or(32).max(1)),
             pool_max: AtomicU32::new(cfg.pool_max.unwrap_or(128).max(1)),
             attached: AtomicU32::new(0),
-            transport: AtomicU8::new(if mux_mode {
-                TRANSPORT_MUX
-            } else {
-                TRANSPORT_POOL
-            }),
-            stream_window: AtomicU32::new(crate::config::default_stream_window()),
             heartbeat_sec: AtomicU64::new(crate::config::default_heartbeat_sec()),
             cfg,
             tunnels: RwLock::new(tunnels),
             stats: RwLock::new(HashMap::new()),
             ready: AtomicBool::new(false),
+            config_seen: AtomicBool::new(false),
             ready_notify: tokio::sync::Notify::new(),
             work_notify: tokio::sync::Notify::new(),
-            config_seen: AtomicBool::new(false),
             binding: RwLock::new(None),
             generation: RwLock::new(tokio_util::sync::CancellationToken::new()),
             generation_id: AtomicU64::new(0),
-        });
-        st
-    }
-
-    fn is_mux(&self) -> bool {
-        self.transport.load(Ordering::Relaxed) == TRANSPORT_MUX
+        })
     }
 
     /// Bound direct mode (§1.2.A) applies when the client has exactly one
     /// tunnel (or `direct = true`): work connections are dialed to the local
     /// target ahead of time and the gateway forwards bytes with zero frames.
+    fn direct_tunnel_of(&self, map: &HashMap<String, ClientTunnelCfg>) -> Option<String> {
+        if map.is_empty() {
+            return None;
+        }
+        if map.len() == 1 || self.cfg.direct == Some(true) {
+            map.keys().next().cloned()
+        } else {
+            None
+        }
+    }
+
     fn direct_tunnel(&self) -> Option<String> {
-        let map = self.tunnels.read().unwrap();
+        let map = self.tunnels.read().unwrap_or_else(|e| e.into_inner());
         self.direct_tunnel_of(&map)
     }
 
@@ -173,12 +181,12 @@ impl State {
 
     fn tunnel_stats(&self, name: &str) -> Arc<ClientTunnelStats> {
         {
-            let map = self.stats.read().unwrap();
+            let map = self.stats.read().unwrap_or_else(|e| e.into_inner());
             if let Some(s) = map.get(name) {
                 return s.clone();
             }
         }
-        let mut map = self.stats.write().unwrap();
+        let mut map = self.stats.write().unwrap_or_else(|e| e.into_inner());
         map.entry(name.to_string())
             .or_insert_with(|| Arc::new(ClientTunnelStats::default()))
             .clone()
@@ -201,7 +209,7 @@ impl State {
         // table always sees the new generation (no half-applied state).
         let new_binding = self.direct_tunnel_of(&new_map);
         let changed = {
-            let mut b = self.binding.write().unwrap();
+            let mut b = self.binding.write().unwrap_or_else(|e| e.into_inner());
             if *b != new_binding {
                 *b = new_binding;
                 true
@@ -210,16 +218,19 @@ impl State {
             }
         };
         if changed {
-            tracing::debug!(binding = ?self.binding.read().unwrap(), "tunnel binding changed, resetting work pool");
+            tracing::debug!(
+                binding = ?self.binding.read().unwrap_or_else(|e| e.into_inner()),
+                "tunnel binding changed, resetting work pool"
+            );
             {
-                let mut g = self.generation.write().unwrap();
+                let mut g = self.generation.write().unwrap_or_else(|e| e.into_inner());
                 g.cancel();
                 *g = tokio_util::sync::CancellationToken::new();
             }
             self.generation_id.fetch_add(1, Ordering::Relaxed);
         }
         {
-            let mut map = self.tunnels.write().unwrap();
+            let mut map = self.tunnels.write().unwrap_or_else(|e| e.into_inner());
             *map = new_map;
         }
         self.config_seen.store(true, Ordering::Release);
@@ -228,35 +239,20 @@ impl State {
         }
     }
 
-    fn direct_tunnel_of(&self, map: &HashMap<String, ClientTunnelCfg>) -> Option<String> {
-        if map.is_empty() {
-            return None;
-        }
-        if map.len() == 1 || self.cfg.direct == Some(true) {
-            map.keys().next().cloned()
-        } else {
-            None
-        }
-    }
-
     fn generation_token(&self) -> tokio_util::sync::CancellationToken {
-        self.generation.read().unwrap().clone()
+        self.generation
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn update_from_hello_ok(&self, ok: &HelloOkPayload) {
         if ok.pool_target > 0 {
             self.pool_target.store(ok.pool_target, Ordering::Relaxed);
         }
-        if ok.stream_window > 0 {
-            self.stream_window.store(ok.stream_window, Ordering::Relaxed);
-        }
         if ok.heartbeat_sec > 0 {
-            self.heartbeat_sec.store(ok.heartbeat_sec, Ordering::Relaxed);
-        }
-        if ok.transport.eq_ignore_ascii_case("mux") {
-            self.transport.store(TRANSPORT_MUX, Ordering::Relaxed);
-        } else if !ok.transport.is_empty() {
-            self.transport.store(TRANSPORT_POOL, Ordering::Relaxed);
+            self.heartbeat_sec
+                .store(ok.heartbeat_sec, Ordering::Relaxed);
         }
     }
 
@@ -278,7 +274,7 @@ impl State {
     }
 
     fn stats_payload(&self) -> StatsPayload {
-        let map = self.stats.read().unwrap();
+        let map = self.stats.read().unwrap_or_else(|e| e.into_inner());
         let mut tunnels = std::collections::BTreeMap::new();
         for (name, st) in map.iter() {
             tunnels.insert(
@@ -311,12 +307,135 @@ impl State {
     }
 }
 
+/// Open the tunnel socket: plain TCP, or TLS with ALPN `pierce/1` when the
+/// config asks for it (the same public port then doubles as tunnel entry).
+async fn connect_tunnel(state: &Arc<State>) -> Result<Box<dyn Stream>> {
+    let tcp = TcpStream::connect(&state.cfg.server)
+        .await
+        .map_err(|e| anyhow!("connect {}: {e}", state.cfg.server))?;
+    let _ = tcp.set_nodelay(true);
+    crate::util::set_quickack(&tcp);
+    if !state.cfg.tls {
+        return Ok(Box::new(tcp));
+    }
+    let cfg = tls_client_config(state)?;
+    let connector = tokio_rustls::TlsConnector::from(cfg);
+    let name = rustls::pki_types::ServerName::try_from(state.cfg.server_host())
+        .unwrap_or_else(|_| rustls::pki_types::ServerName::try_from("pierce.local").unwrap());
+    let stream = tokio::time::timeout(Duration::from_secs(10), connector.connect(name, tcp))
+        .await
+        .map_err(|_| anyhow!("tls handshake timeout"))?
+        .map_err(|e| anyhow!("tls handshake: {e}"))?;
+    Ok(Box::new(stream))
+}
+
+#[allow(deprecated)] // ring provider + builder, see server::tls::init_crypto_provider
+fn tls_client_config(state: &Arc<State>) -> Result<Arc<rustls::ClientConfig>> {
+    crate::server::tls::init_crypto_provider();
+    let mut cfg = match &state.cfg.ca_file {
+        Some(path) => {
+            let pem = std::fs::read(path).map_err(|e| anyhow!("read ca_file {path}: {e}"))?;
+            let mut rd = std::io::BufReader::new(&pem[..]);
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in rustls_pemfile::certs(&mut rd) {
+                let cert = cert.map_err(|e| anyhow!("parse ca_file {path}: {e}"))?;
+                let _ = roots.add(cert);
+            }
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        }
+        // No CA configured: the server self-signs on first start, so accept
+        // whatever it presents (contract §2 / spec ruling 12).
+        None => rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerifier::new()))
+            .with_no_client_auth(),
+    };
+    cfg.alpn_protocols = vec![ALPN_TUNNEL.as_bytes().to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+impl ClientFileConfig {
+    /// Host part of `server` (used as the TLS server name).
+    fn server_host(&self) -> String {
+        let s = self.server.rsplit(']').next().unwrap_or(&self.server);
+        match s.rsplit_once(':') {
+            Some((host, _)) => host.trim_matches(|c| c == '[' || c == ']').to_string(),
+            None => s.trim_matches(|c| c == '[' || c == ']').to_string(),
+        }
+    }
+}
+
+/// Accepts any server certificate (only used when no `ca_file` is configured).
+#[derive(Debug)]
+struct NoVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+#[allow(deprecated)] // ring provider, see server::tls::init_crypto_provider
+impl NoVerifier {
+    fn new() -> NoVerifier {
+        NoVerifier {
+            provider: Arc::new(rustls::crypto::ring::default_provider()),
+        }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for NoVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 /// Run the client forever: control connection + work connection pool.
 pub async fn run(cfg: ClientFileConfig) -> Result<()> {
     let state = State::new(cfg);
     tracing::info!(
         server = %state.cfg.server,
         client_id = %state.cfg.client_id,
+        tls = state.cfg.tls,
         pool = state.pool_target.load(Ordering::Relaxed),
         "pierce client starting"
     );
@@ -333,9 +452,7 @@ pub async fn run(cfg: ClientFileConfig) -> Result<()> {
                 backoff = 1;
                 tracing::debug!("control connection closed, reconnecting");
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "control connection failed");
-            }
+            Err(e) => tracing::warn!(error = %e, "control connection failed"),
         }
         tokio::time::sleep(Duration::from_secs(backoff)).await;
         backoff = (backoff * 2).min(30);
@@ -343,17 +460,14 @@ pub async fn run(cfg: ClientFileConfig) -> Result<()> {
 }
 
 async fn control_once(state: Arc<State>) -> Result<()> {
-    let stream = TcpStream::connect(&state.cfg.server)
-        .await
-        .map_err(|e| anyhow!("connect {}: {e}", state.cfg.server))?;
-    let _ = stream.set_nodelay(true);
-    let (rd, mut wr) = tokio::io::split(stream);
+    let io = connect_tunnel(&state).await?;
+    let (rd, mut wr) = tokio::io::split(io);
     let mut reader = FrameReader::new(rd);
 
     let hello = state.hello("control");
     write_frame(&mut wr, &Frame::json(FrameType::Hello, 0, &hello)?).await?;
 
-    let frame = tokio::time::timeout(Duration::from_secs(5), reader.read_frame())
+    let frame = tokio::time::timeout(HELLO_TIMEOUT, reader.read_frame())
         .await
         .map_err(|_| anyhow!("handshake timeout"))??;
     match frame.typ {
@@ -361,7 +475,6 @@ async fn control_once(state: Arc<State>) -> Result<()> {
             let ok: HelloOkPayload = frame.json_payload()?;
             tracing::info!(
                 session = %ok.session,
-                transport = %ok.transport,
                 pool_target = ok.pool_target,
                 heartbeat_sec = ok.heartbeat_sec,
                 "control connection established"
@@ -434,24 +547,15 @@ async fn control_once(state: Arc<State>) -> Result<()> {
 
 async fn pool_supervisor(state: Arc<State>) {
     state.wait_ready().await;
-    if state.is_mux() {
-        mux_supervisor(state).await;
-        return;
-    }
-    // Wait for the first CONFIG frame (the server sends it right after
-    // HELLO_OK): the tunnel table decides whether this client is in bound
-    // direct mode, and spawning work connections with the wrong binding would
-    // waste a whole pool generation.
+    // Wait for the first CONFIG frame (sent right after HELLO_OK): the tunnel
+    // table decides whether this client is in bound direct mode, and spawning
+    // work connections with the wrong binding would waste a whole generation.
     let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
     while !state.config_seen.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     pool_worker_supervisor(state).await;
 }
-
-// ---------------------------------------------------------------------------
-// pool transport
-// ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct WorkerSlot {
@@ -512,7 +616,6 @@ async fn pool_worker_supervisor(state: Arc<State>) {
             .load(Ordering::Relaxed)
             .min(max.saturating_sub(attached));
         if slots.len() < target as usize && now_ms() >= retry_at {
-            tracing::debug!(slots = slots.len(), attached, target, "spawning work conns");
             for _ in 0..(target as usize - slots.len()) {
                 let slot = WorkerSlot::new();
                 slots.push(slot.clone());
@@ -520,7 +623,10 @@ async fn pool_worker_supervisor(state: Arc<State>) {
                 tokio::spawn(async move { work_conn_loop(st, slot).await });
             }
         }
-        let idle = slots.iter().filter(|s| s.idle.load(Ordering::Acquire)).count() as u32;
+        let idle = slots
+            .iter()
+            .filter(|s| s.idle.load(Ordering::Acquire))
+            .count() as u32;
         if idle >= target && attached == 0 {
             backoff_ms = 0;
         }
@@ -544,21 +650,16 @@ async fn work_conn_loop(state: Arc<State>, slot: WorkerSlot) {
 }
 
 async fn work_conn_once(state: Arc<State>, slot: WorkerSlot) -> Result<()> {
-    let stream = TcpStream::connect(&state.cfg.server)
-        .await
-        .map_err(|e| anyhow!("connect {}: {e}", state.cfg.server))?;
-    let _ = stream.set_nodelay(true);
-    crate::util::set_quickack(&stream);
-    let (rd, mut wr) = tokio::io::split(stream);
+    let io = connect_tunnel(&state).await?;
+    let (rd, mut wr) = tokio::io::split(io);
     let mut reader = FrameReader::new(rd);
 
     let hello = state.hello("work");
     let bound = hello.tunnel.clone();
     write_frame(&mut wr, &Frame::json(FrameType::Hello, 0, &hello)?).await?;
-    let frame = tokio::time::timeout(Duration::from_secs(5), reader.read_frame())
+    let frame = tokio::time::timeout(HELLO_TIMEOUT, reader.read_frame())
         .await
         .map_err(|_| anyhow!("handshake timeout"))??;
-    let gen_token = state.generation_token();
     match frame.typ {
         FrameType::HelloOk => {
             let ok: HelloOkPayload = frame.json_payload()?;
@@ -573,6 +674,7 @@ async fn work_conn_once(state: Arc<State>, slot: WorkerSlot) -> Result<()> {
         }
         other => bail!("unexpected handshake frame {other:?}"),
     }
+    let gen_token = state.generation_token();
 
     if let Some(tunnel) = bound {
         return direct_relay(state, slot, tunnel, reader, wr, gen_token).await;
@@ -591,9 +693,7 @@ async fn work_conn_once(state: Arc<State>, slot: WorkerSlot) -> Result<()> {
             },
         };
         match frame.typ {
-            FrameType::Ping => {
-                write_frame(&mut wr, &Frame::pong(&frame.payload)).await?;
-            }
+            FrameType::Ping => write_frame(&mut wr, &Frame::pong(&frame.payload)).await?,
             FrameType::GoAway => return Ok(()),
             FrameType::Attach => {
                 let p: AttachPayload = match frame.json_payload() {
@@ -605,35 +705,39 @@ async fn work_conn_once(state: Arc<State>, slot: WorkerSlot) -> Result<()> {
                 slot.attached.store(true, Ordering::Release);
                 // Optimistic attach (§1.2.B): dial now; bytes that arrived
                 // meanwhile stay in the socket buffer / our leftover prefix.
-                let local = match state.tunnel_local(&p.tunnel) {
-                    Some(l) => l,
+                let Some(local) = state.tunnel_local(&p.tunnel) else {
+                    tracing::debug!(tunnel = %p.tunnel, "ATTACH for unknown tunnel, closing");
+                    return Ok(());
+                };
+                let stats = state.tunnel_stats(&p.tunnel);
+                let conn = match dial_local(&local).await {
+                    Some(c) => c,
                     None => {
-                        tracing::debug!(tunnel = %p.tunnel, "ATTACH for unknown tunnel, closing");
+                        stats.dial_errors.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(tunnel = %p.tunnel, local = %local, "dial local failed");
                         return Ok(());
                     }
                 };
-                let stats = state.tunnel_stats(&p.tunnel);
-                let conn =
-                    match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&local)).await {
-                        Ok(Ok(c)) => c,
-                        _ => {
-                            stats.dial_errors.fetch_add(1, Ordering::Relaxed);
-                            tracing::debug!(tunnel = %p.tunnel, local = %local, "dial local failed");
-                            return Ok(());
-                        }
-                    };
-                let _ = conn.set_nodelay(true);
-                crate::util::set_quickack(&conn);
                 tracing::debug!(tunnel = %p.tunnel, local = %local, mode = %p.mode, "attached");
                 let (rd, leftover) = reader.into_parts();
-                let io = PrefixedIo::new(leftover, rd, wr);
-                let counted = LocalCounting { inner: conn, stats };
-                let _ = copy_bidirectional_cancellable(counted, io, gen_token).await;
+                let tunnel_io = PrefixedStream::new(leftover, rd.unsplit(wr));
+                let local_io = PrefixedStream::boxed(Box::new(conn));
+                let _ = relay(local_io, tunnel_io, gen_token, stats).await;
                 return Ok(());
             }
             _ => {}
         }
     }
+}
+
+async fn dial_local(local: &str) -> Option<TcpStream> {
+    let conn = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(local))
+        .await
+        .ok()?
+        .ok()?;
+    let _ = conn.set_nodelay(true);
+    crate::util::set_quickack(&conn);
+    Some(conn)
 }
 
 /// Bound direct mode: the local target is dialed before the server ever asks
@@ -642,33 +746,27 @@ async fn direct_relay(
     state: Arc<State>,
     slot: WorkerSlot,
     tunnel: String,
-    reader: FrameReader<tokio::io::ReadHalf<TcpStream>>,
-    wr: tokio::io::WriteHalf<TcpStream>,
+    reader: FrameReader<tokio::io::ReadHalf<Box<dyn Stream>>>,
+    wr: tokio::io::WriteHalf<Box<dyn Stream>>,
     gen_token: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     let local = state
         .tunnel_local(&tunnel)
         .ok_or_else(|| anyhow!("unknown tunnel {tunnel}"))?;
     let stats = state.tunnel_stats(&tunnel);
-    let conn = match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&local)).await {
-        Ok(Ok(c)) => c,
-        _ => {
-            stats.dial_errors.fetch_add(1, Ordering::Relaxed);
-            bail!("dial {local} failed");
-        }
+    let Some(conn) = dial_local(&local).await else {
+        stats.dial_errors.fetch_add(1, Ordering::Relaxed);
+        bail!("dial {local} failed");
     };
-    let _ = conn.set_nodelay(true);
-    crate::util::set_quickack(&conn);
     slot.ever_idle.store(true, Ordering::Release);
     slot.idle.store(true, Ordering::Release);
-    tracing::debug!(tunnel = %tunnel, "ready conn dialed local");
 
     let (rd, leftover) = reader.into_parts();
-    let mut io = PrefixedIo::new(leftover, rd, wr);
+    let mut io = PrefixedStream::new(leftover, rd.unsplit(wr));
 
-    // Phase 1: the connection sits in the ready pool. The server may send
-    // PING frames while it is idle; answer them with PONG. The first non-PING
-    // bytes are the raw payload and switch us to pure byte relay.
+    // Phase 1: the connection sits in the ready pool. The server may send PING
+    // frames while it is idle; answer them with PONG. The first non-PING bytes
+    // are the raw payload and switch us to pure byte relay.
     let mut pre = bytes::BytesMut::with_capacity(256);
     loop {
         if !pre.is_empty() && pre[0] != 0x14 {
@@ -695,18 +793,18 @@ async fn direct_relay(
         }
     }
 
-    tracing::debug!(tunnel = %tunnel, pre = pre.len(), "direct relay starting");
     slot.idle.store(false, Ordering::Release);
     state.attached.fetch_add(1, Ordering::Relaxed);
     slot.attached.store(true, Ordering::Release);
-    let (r, w) = tokio::io::split(io);
-    let io2 = PrefixedIo::new(pre.freeze(), r, w);
-    let counted = LocalCounting { inner: conn, stats };
-    let _ = copy_bidirectional_cancellable(counted, io2, gen_token).await;
+    let local_io = PrefixedStream::boxed(Box::new(conn));
+    // Bytes read while peeking for PING frames are payload: keep them in front.
+    let tunnel_io = PrefixedStream::new(pre.freeze(), io.into_inner());
+    let _ = relay(local_io, tunnel_io, gen_token, stats).await;
     Ok(())
 }
 
-/// Counts bytes on the local (backend) socket: read → `rx_bytes`, write → `tx_bytes`.
+/// Kept so tests can assert the counter without touching the data path.
+#[allow(dead_code)]
 struct LocalCounting<S> {
     inner: S,
     stats: Arc<ClientTunnelStats>,
@@ -754,133 +852,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for LocalCounting<S> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// mux transport (optional)
-// ---------------------------------------------------------------------------
-
-async fn mux_supervisor(state: Arc<State>) {
-    let mut workers: Vec<tokio_util::sync::CancellationToken> = Vec::new();
-    loop {
-        let want = state.pool_target.load(Ordering::Relaxed).max(1) as usize;
-        while workers.len() < want {
-            let cancel = tokio_util::sync::CancellationToken::new();
-            workers.push(cancel.clone());
-            let st = state.clone();
-            tokio::spawn(async move { mux_session_loop(st, cancel).await });
-        }
-        while workers.len() > want {
-            if let Some(c) = workers.pop() {
-                c.cancel();
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
-async fn mux_session_loop(state: Arc<State>, cancel: tokio_util::sync::CancellationToken) {
-    let mut backoff = 1u64;
-    loop {
-        if cancel.is_cancelled() {
-            return;
-        }
-        if let Err(e) = mux_session_once(state.clone(), cancel.clone()).await {
-            tracing::debug!(error = %e, "mux session failed");
-        }
-        tokio::select! {
-            _ = cancel.cancelled() => return,
-            _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
-        }
-        backoff = (backoff * 2).min(30);
-    }
-}
-
-async fn mux_session_once(
-    state: Arc<State>,
-    cancel: tokio_util::sync::CancellationToken,
-) -> Result<()> {
-    let stream = TcpStream::connect(&state.cfg.server)
-        .await
-        .map_err(|e| anyhow!("connect {}: {e}", state.cfg.server))?;
-    let _ = stream.set_nodelay(true);
-    let (rd, mut wr) = tokio::io::split(stream);
-    let mut reader = FrameReader::new(rd);
-    let hello = state.hello("work");
-    write_frame(&mut wr, &Frame::json(FrameType::Hello, 0, &hello)?).await?;
-    let frame = tokio::time::timeout(Duration::from_secs(5), reader.read_frame())
-        .await
-        .map_err(|_| anyhow!("handshake timeout"))??;
-    match frame.typ {
-        FrameType::HelloOk => {
-            let ok: HelloOkPayload = frame.json_payload()?;
-            state.update_from_hello_ok(&ok);
-        }
-        FrameType::HelloErr => {
-            let e: HelloErrPayload = frame.json_payload().unwrap_or_else(|_| HelloErrPayload {
-                code: "unknown".into(),
-                message: String::new(),
-            });
-            bail!("mux HELLO rejected: {} ({})", e.code, e.message);
-        }
-        other => bail!("unexpected handshake frame {other:?}"),
-    }
-    let (rd, leftover) = reader.into_parts();
-    let io = PrefixedIo::new(leftover, rd, wr);
-    let window = state.stream_window.load(Ordering::Relaxed);
-    let (ctl, mut incoming) = mux::spawn(io, MuxConfig::client(window));
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                ctl.goaway("client shutting down");
-                break;
-            }
-            inc = incoming.recv() => match inc {
-                Some(inc) => {
-                    let st = state.clone();
-                    tokio::spawn(async move { handle_open(st, inc).await });
-                }
-                None => break,
-            },
-            _ = ctl.wait_closed() => break,
-        }
-    }
-    Ok(())
-}
-
-async fn handle_open(state: Arc<State>, inc: IncomingStream) {
-    let IncomingStream {
-        id,
-        tunnel,
-        proto,
-        stream,
-    } = inc;
-    let local = match state.tunnel_local(&tunnel) {
-        Some(l) => l,
-        None => {
-            tracing::debug!(stream = id, tunnel = %tunnel, "OPEN for unknown tunnel");
-            drop(stream);
-            return;
-        }
-    };
-    let stats = state.tunnel_stats(&tunnel);
-    let conn = match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&local)).await {
-        Ok(Ok(c)) => c,
-        _ => {
-            stats.dial_errors.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(stream = id, tunnel = %tunnel, local = %local, "dial local failed");
-            drop(stream);
-            return;
-        }
-    };
-    let _ = conn.set_nodelay(true);
-    let counted = LocalCounting {
-        inner: conn,
-        stats: stats.clone(),
-    };
-    if let Err(e) = copy_bidirectional_idle(counted, stream, FOREVER).await {
-        tracing::debug!(error = %e, stream = id, tunnel = %tunnel, proto = %proto, "stream closed");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -891,7 +862,6 @@ mod tests {
 server    = "127.0.0.1:7000"
 client_id = "home"
 token     = "abc"
-transport = "pool"
 pool      = 32
 pool_max  = 128
 
@@ -903,21 +873,33 @@ local = "127.0.0.1:8080"
         let cfg = parse_client_config(toml_str).unwrap();
         assert_eq!(cfg.server, "127.0.0.1:7000");
         assert_eq!(cfg.client_id, "home");
-        assert_eq!(cfg.token, "abc");
         assert_eq!(cfg.pool, Some(32));
         assert_eq!(cfg.pool_max, Some(128));
-        assert_eq!(cfg.transport.as_deref(), Some("pool"));
+        assert!(!cfg.tls);
         assert_eq!(cfg.tunnels.len(), 1);
-        assert_eq!(cfg.tunnels[0].name, "web1");
         assert_eq!(cfg.tunnels[0].mode, "https");
         assert_eq!(cfg.tunnels[0].local, "127.0.0.1:8080");
     }
 
     #[test]
-    fn pool_transport_is_the_default() {
-        let cfg = parse_client_config("server = \"127.0.0.1:7000\"\nclient_id = \"home\"\n").unwrap();
+    fn parses_tls_and_ca_options() {
+        let cfg = parse_client_config(
+            "server = \"gw.example.com:18443\"\nclient_id = \"home\"\ntls = true\nca_file = \"/etc/ca.pem\"\n",
+        )
+        .unwrap();
+        assert!(cfg.tls);
+        assert_eq!(cfg.ca_file.as_deref(), Some("/etc/ca.pem"));
+        assert_eq!(cfg.server_host(), "gw.example.com");
+        let cfg2 =
+            parse_client_config("server = \"127.0.0.1:7000\"\nclient_id = \"home\"\n").unwrap();
+        assert_eq!(cfg2.server_host(), "127.0.0.1");
+    }
+
+    #[test]
+    fn pool_defaults_match_the_contract() {
+        let cfg =
+            parse_client_config("server = \"127.0.0.1:7000\"\nclient_id = \"home\"\n").unwrap();
         let st = State::new(cfg);
-        assert!(!st.is_mux());
         assert_eq!(st.pool_target.load(Ordering::Relaxed), 32);
         assert_eq!(st.pool_max.load(Ordering::Relaxed), 128);
     }
@@ -944,27 +926,25 @@ local = "127.0.0.1:8080"
     }
 
     #[test]
-    fn hello_ok_switches_transport_and_pool_size() {
-        let cfg =
-            parse_client_config("server = \"127.0.0.1:7000\"\nclient_id = \"home\"\n").unwrap();
+    fn single_tunnel_enables_bound_direct_mode() {
+        let cfg = parse_client_config(
+            "server = \"127.0.0.1:7000\"\nclient_id = \"home\"\n\n[[tunnels]]\nname = \"web1\"\nmode = \"https\"\nlocal = \"127.0.0.1:8080\"\n",
+        )
+        .unwrap();
         let st = State::new(cfg);
-        st.update_from_hello_ok(&HelloOkPayload {
-            session: "x".into(),
-            heartbeat_sec: 15,
-            transport: "pool".into(),
-            pool_target: 8,
-            stream_window: 4194304,
-        });
-        assert_eq!(st.pool_target.load(Ordering::Relaxed), 8);
-        assert!(!st.is_mux());
-        st.update_from_hello_ok(&HelloOkPayload {
-            session: "x".into(),
-            heartbeat_sec: 15,
-            transport: "mux".into(),
-            pool_target: 2,
-            stream_window: 4194304,
-        });
-        assert!(st.is_mux());
-        assert_eq!(st.stream_window.load(Ordering::Relaxed), 4194304);
+        assert_eq!(st.direct_tunnel().as_deref(), Some("web1"));
+        st.set_tunnels(vec![
+            ConfigTunnel {
+                name: "web1".into(),
+                mode: "https".into(),
+                local: "127.0.0.1:8080".into(),
+            },
+            ConfigTunnel {
+                name: "web2".into(),
+                mode: "https".into(),
+                local: "127.0.0.1:8081".into(),
+            },
+        ]);
+        assert!(st.direct_tunnel().is_none());
     }
 }

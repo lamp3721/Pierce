@@ -12,10 +12,6 @@ pub fn default_tunnel_listen() -> String {
     "0.0.0.0:7000".to_string()
 }
 
-pub fn default_stream_window() -> u32 {
-    4 * 1024 * 1024
-}
-
 pub fn default_heartbeat_sec() -> u64 {
     15
 }
@@ -113,10 +109,6 @@ impl TunnelCfg {
     }
 }
 
-pub fn default_transport() -> String {
-    "pool".to_string()
-}
-
 pub fn default_pool_target() -> u32 {
     32
 }
@@ -140,10 +132,7 @@ pub struct ServerConfig {
     pub gateway_listen: String,
     #[serde(default = "default_tunnel_listen")]
     pub tunnel_listen: String,
-    /// `pool` (default, used-then-replenished connection pool) or `mux`.
-    #[serde(default = "default_transport")]
-    pub transport: String,
-    /// Idle work connections a client pre-builds (pool) / mux sessions (mux).
+    /// Idle work connections a client pre-builds and keeps warm.
     #[serde(default = "default_pool_target")]
     pub pool_target: u32,
     /// Ask for more work connections when the idle pool drops below this.
@@ -155,8 +144,6 @@ pub struct ServerConfig {
     /// Attached, keep-alive work connections a http tunnel may keep for reuse.
     #[serde(default = "default_http_idle_per_tunnel")]
     pub http_idle_per_tunnel: u32,
-    #[serde(default = "default_stream_window")]
-    pub stream_window: u32,
     #[serde(default = "default_heartbeat_sec")]
     pub heartbeat_sec: u64,
     #[serde(default)]
@@ -177,12 +164,10 @@ impl Default for ServerConfig {
         ServerConfig {
             gateway_listen: default_gateway_listen(),
             tunnel_listen: default_tunnel_listen(),
-            transport: default_transport(),
             pool_target: default_pool_target(),
             pool_low: default_pool_low(),
             pool_max: default_pool_max(),
             http_idle_per_tunnel: default_http_idle_per_tunnel(),
-            stream_window: default_stream_window(),
             heartbeat_sec: default_heartbeat_sec(),
             default_cert: None,
             certs: Vec::new(),
@@ -238,7 +223,6 @@ mod tests {
         let raw = r#"{
           "gateway_listen": "0.0.0.0:8443",
           "tunnel_listen": "0.0.0.0:7000",
-          "stream_window": 4194304,
           "heartbeat_sec": 15,
           "default_cert": {"cert_file":"/abs/a.crt","key_file":"/abs/a.key"},
           "certs": [{"domain":"app.example.com","cert_file":"/abs/a.crt","key_file":"/abs/a.key"}],
@@ -294,12 +278,10 @@ mod tests {
         let cfg: ServerConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.gateway_listen, "0.0.0.0:8443");
         assert_eq!(cfg.tunnel_listen, "0.0.0.0:7000");
-        assert_eq!(cfg.transport, "pool");
         assert_eq!(cfg.pool_target, 32);
         assert_eq!(cfg.pool_low, 8);
         assert_eq!(cfg.pool_max, 128);
         assert_eq!(cfg.http_idle_per_tunnel, 32);
-        assert_eq!(cfg.stream_window, 4194304);
         assert_eq!(cfg.heartbeat_sec, 15);
         assert!(cfg.default_cert.is_none());
         assert!(cfg.certs.is_empty());

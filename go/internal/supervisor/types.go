@@ -6,13 +6,11 @@ package supervisor
 type ServerConfig struct {
 	GatewayListen     string       `json:"gateway_listen"`
 	TunnelListen      string       `json:"tunnel_listen"`
-	Transport         string       `json:"transport"`
 	PoolTarget        int          `json:"pool_target"`
 	PoolLow           int          `json:"pool_low"`
 	PoolMax           int          `json:"pool_max"`
 	HTTPIdlePerTunnel int          `json:"http_idle_per_tunnel"`
 	PortRange         string       `json:"port_range"`
-	StreamWindow      int64        `json:"stream_window"`
 	HeartbeatSec      int          `json:"heartbeat_sec"`
 	DefaultCert       *CertConfig  `json:"default_cert"`
 	Certs             []CertConfig `json:"certs"`

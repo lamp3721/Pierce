@@ -1,0 +1,172 @@
+# Pierce
+
+**一个公开端口跑网关，按域名 / SNI 把流量路由到内网多个服务，网页打开要快。**
+
+Rust 数据面（`pierce-core`，server + client 同一二进制）+ Go 控制面（`pierced`）+ React 控制台（`pierce-console`）。
+
+---
+
+## 特性
+
+- **单端口网关**：默认只暴露 `:8443`（也支持纯 HTTP `:8080`），按 SNI / Host 路由到内网多个服务；一个端口还能兼作隧道入口（TLS ALPN `pierce/1`），防火墙只开一个口。
+- **四档隧道模式**：`port` 端口直达 / `tcp` SNI 透传 / `https` 终止后字节直通（默认）/ `http` L7 转发——按「要不要解析 HTTP」付费，默认不解析。
+- **连接池零握手**：客户端启动即建满 `pool_target`(32) 条 work 连接；单隧道客户端是**绑定直连**（预拨内网，网关零帧 `splice` 直通），多隧道是**乐观 ATTACH**（不等确认就转发首包）。新连接 0 额外 RTT。
+- **网页快**：直通路径双向 `splice(2)` 零拷贝、`TCP_NODELAY`/`TCP_QUICKACK`/`SO_REUSEPORT`/backlog ≥ 4096、TLS 1.3 会话复用、响应流式不整包缓冲、`mode=http` 有按隧道的 keep-alive 复用池（下个请求不重拨内网）。
+- **管理面**：JWT 登录 + 改密码、客户端 / 隧道 / 证书 / **设置**（`GET/PUT /api/settings`）、SSE 2s 实时流量；**配置的唯一入口是控制台**，保存即写 SQLite 并 `apply` 热生效（不重启、不断在途连接）。
+- **`mode=port` 端口直达**：独占 `bind_port` 做 1:1 映射（SSH / 数据库 / RDP / 裸 80、443），不嗅探不解析，最快路径；端口冲突只影响本隧道（`port_errors`）。
+
+## 架构
+
+```
+ 浏览器 ──:8443（SNI/Host 路由）────┐
+ 浏览器 ──:bind_port（mode=port）───┤
+ client ──:8443 + ALPN pierce/1 ───┤   ┌───────────────────────────────────────────┐
+ client ──:7000（明文隧道入口）─────┴──▶│  pierce-core server（Rust 数据面）        │
+                                       │  嗅探 → 路由 → 借 work 连接 → splice 搬字节│
+                                       └──────────────▲────────────────────────────┘
+                                                      │ TCP :7000（client 出站）
+                                       ┌──────────────┴────────────┐
+                                       │  pierce-core client（Rust）│──▶ 内网服务
+                                       └───────────────────────────┘
+
+ pierce-console ──REST/SSE──▶ pierced（Go，:8080）──unix NDJSON──▶ pierce-core server
+   React + Vite / web/dist     SQLite · JWT · 监督进程 · 托管静态产物
+```
+
+## 四档模式
+
+| mode | 入口 | 边缘做什么 | 内网侧 | 适用 |
+|---|---|---|---|---|
+| `https`（默认） | `:8443` + SNI | 托管证书终止 TLS，随后**字节直通**（不解析 HTTP） | 明文 HTTP | 内网只有 HTTP、要对外 HTTPS |
+| `http` | `:8443` + SNI/Host | 终止 TLS + **解析 HTTP**（h2/h1），补 `X-Forwarded-*`、按 `path_prefix` 路由 | HTTP/1.1（复用池） | 要 h2 / path 路由 / 转发头 |
+| `tcp` | `:8443` + SNI | **TLS 透传**（端到端加密，证书在内网） | 自带证书的 HTTPS / 任意 TLS | 内网自己能上 TLS |
+| `port` | 独占 `bind_port` | accept 即搬字节，**不嗅探、不解析、不路由** | 任意 TCP 端口 | 端口 1:1 映射：SSH / DB / RDP / 裸 80、443 |
+
+---
+
+## 快速开始
+
+```bash
+make build    # 构建 Rust 数据面 + Go 控制面 + 前端产物
+make e2e      # 起全栈跑端到端验收（四档模式 + 热生效 + 端口冲突），退出码 0 = 全过
+make dev      # 开发模式：起 pierced（:8080）+ 前端 vite（:5173，代理 /api）
+```
+
+等价的原始命令（没装 `make` 时）：
+
+```bash
+# 1) 构建
+cd web && npm ci && npm run build && cd ..
+cd rust && cargo build --release && cd ..          # → rust/target/release/pierce-core
+cd go && go build -o ../bin/pierced ./cmd/pierced && cd ..
+
+# 2) 起控制面（在 go/ 下执行，配置里的相对路径以它为基准）
+cd go && ../bin/pierced --config pierced.toml      # 控制台 http://127.0.0.1:8080，admin / admin123
+#    打开浏览器进控制台，在「设置 / 隧道 / 客户端 / 证书」里点点点配完即可——不用手改 TOML
+
+# 3) 起客户端（token 从控制台「客户端」页或 POST /api/clients 拿）
+./rust/target/release/pierce-core client --config client.toml
+
+# 4) 端到端验收（自动起全栈、跑完清理）
+bash scripts/e2e.sh
+```
+
+开发前端：`cd web && npm run dev`（`/api` 已代理到 `http://localhost:8080`）。
+
+## 最小配置
+
+**`pierced.toml` 只留启动最小项**（控制面；字段也支持 `PIERCE_*` 环境变量）：
+
+```toml
+listen          = "0.0.0.0:8080"   # 控制台 + REST API
+data_dir        = "./data"          # SQLite、证书、控制口 socket
+rust_bin        = "../rust/target/release/pierce-core"
+web_dir         = "../web/dist"
+admin_user      = "admin"           # 仅首次启动写入 SQLite（bcrypt）；改密码走 POST /api/auth/password
+admin_password  = "admin123"
+```
+
+> **配置的唯一入口是控制台**：启动后打开 `http://127.0.0.1:8080`，在「**设置**」里改 `gateway_listen` / `tunnel_listen` / `pool_target` / `pool_low` / `pool_max` / `http_idle_per_tunnel` / `port_range` / `heartbeat_sec`（`PUT /api/settings`，写 SQLite 后立刻 `apply` 热生效）；在「隧道 / 客户端 / 证书」页管理对应资源。
+> `pierced.toml` 里的同名运行字段（`gateway_listen`、`pool_*` 等）只作为**首次启动的默认值**（settings 表为空时采用），不必手改；也可用 REST 等价操作：`GET/PUT /api/settings`、`POST /api/auth/password`。
+
+`client.toml`（服务端 `CONFIG` 帧优先，这里只是兜底）：
+
+```toml
+server    = "127.0.0.1:7000"   # 也可填 "<网关>:8443" + tls = true 走 ALPN pierce/1
+client_id = "home"
+token     = "…"                 # 控制台创建客户端时只显示一次
+tls       = false               # true：TLS 连服务端并声明 ALPN pierce/1
+# ca_file = "/path/ca.pem"      # 可选：校验服务端证书（缺省不校验，适配自签）
+pool      = 32
+pool_max  = 128
+[[tunnels]]
+name  = "web1"
+mode  = "https"                 # http | https | tcp | port
+local = "127.0.0.1:8080"
+```
+
+隧道（控制台表单等价；REST 如下，全部都要 `Authorization: Bearer <jwt>`）：
+
+```bash
+TOKEN=$(curl -s -X POST http://127.0.0.1:8080/api/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"admin123"}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+
+# 1) 建客户端，拿一次性 token
+curl -s -X POST http://127.0.0.1:8080/api/clients -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"name":"home"}'
+
+# 2) 建隧道（mode 缺省 https；port 模式必须带 bind_port）
+curl -s -X POST http://127.0.0.1:8080/api/tunnels -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{
+    "name":"web1","client_id":"home","mode":"https",
+    "domains":["app.example.com"],"path_prefix":"/",
+    "local":"127.0.0.1:8080","enabled":true}'
+
+curl -s -X POST http://127.0.0.1:8080/api/tunnels -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{
+    "name":"nas-ssh","client_id":"home","mode":"port","bind_port":2222,
+    "local":"127.0.0.1:22","enabled":true}'
+```
+
+# 3) 改运行参数（等价于控制台「设置」页；保存即写 SQLite 并 apply 热生效）
+curl -s -X PUT http://127.0.0.1:8080/api/settings -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"pool_target":64,"port_range":"10000-20000"}'
+
+# 4) 改管理员密码
+curl -s -X POST http://127.0.0.1:8080/api/auth/password -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"old_password":"admin123","new_password":"…"}'
+
+证书：`POST /api/certs {domain, cert_pem, key_pem}`（`mode=https`/`http` 用托管证书；`mode=tcp` 证书留在内网）。没配 `default_cert` 时服务端启动自动生成自签证书，可直接支撑同端口 `pierce/1` 入口。
+
+## 目录与文档
+
+```
+rust/      pierce-core：数据面（server + client 同一二进制，pool 连接池、四档模式、控制口）
+go/        pierced：控制面（REST+JWT、SQLite、监督 pierce-core、托管 web/dist）
+web/       pierce-console：React + Vite + TS 控制台
+scripts/   e2e.sh：起全栈 → 建客户端/隧道/证书 → 四档模式 + 热生效 + 端口冲突验收
+docs/      contracts.md · spec.md · design.md · protocol.md · frp-analysis.md · e2e.md · shots/
+reference/ frp 上游源码（只读参考，不入库）
+```
+
+| 文档 | 一句话 |
+|---|---|
+| `docs/contracts.md` | 接口契约：线协议帧表、pool 生命周期、网关路由、控制口、REST（含 `/api/settings`、`/api/auth/password`）、配置字段（**字段以它为准**） |
+| `docs/spec.md` | 需求 → 指标 → 验收：R1–R7、ADR（D1–D8）、P1–P11、v1.1 交付清单（需求与验收的唯一口径） |
+| `docs/design.md` | 设计取舍：四档模式、为什么边缘不解析 HTTP、数据面 `open(tunnel)->Conn`、一个 Pool 三态、为什么不做 mux、快路径清单、路线图 |
+| `docs/protocol.md` | 线协议细化：帧语义、握手/附着时序、池生命周期、超时、重连退避、错误码、SNI/ALPN/转发头规则 |
+| `docs/frp-analysis.md` | frp 源码对照：control/work 连接模型、yamux、vhost、加密，以及 frp 机制 → Pierce 的取舍 |
+| `docs/e2e.md` | 端到端验收记录：12 项用例（四档模式/热生效/端口冲突/控制台）、P1–P11 实测与未达项 |
+| `docs/shots/` | 控制台截图：登录 / 概览 / 隧道 / 客户端 / 证书（`01-login.png` … `05-certs.png`） |
+
+## 已知限制与路线图
+
+- **不做 mux**：v1.1 删掉了「一条 TCP 多路复用」（队头阻塞、饿死小请求、无法 `splice`）；并发靠多条连接 + 预热池。要多流就换传输层，见下。
+- **传输层**：目前只有 TCP。**QUIC（quinn）** 在路线图——原生多流、0-RTT、连接迁移，但国内 UDP 常被限速，需先做可达性探测。
+- **加密性能**：TLS 1.3 + session tickets 已有；**kTLS** 未做，所以 `mode=https`/`http` 的加密连接还不能 `splice` 零拷贝（`mode=port`/`tcp` 直通已 `splice`）。
+- **证书**：手动上传 + 自签兜底；**ACME 自动签发/续期**（TLS-ALPN-01 与 `pierce/1` 的 ALPN 优先级要定）在路线图。
+- **P2P 打洞**（类 frp xtcp）不在 v1 范围；`ConnFactory` 抽象已留插槽。
+- 其他待办：`io_uring`（先量后改）、池大小自适应、`mode=http` 的 gzip/brotli。
+- 内存/CPU 指标（P5/P6）与 `mode=port` 吞吐（P11）实测见 `docs/e2e.md`，未达项都在那里标了。

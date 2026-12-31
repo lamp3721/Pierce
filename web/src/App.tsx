@@ -8,6 +8,7 @@ import { Overview } from './pages/Overview';
 import { Clients } from './pages/Clients';
 import { Tunnels } from './pages/Tunnels';
 import { Certs } from './pages/Certs';
+import { SettingsPage } from './pages/Settings';
 
 export default function App() {
   return (
@@ -49,6 +50,7 @@ function AppRoutes() {
         <Route path="clients" element={<Clients />} />
         <Route path="tunnels" element={<Tunnels />} />
         <Route path="certs" element={<Certs />} />
+        <Route path="settings" element={<SettingsPage />} />
       </Route>
       <Route path="*" element={<Navigate to={authed ? '/' : '/login'} replace />} />
     </Routes>

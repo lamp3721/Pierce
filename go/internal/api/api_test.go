@@ -815,6 +815,205 @@ func TestPortRangeRestriction(t *testing.T) {
 	}
 }
 
+func TestSettingsReadWriteAndApply(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	resp, body := e.do(http.MethodGet, "/api/settings", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET settings: status %d body %s", resp.StatusCode, body)
+	}
+	var envelope struct {
+		Settings api.SettingsDTO `json:"settings"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	want := api.SettingsDTO{
+		GatewayListen: "0.0.0.0:8443", TunnelListen: "0.0.0.0:7000",
+		PoolTarget: 32, PoolLow: 8, PoolMax: 128,
+		HTTPIdlePerTunnel: 32, PortRange: "", HeartbeatSec: 15,
+	}
+	if envelope.Settings != want {
+		t.Fatalf("GET settings = %+v, want %+v", envelope.Settings, want)
+	}
+
+	// PUT a subset: unspecified fields stay unchanged.
+	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
+		"pool_target":   64,
+		"pool_low":      16,
+		"port_range":    "10000-20000",
+		"heartbeat_sec": 20,
+	}, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT settings: status %d body %s", resp.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatalf("decode PUT settings: %v", err)
+	}
+	if envelope.Settings.PoolTarget != 64 || envelope.Settings.PoolLow != 16 ||
+		envelope.Settings.PortRange != "10000-20000" || envelope.Settings.HeartbeatSec != 20 {
+		t.Fatalf("PUT response not updated: %+v", envelope.Settings)
+	}
+	if envelope.Settings.GatewayListen != "0.0.0.0:8443" ||
+		envelope.Settings.TunnelListen != "0.0.0.0:7000" ||
+		envelope.Settings.PoolMax != 128 ||
+		envelope.Settings.HTTPIdlePerTunnel != 32 {
+		t.Fatalf("PUT changed unspecified fields: %+v", envelope.Settings)
+	}
+
+	// GET reads back persisted settings.
+	resp, body = e.do(http.MethodGet, "/api/settings", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET settings after PUT: status %d", resp.StatusCode)
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	if envelope.Settings.PoolTarget != 64 || envelope.Settings.PoolLow != 16 ||
+		envelope.Settings.PortRange != "10000-20000" || envelope.Settings.HeartbeatSec != 20 {
+		t.Fatalf("GET settings after PUT = %+v", envelope.Settings)
+	}
+	if v, ok, err := e.st.GetSetting("pool_target"); err != nil || !ok || v != "64" {
+		t.Fatalf("settings table pool_target = %q ok=%v err=%v", v, ok, err)
+	}
+
+	// The config sent via apply must reflect the new settings.
+	sc, err := supervisor.BuildConfig(e.st, e.cfg)
+	if err != nil {
+		t.Fatalf("build config: %v", err)
+	}
+	if sc.PoolTarget != 64 || sc.PoolLow != 16 || sc.PortRange != "10000-20000" ||
+		sc.HeartbeatSec != 20 || sc.PoolMax != 128 {
+		t.Fatalf("apply config not updated from settings: %+v", sc)
+	}
+
+	// Change listen addresses and other fields; overview should show them too.
+	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
+		"gateway_listen":       "127.0.0.1:9443",
+		"tunnel_listen":        "127.0.0.1:17000",
+		"pool_max":             96,
+		"http_idle_per_tunnel": 48,
+	}, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT settings listen: status %d body %s", resp.StatusCode, body)
+	}
+	sc, err = supervisor.BuildConfig(e.st, e.cfg)
+	if err != nil {
+		t.Fatalf("build config: %v", err)
+	}
+	if sc.GatewayListen != "127.0.0.1:9443" || sc.TunnelListen != "127.0.0.1:17000" ||
+		sc.PoolMax != 96 || sc.HTTPIdlePerTunnel != 48 {
+		t.Fatalf("apply config listen/pool fields not updated: %+v", sc)
+	}
+	resp, body = e.do(http.MethodGet, "/api/overview", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("overview: status %d", resp.StatusCode)
+	}
+	var ov api.Overview
+	if err := json.Unmarshal(body, &ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if ov.Server.GatewayListen != "127.0.0.1:9443" || ov.Server.TunnelListen != "127.0.0.1:17000" {
+		t.Fatalf("overview listen not from settings: %+v", ov.Server)
+	}
+}
+
+func TestSettingsValidationRejected(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	cases := []map[string]any{
+		{"gateway_listen": "not-host-port"},
+		{"tunnel_listen": "0.0.0.0"},
+		{"pool_target": 0},
+		{"pool_low": 0},
+		{"pool_max": 16}, // less than default pool_target=32
+		{"http_idle_per_tunnel": 0},
+		{"heartbeat_sec": -1},
+		{"port_range": "bad"},
+		{"pool_target": 200}, // greater than default pool_max=128
+	}
+	for _, patch := range cases {
+		resp, body := e.do(http.MethodPut, "/api/settings", patch, token)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("PUT %v: status %d body %s", patch, resp.StatusCode, body)
+		}
+		var errEnv struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(body, &errEnv); err != nil ||
+			errEnv.Error.Code == "" || errEnv.Error.Message == "" {
+			t.Fatalf("PUT %v: invalid error body %s", patch, body)
+		}
+	}
+
+	// Failed validation must not persist anything.
+	resp, body := e.do(http.MethodGet, "/api/settings", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET settings: status %d", resp.StatusCode)
+	}
+	var envelope struct {
+		Settings api.SettingsDTO `json:"settings"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	if envelope.Settings.PoolTarget != 32 || envelope.Settings.PoolLow != 8 ||
+		envelope.Settings.PoolMax != 128 || envelope.Settings.PortRange != "" {
+		t.Fatalf("failed validation changed settings: %+v", envelope.Settings)
+	}
+}
+
+func TestPasswordChange(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	// Wrong old password.
+	resp, body := e.do(http.MethodPost, "/api/auth/password", map[string]string{
+		"old_password": "wrong-password",
+		"new_password": "newpassword123",
+	}, token)
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(body), `"invalid_credentials"`) {
+		t.Fatalf("change password wrong old: status %d body %s", resp.StatusCode, body)
+	}
+
+	// New password too short.
+	resp, body = e.do(http.MethodPost, "/api/auth/password", map[string]string{
+		"old_password": "admin123",
+		"new_password": "short",
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"invalid_request"`) {
+		t.Fatalf("change password short: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Success -> 204.
+	resp, body = e.do(http.MethodPost, "/api/auth/password", map[string]string{
+		"old_password": "admin123",
+		"new_password": "newpassword123",
+	}, token)
+	if resp.StatusCode != http.StatusNoContent || len(body) != 0 {
+		t.Fatalf("change password: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Old password no longer works.
+	resp, _ = e.do(http.MethodPost, "/api/auth/login", map[string]string{
+		"username": "admin",
+		"password": "admin123",
+	}, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("login with old password: status %d", resp.StatusCode)
+	}
+	// New password works.
+	newToken := e.login("admin", "newpassword123")
+	if newToken == "" {
+		t.Fatalf("login with new password failed")
+	}
+}
+
 func TestCertsAndStaticFallback(t *testing.T) {
 	e := newTestEnv(t)
 	token := e.login("admin", "admin123")
@@ -861,8 +1060,8 @@ func TestCertsAndStaticFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	if sc.Transport != "pool" || sc.PoolTarget != 32 || sc.PoolLow != 8 || sc.PoolMax != 128 || sc.HTTPIdlePerTunnel != 32 {
-		t.Fatalf("server config transport/pool fields: %+v", sc)
+	if sc.PoolTarget != 32 || sc.PoolLow != 8 || sc.PoolMax != 128 || sc.HTTPIdlePerTunnel != 32 {
+		t.Fatalf("server config pool fields: %+v", sc)
 	}
 	if len(sc.Certs) != 1 || sc.Certs[0].Domain != "app.example.com" || !filepath.IsAbs(sc.Certs[0].CertFile) {
 		t.Fatalf("server config certs: %+v", sc.Certs)

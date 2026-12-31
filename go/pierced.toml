@@ -9,12 +9,10 @@ gateway_listen  = "0.0.0.0:8443"
 tunnel_listen   = "0.0.0.0:7000"
 admin_user      = "admin"
 admin_password  = "admin123"        # seeded into SQLite (bcrypt) on first start
-transport       = "pool"             # pool (default) | mux
 pool_target     = 32
 pool_low        = 8
 pool_max        = 128
 http_idle_per_tunnel = 32
 port_range      = ""                 # optional bind_port allowlist, e.g. "10000-20000"; empty = unrestricted
-stream_window   = 4194304
 heartbeat_sec   = 15
 web_dir         = "../web/dist"

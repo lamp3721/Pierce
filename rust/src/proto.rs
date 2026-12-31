@@ -15,12 +15,17 @@ use tokio_util::codec::{Decoder, Encoder};
 
 /// Fixed header size in bytes.
 pub const HEADER_LEN: usize = 10;
-/// Maximum payload size of a single `DATA` frame (32 KiB).
+/// Payload cap of the reserved 0x11 `DATA` frame (32 KiB). The frame is never
+/// produced since mux was removed, but the codec still enforces the limit so a
+/// stray frame can never allocate unbounded memory.
 pub const MAX_DATA_PAYLOAD: usize = 32768;
 /// Upper bound for any non-DATA frame payload (JSON frames). §10 ruling 2.
 pub const MAX_OTHER_PAYLOAD: usize = 65536;
 /// PING / PONG payload length.
 pub const PING_LEN: usize = 8;
+
+/// ALPN protocol name for the same-port tunnel entry (§1).
+pub const ALPN_TUNNEL: &str = "pierce/1";
 
 /// Frame type byte values (§1.2).
 pub const TYPE_HELLO: u8 = 0x01;
@@ -159,10 +164,7 @@ pub enum ProtoError {
         max: usize,
     },
     #[error("malformed {typ} frame: {reason}")]
-    Malformed {
-        typ: &'static str,
-        reason: String,
-    },
+    Malformed { typ: &'static str, reason: String },
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("io: {0}")]
@@ -209,14 +211,6 @@ impl Frame {
         Frame::new(FrameType::Data, stream, payload)
     }
 
-    pub fn window(stream: u32, delta: u32) -> Frame {
-        Frame::new(FrameType::Window, stream, Bytes::copy_from_slice(&delta.to_be_bytes()))
-    }
-
-    pub fn close(stream: u32, reason: &str) -> Frame {
-        Frame::new(FrameType::Close, stream, Bytes::copy_from_slice(reason.as_bytes()))
-    }
-
     pub fn ping(payload: &[u8]) -> Frame {
         Frame::new(FrameType::Ping, 0, Bytes::copy_from_slice(payload))
     }
@@ -226,7 +220,13 @@ impl Frame {
     }
 
     pub fn goaway(reason: &str) -> Result<Frame, ProtoError> {
-        Frame::json(FrameType::GoAway, 0, &GoAwayPayload { reason: reason.to_string() })
+        Frame::json(
+            FrameType::GoAway,
+            0,
+            &GoAwayPayload {
+                reason: reason.to_string(),
+            },
+        )
     }
 
     /// Decode the payload as JSON.
@@ -234,58 +234,29 @@ impl Frame {
         Ok(serde_json::from_slice(&self.payload)?)
     }
 
-    /// Decode a WINDOW frame payload (4-byte big-endian increment).
-    pub fn window_delta(&self) -> Result<u32, ProtoError> {
-        if self.payload.len() != 4 {
-            return Err(ProtoError::malformed(
-                FrameType::Window,
-                format!("payload must be 4 bytes, got {}", self.payload.len()),
-            ));
-        }
-        Ok(u32::from_be_bytes([
-            self.payload[0],
-            self.payload[1],
-            self.payload[2],
-            self.payload[3],
-        ]))
-    }
-
     /// Structural validation independent of transport framing.
     pub fn validate(&self) -> Result<(), ProtoError> {
         match self.typ {
-            FrameType::Data => {
-                if self.payload.len() > MAX_DATA_PAYLOAD {
+            // Reserved (mux removed in v1.1): accepted so the connection
+            // handler can answer with GOAWAY{wrong_mode_frame} instead of
+            // dropping the socket on a decode error.
+            FrameType::Open | FrameType::Data | FrameType::Window | FrameType::Close => {
+                if self.payload.len() > MAX_OTHER_PAYLOAD {
                     return Err(ProtoError::TooLarge {
-                        typ: "DATA",
+                        typ: self.typ.name(),
                         len: self.payload.len(),
-                        max: MAX_DATA_PAYLOAD,
+                        max: MAX_OTHER_PAYLOAD,
                     });
-                }
-                if self.stream == 0 {
-                    return Err(ProtoError::malformed(FrameType::Data, "stream id must be non-zero"));
-                }
-            }
-            FrameType::Window => {
-                if self.payload.len() != 4 {
-                    return Err(ProtoError::malformed(
-                        FrameType::Window,
-                        "payload must be 4 bytes",
-                    ));
-                }
-                if self.stream == 0 {
-                    return Err(ProtoError::malformed(FrameType::Window, "stream id must be non-zero"));
-                }
-            }
-            FrameType::Open | FrameType::Close => {
-                if self.stream == 0 {
-                    return Err(ProtoError::malformed(self.typ, "stream id must be non-zero"));
                 }
             }
             FrameType::Ping | FrameType::Pong => {
                 if self.payload.len() != PING_LEN {
                     return Err(ProtoError::malformed(
                         self.typ,
-                        format!("payload must be {PING_LEN} bytes, got {}", self.payload.len()),
+                        format!(
+                            "payload must be {PING_LEN} bytes, got {}",
+                            self.payload.len()
+                        ),
                     ));
                 }
                 if self.stream != 0 {
@@ -347,21 +318,13 @@ impl HelloPayload {
 
 /// Payload of `HELLO_OK` (server → client).
 ///
-/// `transport` is `pool` (default) or `mux`; `pool_target` is the number of
-/// pre-built work connections (pool) or mux sessions (mux); `stream_window`
-/// is the per-stream window used in mux mode.
+/// `pool_target` is the number of work connections the client keeps warm.
+/// v1.1 dropped `transport` / `stream_window` together with the mux transport.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HelloOkPayload {
     pub session: String,
     pub heartbeat_sec: u64,
-    pub transport: String,
     pub pool_target: u32,
-    #[serde(default = "default_stream_window")]
-    pub stream_window: u32,
-}
-
-fn default_stream_window() -> u32 {
-    4 * 1024 * 1024
 }
 
 /// Payload of `HELLO_ERR` (server → client); `ATTACH_ERR` has the same shape.
@@ -369,14 +332,6 @@ fn default_stream_window() -> u32 {
 pub struct HelloErrPayload {
     pub code: String,
     pub message: String,
-}
-
-
-/// Payload of `OPEN` (mux).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct OpenPayload {
-    pub tunnel: String,
-    pub proto: String,
 }
 
 /// Payload of `ATTACH` (pool): `{"tunnel":"web1","mode":"https"}`.
@@ -654,7 +609,10 @@ mod tests {
         assert_eq!(encoded.len(), HEADER_LEN + frame.payload.len());
         let mut codec = FrameCodec::new();
         let mut buf = BytesMut::from(&encoded[..]);
-        let decoded = codec.decode(&mut buf).expect("decode").expect("complete frame");
+        let decoded = codec
+            .decode(&mut buf)
+            .expect("decode")
+            .expect("complete frame");
         assert_eq!(decoded, frame);
         assert!(buf.is_empty(), "buffer should be fully consumed");
     }
@@ -668,7 +626,10 @@ mod tests {
             payload: Bytes::from_static(b"abc"),
         };
         let encoded = encode_frame(&frame).unwrap();
-        assert_eq!(&encoded[..10], &[0x11, 0x7f, 0x01, 0x02, 0x03, 0x04, 0, 0, 0, 3]);
+        assert_eq!(
+            &encoded[..10],
+            &[0x11, 0x7f, 0x01, 0x02, 0x03, 0x04, 0, 0, 0, 3]
+        );
         assert_eq!(&encoded[10..], b"abc");
     }
 
@@ -676,18 +637,12 @@ mod tests {
     fn all_frame_types_roundtrip() {
         for typ in FrameType::all() {
             let frame = match typ {
-                FrameType::Data => Frame::data(7, Bytes::from_static(b"payload")),
-                FrameType::Window => Frame::window(7, 1024),
-                FrameType::Close => Frame::close(7, "bye"),
-                FrameType::Open => Frame::json(
-                    FrameType::Open,
-                    3,
-                    &OpenPayload {
-                        tunnel: "web1".into(),
-                        proto: "http".into(),
-                    },
-                )
-                .unwrap(),
+                // 0x10-0x13 are reserved (mux removed in v1.1): they must still
+                // decode so a peer that sends them gets a GOAWAY, not a hang.
+                FrameType::Data => Frame::new(FrameType::Data, 0, Bytes::new()),
+                FrameType::Window => Frame::new(FrameType::Window, 0, Bytes::new()),
+                FrameType::Close => Frame::new(FrameType::Close, 0, Bytes::new()),
+                FrameType::Open => Frame::new(FrameType::Open, 0, Bytes::new()),
                 FrameType::Ping => Frame::ping(&[1, 2, 3, 4, 5, 6, 7, 8]),
                 FrameType::Pong => Frame::pong(&[1, 2, 3, 4, 5, 6, 7, 8]),
                 FrameType::GoAway => Frame::goaway("shutdown").unwrap(),
@@ -712,9 +667,7 @@ mod tests {
                     &HelloOkPayload {
                         session: "0123456789abcdef".into(),
                         heartbeat_sec: 15,
-                        transport: "pool".into(),
                         pool_target: 16,
-                        stream_window: 4194304,
                     },
                 )
                 .unwrap(),
@@ -739,7 +692,9 @@ mod tests {
                     },
                 )
                 .unwrap(),
-                FrameType::Stats => Frame::json(FrameType::Stats, 0, &StatsPayload::default()).unwrap(),
+                FrameType::Stats => {
+                    Frame::json(FrameType::Stats, 0, &StatsPayload::default()).unwrap()
+                }
                 FrameType::Attach => Frame::json(
                     FrameType::Attach,
                     0,
@@ -783,23 +738,11 @@ mod tests {
     }
 
     #[test]
-    fn pool_frames_must_use_stream_zero() {
-        // ATTACH / ATTACH_OK / ATTACH_ERR / NEED_WORK are connection-level.
-        let bad = Frame::new(FrameType::Attach, 7, Bytes::from_static(b"{}"));
-        assert!(bad.validate().is_err());
-        let ok = Frame::new(FrameType::Attach, 0, Bytes::from_static(b"{}"));
-        assert!(ok.validate().is_ok());
-        // OPEN stays a per-stream frame.
-        let open = Frame::new(FrameType::Open, 0, Bytes::from_static(b"{}"));
-        assert!(open.validate().is_err());
-    }
-
-    #[test]
     fn data_payload_limit_is_32k() {
-        let ok = Frame::data(1, Bytes::from(vec![0u8; MAX_DATA_PAYLOAD]));
+        let ok = Frame::data(0, Bytes::from(vec![0u8; MAX_DATA_PAYLOAD]));
         roundtrip(ok);
 
-        let too_big = Frame::data(1, Bytes::from(vec![0u8; MAX_DATA_PAYLOAD + 1]));
+        let too_big = Frame::data(0, Bytes::from(vec![0u8; MAX_DATA_PAYLOAD + 1]));
         let err = encode_frame(&too_big).unwrap_err();
         assert!(matches!(err, ProtoError::TooLarge { .. }));
     }
@@ -835,7 +778,7 @@ mod tests {
         buf.put_u32(3);
         buf.put_slice(b"abc");
         // followed by a valid frame
-        let good = Frame::data(9, Bytes::from_static(b"ok"));
+        let good = Frame::data(0, Bytes::from_static(b"ok"));
         let encoded = encode_frame(&good).unwrap();
         buf.put_slice(&encoded);
         let mut codec = FrameCodec::new();
@@ -871,31 +814,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_bad_window_payload() {
-        let mut buf = BytesMut::new();
-        buf.put_u8(TYPE_WINDOW);
-        buf.put_u8(0);
-        buf.put_u32(1);
-        buf.put_u32(2);
-        buf.put_slice(&[0, 1]);
-        let mut codec = FrameCodec::new();
-        let err = codec.decode(&mut buf).unwrap_err();
-        assert!(matches!(err, ProtoError::Malformed { .. }));
-    }
-
-    #[test]
-    fn decode_rejects_stream_zero_data() {
-        let mut buf = BytesMut::new();
-        buf.put_u8(TYPE_DATA);
-        buf.put_u8(0);
-        buf.put_u32(0);
-        buf.put_u32(1);
-        buf.put_u8(b'x');
-        let mut codec = FrameCodec::new();
-        assert!(codec.decode(&mut buf).is_err());
-    }
-
-    #[test]
     fn decode_rejects_oversized_json_frame() {
         let mut buf = BytesMut::new();
         buf.put_u8(TYPE_CONFIG);
@@ -903,12 +821,15 @@ mod tests {
         buf.put_u32(0);
         buf.put_u32(MAX_OTHER_PAYLOAD as u32 + 1);
         let mut codec = FrameCodec::new();
-        assert!(matches!(codec.decode(&mut buf), Err(ProtoError::TooLarge { .. })));
+        assert!(matches!(
+            codec.decode(&mut buf),
+            Err(ProtoError::TooLarge { .. })
+        ));
     }
 
     #[test]
     fn partial_frame_returns_none_then_completes() {
-        let frame = Frame::data(5, Bytes::from_static(b"hello world"));
+        let frame = Frame::data(0, Bytes::from_static(b"hello world"));
         let encoded = encode_frame(&frame).unwrap();
         let mut codec = FrameCodec::new();
         let mut buf = BytesMut::new();
@@ -926,19 +847,11 @@ mod tests {
 
     #[test]
     fn decode_eof_mid_frame_is_error() {
-        let frame = Frame::data(1, Bytes::from_static(b"abcdef"));
+        let frame = Frame::data(0, Bytes::from_static(b"abcdef"));
         let encoded = encode_frame(&frame).unwrap();
         let mut buf = BytesMut::from(&encoded[..encoded.len() - 2]);
         let mut codec = FrameCodec::new();
         assert!(codec.decode_eof(&mut buf).is_err());
-    }
-
-    #[test]
-    fn window_delta_roundtrip() {
-        let f = Frame::window(9, 1234567);
-        assert_eq!(f.window_delta().unwrap(), 1234567);
-        let bad = Frame::new(FrameType::Window, 9, Bytes::from_static(b"abc"));
-        assert!(bad.window_delta().is_err());
     }
 
     #[test]
@@ -958,7 +871,8 @@ mod tests {
         assert_eq!(back, hello);
 
         // Contract-mandated fields only (no client_version) must still parse.
-        let raw = br#"{"magic":"PIERCE","version":1,"client_id":"home","token":"x","role":"control"}"#;
+        let raw =
+            br#"{"magic":"PIERCE","version":1,"client_id":"home","token":"x","role":"control"}"#;
         let parsed: HelloPayload = serde_json::from_slice(raw).unwrap();
         assert_eq!(parsed.client_id, "home");
         assert_eq!(parsed.role, "control");
@@ -973,16 +887,17 @@ mod tests {
         let ok = HelloOkPayload {
             session: "0123456789abcdef".into(),
             heartbeat_sec: 15,
-            transport: "pool".into(),
             pool_target: 16,
-            stream_window: 4194304,
         };
         let f = Frame::json(FrameType::HelloOk, 0, &ok).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
         assert_eq!(v["session"], "0123456789abcdef");
         assert_eq!(v["heartbeat_sec"], 15);
-        assert_eq!(v["transport"], "pool");
         assert_eq!(v["pool_target"], 16);
-        assert_eq!(v["stream_window"], 4194304);
+        assert_eq!(
+            v.as_object().unwrap().len(),
+            3,
+            "HELLO_OK carries exactly 3 fields"
+        );
     }
 }

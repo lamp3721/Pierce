@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, X } from 'lucide-react';
+import { useOverlay } from '../lib/useOverlay';
 
 interface ModalProps {
   open: boolean;
@@ -16,23 +17,11 @@ interface ModalProps {
 
 export function Modal({ open, title, subtitle, onClose, children, footer, width = 520, closeOnBackdrop = true }: ModalProps) {
   const panelRef = useRef<HTMLDivElement>(null);
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
+  useOverlay(open, onClose);
 
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closeRef.current();
-    };
-    document.addEventListener('keydown', onKey);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    const focusable = panelRef.current?.querySelector<HTMLElement>('input, textarea, select, button');
-    focusable?.focus();
-    return () => {
-      document.removeEventListener('keydown', onKey);
-      document.body.style.overflow = prevOverflow;
-    };
+    panelRef.current?.querySelector<HTMLElement>('input, textarea, select, button')?.focus();
   }, [open]);
 
   if (!open) return null;

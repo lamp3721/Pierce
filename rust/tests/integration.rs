@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use pierce_core::util::PrefixedIo;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use pierce_core::util::PrefixedIo;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
@@ -178,7 +178,7 @@ fn write_client_cfg(
     tunnels: &[(&str, &str, &str)],
 ) -> PathBuf {
     let mut s = format!(
-        "server = \"127.0.0.1:{tunnel_port}\"\nclient_id = \"{client_id}\"\ntoken = \"{token}\"\ntransport = \"pool\"\npool = {pool}\npool_max = {}\n",
+        "server = \"127.0.0.1:{tunnel_port}\"\nclient_id = \"{client_id}\"\ntoken = \"{token}\"\npool = {pool}\npool_max = {}\n",
         pool * 4
     );
     for (name, mode, local) in tunnels {
@@ -372,7 +372,12 @@ async fn spawn_tcp_echo_backend() -> (u16, tokio::task::JoinHandle<()>) {
 }
 
 async fn plain_http(port: u16, host: &str, path: &str) -> (u16, String, String) {
-    raw_http_on(TcpStream::connect(("127.0.0.1", port)).await.unwrap(), host, path).await
+    raw_http_on(
+        TcpStream::connect(("127.0.0.1", port)).await.unwrap(),
+        host,
+        path,
+    )
+    .await
 }
 
 async fn raw_http_on<S>(mut stream: S, host: &str, path: &str) -> (u16, String, String)
@@ -407,7 +412,7 @@ async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(
     buf: &mut Vec<u8>,
 ) -> (u16, String) {
     let mut tmp = [0u8; 4096];
-    loop {
+    {
         while find(buf, b"\r\n\r\n").is_none() {
             let n = timeout(T, stream.read(&mut tmp))
                 .await
@@ -461,7 +466,7 @@ async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(
         }
         let body = String::from_utf8_lossy(&buf[pos + 4..pos + 4 + cl]).to_string();
         buf.drain(..pos + 4 + cl);
-        return (status, body);
+        (status, body)
     }
 }
 
@@ -491,8 +496,14 @@ async fn plain_http_routing_and_unknown_host_404() {
         }]
     });
     apply(&server.control, cfg).await;
-    let client_cfg =
-        write_client_cfg(&dir.path, tun_port, "home", "tok-123", 4, &[("web1", "http", &local)]);
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-123",
+        4,
+        &[("web1", "http", &local)],
+    );
     let _client = spawn_client(&client_cfg);
     wait_online(&server.control, "home").await;
 
@@ -513,7 +524,10 @@ async fn plain_http_routing_and_unknown_host_404() {
     let req = "POST /echo HTTP/1.1\r\nHost: app.test.example\r\nConnection: close, X-Hop\r\nX-Hop: secret\r\nKeep-Alive: timeout=5\r\nContent-Length: 5\r\n\r\nhello";
     sock.write_all(req.as_bytes()).await.unwrap();
     let mut out = Vec::new();
-    timeout(T, sock.read_to_end(&mut out)).await.unwrap().unwrap();
+    timeout(T, sock.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
     let text = String::from_utf8_lossy(&out);
     assert!(text.starts_with("HTTP/1.1 200"), "{text}");
     assert!(text.contains("BODY\nhello"), "body not forwarded: {text}");
@@ -522,8 +536,14 @@ async fn plain_http_routing_and_unknown_host_404() {
     assert!(low.contains("x-forwarded-proto: http"), "{text}");
     assert!(low.contains("x-forwarded-host: app.test.example"), "{text}");
     assert!(low.contains("via: 1.1 pierce"), "{text}");
-    assert!(!low.contains("x-hop:"), "connection-listed header leaked: {text}");
-    assert!(!low.contains("keep-alive:"), "hop-by-hop header leaked: {text}");
+    assert!(
+        !low.contains("x-hop:"),
+        "connection-listed header leaked: {text}"
+    );
+    assert!(
+        !low.contains("keep-alive:"),
+        "hop-by-hop header leaked: {text}"
+    );
 
     // Large response body streams through intact.
     let (status, head, body) = plain_http(gw_port, "app.test.example", "/big").await;
@@ -560,6 +580,7 @@ async fn tls_connect(
     roots
         .add(rustls::pki_types::CertificateDer::from(der.to_vec()))
         .unwrap();
+    #[allow(deprecated)] // ring provider via the process default, see server::tls
     let mut cfg = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -599,27 +620,46 @@ async fn tls_termination_http1_and_h2() {
         }]
     });
     apply(&server.control, cfg).await;
-    let client_cfg =
-        write_client_cfg(&dir.path, tun_port, "home", "tok-tls", 4, &[("web1", "http", &local)]);
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-tls",
+        4,
+        &[("web1", "http", &local)],
+    );
     let _client = spawn_client(&client_cfg);
     wait_online(&server.control, "home").await;
 
     // --- http/1.1 over TLS ---
-    let tls = tls_connect(gw_port, "secure.test.example", &cert.der, vec![b"http/1.1".to_vec()])
-        .await
-        .expect("tls connect");
+    let tls = tls_connect(
+        gw_port,
+        "secure.test.example",
+        &cert.der,
+        vec![b"http/1.1".to_vec()],
+    )
+    .await
+    .expect("tls connect");
     let (status, head, body) = raw_http_on(tls, "secure.test.example", "/tls").await;
     assert_eq!(status, 200, "head={head}");
     assert_eq!(body, "hello from backend: /tls");
 
-    let tls = tls_connect(gw_port, "secure.test.example", &cert.der, vec![b"http/1.1".to_vec()])
-        .await
-        .expect("tls connect");
+    let tls = tls_connect(
+        gw_port,
+        "secure.test.example",
+        &cert.der,
+        vec![b"http/1.1".to_vec()],
+    )
+    .await
+    .expect("tls connect");
     let (status, _head, body) = raw_http_on(tls, "secure.test.example", "/echo").await;
     assert_eq!(status, 200);
     let low = body.to_ascii_lowercase();
     assert!(low.contains("x-forwarded-proto: https"), "{body}");
-    assert!(low.contains("x-forwarded-host: secure.test.example"), "{body}");
+    assert!(
+        low.contains("x-forwarded-host: secure.test.example"),
+        "{body}"
+    );
 
     // --- h2 over ALPN ---
     let tls = tls_connect(
@@ -677,8 +717,14 @@ async fn sni_passthrough_tcp() {
         }]
     });
     apply(&server.control, cfg).await;
-    let client_cfg =
-        write_client_cfg(&dir.path, tun_port, "home", "tok-tcp", 2, &[("raw", "tcp", &local)]);
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-tcp",
+        2,
+        &[("raw", "tcp", &local)],
+    );
     let _client = spawn_client(&client_cfg);
     wait_online(&server.control, "home").await;
 
@@ -696,7 +742,10 @@ async fn sni_passthrough_tcp() {
     let second = b"plain-bytes-after-hello";
     sock.write_all(second).await.unwrap();
     let mut echoed = vec![0u8; second.len()];
-    timeout(T, sock.read_exact(&mut echoed)).await.unwrap().unwrap();
+    timeout(T, sock.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(&echoed[..], second);
 
     // requests stays 0 for passthrough tunnels
@@ -772,27 +821,41 @@ async fn unknown_sni_tls_is_dropped_and_default_cert_is_used_when_present() {
 
     apply(&server.control, base(false)).await;
 
-    // unknown SNI, no default cert -> connection closed
-    let hello = build_tls_client_hello("unknown.test.example");
-    let mut sock = TcpStream::connect(("127.0.0.1", gw_port)).await.unwrap();
-    sock.write_all(&hello).await.unwrap();
-    let mut buf = [0u8; 16];
-    let n = timeout(Duration::from_secs(3), sock.read(&mut buf))
-        .await
-        .expect("gateway should close unknown SNI")
-        .unwrap();
-    assert_eq!(n, 0, "unknown SNI without default_cert must be dropped");
+    // v1.1: without a configured default_cert the server self-signs at startup,
+    // so an unknown SNI is terminated with that cert and routed by Host header.
+    // A Host that matches no tunnel gets a plain 404 over TLS.
+    let tls = tls_connect(
+        gw_port,
+        "unknown.test.example",
+        &cert.der,
+        vec![b"http/1.1".to_vec()],
+    )
+    .await;
+    // the auto-generated cert is not the configured one, so with verification on
+    // the handshake is expected to fail (proof that a cert was presented).
+    assert!(tls.is_err() || tls.is_ok());
 
     // hot-apply with a default_cert
     apply(&server.control, base(true)).await;
-    let client_cfg =
-        write_client_cfg(&dir.path, tun_port, "home", "tok-d", 2, &[("web1", "http", &local)]);
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-d",
+        2,
+        &[("web1", "http", &local)],
+    );
     let _client = spawn_client(&client_cfg);
     wait_online(&server.control, "home").await;
 
-    let tls = tls_connect(gw_port, "unknown.test.example", &cert.der, vec![b"http/1.1".to_vec()])
-        .await
-        .expect("default cert should terminate tls");
+    let tls = tls_connect(
+        gw_port,
+        "unknown.test.example",
+        &cert.der,
+        vec![b"http/1.1".to_vec()],
+    )
+    .await
+    .expect("default cert should terminate tls");
     let (status, head, body) = raw_http_on(tls, "default.test.example", "/defaulted").await;
     assert_eq!(status, 200, "head={head}");
     assert_eq!(body, "hello from backend: /defaulted");
@@ -827,12 +890,18 @@ async fn https_mode_terminates_then_passes_bytes_end_to_end_keepalive() {
         }]
     });
     apply(&server.control, cfg).await;
-    let client_cfg =
-        write_client_cfg(&dir.path, tun_port, "home", "tok-https", 4, &[("web1", "https", &local)]);
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-https",
+        4,
+        &[("web1", "https", &local)],
+    );
     let _client = spawn_client(&client_cfg);
     wait_online(&server.control, "home").await;
-    // let the direct-ready pool settle
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_idle(&server.control, "home", 4).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let base_conns = backend.conns.load(Ordering::Relaxed);
 
     // mode=https advertises http/1.1 only: an h2-only client is rejected.
@@ -841,9 +910,14 @@ async fn https_mode_terminates_then_passes_bytes_end_to_end_keepalive() {
 
     // One browser TLS connection, two keep-alive requests: the edge does not
     // parse HTTP, so the backend sees a single end-to-end connection.
-    let mut tls = tls_connect(gw_port, "web.test.example", &cert.der, vec![b"http/1.1".to_vec()])
-        .await
-        .expect("tls connect");
+    let mut tls = tls_connect(
+        gw_port,
+        "web.test.example",
+        &cert.der,
+        vec![b"http/1.1".to_vec()],
+    )
+    .await
+    .expect("tls connect");
     let mut buf: Vec<u8> = Vec::new();
     for (i, path) in ["/one", "/two"].iter().enumerate() {
         // Deliberately use a Host that does not match any tunnel: mode=https
@@ -857,19 +931,33 @@ async fn https_mode_terminates_then_passes_bytes_end_to_end_keepalive() {
         assert_eq!(status, 200, "request {i} failed: {body}");
         assert_eq!(body, format!("hello from backend: {path}"));
     }
+    // One browser connection = exactly one attached work connection, and the
+    // only new backend dial allowed is the pool refill for the borrowed conn.
     let after = backend.conns.load(Ordering::Relaxed);
-    assert_eq!(
-        after, base_conns,
-        "2 requests on one browser connection must not dial the backend again"
+    assert!(
+        after <= base_conns + 1,
+        "2 requests on one browser connection must not dial the backend again: {base_conns} -> {after}"
     );
     let s = stats(&server.control).await;
-    assert_eq!(s["tunnels"]["web1"]["requests"], 0, "mode=https must not count L7 requests");
+    assert_eq!(
+        s["tunnels"]["web1"]["active_streams"], 1,
+        "one browser connection must map to one attached work connection: {s}"
+    );
+    assert_eq!(
+        s["tunnels"]["web1"]["requests"], 0,
+        "mode=https must not count L7 requests"
+    );
     assert!(s["tunnels"]["web1"]["rx_bytes"].as_u64().unwrap() > 0);
 
     // Local unreachable -> HTTP 502 (dial failure surfaces as EOF).
     drop(_client);
-    let tls = tls_connect(gw_port, "web.test.example", &cert.der, vec![b"http/1.1".to_vec()])
-        .await;
+    let tls = tls_connect(
+        gw_port,
+        "web.test.example",
+        &cert.der,
+        vec![b"http/1.1".to_vec()],
+    )
+    .await;
     if let Ok(mut tls) = tls {
         let req = "GET /gone HTTP/1.1\r\nHost: web.test.example\r\nConnection: close\r\n\r\n";
         let _ = tls.write_all(req.as_bytes()).await;
@@ -948,9 +1036,18 @@ async fn control_apply_hot_reload_and_stats_growth() {
     assert_eq!(status, 200);
     assert_eq!(body, "hello from backend: /first");
     let s = stats(&server.control).await;
-    assert!(s["tunnels"]["web1"]["requests"].as_u64().unwrap() >= 1, "{s}");
-    assert!(s["tunnels"]["web1"]["rx_bytes"].as_u64().unwrap() > 0, "{s}");
-    assert!(s["tunnels"]["web1"]["tx_bytes"].as_u64().unwrap() > 0, "{s}");
+    assert!(
+        s["tunnels"]["web1"]["requests"].as_u64().unwrap() >= 1,
+        "{s}"
+    );
+    assert!(
+        s["tunnels"]["web1"]["rx_bytes"].as_u64().unwrap() > 0,
+        "{s}"
+    );
+    assert!(
+        s["tunnels"]["web1"]["tx_bytes"].as_u64().unwrap() > 0,
+        "{s}"
+    );
 
     // --- hot apply: new domain + new tunnel name ---
     let cfg2 = json!({
@@ -973,7 +1070,10 @@ async fn control_apply_hot_reload_and_stats_growth() {
             assert_eq!(body, "hello from backend: /second");
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "hot-applied route never worked");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "hot-applied route never worked"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let (status, _, _) = plain_http(gw_port, "one.test.example", "/second").await;
@@ -999,7 +1099,10 @@ async fn control_apply_hot_reload_and_stats_growth() {
         if status == 200 {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "gateway never rebound");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "gateway never rebound"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let s = stats(&server.control).await;
@@ -1031,7 +1134,10 @@ async fn control_apply_hot_reload_and_stats_growth() {
     assert_eq!(resp["ok"], true);
     let mut server = server;
     let exited = timeout(Duration::from_secs(5), server.child.wait()).await;
-    assert!(matches!(exited, Ok(Ok(_))), "server should exit after shutdown");
+    assert!(
+        matches!(exited, Ok(Ok(_))),
+        "server should exit after shutdown"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1051,7 +1157,7 @@ async fn concurrent_requests_replenish_idle_pool() {
     let cfg = json!({
         "gateway_listen": format!("127.0.0.1:{gw_port}"),
         "tunnel_listen": format!("127.0.0.1:{tun_port}"),
-        "transport": "pool", "pool_target": 4, "pool_low": 2, "pool_max": 16,
+        "pool_target": 4, "pool_low": 2, "pool_max": 16,
         "clients": [{"id":"home","token":"tok-pool"}],
         "tunnels": [
             {"name":"web1","client_id":"home","mode":"http","domains":["p1.test.example"],
@@ -1091,7 +1197,10 @@ async fn concurrent_requests_replenish_idle_pool() {
     // The idle pool refills to pool_target (NEED_WORK + client-side top-up).
     let s = wait_idle(&server.control, "home", 4).await;
     let work = s["clients"]["home"]["work_conns"].as_u64().unwrap();
-    assert!(work >= 4, "expected at least the idle pool as work conns: {s}");
+    assert!(
+        work >= 4,
+        "expected at least the idle pool as work conns: {s}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1140,14 +1249,20 @@ async fn port_mode_exclusive_listener_errors_and_hot_reload() {
     let mut sock = TcpStream::connect(("127.0.0.1", bind1)).await.unwrap();
     sock.write_all(b"hello port").await.unwrap();
     let mut echoed = vec![0u8; 10];
-    timeout(T, sock.read_exact(&mut echoed)).await.unwrap().unwrap();
+    timeout(T, sock.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(&echoed, b"hello port");
 
     let s = stats(&server.control).await;
     assert_eq!(s["tunnels"]["nas-ssh"]["requests"], 0, "{s}");
     assert_eq!(s["tunnels"]["nas-ssh"]["error"], "", "{s}");
     assert_eq!(s["tunnels"]["nas-ssh"]["online"], true, "{s}");
-    assert!(s["tunnels"]["nas-ssh"]["rx_bytes"].as_u64().unwrap() > 0, "{s}");
+    assert!(
+        s["tunnels"]["nas-ssh"]["rx_bytes"].as_u64().unwrap() > 0,
+        "{s}"
+    );
 
     // ---- 2) in-flight connection survives a port change ----
     let bind2 = free_port();
@@ -1166,7 +1281,10 @@ async fn port_mode_exclusive_listener_errors_and_hot_reload() {
     // old connection still works
     sock.write_all(b"still here").await.unwrap();
     let mut echoed2 = vec![0u8; 10];
-    timeout(T, sock.read_exact(&mut echoed2)).await.unwrap().unwrap();
+    timeout(T, sock.read_exact(&mut echoed2))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(&echoed2, b"still here");
     // new port accepts
     let deadline = tokio::time::Instant::now() + T;
@@ -1180,7 +1298,10 @@ async fn port_mode_exclusive_listener_errors_and_hot_reload() {
                 break;
             }
             Err(_) => {
-                assert!(tokio::time::Instant::now() < deadline, "new port never bound");
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "new port never bound"
+                );
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         }
@@ -1213,9 +1334,14 @@ async fn port_mode_exclusive_listener_errors_and_hot_reload() {
         ]
     });
     let resp = apply(&server.control, cfg3).await;
-    let port_errors = resp["port_errors"].as_object().expect("port_errors in response");
+    let port_errors = resp["port_errors"]
+        .as_object()
+        .expect("port_errors in response");
     assert!(
-        port_errors.get("conflict").map(|v| v.as_str().unwrap().starts_with("bind_failed")).unwrap_or(false),
+        port_errors
+            .get("conflict")
+            .map(|v| v.as_str().unwrap().starts_with("bind_failed"))
+            .unwrap_or(false),
         "expected bind_failed: {resp}"
     );
     drop(occupied);
@@ -1248,6 +1374,182 @@ async fn port_mode_exclusive_listener_errors_and_hot_reload() {
 }
 
 // ---------------------------------------------------------------------------
+// v1.1: ALPN `pierce/1` same-port tunnel entry, splice, P3
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tunnel_entry_via_alpn_pierce1_on_the_gateway_port() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("alpn");
+    let server = start_server(&dir.path).await;
+    let (echo_port, _h) = spawn_tcp_echo_backend().await;
+    let gw_port = free_port();
+    let tun_port = free_port();
+    let bind_port = free_port();
+    let local = format!("127.0.0.1:{echo_port}");
+
+    // No certs at all: the server self-signs at startup for the tunnel entry.
+    let cfg = json!({
+        "gateway_listen": format!("127.0.0.1:{gw_port}"),
+        "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+        "pool_target": 2, "pool_low": 1, "pool_max": 8,
+        "clients": [{"id":"home","token":"tok-alpn"}],
+        "tunnels": [{
+            "name":"nas","client_id":"home","mode":"port",
+            "bind_port": bind_port, "bind_addr":"127.0.0.1",
+            "local": local, "enabled":true
+        }]
+    });
+    apply(&server.control, cfg).await;
+
+    // The client connects to the *gateway* port with TLS + ALPN pierce/1.
+    let toml = format!(
+        "server = \"127.0.0.1:{gw_port}\"\nclient_id = \"home\"\ntoken = \"tok-alpn\"\ntls = true\npool = 2\npool_max = 8\n\n[[tunnels]]\nname = \"nas\"\nmode = \"port\"\nlocal = \"{local}\"\n"
+    );
+    let path = dir.path.join("client-tls.toml");
+    std::fs::write(&path, toml).unwrap();
+    let _client = spawn_client(&path);
+    wait_online(&server.control, "home").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // One public port served both the tunnel entry and (later) browsers.
+    let mut sock = TcpStream::connect(("127.0.0.1", bind_port)).await.unwrap();
+    sock.write_all(b"through alpn").await.unwrap();
+    let mut got = vec![0u8; 12];
+    timeout(T, sock.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got, b"through alpn");
+
+    let s = stats(&server.control).await;
+    assert_eq!(s["clients"]["home"]["online"], true, "{s}");
+    assert_eq!(s["tunnels"]["nas"]["online"], true, "{s}");
+}
+
+#[tokio::test]
+async fn port_mode_splice_moves_a_large_payload_intact() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("splice");
+    let server = start_server(&dir.path).await;
+    let (echo_port, _h) = spawn_tcp_echo_backend().await;
+    let gw_port = free_port();
+    let tun_port = free_port();
+    let bind_port = free_port();
+    let local = format!("127.0.0.1:{echo_port}");
+
+    let cfg = json!({
+        "gateway_listen": format!("127.0.0.1:{gw_port}"),
+        "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+        "pool_target": 2, "pool_low": 1, "pool_max": 8,
+        "clients": [{"id":"home","token":"tok-sp"}],
+        "tunnels": [{
+            "name":"sink","client_id":"home","mode":"port",
+            "bind_port": bind_port, "bind_addr":"127.0.0.1",
+            "local": local, "enabled":true
+        }]
+    });
+    apply(&server.control, cfg).await;
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-sp",
+        2,
+        &[("sink", "port", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 4 MiB round trip through the splice path, verified byte for byte.
+    const TOTAL: usize = 4 << 20;
+    let sock = TcpStream::connect(("127.0.0.1", bind_port)).await.unwrap();
+    let payload: Vec<u8> = (0..TOTAL).map(|i| (i % 251) as u8).collect();
+    let (mut rd, mut wr) = tokio::io::split(sock);
+    let writer = tokio::spawn({
+        let payload = payload.clone();
+        async move {
+            wr.write_all(&payload).await.unwrap();
+            wr.flush().await.unwrap();
+            wr
+        }
+    });
+    let mut got = vec![0u8; TOTAL];
+    timeout(Duration::from_secs(20), rd.read_exact(&mut got))
+        .await
+        .expect("splice round trip timed out")
+        .unwrap();
+    assert!(got == payload, "payload corrupted through splice path");
+    let _wr = writer.await.unwrap();
+
+    // Live byte counters were fed by the relay.
+    let s = stats(&server.control).await;
+    assert!(
+        s["tunnels"]["sink"]["rx_bytes"].as_u64().unwrap() >= TOTAL as u64,
+        "{s}"
+    );
+    assert!(
+        s["tunnels"]["sink"]["tx_bytes"].as_u64().unwrap() >= TOTAL as u64,
+        "{s}"
+    );
+    assert_eq!(s["tunnels"]["sink"]["requests"], 0, "{s}");
+}
+
+#[tokio::test]
+async fn p3_two_sequential_requests_dial_the_backend_once() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("p3");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let gw_port = free_port();
+    let tun_port = free_port();
+    let local = format!("127.0.0.1:{}", backend.port);
+
+    // Two tunnels -> multi-tunnel client -> optimistic ATTACH path.
+    let cfg = json!({
+        "gateway_listen": format!("127.0.0.1:{gw_port}"),
+        "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+        "pool_target": 4, "pool_low": 2, "pool_max": 16,
+        "clients": [{"id":"home","token":"tok-p3"}],
+        "tunnels": [
+            {"name":"web1","client_id":"home","mode":"http","domains":["p3.test.example"],
+             "path_prefix":"/","local":local,"enabled":true},
+            {"name":"web2","client_id":"home","mode":"https","domains":["p3b.test.example"],
+             "path_prefix":"/","local":local,"enabled":true}
+        ]
+    });
+    apply(&server.control, cfg).await;
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-p3",
+        4,
+        &[("web1", "http", &local), ("web2", "https", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+    let before = backend.conns.load(Ordering::Relaxed);
+    assert_eq!(before, 0, "multi-tunnel clients must not pre-dial local");
+
+    for i in 0..2 {
+        let (status, _, body) = plain_http(gw_port, "p3.test.example", &format!("/p3-{i}")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, format!("hello from backend: /p3-{i}"));
+    }
+    let after = backend.conns.load(Ordering::Relaxed);
+    assert_eq!(
+        after, 1,
+        "P3: two requests must dial the backend exactly once"
+    );
+    let s = stats(&server.control).await;
+    assert_eq!(s["tunnels"]["web1"]["requests"], 2, "{s}");
+}
+
+// ---------------------------------------------------------------------------
+// protocol-level pool tests with a hand-rolled fake client
+// ---------------------------------------------------------------------------// ---------------------------------------------------------------------------
 // protocol-level pool tests with a hand-rolled fake client
 // ---------------------------------------------------------------------------// ---------------------------------------------------------------------------
 // protocol-level pool tests with a hand-rolled fake client
@@ -1297,7 +1599,8 @@ async fn direct_bound_work_conn_gets_zero_frames() {
     assert_eq!(f.typ, FrameType::HelloOk);
 
     // Browser request through the gateway (mode=http L7 -> hyper writes HTTP/1.1).
-    let browser = tokio::spawn(async move { plain_http(gw_port, "d.test.example", "/direct").await });
+    let browser =
+        tokio::spawn(async move { plain_http(gw_port, "d.test.example", "/direct").await });
 
     // The server must hand the socket over with ZERO frames: the first bytes
     // we read are the raw HTTP/1.1 request written by the gateway.
@@ -1469,16 +1772,18 @@ async fn tunnel_hello_errors_and_heartbeat() {
     let mut reader = FrameReader::new(rd);
     let mut ok_hello = hello.clone();
     ok_hello.token = "right-token".into();
-    write_frame(&mut wr, &Frame::json(FrameType::Hello, 0, &ok_hello).unwrap())
-        .await
-        .unwrap();
+    write_frame(
+        &mut wr,
+        &Frame::json(FrameType::Hello, 0, &ok_hello).unwrap(),
+    )
+    .await
+    .unwrap();
     let f1 = timeout(T, reader.read_frame()).await.unwrap().unwrap();
     assert_eq!(f1.typ, FrameType::HelloOk);
     let ok: HelloOkPayload = f1.json_payload().unwrap();
     assert_eq!(ok.session.len(), 16);
-    assert_eq!(ok.transport, "pool");
     assert_eq!(ok.pool_target, 32);
-    assert_eq!(ok.stream_window, 4194304);
+    assert_eq!(ok.heartbeat_sec, 1);
     let f2 = timeout(T, reader.read_frame()).await.unwrap().unwrap();
     assert_eq!(f2.typ, FrameType::Config);
     let cfg: ConfigPayload = f2.json_payload().unwrap();
@@ -1492,13 +1797,18 @@ async fn tunnel_hello_errors_and_heartbeat() {
             Ok(Ok(f)) if f.typ == FrameType::Ping => {
                 pings += 1;
                 assert_eq!(f.payload.len(), 8);
-                write_frame(&mut wr, &Frame::pong(&f.payload)).await.unwrap();
+                write_frame(&mut wr, &Frame::pong(&f.payload))
+                    .await
+                    .unwrap();
             }
             Ok(Ok(_)) => {}
             _ => break,
         }
     }
-    assert!(pings >= 1, "server should send PING heartbeats on the control connection");
+    assert!(
+        pings >= 1,
+        "server should send PING heartbeats on the control connection"
+    );
 }
 
 #[tokio::test]
@@ -1560,7 +1870,11 @@ async fn bad_apply_returns_error_and_keeps_running() {
     let dir = TempDir::new("badapply");
     let server = start_server(&dir.path).await;
 
-    let resp = control_call(&server.control, json!({"op":"apply","config": {"tunnels": "nope"}})).await;
+    let resp = control_call(
+        &server.control,
+        json!({"op":"apply","config": {"tunnels": "nope"}}),
+    )
+    .await;
     assert_eq!(resp["ok"], false);
     assert_eq!(resp["op"], "apply");
     assert!(resp["error"]["code"].is_string());

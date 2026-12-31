@@ -66,7 +66,6 @@ gateway_listen  = "$GW"
 tunnel_listen   = "$TUNNEL"
 admin_user      = "admin"
 admin_password  = "admin123"
-transport       = "pool"
 pool_target     = 32
 pool_low        = 8
 pool_max        = 128
@@ -106,11 +105,11 @@ cat > "$WORK/client.toml" <<EOF
 server    = "$TUNNEL"
 client_id = "$CID"
 token     = "$CTOKEN"
-transport = "pool"
 pool      = 32
 pool_max  = 128
 EOF
 "$ROOT/rust/target/release/pierce-core" client --config "$WORK/client.toml" > "$WORK/client.log" 2>&1 &
+CLIENT_PID=$!
 sleep 2
 curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;c=json.load(sys.stdin)["clients"][0];print("  client online=%s work_conns=%s idle=%s"%(c["online"],c["work_conns"],c["idle_conns"]))'
 
@@ -154,10 +153,15 @@ R=$(curl -s -o /dev/null -w '%{http_code}' "$API/tunnels")
 [ "$R" = "200" ] && ok "SPA 回退：/tunnels → 200" || bad "SPA 回退 $R"
 
 say "9. 热生效：新增一条 port 隧道（不重启）"
-mk "{\"name\":\"nas-http2\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":18082,\"local\":\"127.0.0.1:19002\",\"enabled\":true}" >/dev/null
+HOT_PORT=""
+for p in $(seq 18082 18090); do
+  if ! (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then HOT_PORT=$p; break; fi
+done
+[ -n "$HOT_PORT" ] || { echo "  no free port for hot-reload test"; HOT_PORT=18082; }
+mk "{\"name\":\"nas-http2\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":$HOT_PORT,\"local\":\"127.0.0.1:19002\",\"enabled\":true}" >/dev/null
 sleep 1
-R=$(curl -s --max-time 5 "http://127.0.0.1:18082/")
-check "热生效：新端口 18082 立刻可用 → WEB2" "WEB2-OK" "$R"
+R=$(curl -s --max-time 5 "http://127.0.0.1:$HOT_PORT/")
+check "热生效：新端口 $HOT_PORT 立刻可用 → WEB2" "WEB2-OK" "$R"
 
 say "10. 端口占用 → port_errors 只影响该隧道"
 curl -s -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
@@ -172,7 +176,7 @@ for t in json.load(sys.stdin)["tunnels"]:
 '
 curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18443/" | grep -q WEB2-OK && ok "冲突隧道不影响其它隧道（api 仍 200）" || bad "冲突影响了其它隧道"
 
-say "11. 性能（环回，仅供参考）"
+say "12. 性能（环回，仅供参考）"
 dd if=/dev/zero of="$WORK/www1/big.bin" bs=1M count=200 2>/dev/null
 B0=$(curl -s -o /dev/null -w '%{speed_download}' "http://127.0.0.1:19001/big.bin")
 B1=$(curl -s -o /dev/null -w '%{speed_download}' "http://127.0.0.1:$PORT_TUNNEL/big.bin")
@@ -188,6 +192,25 @@ print("  吞吐: 直连 %.0f MB/s | port 模式 %.0f MB/s (%.0f%%) | https 模�
   b0,b1,100*b1/b0,b2,100*b2/b0))
 print("  延迟(https, 小响应): p50 %.2f ms  p99 %.2f ms  (n=%d)"%(lat[len(lat)//2],lat[int(len(lat)*0.99)-1],len(lat)))
 PYEOF
+
+say "11. 同端口隧道入口：只开 18443（TLS + ALPN pierce/1）"
+kill $CLIENT_PID 2>/dev/null; sleep 0.5
+cat > "$WORK/client.toml" <<EOF
+server    = "127.0.0.1:18443"
+tls       = true
+client_id = "$CID"
+token     = "$CTOKEN"
+pool      = 32
+pool_max  = 128
+EOF
+"$ROOT/rust/target/release/pierce-core" client --config "$WORK/client.toml" > "$WORK/client-alpn.log" 2>&1 &
+CLIENT_PID=$!
+sleep 3
+curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;c=json.load(sys.stdin)["clients"][0];print("  client(ALPN 18443) online=%s work_conns=%s idle=%s"%(c["online"],c["work_conns"],c["idle_conns"]))'
+R=$(curl -sk --max-time 5 --resolve "app.example.com:18443:127.0.0.1" "https://app.example.com:18443/")
+check "ALPN 入口：客户端连 18443 上线后 https 模式仍通 → WEB1" "WEB1-OK" "$R"
+R=$(curl -s --max-time 5 "http://127.0.0.1:$PORT_TUNNEL/")
+check "ALPN 入口：port 模式仍通 → WEB1" "WEB1-OK" "$R"
 
 say "结果"
 echo "  PASS=$PASS FAIL=$FAIL"

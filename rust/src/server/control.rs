@@ -109,7 +109,11 @@ async fn handle_line(state: &Arc<ServerState>, line: &str) -> (Option<String>, b
                     Ok(cfg) => cfg,
                     Err(e) => {
                         return (
-                            Some(err_resp("apply", "bad_request", format!("invalid config: {e}"))),
+                            Some(err_resp(
+                                "apply",
+                                "bad_request",
+                                format!("invalid config: {e}"),
+                            )),
                             false,
                         )
                     }

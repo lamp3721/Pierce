@@ -66,11 +66,11 @@ React 控制台 (web/)  ──REST+SSE──▶  pierced (go/)  ──unix NDJSO
 
 | # | 决策 | 理由 |
 |---|---|---|
-| D1 | 数据面默认 `transport=pool`（用了就补的连接池），`mux` 可选 | 无跨连接队头阻塞、大文件不饿死页面请求、1:1 可 `splice` 零拷贝；frp 的 `poolCount` 只在 `tcpMux=false` 生效（`client/connector.go:141-149`） |
+| D1 | 数据面只有 `pool`（用了就补的连接池）；v1.1 起 **mux 已删除** | 无跨连接队头阻塞、大文件不饿死页面请求、1:1 可 `splice` 零拷贝；frp 的 `poolCount` 只在 `tcpMux=false` 生效（`client/connector.go:141-149`） |
 | D2 | **边缘默认不解析 HTTP** | 省掉 h2↔h1.1 转换与 hop-by-hop/chunked/Upgrade 的实现与 bug 面；CPU、延迟都更低 |
 | D3 | 三档模式 `tcp`/`https`/`http`，默认 `https` | 证书归属与功能按需选择：内网有证书→透传；内网只有 HTTP→终止直通；要 h2/path/XFF→L7 |
 | D4 | Rust 数据面 + Go 控制面 + React 控制台 | 转发热点给 Rust（tokio 多线程、零拷贝）；管理面给 Go（生态与开发效率）；控制台独立构建、由 Go 托管 |
-| D5 | 单端口兼作隧道入口（TLS ALPN `pierce/1`） | 防火墙只开一个口；与浏览器 ALPN 分流，不影响正常 HTTPS |
+| D5 | 单端口兼作隧道入口（TLS ALPN `pierce/1`，v1.1 落地） | 防火墙只开一个口；与浏览器 ALPN 分流，不影响正常 HTTPS |
 | D6 | 控制面与数据面用 unix socket NDJSON 解耦 | Go 不碰字节；Rust 不碰持久化；两侧可独立重启 |
 | D8 | **`mode=port` 端口直达**：服务端独占绑定 `bind_port`，accept 即借 work 连接搬字节，不嗅探不解析；支持 1:1 映射任意内网端口（80/443/22/3306） | 端口映射类需求不该被迫走网关路由；这是最快路径，也是 frp `tcp` 类型的等价物 |
 | D7 | **直连优先，零握手**：单隧道客户端 = 绑定直连（work 连接预拨内网、网关直接 splice、零帧）；多隧道 = 乐观 ATTACH（不等确认就转发首包）；删除 `ATTACH_OK`/`ATTACH_ERR` | 每新建浏览器连接省 1 个 RTT；单客户端单服务时整个系统退化成一个端口转发器 |
@@ -91,20 +91,20 @@ React 控制台 (web/)  ──REST+SSE──▶  pierced (go/)  ──unix NDJSO
 | P8 | 配置热生效 | `apply` 后 ≤ 1 s 生效，不断已有连接 |
 | P9 | **多页面并发**：3 个页面（各 6 连接 = 18 并发）+ 1 个大文件下载同时进行 | 页面加载时间相对空载劣化 ≤ 2×；大文件不吃死小请求 |
 | P10 | 单流 vs 16 流吞吐（环回） | 16 流 ≥ 8× 单流（证明池能聚合带宽） |
-| P11 | **端口直达**（`mode=port`）吞吐 | 与裸 TCP 转发差距 ≤ 5%（零解析、零握手） |
+| P11 | **端口直达**（`mode=port`）吞吐 | 与裸 TCP 转发差距 ≤ 5%（v1.0 为 79%，v1.1 用 `splice` 零拷贝补齐） |
 
 ### 7.1 快路径清单（「用尽一切办法加快传输速度」）
 
 | 层 | 手段 |
 |---|---|
 | 协议 | 零握手（绑定直连 0 帧；乐观 ATTACH 不等确认）；控制面不参与数据面 |
-| 拷贝 | Linux 双向 `splice(2)` 零用户态拷贝；其他平台 `copy_buf` + 64 KiB 复用缓冲 |
+| 拷贝 | **Linux 双向 `splice(2)` 零用户态拷贝（v1.1 硬要求）**；其他平台 `copy_buf` + 64 KiB 复用缓冲 |
 | 内核 | `TCP_NODELAY`、`TCP_QUICKACK`、backlog ≥ 4096、`SO_REUSEPORT` 每核 accept loop、内核自动调优 socket 缓冲、建议开启 BBR |
 | TLS | TLS 1.3 + session tickets；`mode=https` 只宣告 http/1.1；kTLS 零拷贝（路线图） |
 | 调度 | tokio 多线程 runtime；统计原子计数不拿锁；空闲连接不预分配缓冲 |
 | 建连 | 客户端启动即建满 `pool_target`(32)；补池与转发并行；单隧道时预拨内网（就绪池） |
 | 并发 | **池大小 = 并发连接数**：一个页面（h1.1）约 6 条连接，默认 32 条覆盖 ~5 个页面并发；不够时 `NEED_WORK` 自动补到 `pool_max`(128) |
-| 可选 | `mode=http` 可加 gzip/brotli（文本省 70% 字节）；`transport=quic`（UDP 可用时） |
+| 可选 | `mode=http` 可加 gzip/brotli（文本省 70% 字节）；QUIC 传输（UDP 可用时，路线图） |
 
 ## 8. 测试计划
 
@@ -145,5 +145,17 @@ React 控制台 (web/)  ──REST+SSE──▶  pierced (go/)  ──unix NDJSO
 | 13 | `CONFIG` 帧字段改为 `mode`（`http`/`https`/`tcp`，缺省 `https`），client TOML 同步改 `mode`（**已更新契约**） |
 | 14 | `HELLO_OK` 增加 `stream_window`（仅 mux 用），客户端不再需要本地配置（**已更新契约**） |
 | 15 | §2 措辞修正：pool 模式「取空闲连接」；mux 模式才按「在飞流最少」（**已更新契约**） |
-| 16 | 每隧道复用池上限以 `http_idle_per_tunnel=32` 为准；`pool_max=64` 是单客户端 work 连接总数上限（**已更新契约**） |
-| 17 | 内存预算：**空闲未附着连接不预分配读写缓冲**，附着后按需分配；默认 16 条池 → 稳态 < 5 MiB/客户端 |
+| 16 | 每隧道复用池上限以 `http_idle_per_tunnel=32` 为准；`pool_max=128` 是单客户端 work 连接总数上限（**已更新契约**） |
+| 17 | 内存预算：**空闲未附着连接不预分配读写缓冲**，附着后按需分配；默认 32 条池 → 稳态 < 5 MiB/客户端 |
+
+## 11. v1.1「优化 + 优雅」清单（本轮目标）
+
+| 项 | 内容 | 验收 |
+|---|---|---|
+| O1 | 直通路径（port/https/tcp）双向 `splice(2)` 零拷贝 | P11：port 吞吐与直连差距 ≤ 5% |
+| O2 | 同端口隧道入口：网关 TLS ALPN `pierce/1`；未配 `default_cert` 时启动自动生成自签证书；client `tls = true` | e2e 新增用例：只用 18443 一个端口完成客户端接入 + 四档模式 |
+| O3 | **删除 mux**：`mux.rs`、`transport` / `stream_window` 字段、相关分支 | 代码量下降；`grep -r transport rust/ go/` 为空 |
+| O4 | 结构优雅：`gateway.rs`（40KB）拆成 sniff / tls / router / forward；池收敛为一个 `Pool` 结构（就绪/空闲/复用三态） | `cargo clippy -- -D warnings`、`cargo fmt --check`、`go vet`、`tsc --noEmit` 全绿 |
+| O5 | 热路径无 `unwrap()`/`panic!`；错误统一 `PierceError` 枚举 | clippy 断言 + 抽查 |
+| O6 | 文档：根 `README.md`（一页讲清 + 快速开始 + 架构图 + 目录索引）；`Makefile`（build / e2e / dev） | 新人按 README 三条命令起得来 |
+| O7 | 补齐验收：P5 内存、P6 CPU、P3 复用断言 | `docs/e2e.md` 更新实测 |

@@ -43,6 +43,7 @@ func (s *Server) Handler() http.Handler {
 
 	protected := http.NewServeMux()
 	protected.HandleFunc("GET /api/auth/me", s.handleMe)
+	protected.HandleFunc("POST /api/auth/password", s.handleChangePassword)
 	protected.HandleFunc("GET /api/overview", s.handleOverview)
 	protected.HandleFunc("GET /api/tunnels", s.handleListTunnels)
 	protected.HandleFunc("POST /api/tunnels", s.handleCreateTunnel)
@@ -54,6 +55,8 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("GET /api/certs", s.handleListCerts)
 	protected.HandleFunc("POST /api/certs", s.handleCreateCert)
 	protected.HandleFunc("DELETE /api/certs/{id}", s.handleDeleteCert)
+	protected.HandleFunc("GET /api/settings", s.handleGetSettings)
+	protected.HandleFunc("PUT /api/settings", s.handlePutSettings)
 	protected.HandleFunc("GET /api/events", s.handleEvents)
 	protected.HandleFunc("/api/", s.handleAPINotFound)
 
@@ -90,20 +93,17 @@ func (s *Server) applyConfig() {
 	}
 }
 
-// effectivePortRange returns the configured allowed bind_port range
-// (config port_range takes precedence over the settings table).
+// effectivePortRange returns the effective allowed bind_port range
+// (SQLite settings override the TOML default).
 func (s *Server) effectivePortRange() string {
-	if s.cfg != nil {
-		if v := strings.TrimSpace(s.cfg.PortRange); v != "" {
-			return v
+	rs, err := s.effectiveSettings()
+	if err != nil {
+		if s.cfg != nil {
+			return strings.TrimSpace(s.cfg.PortRange)
 		}
+		return ""
 	}
-	if s.store != nil {
-		if v, ok, err := s.store.GetSetting("port_range"); err == nil && ok {
-			return strings.TrimSpace(v)
-		}
-	}
-	return ""
+	return strings.TrimSpace(rs.PortRange)
 }
 
 func (s *Server) portAllowed(port int) bool {

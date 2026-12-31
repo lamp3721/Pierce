@@ -205,23 +205,32 @@ mod tests {
             tunnel("api2", "http", &["app.example.com"], "/api/v2"),
             tunnel("other", "http", &["other.example.com"], "/"),
         ]);
+        assert_eq!(table.lookup("app.example.com", "/").unwrap().tunnel, "root");
         assert_eq!(
-            table.lookup("app.example.com", "/").unwrap().tunnel,
-            "root"
-        );
-        assert_eq!(
-            table.lookup("APP.example.com:443", "/api/x").unwrap().tunnel,
+            table
+                .lookup("APP.example.com:443", "/api/x")
+                .unwrap()
+                .tunnel,
             "api"
         );
         assert_eq!(
             table.lookup("app.example.com", "/api/v2/x").unwrap().tunnel,
             "api2"
         );
-        assert_eq!(table.lookup("other.example.com", "/").unwrap().tunnel, "other");
+        assert_eq!(
+            table.lookup("other.example.com", "/").unwrap().tunnel,
+            "other"
+        );
         assert!(table.lookup("unknown.example.com", "/").is_none());
         // segment boundary: /api does not match /apifoo
-        assert_eq!(table.lookup("app.example.com", "/apifoo").unwrap().tunnel, "root");
-        assert_eq!(table.lookup("app.example.com", "/api").unwrap().tunnel, "api");
+        assert_eq!(
+            table.lookup("app.example.com", "/apifoo").unwrap().tunnel,
+            "root"
+        );
+        assert_eq!(
+            table.lookup("app.example.com", "/api").unwrap().tunnel,
+            "api"
+        );
     }
 
     #[test]
@@ -247,7 +256,10 @@ mod tests {
             tunnel("wide", "http", &["*.example.com"], "/"),
             tunnel("exact", "http", &["x.b.example.com"], "/"),
         ]);
-        assert_eq!(table2.lookup("x.b.example.com", "/").unwrap().tunnel, "exact");
+        assert_eq!(
+            table2.lookup("x.b.example.com", "/").unwrap().tunnel,
+            "exact"
+        );
     }
 
     #[test]
@@ -256,7 +268,10 @@ mod tests {
             tunnel("web", "https", &["app.example.com"], "/only"),
             tunnel("raw", "tcp", &["raw.example.com"], "/x"),
         ]);
-        assert_eq!(table.lookup("app.example.com", "/other").unwrap().tunnel, "web");
+        assert_eq!(
+            table.lookup("app.example.com", "/other").unwrap().tunnel,
+            "web"
+        );
         assert_eq!(table.lookup("raw.example.com", "/").unwrap().tunnel, "raw");
     }
 

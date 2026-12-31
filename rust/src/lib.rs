@@ -1,13 +1,17 @@
 //! pierce-core: the Rust data plane for Pierce.
 //!
 //! * [`proto`] — 10-byte header frame codec for the tunnel wire protocol.
-//! * [`mux`] — stream multiplexing with per-stream flow control.
+//! * [`io`] — one boxed stream type for every tunnel-side socket.
+//! * [`splice`] — Linux `splice(2)` zero-copy relay.
 //! * [`server`] — public gateway (SNI/Host routing) + tunnel listener + unix control port.
 //! * [`client`] — outbound tunnel client.
 
 pub mod config;
-pub mod mux;
+pub mod error;
+pub mod io;
 pub mod proto;
+pub mod relay;
+pub mod splice;
 pub mod util;
 
 pub mod server;

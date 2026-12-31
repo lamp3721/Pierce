@@ -1,56 +1,38 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Check, Copy, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { useState } from 'react';
+import { Plus, Trash2 } from 'lucide-react';
 import { Card } from '../components/Card';
+import { CodeBlock } from '../components/CodeBlock';
 import { Table } from '../components/Table';
 import type { Column } from '../components/Table';
 import { ConfirmDialog, Modal } from '../components/Modal';
+import { ErrorBanner, RefreshButton } from '../components/State';
 import { StatusDot } from '../components/StatusDot';
 import { useToast } from '../components/Toast';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
 import type { Client } from '../lib/types';
 import { formatDate, formatDuration } from '../lib/format';
+import { useLoader } from '../lib/useLoader';
 
 export function Clients() {
   const toast = useToast();
-  const [clients, setClients] = useState<Client[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const { data, loading, error, reload } = useLoader(api.clients, '加载客户端失败', 5000);
+  const clients = data?.clients ?? [];
 
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState('');
   const [issued, setIssued] = useState<{ client: Client; token: string } | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [connect, setConnect] = useState({ server: `${window.location.hostname}:7000`, pool: 32 });
 
   const [pendingDelete, setPendingDelete] = useState<Client | null>(null);
   const [deleting, setDeleting] = useState(false);
-
-  const load = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
-    try {
-      const res = await api.clients();
-      setClients(res.clients);
-      setError('');
-    } catch (e) {
-      setError(e instanceof ApiError ? e.message : '加载客户端失败');
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-    const timer = window.setInterval(() => void load(true), 5000);
-    return () => window.clearInterval(timer);
-  }, [load]);
 
   const openCreate = () => {
     setName('');
     setFormError('');
     setIssued(null);
-    setCopied(false);
     setCreateOpen(true);
   };
 
@@ -65,25 +47,21 @@ export function Clients() {
     try {
       const res = await api.createClient(trimmed);
       setIssued(res);
-      setCopied(false);
       toast.success(`客户端 ${res.client.name} 已创建`);
-      void load(true);
+      void reload(true);
+      // 尽量用真实设置拼出可直接复制的 client.toml
+      try {
+        const { settings } = await api.settings();
+        const [host, port] = settings.tunnel_listen.split(':');
+        const serverHost = !host || host === '0.0.0.0' || host === '::' ? window.location.hostname : host;
+        setConnect({ server: `${serverHost}:${port || '7000'}`, pool: settings.pool_target });
+      } catch {
+        /* 设置读不到就用默认值 */
+      }
     } catch (e) {
       setFormError(e instanceof ApiError ? e.message : '创建失败');
     } finally {
       setCreating(false);
-    }
-  };
-
-  const copyToken = async () => {
-    if (!issued) return;
-    try {
-      await navigator.clipboard.writeText(issued.token);
-      setCopied(true);
-      toast.success('token 已复制到剪贴板');
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      toast.error('复制失败，请手动选择文本复制');
     }
   };
 
@@ -94,7 +72,7 @@ export function Clients() {
       await api.deleteClient(pendingDelete.id);
       toast.success(`已删除客户端 ${pendingDelete.name}`);
       setPendingDelete(null);
-      void load(true);
+      void reload(true);
     } catch (e) {
       toast.error(e instanceof ApiError ? e.message : '删除失败');
     } finally {
@@ -182,14 +160,11 @@ export function Clients() {
     <>
       <Card
         title="客户端"
-        subtitle={`共 ${clients.length} 个客户端，在线 ${clients.filter((c) => c.online).length} 个`}
+        subtitle={`共 ${clients.length} 个 · 在线 ${clients.filter((c) => c.online).length} 个`}
         flush
         actions={
           <>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void load()} disabled={loading}>
-              <RefreshCw size={14} />
-              刷新
-            </button>
+            <RefreshButton onClick={() => void reload()} loading={loading} />
             <button type="button" className="btn btn-primary btn-sm" onClick={openCreate}>
               <Plus size={15} />
               新建客户端
@@ -198,11 +173,17 @@ export function Clients() {
         }
       >
         {error && (
-          <div className="banner" style={{ margin: 14 }}>
-            {error}
+          <div className="banner-embed">
+            <ErrorBanner message={error} onRetry={() => void reload()} retrying={loading} />
           </div>
         )}
-        <Table columns={columns} rows={clients} rowKey={(c) => c.id} loading={loading} emptyText="还没有客户端，点击「新建客户端」生成接入 token" />
+        <Table
+          columns={columns}
+          rows={clients}
+          rowKey={(c) => c.id}
+          loading={loading}
+          emptyText="暂无客户端 — 点击右上角「新建客户端」生成一次性接入 token"
+        />
       </Card>
 
       <Modal
@@ -210,7 +191,7 @@ export function Clients() {
         title={issued ? '客户端已创建' : '新建客户端'}
         subtitle={issued ? '请立即保存接入 token，它只会显示这一次' : '客户端名用于区分接入端，例如 home / office-nas'}
         onClose={() => setCreateOpen(false)}
-        width={issued ? 560 : 460}
+        width={issued ? 620 : 460}
         footer={
           issued ? (
             <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(false)}>
@@ -235,16 +216,21 @@ export function Clients() {
               <div style={{ fontSize: 12.5, color: 'var(--text-dim)' }}>
                 客户端 <b className="mono">{issued.client.name}</b>（id: <span className="mono">{issued.client.id}</span>）
               </div>
-              <div className="token-value">{issued.token}</div>
-              <div className="copy-row">
-                <button type="button" className="btn btn-sm" onClick={() => void copyToken()}>
-                  {copied ? <Check size={14} /> : <Copy size={14} />}
-                  {copied ? '已复制' : '复制 token'}
-                </button>
-                <span className="hint">写入 pierce-core client 配置的 token 字段</span>
-              </div>
+              <CodeBlock title="一次性接入 token（只显示这一次）" code={issued.token} copiedText="token 已复制" />
+              <div className="hint">关闭后无法再次查看该 token；若丢失请删除该客户端后重新创建。</div>
             </div>
-            <div className="hint">关闭后无法再次查看该 token；若丢失请删除该客户端后重新创建。</div>
+
+            <CodeBlock
+              title="client.toml（可直接保存使用）"
+              code={`server    = "${connect.server}"\nclient_id = "${issued.client.id}"\ntoken     = "${issued.token}"\npool      = ${connect.pool}`}
+              copiedText="client.toml 已复制"
+            />
+
+            <CodeBlock
+              title="启动客户端"
+              code={`pierce-core client --config client.toml`}
+              copiedText="启动命令已复制"
+            />
           </div>
         ) : (
           <div className="form-stack">

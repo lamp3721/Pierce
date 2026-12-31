@@ -26,12 +26,12 @@ pierce-core server --control unix:/<data_dir>/control.sock
 
 ## 1. 隧道线协议（TCP，隧道端口 :7000）
 
-两种传输模式（`transport`，**默认 `pool`**）：
+数据面只有一种：**pool（用了就补的连接池）**——一条 work 连接承载一条连接，无分帧、无跨连接队头阻塞、可 `splice` 零拷贝、内核公平调度。
+（v1.1 起 **mux 传输已移除**，帧 0x10–0x13 保留不用；`transport` / `stream_window` 字段一并删除。）
 
-- **`pool`（默认，用了就补的连接池）**：一条 work 连接承载一条连接；无分帧、无跨连接队头阻塞、可零拷贝（splice）、内核公平调度。
-- **`mux`（可选）**：work 连接上做流多路复用，保留给「连接数受限 / 高 RTT 突发并发」场景。
-
-control 连接两种模式都需要，帧格式相同。
+隧道入口两种形态，协议相同：
+- **明文入口** `tunnel_listen`（默认 `:7000`）；
+- **同端口入口**：网关端口 TLS 握手时 ALPN 含 `pierce/1` → 该连接走 §1 协议（TLS 之内）。
 
 ### 1.1 帧格式（大端）
 ```
@@ -44,7 +44,7 @@ control 连接两种模式都需要，帧格式相同。
 | type | 名称 | 模式 | 方向 | payload |
 |---|---|---|---|---|
 | 0x01 | HELLO | 共用 | client→server | JSON `{"magic":"PIERCE","version":1,"client_id":"home","token":"...","role":"control"\|"work","tunnel":"web1"}`（`tunnel` 可选：仅绑定直连模式带） |
-| 0x02 | HELLO_OK | 共用 | server→client | JSON `{"session":"<hex16>","heartbeat_sec":15,"transport":"pool","pool_target":32,"stream_window":4194304}` |
+| 0x02 | HELLO_OK | 共用 | server→client | JSON `{"session":"<hex16>","heartbeat_sec":15,"pool_target":32}` |
 | 0x03 | HELLO_ERR | 共用 | server→client | JSON `{"code":"auth_failed"\|"bad_request"\|"too_many","message":"..."}`，随后断开 |
 | 0x14 | PING | 共用 | 双向 | 8 字节任意 |
 | 0x15 | PONG | 共用 | 双向 | 原样回填 |
@@ -54,10 +54,7 @@ control 连接两种模式都需要，帧格式相同。
 | 0x30 | ATTACH | pool | server→client（work 连接上，**单向**，不等确认） | JSON `{"tunnel":"web1","mode":"https"}` |
 | 0x31/0x32 | （保留，已删除 ATTACH_OK/ATTACH_ERR） | — | — | 不再使用 |
 | 0x33 | NEED_WORK | pool | server→client（仅 control） | JSON `{"count":4}`，客户端立刻补建 work 连接 |
-| 0x10 | OPEN | mux | server→client | JSON `{"tunnel":"web1","proto":"http"}`，`stream` = 新流 ID |
-| 0x11 | DATA | mux | 双向 | 流数据 |
-| 0x12 | WINDOW | mux | 双向 | 4 字节大端无符号增量 |
-| 0x13 | CLOSE | mux | 双向 | 可选 UTF-8 原因（半关闭） |
+| 0x10–0x13 | （保留，v1.1 已移除 mux） | — | — | 不再使用；收到即按错模式帧处理（GOAWAY 断连） |
 
 ### 1.2 pool 模式（默认）生命周期 —— **直连优先，零握手**
 
@@ -80,9 +77,10 @@ control 连接两种模式都需要，帧格式相同。
 - 网关对该隧道维护「已附着、内网侧 keep-alive 仍有效」的连接池（上限 `http_idle_per_tunnel` 默认 32，空闲 60s 回收）。响应结束且内网侧未关闭（HTTP/1.1 默认长连接或 `Connection: keep-alive`）→ work 连接回该隧道复用池，**下一个请求直接复用，内网 TCP 都不重拨**。
 - `mode=https` / `mode=tcp` 是 1:1 直通：一条用户连接借一条 work 连接，随该连接结束而关闭，不回池；keep-alive 由浏览器↔内网端到端保持，不需要这层池。
 
-### 1.3 mux 模式（可选，`transport="mux"`）
-- work 连接即 mux 会话，服务端开流（流 ID 每连接从 1 递增）；每流每方向窗口默认 4 MiB（WINDOW 增量，消费 ≥1 MiB 或半窗回 WINDOW）；CLOSE 半关闭。
-- `pool_target` 语义变为 mux 会话条数（默认 2）。其余帧（OPEN/DATA/WINDOW/CLOSE）仅此模式使用。
+### 1.3 已移除：mux 传输
+
+v1.1 删掉了 mux 实现（一条连接多路复用）：它带来跨连接队头阻塞、大文件饿死小请求、两端用户态分帧拷贝，而我们的场景用连接池就能覆盖并发。
+保留 0x10–0x13 帧号不再分配；`transport` / `stream_window` 配置字段已删除。
 
 ### 1.4 为什么默认 pool（结论，细节见 docs/design.md）
 frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connector.go:141-149`：有 muxSession 时 `Connect()` 直接 `OpenStream()`）；而 frp 的 HTTP 代理每个请求都取一条 work 连接、由客户端现拨内网（`server/proxy/proxy.go:154`、`server/proxy/http.go:109`），内网侧不复用连接。
@@ -96,7 +94,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 
 接入后按首字节分类：
 - `0x16` → TLS：解析 ClientHello 取 **SNI** 与 **ALPN**。
-  - ALPN 含 `pierce/1` → **客户端隧道接入**（可选：同一端口兼作隧道入口，TLS 之内跑 §1 协议，证书用 `default_cert` 或自签）。
+  - ALPN 含 `pierce/1` → **隧道接入**：同一端口兼作隧道入口，TLS 之内跑 §1 协议（握手证书用 `default_cert`；未配置时服务端启动自动生成自签证书）。ALPN 优先级：`pierce/1` > `h2` > `http/1.1`。
   - 否则按 SNI 路由到隧道：
     - `mode=tcp` → **TLS 透传**（端到端加密，证书在内网）：借一条 work 连接，裸字节双向转发。
     - `mode=https` → 用托管证书**终止 TLS**（ALPN 只宣告 `http/1.1`），随后**裸字节直通**内网（不解析 HTTP）。
@@ -148,7 +146,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 
 ### 性能硬要求（“网页打开快”）
 - `TCP_NODELAY` 全开；读写缓冲 ≥ 64 KiB 并复用（bytes 池）；大流量用 `copy_buf` / vectored / splice。
-- 并发请求的 work 连接选择：pool 模式取空闲连接（每连接只承载 1 个请求）；mux 模式按在飞流数最少选择。
+- 并发请求的 work 连接选择：取空闲/复用连接（每条连接同一时刻只承载 1 个请求）。
 - TLS 会话复用开启（session cache / tickets），减少重复握手。
 - 响应体**不整包缓冲**，边收边发；请求体同样流式。
 - 工作连接预热：客户端启动即建满 pool，新连接/新请求不付建连 RTT。
@@ -179,12 +177,10 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 {
   "gateway_listen": "0.0.0.0:8443",
   "tunnel_listen": "0.0.0.0:7000",
-  "transport": "pool",
   "pool_target": 32,
   "pool_low": 8,
   "pool_max": 128,
   "http_idle_per_tunnel": 32,
-  "stream_window": 4194304,
   "heartbeat_sec": 15,
   "default_cert": {"cert_file":"/abs/a.crt","key_file":"/abs/a.key"},
   "certs": [{"domain":"app.example.com","cert_file":"/abs/a.crt","key_file":"/abs/a.key"}],
@@ -245,6 +241,9 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 | GET | `/api/certs` | | `{certs:[Cert]}` |
 | POST | `/api/certs` | `{domain, cert_pem, key_pem}` | `Cert` 201 |
 | DELETE | `/api/certs/{id}` | | 204 |
+| GET | `/api/settings` | | `{settings:Settings}` |
+| PUT | `/api/settings` | Settings 的子集（缺省字段不变） | `{settings:Settings}`，保存后立即 `apply` 热生效 |
+| POST | `/api/auth/password` | `{old_password,new_password}` | 204 |
 | GET | `/api/events` | | SSE，`event: stats`，data = Overview，每 2s |
 | GET | `/api/health` | | `{ok:true}` |
 
@@ -255,6 +254,8 @@ Tunnel = { id:string, name:string, client_id:string, mode:"http"|"https"|"tcp"|"
 Client = { id:string, name:string, online:boolean, remote_addr:string, connected_at:number|null,
            work_conns:number, version:string, created_at:number }
 Cert   = { id:string, domain:string, not_after:number|null, created_at:number }
+Settings = { gateway_listen:string, tunnel_listen:string, pool_target:number, pool_low:number,
+             pool_max:number, http_idle_per_tunnel:number, port_range:string, heartbeat_sec:number }
 Overview = { server:{uptime_sec:number, gateway_listen:string, tunnel_listen:string,
                      clients_online:number, clients_total:number, tunnels_total:number,
                      tunnels_enabled:number, active_streams:number, rx_bps:number, tx_bps:number},
@@ -264,6 +265,10 @@ Overview = { server:{uptime_sec:number, gateway_listen:string, tunnel_listen:str
 ```
 
 静态资源：`GET /` 及非 `/api` 路径返回 `web/dist`（SPA 回退 index.html）。
+
+**配置的唯一入口是控制台**：`pierced.toml` 只放启动所需的最小项（`listen`、`data_dir`、`rust_bin`、`web_dir`、首次启动的 `admin_*`）；
+其余运行参数（`gateway_listen`、`tunnel_listen`、池参数、`port_range`、`heartbeat_sec`）在控制台「设置」里改，写 SQLite 后立刻 `apply`。
+`pierced.toml` 里的同名字段只作为首次启动的默认值（settings 表为空时采用）。
 
 ---
 
@@ -278,27 +283,26 @@ gateway_listen  = "0.0.0.0:8443"
 tunnel_listen   = "0.0.0.0:7000"
 admin_user      = "admin"
 admin_password  = "admin123"        # 首次启动写入 SQLite（bcrypt），之后改密码走 API
-transport       = "pool"             # pool(默认) | mux
 pool_target     = 32
 pool_low        = 8
 pool_max        = 128
 http_idle_per_tunnel = 32
-stream_window   = 4194304
 heartbeat_sec   = 15
 web_dir         = "../web/dist"
 ```
 
 ### `pierce-core client` 的 TOML（本地兜底配置，服务端 CONFIG 帧优先）
 ```toml
-server    = "127.0.0.1:7000"
+server    = "127.0.0.1:7000"   # 明文隧道入口；也可填网关端口 + tls = true 走 ALPN pierce/1
 client_id = "home"
 token     = "..."
-transport = "pool"      # pool(默认) | mux
-pool      = 32          # 空闲池目标（pool 模式）；mux 模式下是 mux 会话数
+tls       = false        # true 时用 TLS 连接 server，ALPN 声明 pierce/1
+# ca_file = "/path/ca.pem"  # 可选：校验服务端证书（缺省不校验，适配自签）
+pool      = 32           # 空闲池目标
 pool_max  = 128
 [[tunnels]]
 name  = "web1"
-mode  = "https"     # http | https | tcp
+mode  = "https"     # http | https | tcp | port
 local = "127.0.0.1:8080"
 ```
 

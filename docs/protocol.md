@@ -1,7 +1,7 @@
 # Pierce 线协议细化（以 `docs/contracts.md` §1 为准）
 
 本文**只细化**，不改契约字段名、端口、默认值。契约没规定、由实现补的约定标 **【约定】**（已由 `docs/spec.md` §10 裁定；v3 变更见 §13）。
-所有整数大端；`u32` 无符号 32 位。默认 `transport="pool"`、默认隧道 `mode="https"`；**pool 模式直连优先、零握手**（契约 §1.2）。
+所有整数大端；`u32` 无符号 32 位。数据面只有 **pool**（v1.1 起 mux 已删除）；默认隧道 `mode="https"`；**直连优先、零握手**（契约 §1.2）。
 
 ---
 
@@ -15,8 +15,8 @@
 ```
 
 - 固定头 **10 字节**（契约 §1.1），`length` 是 payload 字节数（不含头）。
-- `stream = 0` → 连接级帧；`stream > 0` → 流帧（**仅 mux 模式**）。
-- 长度校验：`DATA` 帧 payload ≤ **32768**（契约 §1.1）；其它帧 **【约定】** JSON ≤ 65536，`WINDOW` 必须 `length == 4`，`PING`/`PONG` 必须 `length == 8`；违反 → 协议错误 `GOAWAY{"reason":"frame_too_large"}` 后关连接。
+- `stream = 0` → 连接级帧；`stream > 0` → 流帧（mux 已删除，该字段恒为 0；0x10–0x13 帧号保留不用）。
+- 长度校验：帧 payload **【约定】** JSON ≤ 65536，`PING`/`PONG` 必须 `length == 8`；违反 → 协议错误 `GOAWAY{"reason":"frame_too_large"}` 后关连接。
 - `flags`：**【约定】** 发送方置 0，接收方忽略未知位（前向兼容）。
 - 解析必须流式：读满 10 字节头 → 按 `length` 读满 payload → 再处理下一帧。
 - 写帧时把「头 + payload」拼进同一块复用缓冲后一次写出（配 `TCP_NODELAY`），避免两包。
@@ -26,7 +26,7 @@
 | type | 名称 | 模式 | stream | payload | 约束 |
 |---|---|---|---|---|---|
 | 0x01 | HELLO | 共用 | 0 | JSON `{"magic":"PIERCE","version":1,"client_id":"home","token":"...","role":"control"\|"work","tunnel":"web1"}` | 每条连接第一帧；`tunnel` **可选**，仅**绑定直连**模式带（见 §3.2）；`version != 1` → `HELLO_ERR.bad_request` |
-| 0x02 | HELLO_OK | 共用 | 0 | JSON `{"session":"<hex16>","heartbeat_sec":15,"transport":"pool","pool_target":32,"stream_window":4194304}` | 每条连接一次；`stream_window` 仅 mux 用 |
+| 0x02 | HELLO_OK | 共用 | 0 | JSON `{"session":"<hex16>","heartbeat_sec":15,"pool_target":32}` | 每条连接一次（v1.1 删除 `transport` / `stream_window`） |
 | 0x03 | HELLO_ERR | 共用 | 0 | JSON `{"code":"auth_failed"\|"bad_request"\|"too_many","message":"..."}` | 发完立即关连接 |
 | 0x14 | PING | 共用 | 0 | 8 字节任意 | 收到即回 PONG，原样回填 |
 | 0x15 | PONG | 共用 | 0 | 同上 | 只回应最近一次 PING |
@@ -36,14 +36,11 @@
 | 0x30 | ATTACH | pool | 0 | JSON `{"tunnel":"web1","mode":"https"}`（`mode` ∈ `http`\|`https`\|`tcp`\|`port`） | 仅 work 连接上、**单向、不等确认**；发完立刻可跟裸字节（§3.3） |
 | 0x31 / 0x32 | —（已删除 `ATTACH_OK` / `ATTACH_ERR`） | — | — | 保留不用 | 收到按未知 `type` 处理（记 warn 跳过） |
 | 0x33 | NEED_WORK | pool | 0 | JSON `{"count":4}` | 仅 control 连接，server→client |
-| 0x10 | OPEN | mux | 新流 ID | JSON `{"tunnel":"web1","proto":"http"}` | 仅服务端发 |
-| 0x11 | DATA | mux | >0 | 流数据（≤32768） | 只能发在已 OPEN 且本端未 CLOSE 的流上 |
-| 0x12 | WINDOW | mux | >0 | 4 字节大端无符号增量 | `stream=0` → 协议错误 |
-| 0x13 | CLOSE | mux | >0 | 可选 UTF-8 原因（半关闭） | ≤256 字节 |
+| 0x10–0x13 | （保留，v1.1 已移除 mux） | — | — | 不再使用 | 收到即按错模式帧处理（`GOAWAY` 断连）（契约 §1.1） |
 
-**模式互斥**：`pool` 模式下收到 `OPEN`/`DATA`/`WINDOW`/`CLOSE`、`mux` 模式下收到 `ATTACH`/`NEED_WORK` → 协议错误 `GOAWAY{"reason":"wrong_mode_frame"}` 后断连。未知 `type`（含 0x31/0x32）→ **记 warn 并按 `length` 跳过该帧，不关连接**（spec §10.1）。
+**保留帧**：收到 `0x10`–`0x13` → 按错模式帧处理：协议错误 `GOAWAY{"reason":"wrong_mode_frame"}` 后断连（契约 §1.1）。未知 `type`（含 0x31/0x32）→ **记 warn 并按 `length` 跳过该帧，不关连接**（spec §10.1）。
 
-**字段名**：`CONFIG.tunnels[].mode` 与 `ATTACH.mode` 取 `http` | `https` | `tcp` | `port`，缺省 `https`（契约 §1.1）；`OPEN`（仅 mux）沿用契约里的 `proto` 键，取值同集合。实现按宽松接收处理（`mode` / `proto` 两种键名都认），发送一律按契约原文写。
+**字段名**：`CONFIG.tunnels[].mode` 与 `ATTACH.mode` 取 `http` | `https` | `tcp` | `port`，缺省 `https`（契约 §1.1）。旧 `proto` 键名已随 mux 一并废弃（实现可宽松接收，发送一律写 `mode`）。
 
 ---
 
@@ -57,8 +54,7 @@ client                                              server(:7000 或 :8443/ALPN 
   │  HELLO {magic,version:1,client_id:"home",token,       │ 校验 magic/version/token
   │         role:"control", tunnel:"web1"} ──────────────>│ 校验 tunnel 归属该 client 且 enabled
   │  <── HELLO_OK {session:"a1b2…",heartbeat_sec:15,      │ 路由表 online=true
-  │        transport:"pool",pool_target:32,               │
-  │        stream_window:4194304} ────────────────────────│
+  │        pool_target:32} ───────────────────────────────│
   │                                                       │
   │  ── 并行预建 pool_target 条 work 连接 ───────────────>│
   │  HELLO {…, role:"work", tunnel:"web1"} ──────────────>│ 归属 control 会话
@@ -81,7 +77,7 @@ client                                              server(:7000 或 :8443/ALPN 
 client                                              server(:7000)
   │  HELLO {…, role:"control"}（不带 tunnel）────────────>│
   │  <── HELLO_OK {session,heartbeat_sec:15,              │
-  │        transport:"pool",pool_target:32,…} ────────────│
+  │        pool_target:32} ───────────────────────────────│
   │  ── 并行预建 pool_target 条 work 连接 ───────────────>│
   │  HELLO {…, role:"work"}（不带 tunnel）───────────────>│ 进「空闲池」（不绑定隧道）
   │  <── HELLO_OK {同 session} ───────────────────────────│
@@ -97,7 +93,7 @@ client                                              server(:7000)
 握手规则：
 - 每条连接首帧必须是 `HELLO`（`stream=0`），否则 `HELLO_ERR.bad_request` 后关。
 - **【约定】** 握手超时 5s（accept → 写出 `HELLO_OK`/`HELLO_ERR`）。
-- `role="control"`：`HELLO_OK` 里的 `transport`/`pool_target`/`heartbeat_sec`/`stream_window` 以此为准。`role="work"`：客户端**忽略**这几个字段（只用 control 那份）。
+- `role="control"`：`HELLO_OK` 里的 `pool_target`/`heartbeat_sec` 以此为准。`role="work"`：客户端**忽略**这两个字段（只用 control 那份）。
 - `HELLO.tunnel`（可选）：出现即表示该连接走**绑定直连**（§3.2）。**【约定】** 服务端校验 `tunnel` 存在、属于该 `client_id` 且 `enabled`，否则回 `HELLO_ERR{code:"bad_request"}`；客户端收到后去掉 `tunnel` 重连一次，退回多隧道模式（乐观附着）。
 - 同一 `client_id` 重复 control 登录：**【约定】** 新连接顶掉旧连接（旧连接收 `GOAWAY{"reason":"replaced"}` 后关）；`too_many` 只用于 work 连接数超 `pool_max` 或超连接配额。
 - `mode=port` 的隧道在协议层与 `https`/`tcp` **完全同构**：绑定直连时 `HELLO.tunnel` 指向该 port 隧道名（客户端预拨 `local`），多隧道时 `ATTACH{mode:"port"}`；差别只在网关侧——它**不经过 `:8443` 的嗅探与路由**，而是独占一个 `bind_port`（§10.6）。
@@ -107,15 +103,17 @@ client                                              server(:7000)
 
 ## 3. pool 模式生命周期（默认，直连优先、零握手）
 
-### 3.1 三种池
+### 3.1 一个 Pool，三种状态
 
-| 池 | 谁维护 | 连接状态 | 参数 | 用途 |
-|---|---|---|---|---|
-| **就绪池**（绑定直连） | 服务端 per client（单隧道时） | 已 `HELLO(tunnel)` + 已 `dial local`，**未附着帧** | `pool_target` 32、`pool_low` 8、`pool_max` 128 | 网关直接取用 → **零帧 splice** |
-| **空闲池**（多隧道） | 服务端 per client | 已 `HELLO`，未绑定隧道、未拨内网 | 同上 | 网关取用 → 写 `ATTACH` 后立刻转发 |
-| **隧道复用池**（仅 `mode=http`） | 服务端 per 隧道 | 已 `ATTACH` 且内网 keep-alive 有效 | `http_idle_per_tunnel` 32、空闲 60s | 下一个 HTTP 请求直接复用 |
+v1.1 起池收敛为**一个 `Pool` 结构**（就绪 / 空闲 / 复用三态），不再分「三种池」三套实现：
 
-四档模式（`port`/`tcp`/`https`/`http`）都从**就绪池**（单隧道）或**空闲池**（多隧道）取连接；只有 `mode=http` 另有复用池。
+| 状态 | 含义 | 参数 | 谁在用 |
+|---|---|---|---|
+| **就绪 Ready**（绑定直连） | 已 `HELLO(tunnel)` + 已 `dial local`、未附着帧 | `pool_target` 32、`pool_low` 8、`pool_max` 128 | 单隧道客户端；网关取用 → **零帧 splice** |
+| **空闲 Idle**（多隧道） | 已 `HELLO`，未绑定隧道、未拨内网 | 同上 | 多隧道客户端；取用后写单向 `ATTACH` |
+| **复用 Reusable**（仅 `mode=http`） | 已附着、内网侧 keep-alive 仍有效 | `http_idle_per_tunnel` 32、空闲 60s、LIFO | http 隧道；下个请求直接复用，不 `ATTACH` 不拨内网 |
+
+四档模式（`port`/`tcp`/`https`/`http`）都从 Ready/Idle 取连接；只有 `mode=http` 会进入 Reusable。
 
 ### 3.2 A. 绑定直连（客户端只有 1 条隧道时自动启用，或 client TOML `direct = true`）
 
@@ -164,42 +162,13 @@ FREE（空闲池）──borrow + 写 ATTACH{tunnel,mode} + 立刻转发浏览�
 
 ---
 
-## 4. mux 模式（可选，`transport="mux"`）
+## 4. 已移除：mux（0x10–0x13 保留不用）
 
-- work 连接即 mux 会话；`pool_target` 语义变为**会话条数**（默认 2）；服务端开流（流 ID 每连接从 1 递增的 u32，客户端不得开流）。
-- 流状态机：
+v1.1 删掉了 mux（一条连接多路复用）实现：它带来跨连接队头阻塞、大文件饿死小请求、两端用户态分帧拷贝，而连接池 + 乐观 ATTACH 已能覆盖并发（论证见 design.md §7）。`transport` / `stream_window` 配置字段一并删除；`0x10`–`0x13` 帧号保留不用，收到即按错模式帧处理（`GOAWAY{"reason":"wrong_mode_frame"}` 后断连）。
 
-```
-              OPEN(s→c, stream=id)
-   IDLE ─────────────────────────────► OPEN
-                                        │
-                     ┌──────────────────┼──────────────────┐
-                     │ 本端 CLOSE        │ 对端 CLOSE        │
-                     ▼                  │                  ▼
-             HALF_CLOSED_LOCAL          │         HALF_CLOSED_REMOTE
-                     │                  │                  │
-                     │ 对端 CLOSE        │        本端 CLOSE │
-                     └──────────────────┴──────────────────► CLOSED
-    会话死亡 / 协议错误 / 空闲超时 ──────────────────────────► CLOSED（强制）
-```
-
-- 流控算术（每流每方向独立窗口，初始 = `HELLO_OK.stream_window`，默认 4194304 = 4 MiB；契约 §1.3）：
-
-```
-发送： need = min(remaining_payload, S, 32768)
-      if need == 0: 挂起该流等 WINDOW（不得超发、不得丢数据）
-      send DATA(need); S -= need
-接收： 收到 DATA(n): R -= n（R < 0 → GOAWAY{"reason":"window_violation"}）
-      消费 m 字节: consumed += m; R += m
-      if consumed >= threshold: send WINDOW(stream, consumed); consumed = 0
-      threshold = min(1 MiB, max(1, stream_window/2))    // 默认 4 MiB 窗口 → 1 MiB
-```
-
-- `WINDOW` 增量 u32、单次 ≤ `stream_window`；`S += inc` 饱和加，溢出 → `GOAWAY{"reason":"window_overflow"}`；无连接级窗口（`stream=0` 的 `WINDOW` 非法）。
-- 不得预支额度（只在真实消费后回 `WINDOW`）。
-- 会话空闲保活同 §3.5（55s/90s）；`GOAWAY` 宽限 30s【约定】，宽限结束给在飞流补 `CLOSE(reason:"work_conn_closed")`。
-- 流结束/错误语义：`CLOSE` 半关闭；流空闲（**仅 `mode=http`**：60s）→ `CLOSE(reason:"idle_timeout")`；`mode=https`/`tcp` 的直通流不设空闲超时。
-- `stream_window` 由 `HELLO_OK` 下发，客户端据此初始化每流窗口（不需要本地配置）。
+- 不再有流 ID、流状态机、`OPEN`/`DATA`/`WINDOW`/`CLOSE`、每流窗口。
+- 不再有 `CLOSE.reason` 语义（连接结束由字节流 EOF/错误决定，见 §3）。
+- 不再需要 `stream_window` 协商（`HELLO_OK` 只带 `session`/`heartbeat_sec`/`pool_target`）。
 
 ---
 
@@ -225,15 +194,16 @@ FREE（空闲池）──borrow + 写 ATTACH{tunnel,mode} + 立刻转发浏览�
 
 ---
 
-## 6. 隧道入口：同端口 `ALPN pierce/1`（可选）
+## 6. 同端口隧道入口：ALPN `pierce/1`（v1.1 已实现）
 
-- 客户端可连 **:8443**（与浏览器同端口）：TLS ClientHello 带 `ALPN = ["pierce/1"]`；服务端选 `pierce/1` → 完成 TLS（证书用 `default_cert`，缺省时启动时自动生成自签 P-256）→ **TLS 之内跑 §1 帧协议**（首帧 `HELLO`）。
+- 客户端可连 **:8443**（与浏览器同端口）：client TOML `server = "<网关>:8443"` + `tls = true`，握手带 `ALPN = ["pierce/1"]`；服务端选 `pierce/1` → 完成 TLS（证书用 `default_cert`；**未配置时服务端启动自动生成自签证书**）→ **TLS 之内跑 §1 帧协议**（首帧 `HELLO`）。
 - ALPN 优先级：**`pierce/1` > `h2` > `http/1.1`**（spec §10.11）；`pierce/1` 命中时不再看 SNI。
 - 客户端**必须**校验协商结果 == `pierce/1`，否则断开并回退 `:7000`（避免把帧写进一个 HTTP 连接）。
 - 该入口只看 ALPN，不看 SNI（SNI 可能是 IP 或任意值）；证书选择顺序 `default_cert` → 自签。
 - 认证仍靠 `HELLO.token`（TLS 只提供机密性）；自签场景 **【约定】** 客户端默认不校验证书链，可选支持 SHA-256 指纹固定（控制台显示指纹）。
 - 入口只承载 control / work 连接，帧与 §1 完全一致（含 `HELLO.tunnel` 绑定直连）；`too_many` 等错误码口径相同。
-- 与 `:7000` 的差别：**只多一层 TLS**（省一个端口暴露，代价是握手 1 RTT 与边缘 TLS CPU）。默认仍用 `:7000`。
+- 客户端 `ca_file`（可选）用于校验服务端证书；缺省不校验证书链（适配自签），可配 SHA-256 指纹固定。
+- 与 `:7000` 的差别：**只多一层 TLS**（省一个端口暴露，代价是握手 1 RTT 与边缘 TLS CPU）；两种入口协议完全相同，e2e 覆盖「只用网关一个端口完成客户端接入 + 四档模式」。
 
 ---
 
@@ -241,7 +211,7 @@ FREE（空闲池）──borrow + 写 ATTACH{tunnel,mode} + 立刻转发浏览�
 
 - 发 `GOAWAY` 后不再开新流/新连接上的新工作，在飞流按 30s 宽限跑完，然后关 TCP。
 - 收到 `GOAWAY`：停止在该连接上开新流（服务端），等在飞流结束；客户端随后补池。
-- 协议错误（超长 DATA、未知流、窗口违约、非法 stream、错模式帧）：**先发 `GOAWAY{"reason":…}` 再关**，不静默断连。未知 `type` 例外：记 warn 并跳过该帧，不关连接（spec §10.1）。
+- 协议错误（超长帧、保留帧 0x10–0x13、非法 stream、错模式帧）：**先发 `GOAWAY{"reason":…}` 再关**，不静默断连。未知 `type` 例外：记 warn 并跳过该帧，不关连接（spec §10.1）。
 - 关连接先 `shutdown(WR)`、读掉对端残留再 close，避免 RST 丢帧（不设 `SO_LINGER=0`）。
 - **【约定】** `ATTACH`（或绑定直连的 `HELLO_OK`）之后连接进裸模式：此时任何错误都只能用「关连接」表达，不能回帧。
 
@@ -281,20 +251,7 @@ FREE（空闲池）──borrow + 写 ATTACH{tunnel,mode} + 立刻转发浏览�
 
 ### `GOAWAY.payload.reason`（**【约定】**）
 
-`replaced` / `shutdown` / `frame_too_large` / `unknown_stream` / `wrong_mode_frame` / `window_violation` / `window_overflow` / `protocol_error` / `heartbeat_timeout` / `decode_error`（未知 `type` 不触发 `GOAWAY`，见 §1）
-
-### mux 模式 `CLOSE.payload` 原因（**【约定】**，仅 mux）
-
-| reason | 含义 | 网关侧结果 |
-|---|---|---|
-| `local_closed` | 本地服务正常关闭（EOF） | 正常结束响应 |
-| `dial_failed` | 拨 local 失败 | 502 |
-| `upstream_timeout` | 60s 无响应头 | 504 |
-| `idle_timeout` | 流空闲（仅 `mode=http`，60s） | 502（响应未完成时） |
-| `work_conn_closed` | 会话死亡，流被强杀 | 502；GET/HEAD 无体重试一次 |
-| `client_offline` / `shutdown` / `protocol_error` / `internal` | 同上语义 | 502 |
-
-无法识别的 reason 按 `internal` 处理，不因此报协议错误。
+`replaced` / `shutdown` / `frame_too_large` / `wrong_mode_frame` / `protocol_error` / `heartbeat_timeout` / `decode_error`（未知 `type` 不触发 `GOAWAY`，见 §1；`unknown_stream`/`window_*` 随 mux 一并废弃）
 
 ---
 
@@ -415,7 +372,7 @@ t1  页面后续请求 31..60
 | 重试（GET/HEAD 无体） | 不适用 | 不适用 | 不适用 | 有一次 |
 | 协议帧 | 同（绑定直连零帧；多隧道 1 个单向 `ATTACH`） | 同 | 同 | 同 |
 
-## 13. 已裁定项与 v3 变更
+## 13. 已裁定项与 v3 / v1.1 变更
 
 `docs/spec.md` §10 的 17 条裁定已全部落到正文；契约 v3（§1.2 直连优先零握手）覆盖了其中 3、8 两条的执行方式：
 
@@ -434,8 +391,8 @@ t1  页面后续请求 31..60
 | 11 | 转发保留原始 `Host`；`Via` 追加 `1.1 pierce`；ALPN 偏好 `pierce/1` > `h2` > `http/1.1`；`mode=https` 只宣告 `http/1.1` | §6、§10.2、§10.3 |
 | 12 | `pierce/1` 入口用 `default_cert`（无则自签）；客户端默认不校验证书链，可选指纹固定 | §6 |
 | 13 | `CONFIG` / `ATTACH` 用 `mode`（`http`/`https`/`tcp`，缺省 `https`）；client TOML 同步用 `mode` | §1、§2 |
-| 14 | `HELLO_OK` 带 `stream_window`（仅 mux 用）；客户端不需要本地配置该值 | §1、§4 |
-| 15 | work 连接选择：pool 模式取就绪/空闲连接；mux 模式才按「在飞流最少」 | §3.1、§4 |
+| 14 | **v1.1 覆盖**：mux 已删除 → `HELLO_OK` 不再带 `stream_window` / `transport`，只有 `session`/`heartbeat_sec`/`pool_target` | §1、§4 |
+| 15 | work 连接选择：取就绪/空闲/复用连接（每条连接同一时刻只承载 1 个连接） | §3.1 |
 | 16 | 每隧道复用池上限 `http_idle_per_tunnel`=32；`pool_max`=128 是单客户端 work 连接总数上限 | §3.1、§3.4 |
 | 17 | 内存：**空闲未附着连接不预分配读写缓冲**，附着后按需分配；32 条池稳态 < 5 MiB/客户端 | 下 |
 
@@ -462,3 +419,10 @@ t1  页面后续请求 31..60
 6. `mode=port` 的隧道不进路由表（`domains`/`path_prefix` 被忽略），也不参与 `:8443` 的 SNI 匹配。
 
 池大小 = 并发连接数：h1.1 一个页面约 6 条连接，3 个页面 ≈ 18 并发，32 条覆盖 ~5 个页面；不够时 `NEED_WORK` 补到 128。同时池也是吞吐聚合单位——单条 TCP 受 cwnd/RTT 与丢包限制（Mathis：`吞吐 ≈ MSS/(RTT·√p)`，30 ms RTT + 1% 丢包单流 ≈ 4 Mbps），16 条流可聚合到 ~60 Mbps（spec P10）。
+
+### v1.1 变更（已按契约 v1.1 与 spec §11 落到正文）
+
+1. **删除 mux**：帧 `0x10`–`0x13` 保留不用（收到按错模式帧 → `GOAWAY` 断连）；`transport` / `stream_window` 字段删除；`HELLO_OK` 只含 `session` / `heartbeat_sec` / `pool_target`；不再有流级状态机、流控与 `CLOSE.reason`。
+2. **同端口隧道入口 `pierce/1` 已实现**（§6）：`default_cert` 缺省时服务端启动自动生成自签证书；client TOML 支持 `tls = true` 与 `ca_file`。
+3. **直通路径 `splice` 零拷贝**：`port` / `tcp` / `https` 的搬字节路径均为双向 `splice(2)`（Linux），非 Linux 回退 `copy_buf` + 64 KiB 复用缓冲。
+4. **池收敛为一个 `Pool`**（就绪 / 空闲 / 复用三态，§3.1）。

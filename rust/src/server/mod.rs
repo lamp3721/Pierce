@@ -2,8 +2,8 @@
 
 pub mod control;
 pub mod gateway;
+pub mod pool;
 pub mod ports;
-pub mod registry;
 pub mod routing;
 pub mod stats;
 pub mod tls;
@@ -21,9 +21,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{ServerConfig, StatsSnapshot, TunnelCfg};
 use crate::proto::{ConfigPayload, ConfigTunnel, Frame, FrameType, NeedWorkPayload};
-use crate::server::gateway::TunnelPool;
+use crate::server::pool::Pool;
 use crate::server::ports::PortListener;
-use crate::server::registry::Registry;
 use crate::server::routing::RouteTable;
 use crate::server::stats::StatsStore;
 use crate::server::tls::CertStore;
@@ -52,13 +51,10 @@ pub struct ActiveConfig {
     pub tokens: HashMap<String, String>,
     pub tunnels: Vec<TunnelCfg>,
     pub client_ids: Vec<String>,
-    /// `pool` (default) or `mux`.
-    pub transport: String,
     pub pool_target: u32,
     pub pool_low: u32,
     pub pool_max: u32,
     pub http_idle_per_tunnel: u32,
-    pub stream_window: u32,
     pub heartbeat_sec: u64,
 }
 
@@ -67,9 +63,9 @@ impl ActiveConfig {
         self.tunnels.iter().find(|t| t.name == name)
     }
 
-    pub fn tunnel_online(&self, registry: &Registry, name: &str) -> bool {
+    pub fn tunnel_online(&self, pool: &Pool, name: &str) -> bool {
         self.tunnel(name)
-            .map(|t| t.enabled && registry.is_online(&t.client_id))
+            .map(|t| t.enabled && pool.is_online(&t.client_id))
             .unwrap_or(false)
     }
 }
@@ -122,9 +118,8 @@ enum ListenerKind {
 pub struct ServerState {
     pub started_at: u64,
     active: RwLock<Arc<ActiveConfig>>,
-    pub registry: Arc<Registry>,
+    pub pool: Arc<Pool>,
     pub stats: Arc<StatsStore>,
-    pools: Mutex<HashMap<String, Arc<TunnelPool>>>,
     listeners: Mutex<Listeners>,
     port_errors: Mutex<HashMap<String, String>>,
     control_conns: Mutex<Vec<mpsc::UnboundedSender<String>>>,
@@ -135,6 +130,13 @@ pub struct ServerState {
 impl ServerState {
     pub fn new() -> Arc<ServerState> {
         tls::init_crypto_provider();
+        // One line so operators can tell which relay path is active: splice is
+        // only worth it when the kernel gives us a >=64 KiB pipe.
+        tracing::info!(
+            splice = crate::splice::usable(),
+            pipe_capacity = crate::splice::pipe_capacity(),
+            "data plane relay path"
+        );
         Arc::new(ServerState {
             started_at: now_unix(),
             active: RwLock::new(Arc::new(ActiveConfig {
@@ -144,17 +146,14 @@ impl ServerState {
                 tokens: HashMap::new(),
                 tunnels: Vec::new(),
                 client_ids: Vec::new(),
-                transport: crate::config::default_transport(),
                 pool_target: crate::config::default_pool_target(),
                 pool_low: crate::config::default_pool_low(),
                 pool_max: crate::config::default_pool_max(),
                 http_idle_per_tunnel: crate::config::default_http_idle_per_tunnel(),
-                stream_window: crate::config::default_stream_window(),
                 heartbeat_sec: crate::config::default_heartbeat_sec(),
             })),
-            registry: Arc::new(Registry::default()),
+            pool: Arc::new(Pool::default()),
             stats: Arc::new(StatsStore::default()),
-            pools: Mutex::new(HashMap::new()),
             listeners: Mutex::new(Listeners::default()),
             port_errors: Mutex::new(HashMap::new()),
             control_conns: Mutex::new(Vec::new()),
@@ -164,11 +163,10 @@ impl ServerState {
     }
 
     pub fn active(&self) -> Arc<ActiveConfig> {
-        self.active.read().unwrap().clone()
-    }
-
-    pub fn pool(&self, tunnel: &str) -> Option<Arc<TunnelPool>> {
-        self.pools.lock().unwrap().get(tunnel).cloned()
+        self.active
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Bind the default listeners (8443 / 7000). Failures are non-fatal: the
@@ -186,12 +184,6 @@ impl ServerState {
         cfg: ServerConfig,
     ) -> Result<BTreeMap<String, String>, ApplyError> {
         // --- validate + derive -------------------------------------------
-        if !cfg.transport.eq_ignore_ascii_case("pool") && !cfg.transport.eq_ignore_ascii_case("mux") {
-            return Err(ApplyError::new(
-                "invalid_config",
-                format!("unknown transport {:?}", cfg.transport),
-            ));
-        }
         for t in &cfg.tunnels {
             if !t.is_valid_mode() {
                 return Err(ApplyError::new(
@@ -204,8 +196,8 @@ impl ServerState {
             }
         }
         let routes = RouteTable::build(&cfg.tunnels);
-        let certs = CertStore::build(&cfg)
-            .map_err(|e| ApplyError::new("cert_error", format!("{e:#}")))?;
+        let certs =
+            CertStore::build(&cfg).map_err(|e| ApplyError::new("cert_error", format!("{e:#}")))?;
         let tokens: HashMap<String, String> = cfg
             .clients
             .iter()
@@ -215,23 +207,30 @@ impl ServerState {
 
         // --- bind changed listeners first (so failure leaves us untouched) --
         let (cur_gw, cur_tl) = {
-            let l = self.listeners.lock().unwrap();
+            let l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
             (
                 l.gateway.as_ref().map(|t| t.addr.clone()),
                 l.tunnel.as_ref().map(|t| t.addr.clone()),
             )
         };
         let new_gw = if cur_gw.as_deref() != Some(cfg.gateway_listen.as_str()) {
-            Some(bind_listeners(&cfg.gateway_listen, accept_loops()).map_err(|e| {
-                ApplyError::new("bind_failed", format!("gateway {}: {e}", cfg.gateway_listen))
-            })?)
+            Some(
+                bind_listeners(&cfg.gateway_listen, accept_loops()).map_err(|e| {
+                    ApplyError::new(
+                        "bind_failed",
+                        format!("gateway {}: {e}", cfg.gateway_listen),
+                    )
+                })?,
+            )
         } else {
             None
         };
         let new_tl = if cur_tl.as_deref() != Some(cfg.tunnel_listen.as_str()) {
-            Some(bind_listeners(&cfg.tunnel_listen, accept_loops()).map_err(|e| {
-                ApplyError::new("bind_failed", format!("tunnel {}: {e}", cfg.tunnel_listen))
-            })?)
+            Some(
+                bind_listeners(&cfg.tunnel_listen, accept_loops()).map_err(|e| {
+                    ApplyError::new("bind_failed", format!("tunnel {}: {e}", cfg.tunnel_listen))
+                })?,
+            )
         } else {
             None
         };
@@ -239,12 +238,10 @@ impl ServerState {
             .map_err(|e| ApplyError::new("invalid_config", e))?;
 
         let active = Arc::new(ActiveConfig {
-            transport: cfg.transport.to_ascii_lowercase(),
             pool_target: cfg.pool_target.max(1),
             pool_low: cfg.pool_low,
             pool_max: cfg.pool_max.max(1),
             http_idle_per_tunnel: cfg.http_idle_per_tunnel.max(1),
-            stream_window: cfg.stream_window.max(1),
             heartbeat_sec: cfg.heartbeat_sec.max(1),
             cfg: cfg.clone(),
             routes,
@@ -255,25 +252,11 @@ impl ServerState {
         });
 
         // --- swap config --------------------------------------------------
-        *self.active.write().unwrap() = active.clone();
+        *self.active.write().unwrap_or_else(|e| e.into_inner()) = active.clone();
 
         // --- stats + pools ------------------------------------------------
         let names: Vec<String> = cfg.tunnels.iter().map(|t| t.name.clone()).collect();
         self.stats.sync(&names);
-        {
-            let mut pools = self.pools.lock().unwrap();
-            pools.retain(|k, _| names.iter().any(|n| n == k));
-            for t in &cfg.tunnels {
-                pools.entry(t.name.clone()).or_insert_with(|| {
-                    Arc::new(TunnelPool::new(
-                        &t.name,
-                        self.stats.get_or_create(&t.name),
-                        Arc::downgrade(self),
-                        active.http_idle_per_tunnel as usize,
-                    ))
-                });
-            }
-        }
 
         // --- mode=port exclusive listeners ---------------------------------
         let mut desired_ports: Vec<(String, String, String)> = Vec::new(); // name, addr, client
@@ -312,7 +295,7 @@ impl ServerState {
         }
         {
             let old = {
-                let mut l = self.listeners.lock().unwrap();
+                let mut l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut l.ports)
             };
             let mut kept: HashMap<String, PortListener> = HashMap::new();
@@ -360,11 +343,11 @@ impl ServerState {
                     }
                 }
             }
-            let mut l = self.listeners.lock().unwrap();
+            let mut l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
             l.ports = kept;
         }
         {
-            let mut pe = self.port_errors.lock().unwrap();
+            let mut pe = self.port_errors.lock().unwrap_or_else(|e| e.into_inner());
             pe.clear();
             for (k, v) in &port_errors {
                 pe.insert(k.clone(), v.clone());
@@ -375,12 +358,18 @@ impl ServerState {
         if let Some(l) = new_gw {
             self.replace_listener(ListenerKind::Gateway, l, cfg.gateway_listen.clone())
                 .await;
-            self.log_event("info", &format!("gateway listening on {}", cfg.gateway_listen));
+            self.log_event(
+                "info",
+                &format!("gateway listening on {}", cfg.gateway_listen),
+            );
         }
         if let Some(l) = new_tl {
             self.replace_listener(ListenerKind::Tunnel, l, cfg.tunnel_listen.clone())
                 .await;
-            self.log_event("info", &format!("tunnel listening on {}", cfg.tunnel_listen));
+            self.log_event(
+                "info",
+                &format!("tunnel listening on {}", cfg.tunnel_listen),
+            );
         }
 
         // --- nudge clients to rebuild their idle pools --------------------
@@ -400,7 +389,7 @@ impl ServerState {
                     local: t.local.clone(),
                 })
                 .collect();
-            if let Some(tx) = self.registry.control_tx(&c.id) {
+            if let Some(tx) = self.pool.control_tx(&c.id) {
                 if let Ok(frame) = Frame::json(
                     FrameType::Config,
                     0,
@@ -437,7 +426,7 @@ impl ServerState {
             handles.push(h);
         }
         let old = {
-            let mut l = self.listeners.lock().unwrap();
+            let mut l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
             let slot = match kind {
                 ListenerKind::Gateway => &mut l.gateway,
                 ListenerKind::Tunnel => &mut l.tunnel,
@@ -460,10 +449,7 @@ impl ServerState {
     /// (§1.2.4). With `force` the pool is topped up to `pool_target`.
     pub fn maybe_replenish(&self, client_id: &str, force: bool) {
         let active = self.active();
-        if active.transport != "pool" {
-            return;
-        }
-        let idle = self.registry.idle_count(client_id);
+        let idle = self.pool.idle_count(client_id);
         if !force && idle >= active.pool_low {
             return;
         }
@@ -475,10 +461,10 @@ impl ServerState {
             return;
         }
         // Debounce: at most one NEED_WORK per second per client (§10 ruling 7).
-        if !self.registry.allow_need_work(client_id, now_ms(), 1000) {
+        if !self.pool.allow_need_work(client_id, now_ms(), 1000) {
             return;
         }
-        if let Some(tx) = self.registry.control_tx(client_id) {
+        if let Some(tx) = self.pool.control_tx(client_id) {
             if let Ok(f) = Frame::json(FrameType::NeedWork, 0, &NeedWorkPayload { count }) {
                 let _ = tx.send(f);
             }
@@ -488,26 +474,30 @@ impl ServerState {
     /// `StatsSnapshot` (§3) with fields in contract order.
     pub fn snapshot(&self) -> StatsSnapshot {
         let active = self.active();
-        let clients = self.registry.snapshot(&active.client_ids);
+        let clients = self.pool.snapshot(&active.client_ids);
         let mut active_streams: u32 = active
             .client_ids
             .iter()
-            .map(|c| self.registry.active_streams(c))
+            .map(|c| self.pool.active_streams(c))
             .sum();
         for id in clients.keys() {
             if !active.client_ids.contains(id) {
-                active_streams += self.registry.active_streams(id);
+                active_streams += self.pool.active_streams(id);
             }
         }
-        let registry = self.registry.clone();
+        let pool = self.pool.clone();
         let active2 = active.clone();
-        let port_errors = self.port_errors.lock().unwrap().clone();
+        let port_errors = self
+            .port_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let tunnels = self.stats.snapshot(&|name| {
             let err = port_errors.get(name).cloned().unwrap_or_default();
             let online = match active2.tunnel(name) {
                 Some(t) if !t.enabled => false,
-                Some(t) if t.is_port() => err.is_empty() && registry.is_online(&t.client_id),
-                Some(t) => registry.is_online(&t.client_id),
+                Some(t) if t.is_port() => err.is_empty() && pool.is_online(&t.client_id),
+                Some(t) => pool.is_online(&t.client_id),
                 None => false,
             };
             (online, err)
@@ -527,16 +517,19 @@ impl ServerState {
     // ---- control-port push helpers ---------------------------------------
 
     pub fn register_control_conn(&self, tx: mpsc::UnboundedSender<String>) {
-        self.control_conns.lock().unwrap().push(tx);
+        self.control_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tx);
     }
 
     pub fn unregister_control_conn(&self, tx: &mpsc::UnboundedSender<String>) {
-        let mut conns = self.control_conns.lock().unwrap();
+        let mut conns = self.control_conns.lock().unwrap_or_else(|e| e.into_inner());
         conns.retain(|c| !c.same_channel(tx) && !c.is_closed());
     }
 
     pub fn push_control_line(&self, line: String) {
-        let mut conns = self.control_conns.lock().unwrap();
+        let mut conns = self.control_conns.lock().unwrap_or_else(|e| e.into_inner());
         conns.retain(|c| !c.is_closed());
         for c in conns.iter() {
             let _ = c.send(line.clone());

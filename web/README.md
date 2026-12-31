@@ -1,6 +1,7 @@
 # pierce-console
 
 Pierce 控制台（Vite + React 18 + TypeScript），产物输出到 `web/dist`，由 `pierced` 托管。
+主要配置都在界面里完成：网关/连接池/端口限制/心跳、隧道、客户端（一次性 token + client.toml）、证书、登录密码。
 
 ## 命令
 
@@ -16,19 +17,20 @@ npm run preview  # 预览生产构建（:4173，同样代理 /api → :8080）
 | 路由 | 说明 |
 |---|---|
 | `/login` | 登录，token 存 `localStorage`（`pierce.token`） |
-| `/` | 概览：统计卡、近 120s 手写 SVG 折线趋势、隧道流量表；SSE `/api/events` 实时刷新 |
-| `/clients` | 客户端列表（在线、remote_addr、连接池 空闲/总数、版本）、新建（一次性 token 可复制）、删除 |
-| `/tunnels` | 隧道列表与新建/编辑（https/http/tcp/port 四模式：https 默认、port 端口直达需 `bind_port`/`bind_addr`）、多域名、path_prefix、本地目标、启用开关、`stats.error` 红色标记 |
-| `/certs` | 证书列表（域名、有效期）、粘贴/选择文件上传 PEM、删除 |
+| `/` | 概览：首次使用三步引导、统计卡、近 120s 手写 SVG 折线趋势、隧道流量表；SSE `/api/events` 实时刷新 |
+| `/clients` | 客户端列表（在线、remote_addr、连接池 空闲/总数、版本）；新建后弹窗给出一次性 token、可复制的 `client.toml` 与启动命令 |
+| `/tunnels` | 隧道列表（四色模式徽标、在线点、流量、`stats.error` 红色 pill + tooltip、行内开关、编辑/删除）；新建/编辑为右侧抽屉：四张模式卡片（port/tcp/https/http）+ 实时效果预览条 + 就地校验 |
+| `/certs` | 证书列表（域名、到期时间、剩余天数徽标，<15 天变黄）、粘贴或选文件上传 PEM、删除确认 |
+| `/settings` | 设置：网关 / 连接池 / 访问限制 / 心跳 分组卡片，字段级校验 + 默认值说明，底部固定保存条（改动才可保存，成功 toast「已热生效」）；单独「修改密码」卡片 |
 
 SSE 用 `fetch` 流式读取（EventSource 无法带 `Authorization` 头）；断线指数退避重连，8s 无数据看门狗主动断开重连，401 统一清会话回登录。
 
 ## 目录
 
 ```
-src/lib/       api.ts（fetch 封装/401/SSE）、types.ts、errors.ts、format.ts、events.tsx（SSE Context）、mock.ts
-src/components/ Layout、Sidebar、Card(+StatCard)、LineChart、Modal(+ConfirmDialog)、Table、Toast、StatusDot、Switch
-src/pages/     Login、Overview、Clients、Tunnels、Certs
+src/lib/        api.ts（fetch 封装/401/SSE）、types.ts、errors.ts、format.ts、events.tsx（SSE Context）、useLoader.ts（统一加载/错误/轮询）、useOverlay.ts（弹层 ESC/滚动锁）、mock.ts
+src/components/ Layout、Sidebar、Card(+StatCard)、LineChart、Modal(+ConfirmDialog)、Drawer、TunnelDrawer、Table、Toast、State(LoadingState/ErrorBanner/RefreshButton)、CodeBlock、Onboarding、StatusDot、Switch
+src/pages/      Login、Overview、Clients、Tunnels、Certs、Settings
 ```
 
 ## dev mock
