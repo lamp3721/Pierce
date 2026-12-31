@@ -100,7 +100,7 @@ async fn handle_conn(
     let stats = state.stats.get_or_create(&tunnel);
     let _guard = stats.stream_guard();
     // Exclusive port: no sniffing, no routing — borrow and splice.
-    let borrowed = match state.pool.borrow(&client_id, &tunnel, "port").await {
+    let borrowed = match state.acquire_live(&client_id, &tunnel, "port").await {
         Ok(b) => b,
         Err(e) => {
             stats.errors.fetch_add(1, Ordering::Relaxed);

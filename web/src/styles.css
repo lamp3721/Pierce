@@ -1305,6 +1305,20 @@ table.data-table tbody tr:hover {
   font-family: var(--mono);
 }
 
+/* 行内小字：C5 转发路径等指标 */
+.kv-sub {
+  font-size: 11px;
+  color: var(--text-faint);
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+
+.c5-line {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .token-box {
   border-radius: var(--radius-sm);
   border: 1px solid rgba(52, 211, 153, 0.32);
@@ -1619,30 +1633,814 @@ table.data-table tbody tr:hover {
   color: var(--text-faint);
 }
 
-/* ------------------------- 效果预览条 ------------------------- */
+/* ------------------------- 隧道链路预览 ------------------------- */
 
-.preview-bar {
+.tp-card {
+  --tp-accent: var(--accent);
+  --tp-dur: 2.4s;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 0 0 auto;
+  min-height: 132px;
+  min-width: 0;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0.012));
+  overflow: hidden;
+}
+
+.tp-head {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px dashed rgba(77, 159, 255, 0.4);
-  background: rgba(77, 159, 255, 0.07);
+  gap: 8px;
+  min-width: 0;
 }
 
-.preview-tag {
+.tp-badge {
   flex: 0 0 auto;
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: #9fd0ff;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.7;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--tp-accent);
+  white-space: nowrap;
 }
 
-.preview-text {
-  font-size: 12.5px;
-  color: #cfe4ff;
-  word-break: break-all;
+.tp-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tp-flow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tp-card.is-degraded .tp-flow {
+  filter: saturate(0.35);
+  opacity: 0.78;
+}
+
+.tp-card.is-offline .tp-flow {
+  filter: saturate(0.45);
+}
+
+.tp-node {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(11, 17, 25, 0.7);
+}
+
+.tp-node--edge {
+  flex: 0 0 auto;
+  border-color: var(--border-strong);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.02));
+}
+
+.tp-node--out {
+  flex: 0 1 auto;
+  max-width: 220px;
+}
+
+.tp-node-label {
+  font-size: 9.5px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.tp-node-main {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.tp-node-value {
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tp-node--in .tp-node-value {
+  color: var(--tp-accent);
+}
+
+.tp-more {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  line-height: 1.6;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  color: var(--text-faint);
+}
+
+.tp-node-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #47586b;
+}
+
+.tp-node-dot.is-on {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.14);
+}
+
+.tp-edge-main {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--tp-accent);
+  white-space: nowrap;
+}
+
+.tp-node-sub {
+  font-size: 10px;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+/* ---------- 轨道与包 ---------- */
+
+.tp-track {
+  position: relative;
+  flex: 1 1 24px;
+  min-width: 18px;
+  align-self: stretch;
+}
+
+.tp-track::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  border-top: 1px dashed var(--border-strong);
+}
+
+.tp-card.is-degraded .tp-track::before {
+  border-top-color: var(--border);
+}
+
+/* 包语法：密封 = 虚线 + 锁；明文 = 实心点；chip = GET /path */
+.tp-packet {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 50%;
+  background: var(--tp-accent);
+  color: var(--tp-accent);
+  box-shadow: 0 0 6px currentColor;
+  opacity: 0;
+  animation: tp-run-x var(--tp-dur) linear infinite;
+  animation-delay: var(--tp-delay, 0s);
+}
+
+.tp-packet--back {
+  animation-name: tp-run-x-back;
+}
+
+.tp-packet--sealed {
+  display: grid;
+  place-items: center;
+  width: 9px;
+  height: 9px;
+  margin-top: -4.5px;
+  border-radius: 2px;
+  background: transparent;
+  border: 1px dashed var(--tp-accent);
+  box-shadow: none;
+}
+
+.tp-packet--chip {
+  width: auto;
+  height: auto;
+  margin-top: -7px;
+  border-radius: 4px;
+  border: 1px solid var(--tp-accent);
+  background: color-mix(in srgb, var(--tp-accent) 18%, transparent);
+  box-shadow: none;
+}
+
+.tp-packet-chip {
+  font-family: var(--mono);
+  font-size: 8.5px;
+  line-height: 12px;
+  padding: 0 3px;
+  color: var(--tp-accent);
+  white-space: nowrap;
+}
+
+@keyframes tp-run-x {
+  0% {
+    left: 0;
+    opacity: 0;
+  }
+  9% {
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    left: 100%;
+    opacity: 0;
+  }
+}
+
+@keyframes tp-run-x-back {
+  0% {
+    left: 100%;
+    opacity: 0;
+  }
+  9% {
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    left: 0;
+    opacity: 0;
+  }
+}
+
+@keyframes tp-run-y {
+  0% {
+    top: 0;
+    opacity: 0;
+  }
+  10% {
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    top: 100%;
+    opacity: 0;
+  }
+}
+
+@keyframes tp-run-y-back {
+  0% {
+    top: 100%;
+    opacity: 0;
+  }
+  10% {
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    top: 0;
+    opacity: 0;
+  }
+}
+
+/* ---------- 边缘签名动作 ----------
+   请求包每 0.5 个周期到达一次边缘，效果动画与请求同周期、
+   延迟一个周期起跳，keyframes 在 0% 与 50% 各做一次动作，正好对上。 */
+
+.tp-locks {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+}
+
+.tp-locks svg {
+  grid-area: 1 / 1;
+}
+
+.tp-lock-open {
+  opacity: 0;
+}
+
+.tp-edge--unlock .tp-lock-closed {
+  animation: tp-lock-close var(--tp-dur) ease-out infinite;
+  animation-delay: var(--tp-dur);
+}
+
+.tp-edge--unlock .tp-lock-open {
+  animation: tp-lock-open var(--tp-dur) ease-out infinite;
+  animation-delay: var(--tp-dur);
+}
+
+@keyframes tp-lock-close {
+  0% {
+    opacity: 0;
+  }
+  14% {
+    opacity: 0;
+  }
+  24% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0;
+  }
+  64% {
+    opacity: 0;
+  }
+  74% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes tp-lock-open {
+  0% {
+    opacity: 1;
+    transform: scale(1.3);
+  }
+  20% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  28% {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.3);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  78% {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+}
+
+.tp-ring {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 22px;
+  height: 22px;
+  margin: -11px 0 0 -11px;
+  border-radius: 50%;
+  border: 1px solid var(--tp-accent);
+  opacity: 0;
+  animation: tp-ring var(--tp-dur) ease-out infinite;
+  animation-delay: var(--tp-dur);
+  pointer-events: none;
+}
+
+@keyframes tp-ring {
+  0% {
+    opacity: 0.9;
+    transform: scale(0.5);
+  }
+  10% {
+    opacity: 0.5;
+    transform: scale(1.15);
+  }
+  22% {
+    opacity: 0;
+    transform: scale(1.9);
+  }
+  50% {
+    opacity: 0.9;
+    transform: scale(0.5);
+  }
+  60% {
+    opacity: 0.5;
+    transform: scale(1.15);
+  }
+  72% {
+    opacity: 0;
+    transform: scale(1.9);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.9);
+  }
+}
+
+.tp-scan {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 0;
+  width: 1px;
+  background: var(--tp-accent);
+  box-shadow: 0 0 10px var(--tp-accent);
+  opacity: 0;
+  animation: tp-scan var(--tp-dur) linear infinite;
+  animation-delay: var(--tp-dur);
+  pointer-events: none;
+}
+
+@keyframes tp-scan {
+  0% {
+    left: 0;
+    opacity: 0;
+  }
+  5% {
+    left: 8%;
+    opacity: 0.9;
+  }
+  18% {
+    left: 92%;
+    opacity: 0.9;
+  }
+  24% {
+    left: 100%;
+    opacity: 0;
+  }
+  50% {
+    left: 0;
+    opacity: 0;
+  }
+  55% {
+    left: 8%;
+    opacity: 0.9;
+  }
+  68% {
+    left: 92%;
+    opacity: 0.9;
+  }
+  74% {
+    left: 100%;
+    opacity: 0;
+  }
+  100% {
+    left: 100%;
+    opacity: 0;
+  }
+}
+
+.tp-sni {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.62;
+  animation: tp-sni-flash var(--tp-dur) ease-out infinite;
+  animation-delay: var(--tp-dur);
+}
+
+@keyframes tp-sni-flash {
+  0% {
+    opacity: 1;
+    color: var(--tp-accent);
+  }
+  24% {
+    opacity: 0.62;
+    color: var(--text-faint);
+  }
+  50% {
+    opacity: 1;
+    color: var(--tp-accent);
+  }
+  74% {
+    opacity: 0.62;
+    color: var(--text-faint);
+  }
+  100% {
+    opacity: 0.62;
+    color: var(--text-faint);
+  }
+}
+
+.tp-xff {
+  position: absolute;
+  top: -7px;
+  right: -6px;
+  font-family: var(--mono);
+  font-size: 9px;
+  line-height: 1.6;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  background: rgba(34, 211, 238, 0.16);
+  color: #a5f3fc;
+  animation: tp-xff-pop var(--tp-dur) ease-out infinite;
+  animation-delay: var(--tp-dur);
+}
+
+@keyframes tp-xff-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(3px) scale(0.78);
+  }
+  8% {
+    opacity: 1;
+    transform: translateY(0) scale(1.08);
+  }
+  18% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  50% {
+    opacity: 0;
+    transform: translateY(3px) scale(0.78);
+  }
+  58% {
+    opacity: 1;
+    transform: translateY(0) scale(1.08);
+  }
+  68% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* ---------- port 直管：两条车道连续流动 ---------- */
+
+.tp-pipe {
+  position: relative;
+  flex: 1 1 64px;
+  min-width: 34px;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 4px;
+}
+
+.tp-pipe-lanes {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+}
+
+.tp-pipe-lane {
+  height: 4px;
+  border-radius: 2px;
+  background-image: repeating-linear-gradient(90deg, var(--tp-accent) 0 5px, transparent 5px 13px);
+  background-size: 13px 100%;
+  animation: tp-flow-x calc(var(--tp-dur) * 0.26) linear infinite;
+}
+
+.tp-pipe-lane--back {
+  opacity: 0.5;
+  animation-direction: reverse;
+}
+
+.tp-pipe-tag {
+  font-size: 9.5px;
+  line-height: 1.5;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.tp-card.is-degraded .tp-pipe-lanes {
+  filter: saturate(0.3);
+  opacity: 0.7;
+}
+
+@keyframes tp-flow-x {
+  from {
+    background-position-x: 0;
+  }
+  to {
+    background-position-x: 13px;
+  }
+}
+
+/* ---------- 领域 chip 的一次性 pulse ---------- */
+
+.tp-pulse {
+  animation: tp-pulse 180ms ease-out;
+}
+
+@keyframes tp-pulse {
+  0% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.04);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+/* ---------- 窄屏：纵向三节点 + 竖向短轨 ---------- */
+
+@media (max-width: 720px) {
+  .tp-card {
+    min-height: 0;
+    height: auto;
+  }
+
+  .tp-flow {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+
+  .tp-node,
+  .tp-node--out {
+    flex: 0 0 auto;
+    max-width: none;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 9px;
+  }
+
+  .tp-node-label {
+    flex: 0 0 52px;
+  }
+
+  .tp-node-main {
+    flex: 1 1 auto;
+  }
+
+  .tp-node-sub {
+    flex: 0 0 auto;
+    max-width: 45%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tp-xff {
+    right: auto;
+    left: -6px;
+    top: -6px;
+  }
+
+  .tp-pipe {
+    flex: 0 0 auto;
+    width: 100%;
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 2px;
+  }
+
+  .tp-pipe-lanes {
+    flex: 1 1 auto;
+    gap: 4px;
+  }
+
+  .tp-pipe-tag {
+    flex: 0 0 auto;
+  }
+
+  .tp-track {
+    flex: 0 0 22px;
+    width: 2px;
+    min-width: 0;
+    align-self: center;
+  }
+
+  .tp-track::before {
+    top: 0;
+    bottom: 0;
+    right: auto;
+    border-top: 0;
+    border-left: 1px dashed var(--border-strong);
+  }
+
+  .tp-packet {
+    left: 50%;
+    top: 0;
+    margin-top: 0;
+    margin-left: -3px;
+    animation-name: tp-run-y;
+  }
+
+  .tp-packet--back {
+    animation-name: tp-run-y-back;
+  }
+
+  .tp-packet--sealed {
+    margin-left: -4.5px;
+  }
+
+  .tp-packet--chip {
+    margin-left: 0;
+    transform: translateX(-50%);
+  }
+}
+
+/* ---------- 减少动态效果：全静态，但仍能看出四模式差别 ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .tp-card,
+  .tp-card * {
+    animation: none !important;
+  }
+
+  .tp-packet {
+    opacity: 1;
+    left: 26%;
+    top: 50%;
+  }
+
+  .tp-packet--back {
+    opacity: 0.45;
+  }
+
+  .tp-flow > .tp-track .tp-packet:nth-child(2) {
+    left: 58%;
+  }
+
+  .tp-flow > .tp-track .tp-packet:nth-child(3) {
+    left: 82%;
+    opacity: 0.45;
+  }
+
+  .tp-scan,
+  .tp-ring {
+    opacity: 0;
+  }
+
+  /* 静态也要能看出「开箱」：tcp 闭锁，https/http 开锁 */
+  .tp-edge--unlock .tp-lock-closed {
+    opacity: 0;
+  }
+
+  .tp-edge--unlock .tp-lock-open {
+    opacity: 1;
+    transform: none;
+  }
+
+  .tp-edge--scan .tp-lock-closed {
+    opacity: 1;
+  }
+
+  .tp-xff {
+    opacity: 1;
+    transform: none;
+  }
+
+  .tp-sni {
+    opacity: 0.72;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) and (max-width: 720px) {
+  .tp-packet {
+    left: 50%;
+    top: 24%;
+  }
+
+  .tp-flow > .tp-track .tp-packet:nth-child(2) {
+    top: 52%;
+  }
+
+  .tp-flow > .tp-track .tp-packet:nth-child(3) {
+    top: 78%;
+  }
 }
 
 /* ------------------------- 下拉选择 ------------------------- */
@@ -1989,5 +2787,148 @@ table.data-table tbody tr:hover {
 
   .drawer-foot-note {
     display: none;
+  }
+}
+
+/* ------------------------- 域名分流入口卡 ------------------------- */
+
+.ingress-head {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.ingress-head.is-on {
+  border-color: rgba(52, 211, 153, 0.3);
+  background: rgba(52, 211, 153, 0.045);
+}
+
+.ingress-head-main {
+  flex: 1 1 260px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ingress-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ingress-desc {
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.ingress-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 0 0 auto;
+}
+
+.ingress-status .pill {
+  white-space: nowrap;
+}
+
+.ingress-entries {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ingress-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 12px;
+  color: var(--text-dim);
+  max-width: 100%;
+}
+
+.ingress-entry.is-err {
+  border-color: rgba(248, 113, 113, 0.35);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+.ingress-entry-label {
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: 0.03em;
+}
+
+.ingress-entry-state {
+  color: var(--text-faint);
+}
+
+.ingress-entry.is-err .ingress-entry-state {
+  color: #fca5a5;
+}
+
+.ingress-error {
+  font-size: 12px;
+  color: #fca5a5;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+.ingress-rules {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-faint);
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.ingress-rules b {
+  font-weight: 600;
+  color: var(--text-dim);
+}
+
+.ingress-rules code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-dim);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+
+/* 关闭状态下灰化的字段行 */
+.setting-row.is-disabled .setting-meta {
+  opacity: 0.5;
+}
+
+.input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  background: #080d14;
+}
+
+@media (max-width: 700px) {
+  .ingress-head {
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .ingress-status {
+    width: 100%;
+    justify-content: space-between;
+    padding-top: 2px;
+    border-top: 1px dashed var(--border);
   }
 }

@@ -208,8 +208,7 @@ async fn passthrough(
     let stats = state.stats.get_or_create(&entry.tunnel);
     let _guard = stats.stream_guard();
     let borrowed = match state
-        .pool
-        .borrow(&entry.client_id, &entry.tunnel, &entry.mode)
+        .acquire_live(&entry.client_id, &entry.tunnel, &entry.mode)
         .await
     {
         Ok(b) => b,

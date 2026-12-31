@@ -220,6 +220,10 @@ export function Tunnels() {
             ↑ {formatBytes(t.stats?.tx_bytes ?? 0)}
           </span>
           <span className="cell-sub">{formatNumber(t.stats?.requests ?? 0)} 请求</span>
+          <span className="cell-sub c5-line mono">
+            复用 {formatNumber(t.stats?.reuse_hits ?? 0)}/{formatNumber(t.stats?.reuse_misses ?? 0)} · splice{' '}
+            {formatNumber(t.stats?.splice_conns ?? 0)} · copy {formatNumber(t.stats?.copy_conns ?? 0)}
+          </span>
         </div>
       ),
     },

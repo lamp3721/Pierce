@@ -192,6 +192,16 @@ export function Overview() {
           <span className="kv">
             隧道入口 <b>{server.tunnel_listen}</b>
           </span>
+          <span className="kv">
+            转发路径{' '}
+            <b style={{ color: server.relay.splice_enabled ? 'var(--ok)' : 'var(--text-dim)' }}>
+              {server.relay.splice_enabled ? 'splice 零拷贝' : '用户态 copy'}
+            </b>
+            <span className="kv-sub">
+              copy {formatNumber(server.relay.copy_conns)} · splice {formatNumber(server.relay.splice_conns)} · pipe{' '}
+              {Math.round(server.relay.pipe_capacity / 1024)} KiB
+            </span>
+          </span>
         </div>
       </Card>
 

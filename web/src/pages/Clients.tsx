@@ -11,7 +11,7 @@ import { useToast } from '../components/Toast';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
 import type { Client } from '../lib/types';
-import { formatDate, formatDuration } from '../lib/format';
+import { formatDate, formatDuration, formatNumber } from '../lib/format';
 import { useLoader } from '../lib/useLoader';
 
 export function Clients() {
@@ -153,14 +153,23 @@ export function Clients() {
       key: 'conns',
       title: '连接（空闲/总数）',
       align: 'center',
-      width: 150,
+      width: 220,
       render: (c) => {
         const idle = c.idle_conns ?? 0;
         return (
-          <span className="num" title={`空闲 ${idle} / 总 ${c.work_conns}`}>
-            <span style={{ color: idle > 0 ? 'var(--ok)' : 'var(--text-faint)' }}>{idle}</span>
-            <span style={{ color: 'var(--text-faint)' }}> / {c.work_conns}</span>
-          </span>
+          <div className="cell-stack">
+            <span className="num" title={`空闲 ${idle} / 总 ${c.work_conns}`}>
+              <span style={{ color: idle > 0 ? 'var(--ok)' : 'var(--text-faint)' }}>{idle}</span>
+              <span style={{ color: 'var(--text-faint)' }}> / {c.work_conns}</span>
+            </span>
+            <span
+              className="cell-sub mono"
+              title={`借出命中 ${c.borrow_hits} · 等待 ${c.borrow_waits} · 超时 ${c.borrow_timeouts} · 平均 ${c.wait_ms_avg}ms · 就绪 ${c.ready_conns} · 复用 ${c.reuse_conns}`}
+            >
+              借出命中 {formatNumber(c.borrow_hits)} · 等待 {formatNumber(c.borrow_waits)} · 最长{' '}
+              {formatNumber(c.wait_ms_max)}ms
+            </span>
+          </div>
         );
       },
     },

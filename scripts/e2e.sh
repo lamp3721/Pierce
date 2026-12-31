@@ -64,15 +64,16 @@ data_dir        = "$WORK/data"
 rust_bin        = "$ROOT/rust/target/release/pierce-server"
 gateway_listen  = "$GW"
 tunnel_listen   = "$TUNNEL"
-vhost_http_listen  = "127.0.0.1:18091"
-vhost_https_listen = "127.0.0.1:18444"
+ingress_enabled      = true
+ingress_http_listen  = "127.0.0.1:18091"
+ingress_https_listen = "127.0.0.1:18444"
 admin_user      = "admin"
 admin_password  = "admin123"
 pool_target     = 32
 pool_low        = 8
 pool_max        = 128
 http_idle_per_tunnel = 32
-port_range      = "18081-18090"
+port_range      = "18081-18100"
 web_dir         = "$ROOT/web/dist"
 EOF
 "$BIN/pierced" --config "$WORK/pierced.toml" > "$WORK/pierced.log" 2>&1 &
@@ -129,17 +130,17 @@ R=$(curl -s --max-time 5 "http://127.0.0.1:$PORT_TUNNEL/")
 check "port 模式：独占端口直达 → WEB1" "WEB1-OK" "$R"
 
 R=$(curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18091/")
-check "vhost 80 入口：明文 HTTP 按 Host 分流 → WEB2" "WEB2-OK" "$R"
+check "ingress http 入口（18091）：明文 HTTP 按 Host 分流 → WEB2" "WEB2-OK" "$R"
 
 R=$(curl -sk --max-time 5 --resolve "app.example.com:18444:127.0.0.1" "https://app.example.com:18444/")
-check "vhost 443 入口：HTTPS 按 SNI 分流 → WEB1" "WEB1-OK" "$R"
+check "ingress https 入口（18444）：HTTPS 按 SNI 分流 → WEB1" "WEB1-OK" "$R"
 
 R=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H 'Host: unknown.example.com' "http://127.0.0.1:18443/")
 [ "$R" = "404" ] && ok "未知域名明文 HTTP 回 404" || bad "未知域名应回 404，实际 $R"
 
 R=$(curl -s -o "$WORK/reserved.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"name\":\"p80\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":80,\"local\":\"127.0.0.1:19001\",\"enabled\":true}")
-if [ "$R" = "400" ] && grep -q "port_reserved" "$WORK/reserved.out"; then ok "port 模式不能占用 80/443（port_reserved）"; else bad "port 模式占用 80 应被拒绝，实际 $R $(cat "$WORK/reserved.out")"; fi
+  -d "{\"name\":\"p-ingress\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":18091,\"local\":\"127.0.0.1:19001\",\"enabled\":true}")
+if [ "$R" = "400" ] && grep -q "port_reserved" "$WORK/reserved.out"; then ok "port 模式不能占用已启用的 ingress 入口端口（port_reserved）"; else bad "port 模式占用 ingress 端口应被拒绝，实际 $R $(cat "$WORK/reserved.out")"; fi
 
 say "7. 连接复用与统计"
 for i in 1 2 3; do curl -sk --max-time 5 --resolve "app.example.com:18443:127.0.0.1" "https://app.example.com:18443/" >/dev/null; done
@@ -157,6 +158,34 @@ for t in o["tunnels"]:
 '
 RX=$(curl -s "$API/api/overview" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["totals"]["rx_bytes"])')
 [ "${RX:-0}" -gt 0 ] && ok "统计有字节数（rx=$RX）" || bad "统计 rx_bytes 仍为 0"
+
+# C5：server.relay 指标形状与流量后计数
+curl -s "$API/api/overview" -H "$AUTH" > "$WORK/overview-c5.json"
+if python3 - "$WORK/overview-c5.json" <<'PY'
+import json,sys
+relay=json.load(open(sys.argv[1]))["server"]["relay"]
+def is_int(v): return isinstance(v,int) and not isinstance(v,bool)
+ok=(isinstance(relay.get("splice_enabled"), bool)
+    and is_int(relay.get("pipe_capacity")) and relay["pipe_capacity"] > 0
+    and is_int(relay.get("splice_conns")) and relay["splice_conns"] >= 0
+    and is_int(relay.get("copy_conns")) and relay["copy_conns"] >= 0)
+sys.exit(0 if ok else 1)
+PY
+then
+  ok "overview.server.relay：splice_enabled=bool、pipe_capacity>0、splice/copy_conns 非负整数"
+else
+  bad "overview.server.relay 字段缺失或类型错误: $(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["server"].get("relay"))' "$WORK/overview-c5.json" 2>/dev/null)"
+fi
+if python3 - "$WORK/overview-c5.json" <<'PY'
+import json,sys
+relay=json.load(open(sys.argv[1]))["server"]["relay"]
+sys.exit(0 if (relay.get("copy_conns",0) > 0 or relay.get("splice_conns",0) > 0) else 1)
+PY
+then
+  ok "跑过流量后 relay.copy_conns 或 splice_conns > 0"
+else
+  bad "跑过流量后 relay.copy_conns/splice_conns 仍为 0"
+fi
 
 say "8. 控制台静态资源"
 R=$(curl -s -o /dev/null -w '%{http_code}' "$API/")
@@ -188,6 +217,66 @@ fi
 R=$(curl -s -o "$WORK/push-bad.out" -w '%{http_code}' -X PUT "$API/api/clients/$CID" -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"pool_target":100,"pool_max":10,"direct":null}')
 if [ "$R" = "400" ] && grep -q "pool_max must be" "$WORK/push-bad.out"; then ok "下发配置校验：pool_max < pool_target 被拒（400）"; else bad "非法下发配置应被拒，实际 $R $(cat "$WORK/push-bad.out")"; fi
+
+say "9c. 域名分流入口开关（Ingress）"
+# (a) 关闭 ingress_enabled：overview 里 enabled=false，两个 ingress listener 都不再监听
+R=$(curl -s -o "$WORK/ingress-off.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' -d '{"ingress_enabled":false}')
+if [ "$R" = "200" ]; then ok "关闭 ingress_enabled"; else bad "关闭 ingress_enabled 失败，实际 $R $(cat "$WORK/ingress-off.out")"; fi
+ING_OK=0
+for i in $(seq 1 12); do
+  sleep 0.5
+  if curl -s "$API/api/overview" -H "$AUTH" | python3 -c '
+import sys,json
+ing=json.load(sys.stdin)["server"]["ingress"]
+sys.exit(0 if ing["enabled"] is False and ing["http"]["listening"] is False and ing["https"]["listening"] is False else 1)
+'; then ING_OK=1; break; fi
+done
+if [ "$ING_OK" = "1" ]; then
+  ok "(a) ingress 关闭：overview server.ingress.enabled=false 且 http/https listening=false"
+else
+  bad "(a) ingress 关闭状态未生效: $(curl -s "$API/api/overview" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["server"]["ingress"])' 2>/dev/null)"
+fi
+
+# (b) 关闭状态下创建 mode=port、bind_port=18091 应被接受（绑定失败只体现在 port_errors，不算失败），随后删除
+R=$(curl -s -o "$WORK/ingress-port.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"name\":\"ingress-port\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":18091,\"local\":\"127.0.0.1:19001\",\"enabled\":true}")
+if [ "$R" = "201" ]; then
+  ok "(b) ingress 关闭时 port 模式可占用 18091（不再返回 port_reserved）"
+  TID=$(python3 -c 'import sys,json;print(json.load(open(sys.argv[1]))["id"])' "$WORK/ingress-port.out")
+  R2=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$API/api/tunnels/$TID" -H "$AUTH")
+  if [ "$R2" = "204" ]; then ok "清理 18091 临时 port 隧道"; else bad "清理 18091 临时 port 隧道失败，实际 $R2"; fi
+else
+  bad "(b) ingress 关闭时 18091 应可被 port 模式占用，实际 $R $(cat "$WORK/ingress-port.out")"
+fi
+
+# (c) 重新打开：overview 里 http.listening 恢复 true，且再占用 18091 返回 400 port_reserved
+R=$(curl -s -o "$WORK/ingress-on.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' -d '{"ingress_enabled":true}')
+if [ "$R" = "200" ]; then ok "重新打开 ingress_enabled"; else bad "重新打开 ingress_enabled 失败，实际 $R $(cat "$WORK/ingress-on.out")"; fi
+ING_OK=0
+for i in $(seq 1 12); do
+  sleep 0.5
+  if curl -s "$API/api/overview" -H "$AUTH" | python3 -c '
+import sys,json
+ing=json.load(sys.stdin)["server"]["ingress"]
+sys.exit(0 if ing["enabled"] is True and ing["http"]["listening"] is True else 1)
+'; then ING_OK=1; break; fi
+done
+if [ "$ING_OK" = "1" ]; then
+  ok "(c) 重新打开 ingress：overview http.listening 恢复 true"
+else
+  bad "(c) 重新打开 ingress 后 http.listening 未恢复: $(curl -s "$API/api/overview" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["server"]["ingress"])' 2>/dev/null)"
+fi
+R=$(curl -s -o "$WORK/ingress-reserved.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"name\":\"ingress-reserved\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":18091,\"local\":\"127.0.0.1:19001\",\"enabled\":true}")
+if [ "$R" = "400" ] && grep -q "port_reserved" "$WORK/ingress-reserved.out"; then
+  ok "(c) 重新打开后占用 18091 返回 400 port_reserved"
+else
+  bad "(c) 重新打开后占用 18091 应返回 400 port_reserved，实际 $R $(cat "$WORK/ingress-reserved.out")"
+  if [ "$R" = "201" ]; then
+    TID=$(python3 -c 'import sys,json;print(json.load(open(sys.argv[1]))["id"])' "$WORK/ingress-reserved.out")
+    curl -s -o /dev/null -X DELETE "$API/api/tunnels/$TID" -H "$AUTH"
+  fi
+fi
 
 say "10. 端口占用 → port_errors 只影响该隧道"
 curl -s -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \

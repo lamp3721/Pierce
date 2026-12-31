@@ -24,8 +24,9 @@ function seedSeries(): SeriesPoint[] {
 const DEFAULT_SETTINGS: Settings = {
   gateway_listen: '0.0.0.0:8443',
   tunnel_listen: '0.0.0.0:7000',
-  vhost_http_listen: '0.0.0.0:80',
-  vhost_https_listen: '0.0.0.0:443',
+  ingress_enabled: true,
+  ingress_http_listen: '0.0.0.0:80',
+  ingress_https_listen: '0.0.0.0:443',
   pool_target: 32,
   pool_low: 8,
   pool_max: 128,
@@ -62,6 +63,13 @@ function createState(): MockState {
       pool_target: null,
       pool_max: null,
       direct: null,
+      ready_conns: 3,
+      reuse_conns: 1,
+      borrow_hits: 128,
+      borrow_waits: 3,
+      borrow_timeouts: 0,
+      wait_ms_avg: 1.6,
+      wait_ms_max: 4,
     },
     {
       id: 'office-nas',
@@ -76,6 +84,13 @@ function createState(): MockState {
       pool_target: null,
       pool_max: null,
       direct: null,
+      ready_conns: 0,
+      reuse_conns: 0,
+      borrow_hits: 0,
+      borrow_waits: 0,
+      borrow_timeouts: 0,
+      wait_ms_avg: 0,
+      wait_ms_max: 0,
     },
   ];
   const tunnels: Tunnel[] = [
@@ -91,7 +106,7 @@ function createState(): MockState {
       enabled: true,
       created_at: t - 86400 * 6,
       updated_at: t - 3600,
-      stats: { rx_bytes: 1_284_320, tx_bytes: 8_402_112, requests: 1284, errors: 3, active_streams: 2, online: true, error: '' },
+      stats: { rx_bytes: 1_284_320, tx_bytes: 8_402_112, requests: 1284, errors: 3, active_streams: 2, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 2 },
     },
     {
       id: 't-ssh',
@@ -105,7 +120,7 @@ function createState(): MockState {
       enabled: true,
       created_at: t - 86400 * 5,
       updated_at: t - 7200,
-      stats: { rx_bytes: 88_120, tx_bytes: 402_998, requests: 0, errors: 0, active_streams: 1, online: true, error: '' },
+      stats: { rx_bytes: 88_120, tx_bytes: 402_998, requests: 0, errors: 0, active_streams: 1, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 1 },
     },
     {
       id: 't-api',
@@ -119,7 +134,7 @@ function createState(): MockState {
       enabled: false,
       created_at: t - 86400,
       updated_at: t - 1800,
-      stats: { rx_bytes: 0, tx_bytes: 0, requests: 0, errors: 0, active_streams: 0, online: false, error: '' },
+      stats: { rx_bytes: 0, tx_bytes: 0, requests: 0, errors: 0, active_streams: 0, online: false, error: '', reuse_hits: 199, reuse_misses: 1, splice_conns: 0, copy_conns: 0 },
     },
     {
       id: 't-nas-ssh',
@@ -134,7 +149,7 @@ function createState(): MockState {
       enabled: true,
       created_at: t - 86400 * 3,
       updated_at: t - 900,
-      stats: { rx_bytes: 42_880, tx_bytes: 19_204, requests: 0, errors: 0, active_streams: 1, online: true, error: '' },
+      stats: { rx_bytes: 42_880, tx_bytes: 19_204, requests: 0, errors: 0, active_streams: 1, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 1 },
     },
     {
       id: 't-db',
@@ -157,6 +172,10 @@ function createState(): MockState {
         active_streams: 0,
         online: false,
         error: 'bind_failed: address in use',
+        reuse_hits: 0,
+        reuse_misses: 0,
+        splice_conns: 0,
+        copy_conns: 0,
       },
     },
   ];
@@ -223,6 +242,17 @@ export function mockTick() {
     }
     // 连接池模式：空闲连接 = 总数 - 正在承载流的连接（近似）
     client.idle_conns = Math.max(0, client.work_conns - Math.min(state.active_streams, client.work_conns));
+    client.ready_conns = client.idle_conns;
+    if (Math.random() < 0.5) {
+      client.borrow_hits += 1;
+    } else if (Math.random() < 0.12) {
+      client.borrow_waits += 1;
+      client.wait_ms_max = Math.max(client.wait_ms_max, Math.round(rand(2, 9)));
+    }
+    if (client.borrow_waits > 0) {
+      client.wait_ms_avg = Math.max(0.4, client.wait_ms_max / (client.borrow_waits + 1));
+    }
+    client.reuse_conns = Math.min(client.work_conns, client.reuse_conns + (Math.random() < 0.3 ? 1 : 0));
   }
 
   for (const tunnel of state.tunnels) {
@@ -238,6 +268,11 @@ export function mockTick() {
       tx_bytes: tunnel.stats.tx_bytes + Math.round(tx * 2 * share),
       requests: tunnel.stats.requests + (tunnel.mode === 'http' ? Math.round(point.reqs * share) : 0),
       active_streams: Math.max(0, tunnel.stats.active_streams + (Math.random() < 0.3 ? 1 : Math.random() < 0.3 ? -1 : 0)),
+      reuse_hits: tunnel.stats.reuse_hits + (tunnel.mode === 'http' ? Math.round(point.reqs * share * 0.8) : 0),
+      reuse_misses: tunnel.stats.reuse_misses + (tunnel.mode === 'http' && Math.random() < 0.2 ? 1 : 0),
+      // 本机 splice 未启用，全部走用户态 copy
+      splice_conns: 0,
+      copy_conns: Math.max(0, tunnel.stats.active_streams),
     };
   }
 }
@@ -250,6 +285,26 @@ export function mockOverview(): Overview {
       uptime_sec: now() - state.startedAt,
       gateway_listen: state.settings.gateway_listen,
       tunnel_listen: state.settings.tunnel_listen,
+      ingress: {
+        enabled: state.settings.ingress_enabled,
+        http: {
+          addr: state.settings.ingress_http_listen,
+          listening: state.settings.ingress_enabled && state.settings.ingress_http_listen !== '',
+          error: '',
+        },
+        https: {
+          addr: state.settings.ingress_https_listen,
+          listening: state.settings.ingress_enabled && state.settings.ingress_https_listen !== '',
+          error: '',
+        },
+      },
+      relay: {
+        // 本机内核/环境不满足 splice，统一走用户态 copy；pipe 容量 8 KiB
+        splice_enabled: false,
+        pipe_capacity: 8192,
+        splice_conns: 0,
+        copy_conns: state.tunnels.reduce((acc, t) => acc + (t.stats?.copy_conns ?? 0), 0) + 158,
+      },
       clients_online: online,
       clients_total: state.clients.length,
       tunnels_total: state.tunnels.length,
@@ -315,7 +370,9 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
       for (const key of Object.keys(state.settings) as (keyof Settings)[]) {
         const v = (b as Record<string, unknown>)[key];
         if (v === undefined) continue;
-        if (typeof state.settings[key] === 'number') {
+        if (typeof state.settings[key] === 'boolean') {
+          next[key] = Boolean(v);
+        } else if (typeof state.settings[key] === 'number') {
           const n = Number(v);
           if (!Number.isFinite(n)) throw new ApiError(400, 'bad_request', `${key} 必须是数字`);
           next[key] = Math.round(n);
@@ -367,6 +424,10 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
           active_streams: 0,
           online: mode === 'port' && !!b.enabled && !port.error,
           error: port.error,
+          reuse_hits: 0,
+          reuse_misses: 0,
+          splice_conns: 0,
+          copy_conns: 0,
         },
       };
       state.tunnels.push(tunnel);
@@ -384,7 +445,7 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
       const prev = state.tunnels[idx];
       const mode = normMode(b.mode);
       const port = normalizePortBinding(mode, b, id);
-      const prevStats = prev.stats ?? { rx_bytes: 0, tx_bytes: 0, requests: 0, errors: 0, active_streams: 0, online: false };
+      const prevStats = prev.stats ?? { rx_bytes: 0, tx_bytes: 0, requests: 0, errors: 0, active_streams: 0, online: false, reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 0 };
       const updated: Tunnel = {
         ...prev,
         name: b.name,
@@ -433,6 +494,13 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
         pool_target: null,
         pool_max: null,
         direct: null,
+        ready_conns: 0,
+        reuse_conns: 0,
+        borrow_hits: 0,
+        borrow_waits: 0,
+        borrow_timeouts: 0,
+        wait_ms_avg: 0,
+        wait_ms_max: 0,
       };
       state.clients.push(client);
       return { client: clone(client), token: uid(64) } as T;

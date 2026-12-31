@@ -18,6 +18,12 @@ export interface TunnelStats {
   online: boolean;
   /** 绑定/运行错误，如 "bind_failed: address in use"（空串或缺失表示正常） */
   error?: string;
+  /** 复用命中/未命中（http 复用池） */
+  reuse_hits: number;
+  reuse_misses: number;
+  /** 零拷贝 / 用户态 copy 承载的连接数 */
+  splice_conns: number;
+  copy_conns: number;
 }
 
 export type TunnelMode = 'http' | 'https' | 'tcp' | 'port';
@@ -67,6 +73,17 @@ export interface Client {
   pool_target: number | null;
   pool_max: number | null;
   direct: boolean | null;
+  /** 当前可用的就绪连接数 */
+  ready_conns: number;
+  /** 复用连接数 */
+  reuse_conns: number;
+  /** 借出命中 / 等待 / 超时 */
+  borrow_hits: number;
+  borrow_waits: number;
+  borrow_timeouts: number;
+  /** 借出等待耗时（毫秒） */
+  wait_ms_avg: number;
+  wait_ms_max: number;
 }
 
 export interface Cert {
@@ -79,8 +96,12 @@ export interface Cert {
 export interface Settings {
   gateway_listen: string;
   tunnel_listen: string;
-  vhost_http_listen: string;
-  vhost_https_listen: string;
+  /** 是否打开 80/443 域名分流入口（打开即独占这两个端口，关闭完全不占用） */
+  ingress_enabled: boolean;
+  /** 明文 HTTP 入口（按 Host 路由），默认 0.0.0.0:80，空串 = 不启用 */
+  ingress_http_listen: string;
+  /** HTTPS 入口（按 SNI 路由），默认 0.0.0.0:443，空串 = 不启用 */
+  ingress_https_listen: string;
   pool_target: number;
   pool_low: number;
   pool_max: number;
@@ -89,10 +110,39 @@ export interface Settings {
   heartbeat_sec: number;
 }
 
+/** 单个分流入口的监听状态 */
+export interface IngressEntry {
+  addr: string;
+  listening: boolean;
+  /** 非空表示绑定失败原因，例如 "address in use" */
+  error: string;
+}
+
+/** 80/443 域名分流入口的整体状态（Overview.server.ingress） */
+export interface IngressStatus {
+  enabled: boolean;
+  http: IngressEntry;
+  https: IngressEntry;
+}
+
+/** 转发路径（数据面 C5 指标） */
+export interface RelayStats {
+  /** true = splice 零拷贝；false = 用户态 copy */
+  splice_enabled: boolean;
+  /** 管道容量（字节） */
+  pipe_capacity: number;
+  /** 当前走 splice 的连接数 */
+  splice_conns: number;
+  /** 当前走用户态 copy 的连接数 */
+  copy_conns: number;
+}
+
 export interface OverviewServer {
   uptime_sec: number;
   gateway_listen: string;
   tunnel_listen: string;
+  ingress: IngressStatus;
+  relay: RelayStats;
   clients_online: number;
   clients_total: number;
   tunnels_total: number;

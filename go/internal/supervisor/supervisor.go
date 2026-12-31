@@ -402,6 +402,7 @@ func (s *Supervisor) offlineLocked() {
 	s.portErrors = nil
 	snap.ActiveStreams = 0
 	snap.UptimeSec = 0
+	snap.Ingress = IngressStats{}
 	if snap.GatewayListen == "" {
 		snap.GatewayListen = s.gatewayListen
 	}

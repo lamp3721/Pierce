@@ -152,7 +152,7 @@ pub fn set_quickack(stream: &tokio::net::TcpStream) {
 }
 
 /// Copy `r` → `w` with a reused 64 KiB buffer, reporting progress via `act`.
-async fn copy_dir<R, W>(mut r: R, mut w: W, act: Arc<AtomicU64>) -> u64
+async fn copy_dir<R, W>(mut r: R, mut w: W, act: Arc<AtomicU64>, bytes: Arc<AtomicU64>) -> u64
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -170,6 +170,7 @@ where
             break;
         }
         act.store(now_ms(), Ordering::Relaxed);
+        bytes.fetch_add(n as u64, Ordering::Relaxed);
         tracing::trace!(n, total, "copy_dir forwarded");
         total += n as u64;
     }
@@ -191,20 +192,22 @@ where
     let (ar, aw) = tokio::io::split(a);
     let (br, bw) = tokio::io::split(b);
     let act = Arc::new(AtomicU64::new(now_ms()));
-    let a1 = act.clone();
-    let a2 = act.clone();
-    let mut t1 = tokio::spawn(async move { copy_dir(ar, bw, a1).await });
-    let mut t2 = tokio::spawn(async move { copy_dir(br, aw, a2).await });
-    let mut a_to_b = 0u64;
-    let mut b_to_a = 0u64;
+    let a_to_b = Arc::new(AtomicU64::new(0));
+    let b_to_a = Arc::new(AtomicU64::new(0));
+    let (act1, act2) = (act.clone(), act.clone());
+    let (cnt1, cnt2) = (a_to_b.clone(), b_to_a.clone());
+    let mut t1 = tokio::spawn(async move { copy_dir(ar, bw, act1, cnt1).await });
+    let mut t2 = tokio::spawn(async move { copy_dir(br, aw, act2, cnt2).await });
     let mut cancelled = false;
     tokio::select! {
-        r = &mut t1 => { a_to_b = r.unwrap_or(0); }
-        r = &mut t2 => { b_to_a = r.unwrap_or(0); }
+        _ = &mut t1 => {}
+        _ = &mut t2 => {}
         _ = cancel.cancelled() => { cancelled = true; }
     }
     t1.abort();
     t2.abort();
+    let a_to_b = a_to_b.load(Ordering::Relaxed);
+    let b_to_a = b_to_a.load(Ordering::Relaxed);
     tracing::debug!(a_to_b, b_to_a, cancelled, "cancellable copy finished");
     Ok((a_to_b, b_to_a))
 }
@@ -218,19 +221,19 @@ where
     let (ar, aw) = tokio::io::split(a);
     let (br, bw) = tokio::io::split(b);
     let activity = Arc::new(AtomicU64::new(now_ms()));
-    let a1 = activity.clone();
-    let a2 = activity.clone();
-    let mut t1 = tokio::spawn(async move { copy_dir(ar, bw, a1).await });
-    let mut t2 = tokio::spawn(async move { copy_dir(br, aw, a2).await });
+    let a_to_b = Arc::new(AtomicU64::new(0));
+    let b_to_a = Arc::new(AtomicU64::new(0));
+    let (act1, act2) = (activity.clone(), activity.clone());
+    let (cnt1, cnt2) = (a_to_b.clone(), b_to_a.clone());
+    let mut t1 = tokio::spawn(async move { copy_dir(ar, bw, act1, cnt1).await });
+    let mut t2 = tokio::spawn(async move { copy_dir(br, aw, act2, cnt2).await });
 
     let idle_ms = idle.as_millis() as u64;
     let check = (idle_ms / 4).clamp(50, 5000);
-    let mut a_to_b = 0u64;
-    let mut b_to_a = 0u64;
     loop {
         tokio::select! {
-            r = &mut t1 => { a_to_b = r.unwrap_or(0); break; }
-            r = &mut t2 => { b_to_a = r.unwrap_or(0); break; }
+            _ = &mut t1 => break,
+            _ = &mut t2 => break,
             _ = tokio::time::sleep(Duration::from_millis(check)) => {
                 if now_ms().saturating_sub(activity.load(Ordering::Relaxed)) > idle_ms {
                     break;
@@ -240,7 +243,10 @@ where
     }
     t1.abort();
     t2.abort();
-    Ok((a_to_b, b_to_a))
+    Ok((
+        a_to_b.load(Ordering::Relaxed),
+        b_to_a.load(Ordering::Relaxed),
+    ))
 }
 
 #[cfg(test)]

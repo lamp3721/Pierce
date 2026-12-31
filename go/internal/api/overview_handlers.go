@@ -9,6 +9,7 @@ import (
 func (s *Server) buildOverview() (Overview, error) {
 	state := s.supervisorState()
 	stats := state.Stats
+	rs, rsErr := s.effectiveSettings()
 
 	clients, err := s.store.ListClients()
 	if err != nil {
@@ -46,7 +47,7 @@ func (s *Server) buildOverview() (Overview, error) {
 	gatewayListen := stats.GatewayListen
 	tunnelListen := stats.TunnelListen
 	if !state.Connected || gatewayListen == "" || tunnelListen == "" {
-		if rs, err := s.effectiveSettings(); err == nil {
+		if rsErr == nil {
 			if !state.Connected || gatewayListen == "" {
 				gatewayListen = rs.GatewayListen
 			}
@@ -63,6 +64,26 @@ func (s *Server) buildOverview() (Overview, error) {
 		}
 	}
 
+	ingressEnabled := true
+	if rsErr == nil {
+		ingressEnabled = rs.IngressEnabled
+	} else if s.cfg != nil {
+		ingressEnabled = s.cfg.IngressEnabled
+	}
+	ingress := IngressDTO{
+		Enabled: ingressEnabled,
+		HTTP: IngressListenerDTO{
+			Addr:      stats.Ingress.HTTP.Addr,
+			Listening: stats.Ingress.HTTP.Listening,
+			Error:     stats.Ingress.HTTP.Error,
+		},
+		HTTPS: IngressListenerDTO{
+			Addr:      stats.Ingress.HTTPS.Addr,
+			Listening: stats.Ingress.HTTPS.Listening,
+			Error:     stats.Ingress.HTTPS.Error,
+		},
+	}
+
 	series := state.Series
 	if series == nil {
 		series = make([]supervisor.SeriesPoint, 0)
@@ -70,9 +91,16 @@ func (s *Server) buildOverview() (Overview, error) {
 
 	return Overview{
 		Server: ServerOverview{
-			UptimeSec:      stats.UptimeSec,
-			GatewayListen:  gatewayListen,
-			TunnelListen:   tunnelListen,
+			UptimeSec:     stats.UptimeSec,
+			GatewayListen: gatewayListen,
+			TunnelListen:  tunnelListen,
+			Relay: RelayDTO{
+				SpliceEnabled: stats.Relay.SpliceEnabled,
+				PipeCapacity:  stats.Relay.PipeCapacity,
+				SpliceConns:   stats.Relay.SpliceConns,
+				CopyConns:     stats.Relay.CopyConns,
+			},
+			Ingress:        ingress,
 			ClientsOnline:  clientsOnline,
 			ClientsTotal:   len(clients),
 			TunnelsTotal:   len(tunnels),

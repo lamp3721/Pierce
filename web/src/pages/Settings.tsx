@@ -1,29 +1,25 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Globe, HeartPulse, KeyRound, Layers, RotateCcw, Save, ShieldAlert } from 'lucide-react';
+import { HeartPulse, KeyRound, Layers, Network, RotateCcw, Save, Server, ShieldAlert } from 'lucide-react';
 import { Card } from '../components/Card';
 import { ErrorBanner } from '../components/State';
+import { StatusDot } from '../components/StatusDot';
+import { Switch } from '../components/Switch';
 import { useToast } from '../components/Toast';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
-import type { Settings } from '../lib/types';
+import { useEvents } from '../lib/events';
+import type { IngressEntry, IngressStatus, Settings } from '../lib/types';
 import { useLoader } from '../lib/useLoader';
 
-type SettingKey = keyof Settings;
+/** 走底部保存条的字段（ingress_enabled 由卡片开关立即生效，不进 draft） */
+type DraftKey = Exclude<keyof Settings, 'ingress_enabled'>;
 
 interface FieldDef {
-  key: SettingKey;
+  key: DraftKey;
   hint: string;
   example: string;
   kind: 'text' | 'number';
   validate?: (v: string) => string;
-}
-
-interface GroupDef {
-  id: string;
-  title: string;
-  subtitle: string;
-  icon: typeof Globe;
-  fields: FieldDef[];
 }
 
 const intRange = (min: number, max: number) => (v: string) => {
@@ -42,10 +38,7 @@ const listenErr = (v: string) => {
   return '';
 };
 
-const optionalListenErr = (v: string) => {
-  if (!v) return '';
-  return listenErr(v);
-};
+const optionalListenErr = (v: string) => (v ? listenErr(v) : '');
 
 const portRangeErr = (v: string) => {
   if (!v) return '';
@@ -58,118 +51,100 @@ const portRangeErr = (v: string) => {
   return '';
 };
 
-const GROUPS: GroupDef[] = [
+/** 卡 A：域名分流入口的两个地址 */
+const INGRESS_FIELDS: FieldDef[] = [
   {
-    id: 'gateway',
-    title: '网关',
-    subtitle: '按域名（Host / SNI）分流：80/443 是标准入口，8443 是合并入口',
-    icon: Globe,
-    fields: [
-      {
-        key: 'vhost_http_listen',
-        kind: 'text',
-        example: '0.0.0.0:80',
-        hint: '域名分流入口（明文 HTTP）：按 Host 路由到 http / https 模式的隧道；留空 = 不启用',
-        validate: optionalListenErr,
-      },
-      {
-        key: 'vhost_https_listen',
-        kind: 'text',
-        example: '0.0.0.0:443',
-        hint: '域名分流入口（HTTPS）：按 SNI 路由到 https / http / tcp 模式的隧道；留空 = 不启用',
-        validate: optionalListenErr,
-      },
-      {
-        key: 'gateway_listen',
-        kind: 'text',
-        example: '0.0.0.0:8443',
-        hint: '合并入口：同一端口同时接 HTTPS 终止、SNI 路由、明文 HTTP（还可兼作 ALPN 隧道入口）',
-        validate: listenErr,
-      },
-      {
-        key: 'tunnel_listen',
-        kind: 'text',
-        example: '0.0.0.0:7000',
-        hint: '客户端接入端口，pierce-client 配置里的 server 填它',
-        validate: listenErr,
-      },
-    ],
+    key: 'ingress_http_listen',
+    kind: 'text',
+    example: '0.0.0.0:80',
+    hint: '明文 HTTP 入口：按 Host 匹配隧道域名后转发；留空 = 该入口不监听',
+    validate: optionalListenErr,
   },
   {
-    id: 'pool',
-    title: '连接池',
-    subtitle: '客户端预建的 work 连接数，决定首包要不要等建连',
-    icon: Layers,
-    fields: [
-      {
-        key: 'pool_target',
-        kind: 'number',
-        example: '32',
-        hint: '预建的空闲连接数，一个网页约 6 条连接',
-        validate: intRange(1, 512),
-      },
-      {
-        key: 'pool_low',
-        kind: 'number',
-        example: '8',
-        hint: '空闲池低于此值就通知客户端补池，需 ≤ pool_target',
-        validate: intRange(1, 512),
-      },
-      {
-        key: 'pool_max',
-        kind: 'number',
-        example: '128',
-        hint: '单客户端 work 连接上限，超过回 HELLO_ERR too_many，需 ≥ pool_target',
-        validate: intRange(1, 2048),
-      },
-      {
-        key: 'http_idle_per_tunnel',
-        kind: 'number',
-        example: '32',
-        hint: '每条 http 隧道复用的内网连接上限，空闲 60 秒回收',
-        validate: intRange(0, 1024),
-      },
-    ],
-  },
-  {
-    id: 'limit',
-    title: '访问限制',
-    subtitle: '限制 port 端口直达模式可以独占哪些公开端口',
-    icon: ShieldAlert,
-    fields: [
-      {
-        key: 'port_range',
-        kind: 'text',
-        example: '10000-20000（留空 = 不限制）',
-        hint: 'port 模式的 bind_port 必须落在该范围，否则报 port_not_allowed；80/443 与网关/分流入口端口永远保留，port 模式不能占用',
-        validate: portRangeErr,
-      },
-    ],
-  },
-  {
-    id: 'heartbeat',
-    title: '心跳',
-    subtitle: '控制连接保活，3 次无响应即判死并重连',
-    icon: HeartPulse,
-    fields: [
-      {
-        key: 'heartbeat_sec',
-        kind: 'number',
-        example: '15',
-        hint: 'control 连接心跳间隔（秒），45 秒无 PONG 判死重连',
-        validate: intRange(5, 300),
-      },
-    ],
+    key: 'ingress_https_listen',
+    kind: 'text',
+    example: '0.0.0.0:443',
+    hint: 'HTTPS 入口：按 SNI 匹配隧道域名后转发；留空 = 该入口不监听',
+    validate: optionalListenErr,
   },
 ];
 
-const ALL_FIELDS = GROUPS.flatMap((g) => g.fields);
+/** 卡 B：隧道接入（8443 合并入口 + 7000 客户端接入） */
+const ACCESS_FIELDS: FieldDef[] = [
+  {
+    key: 'gateway_listen',
+    kind: 'text',
+    example: '0.0.0.0:8443',
+    hint: '合并入口：同一端口同时接 HTTPS 终止、SNI 路由、明文 HTTP，可兼作 ALPN 隧道入口',
+    validate: listenErr,
+  },
+  {
+    key: 'tunnel_listen',
+    kind: 'text',
+    example: '0.0.0.0:7000',
+    hint: '客户端接入端口，client.toml 里的 server 填它',
+    validate: listenErr,
+  },
+];
 
-const toDraft = (s: Settings): Record<SettingKey, string> => ({
+const POOL_FIELDS: FieldDef[] = [
+  {
+    key: 'pool_target',
+    kind: 'number',
+    example: '32',
+    hint: '预建的空闲连接数，一个网页约 6 条连接',
+    validate: intRange(1, 512),
+  },
+  {
+    key: 'pool_low',
+    kind: 'number',
+    example: '8',
+    hint: '空闲池低于此值就通知客户端补池，需 ≤ pool_target',
+    validate: intRange(1, 512),
+  },
+  {
+    key: 'pool_max',
+    kind: 'number',
+    example: '128',
+    hint: '单客户端 work 连接上限，超过回 HELLO_ERR too_many，需 ≥ pool_target',
+    validate: intRange(1, 2048),
+  },
+  {
+    key: 'http_idle_per_tunnel',
+    kind: 'number',
+    example: '32',
+    hint: '每条 http 隧道复用的内网连接上限，空闲 60 秒回收',
+    validate: intRange(0, 1024),
+  },
+];
+
+const LIMIT_FIELDS: FieldDef[] = [
+  {
+    key: 'port_range',
+    kind: 'text',
+    example: '10000-20000（留空 = 不限制）',
+    hint: 'port 模式的 bind_port 必须落在该范围；80/443 与各入口端口永远保留，port 模式不能占用',
+    validate: portRangeErr,
+  },
+];
+
+const HEARTBEAT_FIELDS: FieldDef[] = [
+  {
+    key: 'heartbeat_sec',
+    kind: 'number',
+    example: '15',
+    hint: 'control 连接心跳间隔（秒），45 秒无 PONG 判死重连',
+    validate: intRange(5, 300),
+  },
+];
+
+const ALL_FIELDS: FieldDef[] = [...INGRESS_FIELDS, ...ACCESS_FIELDS, ...POOL_FIELDS, ...LIMIT_FIELDS, ...HEARTBEAT_FIELDS];
+
+const toDraft = (s: Settings): Record<DraftKey, string> => ({
   gateway_listen: s.gateway_listen,
   tunnel_listen: s.tunnel_listen,
-  vhost_http_listen: s.vhost_http_listen,
-  vhost_https_listen: s.vhost_https_listen,
+  ingress_http_listen: s.ingress_http_listen,
+  ingress_https_listen: s.ingress_https_listen,
   pool_target: String(s.pool_target),
   pool_low: String(s.pool_low),
   pool_max: String(s.pool_max),
@@ -182,15 +157,17 @@ function SettingRow({
   field,
   value,
   error,
+  disabled,
   onChange,
 }: {
   field: FieldDef;
   value: string;
   error?: string;
+  disabled?: boolean;
   onChange: (v: string) => void;
 }) {
   return (
-    <div className="setting-row">
+    <div className={`setting-row${disabled ? ' is-disabled' : ''}`}>
       <div className="setting-meta">
         <label className="setting-label" htmlFor={`set-${field.key}`}>
           {field.key}
@@ -206,6 +183,7 @@ function SettingRow({
           className={`input mono${error ? ' invalid' : ''}`}
           inputMode={field.kind === 'number' ? 'numeric' : undefined}
           value={value}
+          disabled={disabled}
           onChange={(e) => onChange(field.kind === 'number' ? e.target.value.replace(/[^\d]/g, '').slice(0, 6) : e.target.value)}
         />
         {error && <div className="field-error">{error}</div>}
@@ -214,24 +192,70 @@ function SettingRow({
   );
 }
 
+/** 单个入口的监听状态行 */
+function IngressEntryRow({ label, entry }: { label: string; entry: IngressEntry }) {
+  const hasAddr = !!entry.addr;
+  const state = entry.error ? 'err' : entry.listening ? 'on' : hasAddr ? 'warn' : 'off';
+  const text = entry.error ? entry.error : entry.listening ? '监听中' : hasAddr ? '未监听' : '未启用';
+  return (
+    <span className={`ingress-entry${entry.error ? ' is-err' : ''}`}>
+      <StatusDot state={state} />
+      <span className="ingress-entry-label">{label}</span>
+      <span className="mono">{entry.addr || '—'}</span>
+      <span className="ingress-entry-state">{text}</span>
+    </span>
+  );
+}
+
+function IngressStatusBadge({ enabled, status }: { enabled: boolean; status: IngressStatus | null }) {
+  if (!enabled) return <span className="pill">已关闭，未占用 80/443</span>;
+  if (!status) return <span className="pill pill--warn">状态获取中</span>;
+  const fail = [status.http, status.https].some((e) => !!e.error);
+  if (fail) return <span className="pill pill--err">绑定失败</span>;
+  const listening = [status.http, status.https].filter((e) => e.listening).length;
+  const configured = [status.http, status.https].filter((e) => !!e.addr).length;
+  if (listening > 0 && listening === configured) return <span className="pill pill--ok">监听中</span>;
+  if (listening > 0) return <span className="pill pill--warn">部分监听</span>;
+  return <span className="pill pill--warn">等待监听</span>;
+}
+
 export function SettingsPage() {
   const toast = useToast();
+  const { overview } = useEvents();
   const { data, loading, error, reload, setData } = useLoader(api.settings, '加载设置失败');
   const saved = data?.settings ?? null;
 
-  const [draft, setDraft] = useState<Record<SettingKey, string> | null>(null);
+  const [draft, setDraft] = useState<Record<DraftKey, string> | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [serverFieldError, setServerFieldError] = useState<{ key: string; message: string } | null>(null);
 
+  const [toggling, setToggling] = useState(false);
+  const [toggleError, setToggleError] = useState('');
+  /** 开关刚切换后先用接口返回的状态，随后由 SSE 覆盖 */
+  const [pokedIngress, setPokedIngress] = useState<IngressStatus | null>(null);
+
+  // 只在首次拿到设置时填充草稿；开关切换不会重置未保存的改动
   useEffect(() => {
-    if (saved) setDraft(toDraft(saved));
-  }, [saved]);
+    if (saved && !draft) setDraft(toDraft(saved));
+  }, [saved, draft]);
+
+  const ingressOn = saved?.ingress_enabled ?? false;
+  const liveIngress = overview?.server.ingress ?? null;
+  // 开关切换后返回的快照只用于过渡；SSE 一推送就交回实时状态，
+  // 否则绑定失败（后发生的）永远盖不住切换瞬间的「监听中」。
+  useEffect(() => {
+    if (!liveIngress) return;
+    setPokedIngress(null);
+  }, [liveIngress]);
+  const ingressStatus = pokedIngress ?? liveIngress;
 
   const errors = useMemo(() => {
     const out: Record<string, string> = {};
     if (!draft) return out;
     for (const f of ALL_FIELDS) {
+      // 入口关闭时地址不生效，不做校验，也不阻塞保存
+      if (!ingressOn && (f.key === 'ingress_http_listen' || f.key === 'ingress_https_listen')) continue;
       const e = f.validate?.(draft[f.key].trim()) ?? '';
       if (e) out[f.key] = e;
     }
@@ -241,7 +265,7 @@ export function SettingsPage() {
       out.tunnel_listen = '不能与 gateway_listen 相同';
     }
     return out;
-  }, [draft]);
+  }, [draft, ingressOn]);
 
   const patch = useMemo(() => {
     const out: Partial<Settings> = {};
@@ -284,7 +308,39 @@ export function SettingsPage() {
     }
   };
 
-  const fieldError = (key: SettingKey) => errors[key] ?? (serverFieldError?.key === key ? serverFieldError.message : undefined);
+  const toggleIngress = async (next: boolean) => {
+    setToggling(true);
+    setToggleError('');
+    try {
+      const res = await api.updateSettings({ ingress_enabled: next });
+      // 只更新已保存值，保留底部保存条里未提交的改动
+      setData({ settings: res.settings });
+      setPokedIngress(null);
+      try {
+        const o = await api.overview();
+        setPokedIngress(o.server.ingress);
+      } catch {
+        /* 状态由 SSE 兜底 */
+      }
+      toast.success(next ? '已热生效：域名分流入口已打开' : '已热生效：域名分流入口已关闭，:80/:443 已释放');
+    } catch (e) {
+      setToggleError(e instanceof ApiError ? e.message : '切换失败');
+    } finally {
+      setToggling(false);
+    }
+  };
+
+  const fieldError = (key: DraftKey) => errors[key] ?? (serverFieldError?.key === key ? serverFieldError.message : undefined);
+
+  const onChange = (key: DraftKey, v: string) => {
+    setDraft((prev) => (prev ? { ...prev, [key]: v } : prev));
+    setSaveError('');
+    if (serverFieldError?.key === key) setServerFieldError(null);
+  };
+
+  const ingressErrors = [ingressStatus?.http, ingressStatus?.https]
+    .filter((e): e is IngressEntry => !!e && !!e.error)
+    .map((e) => `${e.addr || '入口'}: ${e.error}`);
 
   return (
     <>
@@ -303,25 +359,158 @@ export function SettingsPage() {
         </Card>
       )}
 
-      {GROUPS.map((g) => (
-        <Card key={g.id} title={g.title} subtitle={g.subtitle} actions={<span className="stat-icon" style={{ width: 30, height: 30 }}><g.icon size={16} /></span>}>
+      <Card
+        title="域名分流入口"
+        subtitle="打开即独占 :80 / :443，按 Host / SNI 把公网流量分到各客户端的隧道"
+        actions={
+          <span className="stat-icon" style={{ width: 30, height: 30 }}>
+            <Network size={16} />
+          </span>
+        }
+      >
+        <div className="form-stack">
+          <div className={`ingress-head${ingressOn ? ' is-on' : ''}`}>
+            <div className="ingress-head-main">
+              <div className="ingress-title">启用 80 / 443 域名分流</div>
+              <div className="ingress-desc">
+                {ingressOn
+                  ? '正在占用 :80 / :443，按域名把请求转到对应隧道'
+                  : '关闭时不占用任何端口，:80 / :443 可被 port 模式的隧道独占'}
+              </div>
+            </div>
+            <div className="ingress-status">
+              <IngressStatusBadge enabled={ingressOn} status={ingressStatus} />
+              <Switch
+                checked={ingressOn}
+                disabled={!saved || toggling}
+                label="启用域名分流入口"
+                onChange={(next) => void toggleIngress(next)}
+              />
+            </div>
+          </div>
+
+          {ingressOn && ingressStatus && (
+            <div className="ingress-entries">
+              <IngressEntryRow label="HTTP" entry={ingressStatus.http} />
+              <IngressEntryRow label="HTTPS" entry={ingressStatus.https} />
+            </div>
+          )}
+
+          {ingressOn && ingressErrors.length > 0 && (
+            <div className="ingress-error">
+              绑定失败：{ingressErrors.join('；')}。请检查端口是否被其它服务占用，或改下面的监听地址。
+            </div>
+          )}
+
+          {toggleError && <div className="error-text">{toggleError}</div>}
+
           <div className="setting-list">
-            {g.fields.map((f) => (
+            {INGRESS_FIELDS.map((f) => (
               <SettingRow
                 key={f.key}
                 field={f}
                 value={draft?.[f.key] ?? ''}
-                error={fieldError(f.key)}
-                onChange={(v) => {
-                  setDraft((prev) => (prev ? { ...prev, [f.key]: v } : prev));
-                  setSaveError('');
-                  if (serverFieldError?.key === f.key) setServerFieldError(null);
-                }}
+                error={ingressOn ? fieldError(f.key) : undefined}
+                disabled={!ingressOn}
+                onChange={(v) => onChange(f.key, v)}
               />
             ))}
           </div>
-        </Card>
-      ))}
+
+          <div className="ingress-rules">
+            <b>路由规则</b> 按 Host / SNI 匹配隧道里填的域名：精确域名优先于 <code>*.example.com</code> 通配；
+            同一域名有多条隧道时，取最长 <code>path_prefix</code> 的那条（仅 http 模式按路径区分）。
+          </div>
+        </div>
+      </Card>
+
+      <Card
+        title="隧道接入"
+        subtitle="数据面自己的入口：8443 合并入口与 7000 客户端接入端口"
+        actions={
+          <span className="stat-icon" style={{ width: 30, height: 30 }}>
+            <Server size={16} />
+          </span>
+        }
+      >
+        <div className="setting-list">
+          {ACCESS_FIELDS.map((f) => (
+            <SettingRow
+              key={f.key}
+              field={f}
+              value={draft?.[f.key] ?? ''}
+              error={fieldError(f.key)}
+              onChange={(v) => onChange(f.key, v)}
+            />
+          ))}
+        </div>
+      </Card>
+
+      <Card
+        title="连接池"
+        subtitle="客户端预建的 work 连接数，决定首包要不要等建连"
+        actions={
+          <span className="stat-icon" style={{ width: 30, height: 30 }}>
+            <Layers size={16} />
+          </span>
+        }
+      >
+        <div className="setting-list">
+          {POOL_FIELDS.map((f) => (
+            <SettingRow
+              key={f.key}
+              field={f}
+              value={draft?.[f.key] ?? ''}
+              error={fieldError(f.key)}
+              onChange={(v) => onChange(f.key, v)}
+            />
+          ))}
+        </div>
+      </Card>
+
+      <Card
+        title="访问限制"
+        subtitle="限制 port 端口直达模式可以独占哪些公开端口"
+        actions={
+          <span className="stat-icon" style={{ width: 30, height: 30 }}>
+            <ShieldAlert size={16} />
+          </span>
+        }
+      >
+        <div className="setting-list">
+          {LIMIT_FIELDS.map((f) => (
+            <SettingRow
+              key={f.key}
+              field={f}
+              value={draft?.[f.key] ?? ''}
+              error={fieldError(f.key)}
+              onChange={(v) => onChange(f.key, v)}
+            />
+          ))}
+        </div>
+      </Card>
+
+      <Card
+        title="心跳"
+        subtitle="控制连接保活，3 次无响应即判死并重连"
+        actions={
+          <span className="stat-icon" style={{ width: 30, height: 30 }}>
+            <HeartPulse size={16} />
+          </span>
+        }
+      >
+        <div className="setting-list">
+          {HEARTBEAT_FIELDS.map((f) => (
+            <SettingRow
+              key={f.key}
+              field={f}
+              value={draft?.[f.key] ?? ''}
+              error={fieldError(f.key)}
+              onChange={(v) => onChange(f.key, v)}
+            />
+          ))}
+        </div>
+      </Card>
 
       <PasswordCard />
 

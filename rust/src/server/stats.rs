@@ -18,6 +18,13 @@ pub struct TunnelStats {
     pub active_streams: AtomicI64,
     /// Reported by the client via `STATS`.
     pub dial_errors: AtomicU64,
+    /// `mode=http`: upstream connections taken from the reuse pool vs. requests
+    /// that had to borrow a fresh work connection (C5).
+    pub reuse_hits: AtomicU64,
+    pub reuse_misses: AtomicU64,
+    /// Relays on this tunnel per primitive (C5).
+    pub splice_conns: AtomicU64,
+    pub copy_conns: AtomicU64,
 }
 
 impl TunnelStats {
@@ -30,6 +37,10 @@ impl TunnelStats {
             active_streams: self.active_streams.load(Ordering::Relaxed).max(0) as u32,
             online,
             error: error.to_string(),
+            reuse_hits: self.reuse_hits.load(Ordering::Relaxed),
+            reuse_misses: self.reuse_misses.load(Ordering::Relaxed),
+            splice_conns: self.splice_conns.load(Ordering::Relaxed),
+            copy_conns: self.copy_conns.load(Ordering::Relaxed),
         }
     }
 }
@@ -41,6 +52,14 @@ impl crate::relay::ByteCounter for TunnelStats {
 
     fn add_tx(&self, n: u64) {
         self.tx_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn add_path(&self, splice: bool) {
+        if splice {
+            self.splice_conns.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.copy_conns.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -93,6 +112,17 @@ impl StatsStore {
             map.entry(n.clone())
                 .or_insert_with(|| Arc::new(TunnelStats::default()));
         }
+    }
+
+    /// Sum of splice/copy relays over every tunnel (the C5 `relay` block).
+    pub fn path_totals(&self) -> (u64, u64) {
+        let map = self.tunnels.lock().unwrap_or_else(|e| e.into_inner());
+        map.values().fold((0u64, 0u64), |(sp, cp), st| {
+            (
+                sp + st.splice_conns.load(Ordering::Relaxed),
+                cp + st.copy_conns.load(Ordering::Relaxed),
+            )
+        })
     }
 
     /// `meta(name)` returns `(online, error)` for that tunnel.

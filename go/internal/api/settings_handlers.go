@@ -13,43 +13,46 @@ import (
 
 // SettingsDTO matches the contract Settings type.
 type SettingsDTO struct {
-	GatewayListen     string `json:"gateway_listen"`
-	TunnelListen      string `json:"tunnel_listen"`
-	VhostHTTPListen   string `json:"vhost_http_listen"`
-	VhostHTTPSListen  string `json:"vhost_https_listen"`
-	PoolTarget        int    `json:"pool_target"`
-	PoolLow           int    `json:"pool_low"`
-	PoolMax           int    `json:"pool_max"`
-	HTTPIdlePerTunnel int    `json:"http_idle_per_tunnel"`
-	PortRange         string `json:"port_range"`
-	HeartbeatSec      int    `json:"heartbeat_sec"`
+	GatewayListen      string `json:"gateway_listen"`
+	TunnelListen       string `json:"tunnel_listen"`
+	IngressEnabled     bool   `json:"ingress_enabled"`
+	IngressHTTPListen  string `json:"ingress_http_listen"`
+	IngressHTTPSListen string `json:"ingress_https_listen"`
+	PoolTarget         int    `json:"pool_target"`
+	PoolLow            int    `json:"pool_low"`
+	PoolMax            int    `json:"pool_max"`
+	HTTPIdlePerTunnel  int    `json:"http_idle_per_tunnel"`
+	PortRange          string `json:"port_range"`
+	HeartbeatSec       int    `json:"heartbeat_sec"`
 }
 
 type settingsPatch struct {
-	GatewayListen     *string `json:"gateway_listen"`
-	TunnelListen      *string `json:"tunnel_listen"`
-	VhostHTTPListen   *string `json:"vhost_http_listen"`
-	VhostHTTPSListen  *string `json:"vhost_https_listen"`
-	PoolTarget        *int    `json:"pool_target"`
-	PoolLow           *int    `json:"pool_low"`
-	PoolMax           *int    `json:"pool_max"`
-	HTTPIdlePerTunnel *int    `json:"http_idle_per_tunnel"`
-	PortRange         *string `json:"port_range"`
-	HeartbeatSec      *int    `json:"heartbeat_sec"`
+	GatewayListen      *string `json:"gateway_listen"`
+	TunnelListen       *string `json:"tunnel_listen"`
+	IngressEnabled     *bool   `json:"ingress_enabled"`
+	IngressHTTPListen  *string `json:"ingress_http_listen"`
+	IngressHTTPSListen *string `json:"ingress_https_listen"`
+	PoolTarget         *int    `json:"pool_target"`
+	PoolLow            *int    `json:"pool_low"`
+	PoolMax            *int    `json:"pool_max"`
+	HTTPIdlePerTunnel  *int    `json:"http_idle_per_tunnel"`
+	PortRange          *string `json:"port_range"`
+	HeartbeatSec       *int    `json:"heartbeat_sec"`
 }
 
 func settingsDTO(rs store.RuntimeSettings) SettingsDTO {
 	return SettingsDTO{
-		GatewayListen:     rs.GatewayListen,
-		TunnelListen:      rs.TunnelListen,
-		VhostHTTPListen:   rs.VhostHTTPListen,
-		VhostHTTPSListen:  rs.VhostHTTPSListen,
-		PoolTarget:        rs.PoolTarget,
-		PoolLow:           rs.PoolLow,
-		PoolMax:           rs.PoolMax,
-		HTTPIdlePerTunnel: rs.HTTPIdlePerTunnel,
-		PortRange:         rs.PortRange,
-		HeartbeatSec:      rs.HeartbeatSec,
+		GatewayListen:      rs.GatewayListen,
+		TunnelListen:       rs.TunnelListen,
+		IngressEnabled:     rs.IngressEnabled,
+		IngressHTTPListen:  rs.IngressHTTPListen,
+		IngressHTTPSListen: rs.IngressHTTPSListen,
+		PoolTarget:         rs.PoolTarget,
+		PoolLow:            rs.PoolLow,
+		PoolMax:            rs.PoolMax,
+		HTTPIdlePerTunnel:  rs.HTTPIdlePerTunnel,
+		PortRange:          rs.PortRange,
+		HeartbeatSec:       rs.HeartbeatSec,
 	}
 }
 
@@ -60,16 +63,17 @@ func (s *Server) settingsDefaults() store.RuntimeSettings {
 		cfg = s.cfg
 	}
 	rs := store.RuntimeSettings{
-		GatewayListen:     cfg.GatewayListen,
-		TunnelListen:      cfg.TunnelListen,
-		VhostHTTPListen:   cfg.VhostHTTPListen,
-		VhostHTTPSListen:  cfg.VhostHTTPSListen,
-		PoolTarget:        cfg.PoolTarget,
-		PoolLow:           cfg.PoolLow,
-		PoolMax:           cfg.PoolMax,
-		HTTPIdlePerTunnel: cfg.HTTPIdlePerTunnel,
-		PortRange:         cfg.PortRange,
-		HeartbeatSec:      cfg.HeartbeatSec,
+		GatewayListen:      cfg.GatewayListen,
+		TunnelListen:       cfg.TunnelListen,
+		IngressEnabled:     cfg.IngressEnabled,
+		IngressHTTPListen:  cfg.IngressHTTPListen,
+		IngressHTTPSListen: cfg.IngressHTTPSListen,
+		PoolTarget:         cfg.PoolTarget,
+		PoolLow:            cfg.PoolLow,
+		PoolMax:            cfg.PoolMax,
+		HTTPIdlePerTunnel:  cfg.HTTPIdlePerTunnel,
+		PortRange:          cfg.PortRange,
+		HeartbeatSec:       cfg.HeartbeatSec,
 	}
 	if rs.GatewayListen == "" {
 		rs.GatewayListen = def.GatewayListen
@@ -77,11 +81,11 @@ func (s *Server) settingsDefaults() store.RuntimeSettings {
 	if rs.TunnelListen == "" {
 		rs.TunnelListen = def.TunnelListen
 	}
-	if rs.VhostHTTPListen == "" {
-		rs.VhostHTTPListen = def.VhostHTTPListen
+	if rs.IngressHTTPListen == "" {
+		rs.IngressHTTPListen = def.IngressHTTPListen
 	}
-	if rs.VhostHTTPSListen == "" {
-		rs.VhostHTTPSListen = def.VhostHTTPSListen
+	if rs.IngressHTTPSListen == "" {
+		rs.IngressHTTPSListen = def.IngressHTTPSListen
 	}
 	if rs.PoolTarget <= 0 {
 		rs.PoolTarget = def.PoolTarget
@@ -139,13 +143,21 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		cur.TunnelListen = strings.TrimSpace(*patch.TunnelListen)
 		updates[store.SettingTunnelListen] = cur.TunnelListen
 	}
-	if patch.VhostHTTPListen != nil {
-		cur.VhostHTTPListen = strings.TrimSpace(*patch.VhostHTTPListen)
-		updates[store.SettingVhostHTTPListen] = cur.VhostHTTPListen
+	if patch.IngressEnabled != nil {
+		cur.IngressEnabled = *patch.IngressEnabled
+		if cur.IngressEnabled {
+			updates[store.SettingIngressEnabled] = "1"
+		} else {
+			updates[store.SettingIngressEnabled] = "0"
+		}
 	}
-	if patch.VhostHTTPSListen != nil {
-		cur.VhostHTTPSListen = strings.TrimSpace(*patch.VhostHTTPSListen)
-		updates[store.SettingVhostHTTPSListen] = cur.VhostHTTPSListen
+	if patch.IngressHTTPListen != nil {
+		cur.IngressHTTPListen = strings.TrimSpace(*patch.IngressHTTPListen)
+		updates[store.SettingIngressHTTPListen] = cur.IngressHTTPListen
+	}
+	if patch.IngressHTTPSListen != nil {
+		cur.IngressHTTPSListen = strings.TrimSpace(*patch.IngressHTTPSListen)
+		updates[store.SettingIngressHTTPSListen] = cur.IngressHTTPSListen
 	}
 	if patch.PoolTarget != nil {
 		cur.PoolTarget = *patch.PoolTarget
@@ -196,11 +208,13 @@ func validateRuntimeSettings(rs store.RuntimeSettings) error {
 	if err := validateListenAddr("tunnel_listen", rs.TunnelListen); err != nil {
 		return err
 	}
-	if err := validateOptionalListenAddr("vhost_http_listen", rs.VhostHTTPListen); err != nil {
-		return err
-	}
-	if err := validateOptionalListenAddr("vhost_https_listen", rs.VhostHTTPSListen); err != nil {
-		return err
+	if rs.IngressEnabled {
+		if err := validateOptionalListenAddr("ingress_http_listen", rs.IngressHTTPListen); err != nil {
+			return err
+		}
+		if err := validateOptionalListenAddr("ingress_https_listen", rs.IngressHTTPSListen); err != nil {
+			return err
+		}
 	}
 	if rs.PoolTarget <= 0 {
 		return fmt.Errorf("pool_target must be > 0")

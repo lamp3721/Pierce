@@ -8,7 +8,7 @@
 
 ## 特性
 
-- **按域名分流的网关**：`vhost_http_listen`（默认 `:80`，按 Host）与 `vhost_https_listen`（默认 `:443`，按 SNI）是标准入口，把请求分流到各隧道的域名；另有合并入口 `gateway_listen`（默认 `:8443`，同一端口同时接 HTTP/HTTPS，还能兼作隧道入口 ALPN `pierce/1`）。**80/443（以及网关/分流入口端口）永远保留给域名分流，`port` 模式不能占用**。
+- **按域名分流的网关**：Ingress 开关 `ingress_enabled`（默认开）打开时自动占用 `ingress_http_listen`（默认 `0.0.0.0:80`，按 Host）与 `ingress_https_listen`（默认 `0.0.0.0:443`，按 SNI）做域名分流，把请求转发到对应客户端隧道；关闭后完全不占用这两个端口，可留给 `port` 模式。另有合并入口 `gateway_listen`（默认 `:8443`，同一端口同时接 HTTP/HTTPS，还能兼作隧道入口 ALPN `pierce/1`）。
 - **四档隧道模式**：`port` 端口直达 / `tcp` SNI 透传 / `https` 终止后字节直通（默认）/ `http` L7 转发——按「要不要解析 HTTP」付费，默认不解析。
 - **连接池零握手**：客户端启动即建满 `pool_target`(32) 条 work 连接；单隧道客户端是**绑定直连**（预拨内网，网关零帧 `splice` 直通），多隧道是**乐观 ATTACH**（不等确认就转发首包）。新连接 0 额外 RTT。
 - **网页快**：直通路径双向 `splice(2)` 零拷贝、`TCP_NODELAY`/`TCP_QUICKACK`/`SO_REUSEPORT`/backlog ≥ 4096、TLS 1.3 会话复用、响应流式不整包缓冲、`mode=http` 有按隧道的 keep-alive 复用池（下个请求不重拨内网）。
@@ -39,6 +39,13 @@
 | `http` | `:80` / `:443`（或 `:8443`）+ SNI/Host | 终止 TLS + **解析 HTTP**（h2/h1），补 `X-Forwarded-*`、按 `path_prefix` 路由 | HTTP/1.1（复用池） | 要 h2 / path 路由 / 转发头 |
 | `tcp` | `:443`（或 `:8443`）+ SNI | **TLS 透传**（端到端加密，证书在内网） | 自带证书的 HTTPS / 任意 TLS | 内网自己能上 TLS |
 | `port` | 独占 `bind_port` | accept 即搬字节，**不嗅探、不解析、不路由** | 任意 TCP 端口 | 端口 1:1 映射：SSH / DB / RDP / 裸 80、443 |
+
+### 域名分流入口开关（Ingress）
+
+- **开（默认 `ingress_enabled = true`）**：自动占用 `ingress_http_listen`（默认 `0.0.0.0:80`，按 Host）与 `ingress_https_listen`（默认 `0.0.0.0:443`，按 SNI），把请求按域名转发到对应客户端隧道；地址留空时按默认 80/443 下发。
+- **关（`ingress_enabled = false`）**：完全不占用这两个端口（下发给数据面的地址为空），80/443 可给 `mode=port` 隧道；库里保存的地址保留，再打开即恢复。
+- 绑定是尽力而为：若 80/443 被其他服务占用，不会阻断其它配置，控制台概览会显示绑定失败原因（`ingress.http/https.error`）。
+- 入口端口（网关端口 + 开启时的 ingress 端口）保留，`mode=port` 申请会返回 `400 port_reserved`。
 
 ---
 
@@ -147,7 +154,7 @@ admin_user      = "admin"           # 仅首次启动写入 SQLite（bcrypt）�
 admin_password  = "admin123"
 ```
 
-> **配置的唯一入口是服务端控制台**：客户端本地只填「连哪个服务端 + 身份」（`server` / `client_id` / `token`）；连上之后隧道、连接池等全部在服务端控制台操作，通过 `CONFIG` 帧下发到客户端热生效并自动写回客户端本地的 `client.toml`——客户端连上之后就不用再管了。启动后打开 `http://127.0.0.1:8080`，在「**设置**」里改 `vhost_http_listen` / `vhost_https_listen` / `gateway_listen` / `tunnel_listen` / `pool_target` / `pool_low` / `pool_max` / `http_idle_per_tunnel` / `port_range` / `heartbeat_sec`（`PUT /api/settings`，写 SQLite 后立刻 `apply` 热生效）；在「隧道 / 客户端 / 证书」页管理对应资源。
+> **配置的唯一入口是服务端控制台**：客户端本地只填「连哪个服务端 + 身份」（`server` / `client_id` / `token`）；连上之后隧道、连接池等全部在服务端控制台操作，通过 `CONFIG` 帧下发到客户端热生效并自动写回客户端本地的 `client.toml`——客户端连上之后就不用再管了。启动后打开 `http://127.0.0.1:8080`，在「**设置**」里改 `ingress_enabled` / `ingress_http_listen` / `ingress_https_listen` / `gateway_listen` / `tunnel_listen` / `pool_target` / `pool_low` / `pool_max` / `http_idle_per_tunnel` / `port_range` / `heartbeat_sec`（`PUT /api/settings`，写 SQLite 后立刻 `apply` 热生效）；在「隧道 / 客户端 / 证书」页管理对应资源。
 > `pierced.toml` 里的同名运行字段（`gateway_listen`、`pool_*` 等）只作为**首次启动的默认值**（settings 表为空时采用），不必手改；也可用 REST 等价操作：`GET/PUT /api/settings`、`POST /api/auth/password`。
 
 `client.toml`（服务端 `CONFIG` 帧优先，这里只是兜底）：
@@ -207,7 +214,7 @@ curl -s -X POST http://127.0.0.1:8080/api/auth/password -H "Authorization: Beare
 rust/      pierce-server / pierce-client：数据面两个独立二进制（pool 连接池、四档模式、控制口）
 go/        pierced：控制面（REST+JWT、SQLite、监督 pierce-server、托管 web/dist）
 web/       pierce-console：React + Vite + TS 控制台
-scripts/   e2e.sh：起全栈 → 建客户端/隧道/证书 → 四档模式 + 热生效 + 端口冲突验收
+scripts/   e2e.sh（端到端验收）· bench.sh（数据面基线/优化测量，基线见 docs/spec.md §12）
 deploy/    pierced.toml.example · client.toml.example · pierced.docker.toml
 构建/发布  Dockerfile.server · Dockerfile.client · docker-compose.yml · .github/workflows/{ci,docker,release}.yml
 docs/      contracts.md · spec.md · design.md · protocol.md · frp-analysis.md · e2e.md · shots/

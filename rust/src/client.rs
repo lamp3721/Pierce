@@ -319,7 +319,7 @@ impl State {
         }
         self.config_seen.store(true, Ordering::Release);
         if changed {
-            self.work_notify.notify_waiters();
+            self.work_notify.notify_one();
         }
     }
 
@@ -613,7 +613,7 @@ pub async fn run_until(
         tokio::spawn(async move {
             st.shutdown.cancelled().await;
             st.cancel_generation();
-            st.work_notify.notify_waiters();
+            st.work_notify.notify_one();
         });
     }
     let pool = {
@@ -672,7 +672,7 @@ async fn control_once(state: Arc<State>, status: SharedStatus) -> Result<()> {
             );
             state.update_from_hello_ok(&ok);
             state.mark_ready();
-            state.work_notify.notify_waiters();
+            state.work_notify.notify_one();
             if let Ok(mut st) = status.write() {
                 st.online = true;
                 st.last_error = None;
@@ -728,7 +728,7 @@ async fn control_once(state: Arc<State>, status: SharedStatus) -> Result<()> {
                         FrameType::NeedWork => {
                             let p: NeedWorkPayload = frame.json_payload()?;
                             tracing::debug!(count = p.count, "NEED_WORK");
-                            state.work_notify.notify_waiters();
+                            state.work_notify.notify_one();
                         }
                         FrameType::Ping => {
                             write_frame(&mut wr, &Frame::pong(&frame.payload)).await?;
@@ -850,6 +850,8 @@ async fn work_conn_loop(state: Arc<State>, slot: WorkerSlot) {
     if slot.attached.load(Ordering::Acquire) {
         state.attached.fetch_sub(1, Ordering::Relaxed);
     }
+    // The slot is free again: refill without waiting for the fallback tick.
+    state.work_notify.notify_one();
 }
 
 async fn work_conn_once(state: Arc<State>, slot: WorkerSlot) -> Result<()> {
@@ -906,6 +908,9 @@ async fn work_conn_once(state: Arc<State>, slot: WorkerSlot) -> Result<()> {
                 slot.idle.store(false, Ordering::Release);
                 state.attached.fetch_add(1, Ordering::Relaxed);
                 slot.attached.store(true, Ordering::Release);
+                // One connection left the idle pool: let the supervisor refill
+                // right away instead of waiting for its fallback tick.
+                state.work_notify.notify_one();
                 // Optimistic attach (§1.2.B): dial now; bytes that arrived
                 // meanwhile stay in the socket buffer / our leftover prefix.
                 let Some(local) = state.tunnel_local(&p.tunnel) else {
@@ -999,6 +1004,7 @@ async fn direct_relay(
     slot.idle.store(false, Ordering::Release);
     state.attached.fetch_add(1, Ordering::Relaxed);
     slot.attached.store(true, Ordering::Release);
+    state.work_notify.notify_one();
     let local_io = PrefixedStream::boxed(Box::new(conn));
     // Bytes read while peeking for PING frames are payload: keep them in front.
     let tunnel_io = PrefixedStream::new(pre.freeze(), io.into_inner());

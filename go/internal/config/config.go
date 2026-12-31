@@ -14,43 +14,45 @@ import (
 
 // Config is the pierced control-plane configuration (go/pierced.toml).
 type Config struct {
-	Listen            string `toml:"listen"`
-	DataDir           string `toml:"data_dir"`
-	RustBin           string `toml:"rust_bin"`
-	GatewayListen     string `toml:"gateway_listen"`
-	TunnelListen      string `toml:"tunnel_listen"`
-	VhostHTTPListen   string `toml:"vhost_http_listen"`
-	VhostHTTPSListen  string `toml:"vhost_https_listen"`
-	AdminUser         string `toml:"admin_user"`
-	AdminPassword     string `toml:"admin_password"`
-	PoolTarget        int    `toml:"pool_target"`
-	PoolLow           int    `toml:"pool_low"`
-	PoolMax           int    `toml:"pool_max"`
-	HTTPIdlePerTunnel int    `toml:"http_idle_per_tunnel"`
-	PortRange         string `toml:"port_range"`
-	HeartbeatSec      int    `toml:"heartbeat_sec"`
-	WebDir            string `toml:"web_dir"`
+	Listen             string `toml:"listen"`
+	DataDir            string `toml:"data_dir"`
+	RustBin            string `toml:"rust_bin"`
+	GatewayListen      string `toml:"gateway_listen"`
+	TunnelListen       string `toml:"tunnel_listen"`
+	IngressEnabled     bool   `toml:"ingress_enabled"`
+	IngressHTTPListen  string `toml:"ingress_http_listen"`
+	IngressHTTPSListen string `toml:"ingress_https_listen"`
+	AdminUser          string `toml:"admin_user"`
+	AdminPassword      string `toml:"admin_password"`
+	PoolTarget         int    `toml:"pool_target"`
+	PoolLow            int    `toml:"pool_low"`
+	PoolMax            int    `toml:"pool_max"`
+	HTTPIdlePerTunnel  int    `toml:"http_idle_per_tunnel"`
+	PortRange          string `toml:"port_range"`
+	HeartbeatSec       int    `toml:"heartbeat_sec"`
+	WebDir             string `toml:"web_dir"`
 }
 
 // Default returns the contract defaults.
 func Default() *Config {
 	return &Config{
-		Listen:            "0.0.0.0:8080",
-		DataDir:           "./data",
-		RustBin:           "../rust/target/release/pierce-server",
-		GatewayListen:     "0.0.0.0:8443",
-		TunnelListen:      "0.0.0.0:7000",
-		VhostHTTPListen:   "0.0.0.0:80",
-		VhostHTTPSListen:  "0.0.0.0:443",
-		AdminUser:         "admin",
-		AdminPassword:     "admin123",
-		PoolTarget:        32,
-		PoolLow:           8,
-		PoolMax:           128,
-		HTTPIdlePerTunnel: 32,
-		PortRange:         "",
-		HeartbeatSec:      15,
-		WebDir:            "../web/dist",
+		Listen:             "0.0.0.0:8080",
+		DataDir:            "./data",
+		RustBin:            "../rust/target/release/pierce-server",
+		GatewayListen:      "0.0.0.0:8443",
+		TunnelListen:       "0.0.0.0:7000",
+		IngressEnabled:     true,
+		IngressHTTPListen:  "0.0.0.0:80",
+		IngressHTTPSListen: "0.0.0.0:443",
+		AdminUser:          "admin",
+		AdminPassword:      "admin123",
+		PoolTarget:         32,
+		PoolLow:            8,
+		PoolMax:            128,
+		HTTPIdlePerTunnel:  32,
+		PortRange:          "",
+		HeartbeatSec:       15,
+		WebDir:             "../web/dist",
 	}
 }
 
@@ -92,16 +94,31 @@ func applyEnv(cfg *Config) error {
 		}
 		return nil
 	}
+	boolVal := func(key string, dst *bool) error {
+		if v, ok := os.LookupEnv(key); ok && strings.TrimSpace(v) != "" {
+			b, err := strconv.ParseBool(strings.TrimSpace(v))
+			if err != nil {
+				return fmt.Errorf("invalid %s: %w", key, err)
+			}
+			*dst = b
+		}
+		return nil
+	}
 
 	str("PIERCE_LISTEN", &cfg.Listen)
 	str("PIERCE_DATA_DIR", &cfg.DataDir)
 	str("PIERCE_RUST_BIN", &cfg.RustBin)
 	str("PIERCE_GATEWAY_LISTEN", &cfg.GatewayListen)
 	str("PIERCE_TUNNEL_LISTEN", &cfg.TunnelListen)
+	str("PIERCE_INGRESS_HTTP_LISTEN", &cfg.IngressHTTPListen)
+	str("PIERCE_INGRESS_HTTPS_LISTEN", &cfg.IngressHTTPSListen)
 	str("PIERCE_ADMIN_USER", &cfg.AdminUser)
 	str("PIERCE_ADMIN_PASSWORD", &cfg.AdminPassword)
 	str("PIERCE_PORT_RANGE", &cfg.PortRange)
 	str("PIERCE_WEB_DIR", &cfg.WebDir)
+	if err := boolVal("PIERCE_INGRESS_ENABLED", &cfg.IngressEnabled); err != nil {
+		return err
+	}
 	if err := intVal("PIERCE_POOL_TARGET", &cfg.PoolTarget); err != nil {
 		return err
 	}
@@ -154,11 +171,13 @@ func (c *Config) Validate() error {
 	if c.TunnelListen == "" {
 		return fmt.Errorf("tunnel_listen must not be empty")
 	}
-	if err := validateOptionalListen("vhost_http_listen", c.VhostHTTPListen); err != nil {
-		return err
-	}
-	if err := validateOptionalListen("vhost_https_listen", c.VhostHTTPSListen); err != nil {
-		return err
+	if c.IngressEnabled {
+		if err := validateOptionalListen("ingress_http_listen", c.IngressHTTPListen); err != nil {
+			return err
+		}
+		if err := validateOptionalListen("ingress_https_listen", c.IngressHTTPSListen); err != nil {
+			return err
+		}
 	}
 	if c.PoolTarget <= 0 {
 		return fmt.Errorf("pool_target must be > 0")

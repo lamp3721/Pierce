@@ -1,6 +1,6 @@
 # Pierce 端到端验收记录
 
-- 日期：2026-12-31（v1.1 复测）
+- 日期：2027-01-01（v1.2 ingress 开关 + v1.3 通信优化复测）
 - 环境：本机环回，12 核，Linux 容器；`pierce-server` / `pierce-client` release、`pierced`、`web/dist` 均为当前 HEAD 构建
 - 复现：`bash scripts/e2e.sh`（或 `make e2e`），退出码 0 = 全过
 - 截图：`docs/shots/`（Chromium 无头实拍：登录 / 概览 / 隧道 / 新建隧道抽屉 / 客户端 / 证书 / 设置）
@@ -10,7 +10,7 @@
 ```
 curl ──:18443（SNI/Host 网关）──┐
 curl ──:18081（mode=port 独占）─┤   pierce-server ──:17000（或 :18443 + ALPN pierce/1）── pierce-client ──▶ 19001/19002/19003
-curl ──:18091（vhost http 按 Host）/ :18444（vhost https 按 SNI）──┤
+curl ──:18091（ingress http 按 Host）/ :18444（ingress https 按 SNI）──┤
 pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierce-server
 ```
 
@@ -23,7 +23,7 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 | ssh | tcp（SNI 透传） | 8443，SNI `ssh.example.com` | 127.0.0.1:19003（TLS，openssl s_server） |
 | nas-http | port（端口直达） | 独占端口 18081 | 127.0.0.1:19001（HTTP） |
 
-## 2. 功能验收：19/19 PASS
+## 2. 功能验收：28/28 PASS
 
 | # | 用例 | 结果 |
 |---|---|---|
@@ -41,14 +41,35 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 | 12 | 端口冲突：该隧道 `online=false, error="bind_failed: Address already in use"`，其它隧道不受影响 | PASS |
 | 13 | **同端口隧道入口**：客户端改连 `18443 + TLS + ALPN pierce/1` 后仍上线（32 条 work 连接），https / port 模式照常通 | PASS |
 | 14 | 设置接口与改密码（Go 单测覆盖：读写/校验/apply 字段变化/旧密码错） | PASS |
-| 15 | **vhost 80 入口**：`vhost_http_listen` 按 Host 分流 → `WEB2-OK` | PASS |
-| 16 | **vhost 443 入口**：`vhost_https_listen` 按 SNI 分流 → `WEB1-OK` | PASS |
-| 17 | **保留端口**：`port` 模式申请 `bind_port=80` 被拒（`400 port_reserved`） | PASS |
+| 15 | **ingress http 入口**：`ingress_http_listen` 按 Host 分流 → `WEB2-OK` | PASS |
+| 16 | **ingress https 入口**：`ingress_https_listen` 按 SNI 分流 → `WEB1-OK` | PASS |
+| 17 | **保留端口**：`port` 模式申请 `bind_port=18091`（已启用 ingress 入口）被拒（`400 port_reserved`） | PASS |
 | 18 | **服务端下发配置**：`PUT /api/clients/{id}` 改 `pool_target=16/pool_max=64` → 客户端热生效并写回本地 `client.toml`（含 `[[tunnels]]` 表） | PASS |
 | 19 | **下发配置校验**：`pool_max < pool_target` 被拒（400） | PASS |
+| 20 | **Ingress 开关关闭**：`PUT /api/settings {"ingress_enabled":false}` → overview `server.ingress.enabled=false` 且 `http.listening` / `https.listening` 都为 `false` | PASS |
+| 21 | **关闭后端口释放**：`mode=port` 申请 `bind_port=18091` 被接受（绑定失败只体现在 `port_errors`），随后删除 | PASS |
+| 22 | **重新打开 Ingress**：`PUT {"ingress_enabled":true}` → overview `http.listening=true`，再申请 `bind_port=18091` 返回 `400 port_reserved` | PASS |
+| 23 | **C5 指标透出**：`/api/overview` 的 `server.relay` 含 `splice_enabled`(bool)、`pipe_capacity`(>0)、`splice_conns`/`copy_conns`(非负整数)；跑过流量后 `copy_conns` 或 `splice_conns > 0` | PASS |
 
-Rust 侧 `cargo test`：**38 单测 + 16 集成全绿**（新增 splice 4MiB 逐字节校验、ALPN `pierce/1` 自签入口、P3「连续 2 请求内网 dial 次数==1」）。
+Rust 侧 `cargo test`：**50 单测 + 16 集成全绿**（新增 splice 4MiB 逐字节校验、ALPN `pierce/1` 自签入口、P3「连续 2 请求内网 dial 次数==1」、C7 死连接重试、C6 借连接等待/超时/补池）。
 `cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`go vet`、`go test -race`、`npx tsc --noEmit` 全绿。
+
+## 2b. 通信优化（v1.3，`scripts/bench.sh`：基线见 `docs/bench-baseline.json`）
+
+| 指标 | 基线（v1.1） | 修复后 | 结论 |
+|---|---|---|---|
+| 顺序新连接失败（`mode=port`，500 次 fresh） | 468/500（93.6%） | **0/500** | 池饥饿已修（C6） |
+| https 新连接 502（200 次 fresh） | 92/200 | **0** | 借连接等待生效 |
+| 64 并发突发失败 | 13–32 | **0** | 借出即对账 + notify_one |
+| 64 并发 hold 失败 | 29 | **0** | 同上 |
+| keep-alive p50 / p99（port） | 0.109 / 0.222 ms | 0.099 / 0.224 ms | 不退化 |
+| 单流吞吐（port，1s / 16s） | 2495 / 3748 MB/s | 2474 / 3718 MB/s | 不劣化（±1%） |
+| http 单流吞吐 | 2260 MB/s | 2494 MB/s | 略升 |
+
+- **C6 池饥饿**：`ServerState::acquire()` 统一借连接——先试一次，池空则强制补池并 15ms 重试、2 秒预算；借出即 `reconcile_refill`（100ms 去抖）；客户端收 `NEED_WORK` 用 `notify_one()` 立即补池（不再依赖 200ms 轮询）。
+- **C7 就绪池死连接重试**：`probe_now()` 在提交请求前非阻塞探测隧道侧；已死的就绪连接丢弃、重借一次并重放首包，只重试一次，`errors` 不虚增。
+- **C5 指标**：快照新增 `relay{splice_enabled,pipe_capacity,splice_conns,copy_conns}`、`clients[]{ready_conns,reuse_conns,borrow_hits,borrow_waits,borrow_timeouts,wait_ms_avg,wait_ms_max}`、`tunnels[]{reuse_hits,reuse_misses,splice_conns,copy_conns}`；控制台概览/客户端/隧道三页展示。
+- 本容器 pipe 8 KiB 且 `F_SETPIPE_SZ` 被拒 → `splice_enabled=false`、走用户态 copy；生产机 pipe ≥64 KiB 时自动切 splice。判定不做：mux 回退、多连接分片、kTLS、io_uring、控制连接写合并、缓冲池化（理由见 `docs/spec.md` §12.4）。
 
 ## 3. 性能实测（环回；机器上有其它负载，逐次波动 ±30%）
 

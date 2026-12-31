@@ -19,6 +19,10 @@ type TunnelStatsDTO struct {
 	ActiveStreams int64  `json:"active_streams"`
 	Online        bool   `json:"online"`
 	Error         string `json:"error"`
+	ReuseHits     int64  `json:"reuse_hits"`
+	ReuseMisses   int64  `json:"reuse_misses"`
+	SpliceConns   int64  `json:"splice_conns"`
+	CopyConns     int64  `json:"copy_conns"`
 }
 
 // TunnelDTO matches the contract Tunnel type.
@@ -40,15 +44,22 @@ type TunnelDTO struct {
 
 // ClientDTO matches the contract Client type. The token is never included.
 type ClientDTO struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Online      bool   `json:"online"`
-	RemoteAddr  string `json:"remote_addr"`
-	ConnectedAt *int64 `json:"connected_at"`
-	WorkConns   int    `json:"work_conns"`
-	IdleConns   int    `json:"idle_conns"`
-	Version     string `json:"version"`
-	CreatedAt   int64  `json:"created_at"`
+	ID             string  `json:"id"`
+	Name           string  `json:"name"`
+	Online         bool    `json:"online"`
+	RemoteAddr     string  `json:"remote_addr"`
+	ConnectedAt    *int64  `json:"connected_at"`
+	WorkConns      int     `json:"work_conns"`
+	IdleConns      int     `json:"idle_conns"`
+	ReadyConns     int     `json:"ready_conns"`
+	ReuseConns     int     `json:"reuse_conns"`
+	BorrowHits     int64   `json:"borrow_hits"`
+	BorrowWaits    int64   `json:"borrow_waits"`
+	BorrowTimeouts int64   `json:"borrow_timeouts"`
+	WaitMsAvg      float64 `json:"wait_ms_avg"`
+	WaitMsMax      float64 `json:"wait_ms_max"`
+	Version        string  `json:"version"`
+	CreatedAt      int64   `json:"created_at"`
 	// Server-managed overrides pushed to the client (null = inherit / auto).
 	PoolTarget *int  `json:"pool_target"`
 	PoolMax    *int  `json:"pool_max"`
@@ -65,16 +76,40 @@ type CertDTO struct {
 
 // ServerOverview is the Overview.server object.
 type ServerOverview struct {
-	UptimeSec      int64  `json:"uptime_sec"`
-	GatewayListen  string `json:"gateway_listen"`
-	TunnelListen   string `json:"tunnel_listen"`
-	ClientsOnline  int    `json:"clients_online"`
-	ClientsTotal   int    `json:"clients_total"`
-	TunnelsTotal   int    `json:"tunnels_total"`
-	TunnelsEnabled int    `json:"tunnels_enabled"`
-	ActiveStreams  int64  `json:"active_streams"`
-	RxBps          int64  `json:"rx_bps"`
-	TxBps          int64  `json:"tx_bps"`
+	UptimeSec      int64      `json:"uptime_sec"`
+	GatewayListen  string     `json:"gateway_listen"`
+	TunnelListen   string     `json:"tunnel_listen"`
+	Relay          RelayDTO   `json:"relay"`
+	Ingress        IngressDTO `json:"ingress"`
+	ClientsOnline  int        `json:"clients_online"`
+	ClientsTotal   int        `json:"clients_total"`
+	TunnelsTotal   int        `json:"tunnels_total"`
+	TunnelsEnabled int        `json:"tunnels_enabled"`
+	ActiveStreams  int64      `json:"active_streams"`
+	RxBps          int64      `json:"rx_bps"`
+	TxBps          int64      `json:"tx_bps"`
+}
+
+// RelayDTO is Overview.server.relay.
+type RelayDTO struct {
+	SpliceEnabled bool  `json:"splice_enabled"`
+	PipeCapacity  int   `json:"pipe_capacity"`
+	SpliceConns   int64 `json:"splice_conns"`
+	CopyConns     int64 `json:"copy_conns"`
+}
+
+// IngressDTO is Overview.server.ingress.
+type IngressDTO struct {
+	Enabled bool               `json:"enabled"`
+	HTTP    IngressListenerDTO `json:"http"`
+	HTTPS   IngressListenerDTO `json:"https"`
+}
+
+// IngressListenerDTO is one ingress listener state in the overview.
+type IngressListenerDTO struct {
+	Addr      string `json:"addr"`
+	Listening bool   `json:"listening"`
+	Error     string `json:"error"`
 }
 
 // Totals is the Overview.totals object.
@@ -126,6 +161,10 @@ func tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelStats) TunnelDT
 			ActiveStreams: st.ActiveStreams,
 			Online:        st.Online && t.Enabled,
 			Error:         st.Error,
+			ReuseHits:     st.ReuseHits,
+			ReuseMisses:   st.ReuseMisses,
+			SpliceConns:   st.SpliceConns,
+			CopyConns:     st.CopyConns,
 		},
 	}
 }
@@ -145,6 +184,13 @@ func clientDTO(c store.Client, stats map[string]supervisor.ClientStats) ClientDT
 		dto.RemoteAddr = st.RemoteAddr
 		dto.WorkConns = st.WorkConns
 		dto.IdleConns = st.IdleConns
+		dto.ReadyConns = st.ReadyConns
+		dto.ReuseConns = st.ReuseConns
+		dto.BorrowHits = st.BorrowHits
+		dto.BorrowWaits = st.BorrowWaits
+		dto.BorrowTimeouts = st.BorrowTimeouts
+		dto.WaitMsAvg = st.WaitMsAvg
+		dto.WaitMsMax = st.WaitMsMax
 		dto.Version = st.Version
 		if st.ConnectedAt > 0 {
 			v := st.ConnectedAt

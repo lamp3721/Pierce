@@ -121,6 +121,18 @@ struct ClientSlot {
     /// work connection watches it and closes (§1.2.8).
     session_cancel: CancellationToken,
     last_need_ms: u64,
+    /// Work connections already requested through `NEED_WORK` that have not
+    /// registered yet, so one reconciliation does not ask for the same
+    /// connection twice (§12 C6).
+    pending_refill: u32,
+    pending_since_ms: u64,
+    /// C5 borrow statistics. They live behind the same lock as the slot; a
+    /// borrow happens once per connection, never in a hot loop.
+    borrow_hits: u64,
+    borrow_waits: u64,
+    borrow_timeouts: u64,
+    wait_us_sum: u64,
+    wait_us_max: u64,
 }
 
 impl Default for ClientSlot {
@@ -135,6 +147,13 @@ impl Default for ClientSlot {
             version: String::new(),
             session_cancel: CancellationToken::new(),
             last_need_ms: 0,
+            pending_refill: 0,
+            pending_since_ms: 0,
+            borrow_hits: 0,
+            borrow_waits: 0,
+            borrow_timeouts: 0,
+            wait_us_sum: 0,
+            wait_us_max: 0,
         }
     }
 }
@@ -301,6 +320,7 @@ impl Pool {
                 slot.idle.push_back(id);
             }
         }
+        slot.pending_refill = slot.pending_refill.saturating_sub(1);
         (id, rx)
     }
 
@@ -467,6 +487,73 @@ impl Pool {
         true
     }
 
+    /// Record a borrow that was satisfied without waiting (C5).
+    pub fn note_borrow_hit(&self, client_id: &str) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(client_id.to_string()).or_default().borrow_hits += 1;
+    }
+
+    /// Record a borrow that had to wait for the pool to refill (C5/C6).
+    pub fn note_borrow_wait(&self, client_id: &str, wait_us: u64) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = map.entry(client_id.to_string()).or_default();
+        slot.borrow_waits += 1;
+        slot.wait_us_sum += wait_us;
+        slot.wait_us_max = slot.wait_us_max.max(wait_us);
+    }
+
+    /// Record a wait that gave up; the caller then fails the browser conn.
+    pub fn note_borrow_timeout(&self, client_id: &str) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(client_id.to_string())
+            .or_default()
+            .borrow_timeouts += 1;
+    }
+
+    /// How many more work connections this client owes us right now.
+    ///
+    /// Reconciles `idle + pending` against `pool_target` instead of a low-water
+    /// mark, because a borrow removes one connection and a low-water trigger
+    /// then never fires (§12 C6). The returned count is remembered so the next
+    /// reconciliation does not ask twice; a pending count older than 2 s is
+    /// dropped so one lost `NEED_WORK` cannot freeze the pool.
+    pub fn reconcile_refill(
+        &self,
+        client_id: &str,
+        pool_target: u32,
+        pool_max: u32,
+        now_ms: u64,
+    ) -> Option<u32> {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = map.entry(client_id.to_string()).or_default();
+        slot.prune();
+        if now_ms.saturating_sub(slot.pending_since_ms) > 2_000 {
+            slot.pending_refill = 0;
+        }
+        let idle = (slot.idle.len() + slot.ready.len()) as u32;
+        let total = slot.works.len() as u32;
+        let pending = slot.pending_refill;
+        let want = pool_target
+            .saturating_sub(idle + pending)
+            .min(pool_max.saturating_sub(total + pending));
+        if want == 0 {
+            return None;
+        }
+        slot.pending_refill = pending + want;
+        slot.pending_since_ms = now_ms;
+        Some(want)
+    }
+
+    /// Attached keep-alive connections parked for `tunnel` (`mode=http`).
+    pub fn reuse_count(&self, tunnel: &str) -> u32 {
+        let mut map = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(list) = map.get_mut(tunnel) else {
+            return 0;
+        };
+        list.retain(|e| e.since.elapsed() < REUSE_IDLE && !e.sender.is_closed());
+        list.len() as u32
+    }
+
     /// Unattached connections: generic idle + bound ready.
     pub fn idle_count(&self, client_id: &str) -> u32 {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -546,6 +633,19 @@ fn snapshot_of(slot: Option<&ClientSlot>) -> ClientSnapshot {
                 } else {
                     0
                 },
+                ready_conns: if online { slot.ready.len() as u32 } else { 0 },
+                // Filled in by the server, which knows which tunnels belong
+                // to this client (the pool only keys reuse by tunnel name).
+                reuse_conns: 0,
+                borrow_hits: slot.borrow_hits,
+                borrow_waits: slot.borrow_waits,
+                borrow_timeouts: slot.borrow_timeouts,
+                wait_ms_avg: if slot.borrow_waits > 0 {
+                    slot.wait_us_sum as f64 / slot.borrow_waits as f64 / 1000.0
+                } else {
+                    0.0
+                },
+                wait_ms_max: slot.wait_us_max as f64 / 1000.0,
                 version: slot.version.clone(),
             }
         }
@@ -555,6 +655,13 @@ fn snapshot_of(slot: Option<&ClientSlot>) -> ClientSnapshot {
             connected_at: 0,
             work_conns: 0,
             idle_conns: 0,
+            ready_conns: 0,
+            reuse_conns: 0,
+            borrow_hits: 0,
+            borrow_waits: 0,
+            borrow_timeouts: 0,
+            wait_ms_avg: 0.0,
+            wait_ms_max: 0.0,
             version: String::new(),
         },
     }

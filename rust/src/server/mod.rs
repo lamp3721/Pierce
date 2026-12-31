@@ -12,6 +12,7 @@ pub mod tunnel;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -19,9 +20,13 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ServerConfig, StatsSnapshot, TunnelCfg};
+use crate::config::{
+    reserved_ports, IngressEntry, IngressSnapshot, RelaySnapshot, ServerConfig, StatsSnapshot,
+    TunnelCfg,
+};
+use crate::error::PierceError;
 use crate::proto::{ConfigPayload, ConfigTunnel, Frame, FrameType, NeedWorkPayload};
-use crate::server::pool::Pool;
+use crate::server::pool::{Borrowed, Pool};
 use crate::server::ports::PortListener;
 use crate::server::routing::RouteTable;
 use crate::server::stats::StatsStore;
@@ -42,6 +47,10 @@ impl ApplyError {
         }
     }
 }
+
+/// How long a passthrough request waits for the client to refill its pool
+/// before giving up (§12 C6). Matches the `mode=http` checkout budget.
+const BORROW_WAIT: Duration = Duration::from_secs(2);
 
 /// Everything derived from one `apply`, swapped atomically.
 pub struct ActiveConfig {
@@ -129,10 +138,10 @@ struct ListenerTask {
 struct Listeners {
     gateway: Option<ListenerTask>,
     tunnel: Option<ListenerTask>,
-    /// `:80`-style vhost entry (plain HTTP, Host routing). Best-effort bind.
-    vhost_http: Option<ListenerTask>,
-    /// `:443`-style vhost entry (TLS, SNI routing). Best-effort bind.
-    vhost_https: Option<ListenerTask>,
+    /// `:80`-style ingress entry (plain HTTP, Host routing). Best-effort bind.
+    ingress_http: Option<ListenerTask>,
+    /// `:443`-style ingress entry (TLS, SNI routing). Best-effort bind.
+    ingress_https: Option<ListenerTask>,
     ports: HashMap<String, PortListener>,
 }
 
@@ -166,8 +175,42 @@ fn bind_listeners(addr: &str, n: usize) -> std::io::Result<Vec<TcpListener>> {
 enum ListenerKind {
     Gateway,
     Tunnel,
-    VhostHttp,
-    VhostHttps,
+    IngressHttp,
+    IngressHttps,
+}
+
+/// What this `apply` decided for one ingress entry.
+enum IngressBind {
+    /// Same address as before and the listener still runs: leave it alone.
+    Unchanged,
+    /// Empty address: the entry is switched off.
+    Disabled,
+    /// Freshly bound listeners, ready to be served.
+    Bound(Vec<TcpListener>),
+    /// Binding failed; carries the operator-facing reason.
+    Failed(String),
+}
+
+impl IngressBind {
+    /// Stats entry for this outcome (`addr` is the address we tried to use).
+    fn entry(&self, addr: &str) -> IngressEntry {
+        match self {
+            // Switched off: no address, no listener, no error.
+            IngressBind::Disabled => IngressEntry::default(),
+            IngressBind::Unchanged | IngressBind::Bound(_) => IngressEntry {
+                addr: addr.to_string(),
+                listening: true,
+                error: String::new(),
+            },
+            // Same `bind_failed:` prefix as the per-tunnel error field, so the
+            // control plane renders both with one formatter.
+            IngressBind::Failed(e) => IngressEntry {
+                addr: addr.to_string(),
+                listening: false,
+                error: format!("bind_failed: {e}"),
+            },
+        }
+    }
 }
 
 pub struct ServerState {
@@ -177,6 +220,8 @@ pub struct ServerState {
     pub stats: Arc<StatsStore>,
     listeners: Mutex<Listeners>,
     port_errors: Mutex<HashMap<String, String>>,
+    /// Last known state of the two ingress entries, published in `stats`.
+    ingress: Mutex<IngressSnapshot>,
     control_conns: Mutex<Vec<mpsc::UnboundedSender<String>>>,
     pub shutdown: CancellationToken,
     log_seq: AtomicU64,
@@ -211,6 +256,7 @@ impl ServerState {
             stats: Arc::new(StatsStore::default()),
             listeners: Mutex::new(Listeners::default()),
             port_errors: Mutex::new(HashMap::new()),
+            ingress: Mutex::new(IngressSnapshot::default()),
             control_conns: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
             log_seq: AtomicU64::new(0),
@@ -261,17 +307,17 @@ impl ServerState {
         let client_ids: Vec<String> = cfg.clients.iter().map(|c| c.id.clone()).collect();
 
         // --- bind changed listeners first (so failure leaves us untouched) --
-        let (cur_gw, cur_tl, cur_vh, cur_vs) = {
+        let (cur_gw, cur_tl, cur_ingress_http, cur_ingress_https) = {
             let l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
             (
                 l.gateway.as_ref().map(|t| t.addr.clone()),
                 l.tunnel.as_ref().map(|t| t.addr.clone()),
-                l.vhost_http.as_ref().map(|t| t.addr.clone()),
-                l.vhost_https.as_ref().map(|t| t.addr.clone()),
+                l.ingress_http.as_ref().map(|t| t.addr.clone()),
+                l.ingress_https.as_ref().map(|t| t.addr.clone()),
             )
         };
-        let vh_addr = cfg.vhost_http_listen.trim().to_string();
-        let vs_addr = cfg.vhost_https_listen.trim().to_string();
+        let ingress_http_addr = cfg.ingress_http_listen.trim().to_string();
+        let ingress_https_addr = cfg.ingress_https_listen.trim().to_string();
         let new_gw = if cur_gw.as_deref() != Some(cfg.gateway_listen.as_str()) {
             Some(
                 bind_listeners(&cfg.gateway_listen, accept_loops()).map_err(|e| {
@@ -293,53 +339,29 @@ impl ServerState {
         } else {
             None
         };
-        // Vhost entries (`:80` / `:443`): binding is best-effort. If the port
-        // is taken (e.g. by another web server) the rest of the config still
-        // applies and the failure is surfaced as a warning event.
-        let bind_vhost = |addr: &str, label: &str| -> Option<Option<Vec<TcpListener>>> {
+        // Ingress entries (`:80` / `:443`): an empty address means "switched
+        // off"; anything else is a best-effort bind. A port already taken by
+        // another web server must not block the rest of the config.
+        let prepare_ingress = |addr: &str, running: Option<&str>| -> IngressBind {
             if addr.is_empty() {
-                return Some(None);
+                return IngressBind::Disabled;
+            }
+            if running == Some(addr) {
+                return IngressBind::Unchanged;
             }
             match bind_listeners(addr, accept_loops()) {
-                Ok(l) => Some(Some(l)),
-                Err(e) => {
-                    tracing::warn!(listen = %addr, error = %e, "vhost listener bind failed");
-                    self.log_event("warn", &format!("{label} {addr}: {e}"));
-                    Some(None)
-                }
+                Ok(l) => IngressBind::Bound(l),
+                Err(e) => IngressBind::Failed(e.to_string()),
             }
         };
-        let new_vh = if cur_vh.as_deref() != Some(vh_addr.as_str()) && !vh_addr.is_empty() {
-            bind_vhost(&vh_addr, "vhost http")
-        } else if vh_addr.is_empty() && cur_vh.is_some() {
-            Some(None)
-        } else {
-            None
-        };
-        let new_vs = if cur_vs.as_deref() != Some(vs_addr.as_str()) && !vs_addr.is_empty() {
-            bind_vhost(&vs_addr, "vhost https")
-        } else if vs_addr.is_empty() && cur_vs.is_some() {
-            Some(None)
-        } else {
-            None
-        };
+        let ingress_http_bind = prepare_ingress(&ingress_http_addr, cur_ingress_http.as_deref());
+        let ingress_https_bind = prepare_ingress(&ingress_https_addr, cur_ingress_https.as_deref());
         let port_range = ports::parse_port_range(&cfg.port_range)
             .map_err(|e| ApplyError::new("invalid_config", e))?;
 
-        // Ports owned by the domain-routing entries are never available to
-        // `mode=port` tunnels: 80/443 (HTTP/HTTPS vhost) plus the configured
-        // gateway / vhost listener ports.
-        let mut reserved_ports: std::collections::HashSet<u16> =
-            [80u16, 443u16].into_iter().collect();
-        for a in [
-            cfg.gateway_listen.as_str(),
-            vh_addr.as_str(),
-            vs_addr.as_str(),
-        ] {
-            if let Some(p) = a.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()) {
-                reserved_ports.insert(p);
-            }
-        }
+        // Ports a `mode=port` tunnel may never claim: the gateway port plus
+        // every ingress address that is actually switched on.
+        let reserved = reserved_ports(&cfg);
 
         let active = Arc::new(ActiveConfig {
             pool_target: cfg.pool_target.max(1),
@@ -389,10 +411,12 @@ impl ServerState {
                 );
                 continue;
             }
-            if reserved_ports.contains(&port) {
+            if reserved.contains(&port) {
                 port_errors.insert(
                     t.name.clone(),
-                    format!("port_reserved: {port} 是域名分流入口（80/443），port 模式不能占用"),
+                    format!(
+                        "port_reserved: {port} 是网关或 ingress 入口占用的端口，port 模式不能占用"
+                    ),
                 );
                 continue;
             }
@@ -482,30 +506,61 @@ impl ServerState {
                 &format!("tunnel listening on {}", cfg.tunnel_listen),
             );
         }
-        if let Some(l) = new_vh {
-            let ok = l.is_some();
-            self.replace_listener(
-                ListenerKind::VhostHttp,
-                l.unwrap_or_default(),
-                vh_addr.clone(),
-            )
-            .await;
-            if ok {
-                self.log_event("info", &format!("vhost http listening on {vh_addr}"));
+        // Ingress: apply the decisions recorded above, then publish the
+        // resulting state so the control plane can show it.
+        let ingress_snapshot = IngressSnapshot {
+            http: ingress_http_bind.entry(&ingress_http_addr),
+            https: ingress_https_bind.entry(&ingress_https_addr),
+        };
+        match ingress_http_bind {
+            IngressBind::Unchanged => {}
+            IngressBind::Disabled => {
+                if cur_ingress_http.is_some() {
+                    self.replace_listener(ListenerKind::IngressHttp, Vec::new(), String::new())
+                        .await;
+                    self.log_event("info", "ingress http disabled");
+                }
+            }
+            IngressBind::Bound(l) => {
+                self.replace_listener(ListenerKind::IngressHttp, l, ingress_http_addr.clone())
+                    .await;
+                self.log_event(
+                    "info",
+                    &format!("ingress http listening on {ingress_http_addr}"),
+                );
+            }
+            IngressBind::Failed(e) => {
+                self.replace_listener(ListenerKind::IngressHttp, Vec::new(), String::new())
+                    .await;
+                tracing::warn!(listen = %ingress_http_addr, error = %e, "ingress listener bind failed");
+                self.log_event("warn", &format!("ingress http {ingress_http_addr}: {e}"));
             }
         }
-        if let Some(l) = new_vs {
-            let ok = l.is_some();
-            self.replace_listener(
-                ListenerKind::VhostHttps,
-                l.unwrap_or_default(),
-                vs_addr.clone(),
-            )
-            .await;
-            if ok {
-                self.log_event("info", &format!("vhost https listening on {vs_addr}"));
+        match ingress_https_bind {
+            IngressBind::Unchanged => {}
+            IngressBind::Disabled => {
+                if cur_ingress_https.is_some() {
+                    self.replace_listener(ListenerKind::IngressHttps, Vec::new(), String::new())
+                        .await;
+                    self.log_event("info", "ingress https disabled");
+                }
+            }
+            IngressBind::Bound(l) => {
+                self.replace_listener(ListenerKind::IngressHttps, l, ingress_https_addr.clone())
+                    .await;
+                self.log_event(
+                    "info",
+                    &format!("ingress https listening on {ingress_https_addr}"),
+                );
+            }
+            IngressBind::Failed(e) => {
+                self.replace_listener(ListenerKind::IngressHttps, Vec::new(), String::new())
+                    .await;
+                tracing::warn!(listen = %ingress_https_addr, error = %e, "ingress listener bind failed");
+                self.log_event("warn", &format!("ingress https {ingress_https_addr}: {e}"));
             }
         }
+        *self.ingress.lock().unwrap_or_else(|e| e.into_inner()) = ingress_snapshot;
 
         // --- nudge clients to rebuild their idle pools --------------------
         for id in &client_ids {
@@ -535,7 +590,7 @@ impl ServerState {
         let mut handles = Vec::new();
         let is_gateway = matches!(
             kind,
-            ListenerKind::Gateway | ListenerKind::VhostHttp | ListenerKind::VhostHttps
+            ListenerKind::Gateway | ListenerKind::IngressHttp | ListenerKind::IngressHttps
         );
         for listener in listeners {
             let st = self.clone();
@@ -556,8 +611,8 @@ impl ServerState {
             let slot = match kind {
                 ListenerKind::Gateway => &mut l.gateway,
                 ListenerKind::Tunnel => &mut l.tunnel,
-                ListenerKind::VhostHttp => &mut l.vhost_http,
-                ListenerKind::VhostHttps => &mut l.vhost_https,
+                ListenerKind::IngressHttp => &mut l.ingress_http,
+                ListenerKind::IngressHttps => &mut l.ingress_https,
             };
             if handles.is_empty() {
                 slot.take()
@@ -577,26 +632,126 @@ impl ServerState {
         }
     }
 
-    /// Ask a client to build more work connections when its idle pool is low
-    /// (§1.2.4). With `force` the pool is topped up to `pool_target`.
+    /// Borrow one work connection for a passthrough path, waiting for the
+    /// pool to refill when it is momentarily empty (§12 C6).
+    ///
+    /// Without a wait a pool drained by sequential new connections made every
+    /// borrow fail instantly (468 of 500 attempts in the baseline). The wait is
+    /// bounded and nudges the client with `NEED_WORK` on every round, so a
+    /// burst heals itself instead of failing browser connections.
+    pub async fn acquire(
+        &self,
+        client_id: &str,
+        tunnel: &str,
+        mode: &str,
+    ) -> Result<Borrowed, PierceError> {
+        let deadline = Instant::now() + BORROW_WAIT;
+        let session_cancel = self.pool.session_token(client_id);
+        let mut wait_started: Option<Instant> = None;
+        loop {
+            match self.pool.borrow(client_id, tunnel, mode).await {
+                Ok(b) => {
+                    if let Some(t0) = wait_started {
+                        let us = t0.elapsed().as_micros() as u64;
+                        self.pool.note_borrow_wait(client_id, us);
+                    } else {
+                        self.pool.note_borrow_hit(client_id);
+                    }
+                    return Ok(b);
+                }
+                Err(e) => {
+                    if wait_started.is_none() {
+                        wait_started = Some(Instant::now());
+                    }
+                    if Instant::now() >= deadline {
+                        let us = wait_started
+                            .map(|t| t.elapsed().as_micros() as u64)
+                            .unwrap_or(0);
+                        self.pool.note_borrow_wait(client_id, us);
+                        self.pool.note_borrow_timeout(client_id);
+                        return Err(e);
+                    }
+                    // Ask for a replacement right away; the pool is dry now.
+                    self.maybe_replenish(client_id, true);
+                    // A client going offline cancels its session token: stop
+                    // waiting instead of making the browser sit out the budget.
+                    let sleep = tokio::time::sleep(Duration::from_millis(15));
+                    match &session_cancel {
+                        Some(tok) => {
+                            tokio::select! {
+                                _ = sleep => {}
+                                _ = tok.cancelled() => {
+                                    let us = wait_started
+                                        .map(|t| t.elapsed().as_micros() as u64)
+                                        .unwrap_or(0);
+                                    self.pool.note_borrow_wait(client_id, us);
+                                    return Err(PierceError::NoIdle);
+                                }
+                            }
+                        }
+                        None => sleep.await,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Borrow a work connection and make sure it is still alive before the
+    /// request is written to it (§12 C7).
+    ///
+    /// A ready-pool connection whose backend closed it while it idled is
+    /// readable-EOF; dropping it and borrowing once more turns that failure
+    /// into a success. Anything the backend sent first (an SSH banner, a TLS
+    /// alert) is kept as the stream prefix so it is not lost.
+    pub async fn acquire_live(
+        &self,
+        client_id: &str,
+        tunnel: &str,
+        mode: &str,
+    ) -> Result<Borrowed, PierceError> {
+        for attempt in 0..2 {
+            let Borrowed { io, lease, cancel } = self.acquire(client_id, tunnel, mode).await?;
+            let (early, dead, raw) = crate::relay::probe_now(io).await;
+            if dead {
+                drop(lease);
+                if attempt == 0 {
+                    continue;
+                }
+                // The second connection is dead too: the caller counts it as
+                // an error rather than retrying forever.
+                return Err(PierceError::NoIdle);
+            }
+            return Ok(Borrowed {
+                io: crate::io::PrefixedStream::new(early, raw),
+                lease,
+                cancel,
+            });
+        }
+        Err(PierceError::NoIdle)
+    }
+
+    /// Top the client's idle pool back up to `pool_target` (§1.2.4).
+    ///
+    /// Reconciliation instead of a low-water trigger: a borrow removes exactly
+    /// one connection, and with `pool_low = 8` out of 32 the water mark never
+    /// fired, so the pool drained and every request after that failed (§12 C6).
+    /// `pool_low` is kept only as an advisory early trigger.
     pub fn maybe_replenish(&self, client_id: &str, force: bool) {
         let active = self.active();
-        let idle = self.pool.idle_count(client_id);
         let pool_target = active.pool_target_for(client_id);
-        if !force && idle >= active.pool_low {
+        let pool_max = active.pool_max_for(client_id);
+        let now = now_ms();
+        // 100 ms debounce: the pool must be able to refill faster than requests
+        // drain it, otherwise every burst ends in timeouts.
+        if !force && !self.pool.allow_need_work(client_id, now, 100) {
             return;
         }
-        if idle >= pool_target && !force {
+        let Some(count) = self
+            .pool
+            .reconcile_refill(client_id, pool_target, pool_max, now)
+        else {
             return;
-        }
-        let count = pool_target.saturating_sub(idle);
-        if count == 0 {
-            return;
-        }
-        // Debounce: at most one NEED_WORK per second per client (§10 ruling 7).
-        if !self.pool.allow_need_work(client_id, now_ms(), 1000) {
-            return;
-        }
+        };
         if let Some(tx) = self.pool.control_tx(client_id) {
             if let Ok(f) = Frame::json(FrameType::NeedWork, 0, &NeedWorkPayload { count }) {
                 let _ = tx.send(f);
@@ -607,7 +762,14 @@ impl ServerState {
     /// `StatsSnapshot` (§3) with fields in contract order.
     pub fn snapshot(&self) -> StatsSnapshot {
         let active = self.active();
-        let clients = self.pool.snapshot(&active.client_ids);
+        let mut clients = self.pool.snapshot(&active.client_ids);
+        // The pool keys the reuse state by tunnel; the per-client number is the
+        // sum over the tunnels that client owns (C5).
+        for t in &active.tunnels {
+            if let Some(c) = clients.get_mut(&t.client_id) {
+                c.reuse_conns += self.pool.reuse_count(&t.name);
+            }
+        }
         let mut active_streams: u32 = active
             .client_ids
             .iter()
@@ -635,6 +797,13 @@ impl ServerState {
             };
             (online, err)
         });
+        let (splice_conns, copy_conns) = self.stats.path_totals();
+        let relay = RelaySnapshot {
+            splice_enabled: crate::relay::splice_usable(),
+            pipe_capacity: crate::splice::pipe_capacity() as u64,
+            splice_conns,
+            copy_conns,
+        };
         let now = now_unix();
         StatsSnapshot {
             ts: now,
@@ -642,8 +811,14 @@ impl ServerState {
             gateway_listen: active.cfg.gateway_listen.clone(),
             tunnel_listen: active.cfg.tunnel_listen.clone(),
             active_streams,
+            relay,
             clients,
             tunnels,
+            ingress: self
+                .ingress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 
@@ -694,4 +869,101 @@ pub fn spawn_stats_pusher(state: Arc<ServerState>, cancel: CancellationToken) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::pool::{RawWorkConn, WorkCmd};
+    use bytes::Bytes;
+
+    fn online_client(state: &Arc<ServerState>, client_id: &str) {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        state
+            .pool
+            .register_control(client_id, "127.0.0.1:1", "test", tx);
+    }
+
+    async fn serve_work(state: &Arc<ServerState>, client_id: &str, dead: bool) {
+        let (_id, mut rx) = state.pool.register_work(client_id, Some("web1".into()));
+        tokio::spawn(async move {
+            if let Some(WorkCmd::Take { reply }) = rx.recv().await {
+                let (a, b) = tokio::io::duplex(4096);
+                if dead {
+                    drop(b);
+                } else {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        drop(b);
+                    });
+                }
+                let _ = reply.send(RawWorkConn {
+                    io: Box::new(a),
+                    leftover: Bytes::new(),
+                });
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn dead_ready_connection_is_retried_once() {
+        let state = ServerState::new();
+        online_client(&state, "home");
+        serve_work(&state, "home", true).await;
+        serve_work(&state, "home", false).await;
+
+        let stats = state.stats.get_or_create("web1");
+        let borrowed = state
+            .acquire_live("home", "web1", "port")
+            .await
+            .expect("the dead connection must be dropped and the live one used");
+        assert_eq!(
+            stats.errors.load(Ordering::Relaxed),
+            0,
+            "a retried ready connection must not count as an error"
+        );
+        drop(borrowed);
+
+        let snap = state.pool.snapshot(&[]);
+        assert_eq!(snap["home"].borrow_hits, 2, "{:?}", snap["home"]);
+        assert_eq!(snap["home"].borrow_waits, 0, "{:?}", snap["home"]);
+    }
+
+    #[tokio::test]
+    async fn acquire_waits_then_times_out_when_the_pool_stays_empty() {
+        let state = ServerState::new();
+        online_client(&state, "home");
+
+        let res = state.acquire("home", "web1", "port").await;
+        assert!(res.is_err(), "an empty pool must eventually time out");
+
+        let snap = state.pool.snapshot(&[]);
+        assert_eq!(snap["home"].borrow_hits, 0, "{:?}", snap["home"]);
+        assert_eq!(snap["home"].borrow_waits, 1, "{:?}", snap["home"]);
+        assert_eq!(snap["home"].borrow_timeouts, 1, "{:?}", snap["home"]);
+        assert!(snap["home"].wait_ms_max > 0.0, "{:?}", snap["home"]);
+    }
+
+    #[tokio::test]
+    async fn acquire_gets_a_connection_that_arrives_while_waiting() {
+        let state = ServerState::new();
+        online_client(&state, "home");
+
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            serve_work(&st, "home", false).await;
+        });
+
+        let borrowed = state
+            .acquire("home", "web1", "port")
+            .await
+            .expect("a refill during the wait must satisfy the borrow");
+        drop(borrowed);
+
+        let snap = state.pool.snapshot(&[]);
+        assert_eq!(snap["home"].borrow_waits, 1, "{:?}", snap["home"]);
+        assert_eq!(snap["home"].borrow_timeouts, 0, "{:?}", snap["home"]);
+        assert!(snap["home"].wait_ms_avg > 0.0, "{:?}", snap["home"]);
+    }
 }

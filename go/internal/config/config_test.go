@@ -25,6 +25,9 @@ gateway_listen = "127.0.0.1:8443"
 	t.Setenv("PIERCE_POOL_MAX", "32")
 	t.Setenv("PIERCE_HTTP_IDLE_PER_TUNNEL", "16")
 	t.Setenv("PIERCE_PORT_RANGE", "10000-20000")
+	t.Setenv("PIERCE_INGRESS_ENABLED", "false")
+	t.Setenv("PIERCE_INGRESS_HTTP_LISTEN", "127.0.0.1:18091")
+	t.Setenv("PIERCE_INGRESS_HTTPS_LISTEN", "127.0.0.1:18444")
 
 	cfg, err := config.Load(path)
 	if err != nil {
@@ -62,6 +65,10 @@ gateway_listen = "127.0.0.1:8443"
 	if cfg.PortRange != "10000-20000" {
 		t.Fatalf("env port_range override = %q", cfg.PortRange)
 	}
+	if cfg.IngressEnabled || cfg.IngressHTTPListen != "127.0.0.1:18091" || cfg.IngressHTTPSListen != "127.0.0.1:18444" {
+		t.Fatalf("env ingress overrides = %v/%q/%q",
+			cfg.IngressEnabled, cfg.IngressHTTPListen, cfg.IngressHTTPSListen)
+	}
 }
 
 func TestLoadMissingFileUsesDefaults(t *testing.T) {
@@ -77,6 +84,25 @@ func TestLoadMissingFileUsesDefaults(t *testing.T) {
 	}
 	if cfg.PortRange != "" {
 		t.Fatalf("default port_range = %q", cfg.PortRange)
+	}
+	if !cfg.IngressEnabled || cfg.IngressHTTPListen != "0.0.0.0:80" || cfg.IngressHTTPSListen != "0.0.0.0:443" {
+		t.Fatalf("unexpected ingress defaults: %v/%q/%q",
+			cfg.IngressEnabled, cfg.IngressHTTPListen, cfg.IngressHTTPSListen)
+	}
+}
+
+func TestResolveIngressAddrs(t *testing.T) {
+	h, s := config.ResolveIngressAddrs(true, "", "")
+	if h != "0.0.0.0:80" || s != "0.0.0.0:443" {
+		t.Fatalf("enabled empty addrs = %q/%q", h, s)
+	}
+	h, s = config.ResolveIngressAddrs(true, "127.0.0.1:18091", "")
+	if h != "127.0.0.1:18091" || s != "0.0.0.0:443" {
+		t.Fatalf("enabled custom addrs = %q/%q", h, s)
+	}
+	h, s = config.ResolveIngressAddrs(false, "127.0.0.1:18091", "127.0.0.1:18444")
+	if h != "" || s != "" {
+		t.Fatalf("disabled addrs must be empty, got %q/%q", h, s)
 	}
 }
 

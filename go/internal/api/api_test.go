@@ -258,6 +258,11 @@ func TestClientTokenReturnedOnce(t *testing.T) {
 	if _, ok := clientObj["idle_conns"]; !ok {
 		t.Fatalf("create client: idle_conns missing: %s", body)
 	}
+	for _, key := range []string{"ready_conns", "reuse_conns", "borrow_hits", "borrow_waits", "borrow_timeouts", "wait_ms_avg", "wait_ms_max"} {
+		if _, ok := clientObj[key]; !ok {
+			t.Fatalf("create client: %s missing: %s", key, body)
+		}
+	}
 	if clientObj["online"] != false {
 		t.Fatalf("create client: online should be false while data plane is offline")
 	}
@@ -326,7 +331,10 @@ func TestTunnelCRUD(t *testing.T) {
 	if !ok {
 		t.Fatalf("tunnel stats missing: %s", body)
 	}
-	for _, key := range []string{"rx_bytes", "tx_bytes", "requests", "errors", "active_streams", "online"} {
+	for _, key := range []string{
+		"rx_bytes", "tx_bytes", "requests", "errors", "active_streams", "online",
+		"reuse_hits", "reuse_misses", "splice_conns", "copy_conns",
+	} {
 		if _, ok := statsObj[key]; !ok {
 			t.Fatalf("tunnel stats missing %q: %s", key, body)
 		}
@@ -476,10 +484,27 @@ func TestOverviewWithoutRustProcess(t *testing.T) {
 		t.Fatalf("overview tunnel should be offline: %s", body)
 	}
 	// Ensure snake_case wire names.
-	for _, key := range []string{`"uptime_sec"`, `"gateway_listen"`, `"tunnel_listen"`, `"clients_online"`, `"tunnels_enabled"`, `"active_streams"`, `"rx_bps"`, `"tx_bps"`, `"rx_bytes"`} {
+	for _, key := range []string{
+		`"uptime_sec"`, `"gateway_listen"`, `"tunnel_listen"`, `"clients_online"`,
+		`"tunnels_enabled"`, `"active_streams"`, `"rx_bps"`, `"tx_bps"`, `"rx_bytes"`,
+		`"relay"`, `"splice_enabled"`, `"pipe_capacity"`, `"splice_conns"`, `"copy_conns"`,
+	} {
 		if !strings.Contains(string(body), key) {
 			t.Fatalf("overview missing %s: %s", key, body)
 		}
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("decode overview raw: %v", err)
+	}
+	serverObj, _ := raw["server"].(map[string]any)
+	relayObj, ok := serverObj["relay"].(map[string]any)
+	if !ok {
+		t.Fatalf("overview server.relay missing: %s", body)
+	}
+	if relayObj["splice_enabled"] != false || relayObj["pipe_capacity"] != float64(0) ||
+		relayObj["splice_conns"] != float64(0) || relayObj["copy_conns"] != float64(0) {
+		t.Fatalf("unexpected offline relay: %v", relayObj)
 	}
 }
 
@@ -831,7 +856,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	}
 	want := api.SettingsDTO{
 		GatewayListen: "0.0.0.0:8443", TunnelListen: "0.0.0.0:7000",
-		VhostHTTPListen: "0.0.0.0:80", VhostHTTPSListen: "0.0.0.0:443",
+		IngressEnabled: true, IngressHTTPListen: "0.0.0.0:80", IngressHTTPSListen: "0.0.0.0:443",
 		PoolTarget: 32, PoolLow: 8, PoolMax: 128,
 		HTTPIdlePerTunnel: 32, PortRange: "", HeartbeatSec: 15,
 	}
@@ -934,6 +959,8 @@ func TestSettingsValidationRejected(t *testing.T) {
 		{"heartbeat_sec": -1},
 		{"port_range": "bad"},
 		{"pool_target": 200}, // greater than default pool_max=128
+		{"ingress_http_listen": "not-host-port"},
+		{"ingress_https_listen": "0.0.0.0"},
 	}
 	for _, patch := range cases {
 		resp, body := e.do(http.MethodPut, "/api/settings", patch, token)
@@ -966,6 +993,140 @@ func TestSettingsValidationRejected(t *testing.T) {
 	if envelope.Settings.PoolTarget != 32 || envelope.Settings.PoolLow != 8 ||
 		envelope.Settings.PoolMax != 128 || envelope.Settings.PortRange != "" {
 		t.Fatalf("failed validation changed settings: %+v", envelope.Settings)
+	}
+}
+
+func TestIngressSettingsAndReservedPorts(t *testing.T) {
+	e := newTestEnvWith(t, func(c *config.Config) {
+		c.IngressHTTPListen = "127.0.0.1:18091"
+		c.IngressHTTPSListen = "127.0.0.1:18444"
+	})
+	token := e.login("admin", "admin123")
+
+	// Enabled: ingress ports are reserved for port mode.
+	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name": "p-http", "client_id": "home", "mode": "port",
+		"bind_port": 18091, "local": "127.0.0.1:8080", "enabled": true,
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"port_reserved"`) {
+		t.Fatalf("reserved ingress port: status %d body %s", resp.StatusCode, body)
+	}
+	if strings.Contains(string(body), "80/443") {
+		t.Fatalf("port_reserved message must not hardcode 80/443: %s", body)
+	}
+
+	// Disable ingress: saved addresses must be preserved, apply sends empty.
+	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
+		"ingress_enabled": false,
+	}, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("disable ingress: status %d body %s", resp.StatusCode, body)
+	}
+	var envelope struct {
+		Settings api.SettingsDTO `json:"settings"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	if envelope.Settings.IngressEnabled || envelope.Settings.IngressHTTPListen != "127.0.0.1:18091" ||
+		envelope.Settings.IngressHTTPSListen != "127.0.0.1:18444" {
+		t.Fatalf("disable ingress cleared addresses or wrong state: %+v", envelope.Settings)
+	}
+	sc, err := supervisor.BuildConfig(e.st, e.cfg)
+	if err != nil {
+		t.Fatalf("build config: %v", err)
+	}
+	if sc.IngressHTTPListen != "" || sc.IngressHTTPSListen != "" {
+		t.Fatalf("disabled ingress must apply empty addresses: %q/%q", sc.IngressHTTPListen, sc.IngressHTTPSListen)
+	}
+
+	// Overview reflects enabled=false and data-plane ingress shape.
+	resp, body = e.do(http.MethodGet, "/api/overview", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("overview: status %d", resp.StatusCode)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	server, _ := raw["server"].(map[string]any)
+	ingress, ok := server["ingress"].(map[string]any)
+	if !ok {
+		t.Fatalf("overview server missing ingress: %s", body)
+	}
+	if ingress["enabled"] != false {
+		t.Fatalf("overview ingress.enabled = %v, want false", ingress["enabled"])
+	}
+	for _, key := range []string{"http", "https"} {
+		entry, ok := ingress[key].(map[string]any)
+		if !ok {
+			t.Fatalf("overview ingress.%s missing: %s", key, body)
+		}
+		if _, ok := entry["addr"]; !ok {
+			t.Fatalf("overview ingress.%s missing addr: %s", key, body)
+		}
+		if _, ok := entry["listening"]; !ok {
+			t.Fatalf("overview ingress.%s missing listening: %s", key, body)
+		}
+		if _, ok := entry["error"]; !ok {
+			t.Fatalf("overview ingress.%s missing error: %s", key, body)
+		}
+	}
+
+	// Disabled: port tunnel may take the former ingress port.
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name": "p-http", "client_id": "home", "mode": "port",
+		"bind_port": 18091, "local": "127.0.0.1:8080", "enabled": true,
+	}, token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("port tunnel on disabled ingress port: status %d body %s", resp.StatusCode, body)
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatalf("decode tunnel: %v", err)
+	}
+	resp, _ = e.do(http.MethodDelete, "/api/tunnels/"+created.ID, nil, token)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete tunnel: status %d", resp.StatusCode)
+	}
+
+	// Re-enable: saved addresses restored in apply and port reserved again.
+	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
+		"ingress_enabled": true,
+	}, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("enable ingress: status %d body %s", resp.StatusCode, body)
+	}
+	sc, err = supervisor.BuildConfig(e.st, e.cfg)
+	if err != nil {
+		t.Fatalf("build config: %v", err)
+	}
+	if sc.IngressHTTPListen != "127.0.0.1:18091" || sc.IngressHTTPSListen != "127.0.0.1:18444" {
+		t.Fatalf("re-enabled ingress addresses = %q/%q", sc.IngressHTTPListen, sc.IngressHTTPSListen)
+	}
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name": "p-http", "client_id": "home", "mode": "port",
+		"bind_port": 18091, "local": "127.0.0.1:8080", "enabled": true,
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"port_reserved"`) {
+		t.Fatalf("re-enabled ingress port should be reserved: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Enabled + empty stored address -> default 0.0.0.0:80/443 sent in apply.
+	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
+		"ingress_http_listen": "",
+	}, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("clear ingress http addr: status %d body %s", resp.StatusCode, body)
+	}
+	sc, err = supervisor.BuildConfig(e.st, e.cfg)
+	if err != nil {
+		t.Fatalf("build config: %v", err)
+	}
+	if sc.IngressHTTPListen != "0.0.0.0:80" || sc.IngressHTTPSListen != "127.0.0.1:18444" {
+		t.Fatalf("empty enabled ingress addr should default: %q/%q", sc.IngressHTTPListen, sc.IngressHTTPSListen)
 	}
 }
 

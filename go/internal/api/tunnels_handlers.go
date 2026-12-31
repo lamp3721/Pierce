@@ -131,9 +131,7 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if f.mode == "port" && s.portReserved(*f.bindPort) {
-		writeError(w, http.StatusBadRequest, "port_reserved",
-			fmt.Sprintf("bind_port %d 保留给域名分流入口（80/443），port 模式不能占用", *f.bindPort))
+	if f.mode == "port" && s.rejectReservedPort(w, *f.bindPort) {
 		return
 	}
 	if f.mode == "port" && !s.portAllowed(*f.bindPort) {
@@ -219,9 +217,7 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if f.mode == "port" && s.portReserved(*f.bindPort) {
-		writeError(w, http.StatusBadRequest, "port_reserved",
-			fmt.Sprintf("bind_port %d 保留给域名分流入口（80/443），port 模式不能占用", *f.bindPort))
+	if f.mode == "port" && s.rejectReservedPort(w, *f.bindPort) {
 		return
 	}
 	if f.mode == "port" && !s.portAllowed(*f.bindPort) {
@@ -280,6 +276,15 @@ func (s *Server) handleDeleteTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	s.applyConfig()
 	writeNoContent(w)
+}
+
+func (s *Server) rejectReservedPort(w http.ResponseWriter, port int) bool {
+	if !s.portReserved(port) {
+		return false
+	}
+	writeError(w, http.StatusBadRequest, "port_reserved",
+		fmt.Sprintf("bind_port %d 是已启用的入口端口（gateway/ingress 保留），port 模式不能占用", port))
+	return true
 }
 
 func (s *Server) writeTunnel(w http.ResponseWriter, t store.Tunnel, status int) {

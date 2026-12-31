@@ -12,13 +12,13 @@ pub fn default_tunnel_listen() -> String {
     "0.0.0.0:7000".to_string()
 }
 
-/// Vhost entry for plain HTTP (domain routing by Host). Empty disables it.
-pub fn default_vhost_http_listen() -> String {
+/// Ingress entry for plain HTTP (domain routing by Host). Empty disables it.
+pub fn default_ingress_http_listen() -> String {
     "0.0.0.0:80".to_string()
 }
 
-/// Vhost entry for HTTPS (domain routing by SNI). Empty disables it.
-pub fn default_vhost_https_listen() -> String {
+/// Ingress entry for HTTPS (domain routing by SNI). Empty disables it.
+pub fn default_ingress_https_listen() -> String {
     "0.0.0.0:443".to_string()
 }
 
@@ -151,12 +151,12 @@ pub struct ServerConfig {
     pub gateway_listen: String,
     #[serde(default = "default_tunnel_listen")]
     pub tunnel_listen: String,
-    /// Domain-routing entry for plain HTTP (`:80`). Empty = disabled.
-    #[serde(default = "default_vhost_http_listen")]
-    pub vhost_http_listen: String,
-    /// Domain-routing entry for HTTPS (`:443`). Empty = disabled.
-    #[serde(default = "default_vhost_https_listen")]
-    pub vhost_https_listen: String,
+    /// Ingress entry for plain HTTP (`:80`). Empty = not bound.
+    #[serde(default = "default_ingress_http_listen")]
+    pub ingress_http_listen: String,
+    /// Ingress entry for HTTPS (`:443`). Empty = not bound.
+    #[serde(default = "default_ingress_https_listen")]
+    pub ingress_https_listen: String,
     /// Idle work connections a client pre-builds and keeps warm.
     #[serde(default = "default_pool_target")]
     pub pool_target: u32,
@@ -189,8 +189,8 @@ impl Default for ServerConfig {
         ServerConfig {
             gateway_listen: default_gateway_listen(),
             tunnel_listen: default_tunnel_listen(),
-            vhost_http_listen: default_vhost_http_listen(),
-            vhost_https_listen: default_vhost_https_listen(),
+            ingress_http_listen: default_ingress_http_listen(),
+            ingress_https_listen: default_ingress_https_listen(),
             pool_target: default_pool_target(),
             pool_low: default_pool_low(),
             pool_max: default_pool_max(),
@@ -206,13 +206,35 @@ impl Default for ServerConfig {
 }
 
 /// Per-client entry of `StatsSnapshot.clients`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// The `borrow_*` / `wait_ms_*` fields exist to make pool starvation
+/// falsifiable from the API instead of from `strace` (§12 C5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClientSnapshot {
     pub online: bool,
     pub remote_addr: String,
     pub connected_at: u64,
     pub work_conns: u32,
     pub idle_conns: u32,
+    /// Bound-direct connections already dialed to `local`, waiting to be taken.
+    #[serde(default)]
+    pub ready_conns: u32,
+    /// Attached `mode=http` connections parked for keep-alive reuse.
+    #[serde(default)]
+    pub reuse_conns: u32,
+    /// Borrows that were satisfied without waiting.
+    #[serde(default)]
+    pub borrow_hits: u64,
+    /// Borrows that had to wait for the pool to refill.
+    #[serde(default)]
+    pub borrow_waits: u64,
+    /// Waits that gave up (the caller then fails the browser connection).
+    #[serde(default)]
+    pub borrow_timeouts: u64,
+    #[serde(default)]
+    pub wait_ms_avg: f64,
+    #[serde(default)]
+    pub wait_ms_max: f64,
     pub version: String,
 }
 
@@ -227,18 +249,93 @@ pub struct TunnelSnapshot {
     pub online: bool,
     /// Empty when healthy; e.g. `"bind_failed: address in use"`.
     pub error: String,
+    /// `mode=http` upstream connections taken from the reuse pool.
+    #[serde(default)]
+    pub reuse_hits: u64,
+    /// `mode=http` requests that had to borrow a fresh work connection.
+    #[serde(default)]
+    pub reuse_misses: u64,
+    /// Relays on this tunnel that used `splice(2)` / the userspace copy loop.
+    #[serde(default)]
+    pub splice_conns: u64,
+    #[serde(default)]
+    pub copy_conns: u64,
+}
+
+/// `StatsSnapshot.relay`: which byte-moving primitive the process uses.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelaySnapshot {
+    /// True when the kernel gave us a pipe large enough for zero copy.
+    pub splice_enabled: bool,
+    /// Capacity of a freshly created pipe (`F_GETPIPE_SZ`).
+    pub pipe_capacity: u64,
+    pub splice_conns: u64,
+    pub copy_conns: u64,
+}
+
+/// One ingress entry (`:80` plain HTTP / `:443` TLS) as reported in stats.
+///
+/// `addr` is the address actually in use; empty means the entry is switched
+/// off (the control plane turns it off by sending an empty address).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IngressEntry {
+    pub addr: String,
+    pub listening: bool,
+    pub error: String,
+}
+
+/// `StatsSnapshot.ingress`: always present, both entries always serialized.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IngressSnapshot {
+    pub http: IngressEntry,
+    pub https: IngressEntry,
+}
+
+/// Port part of a `host:port` listen address (`None` when empty/invalid).
+pub fn listen_port(addr: &str) -> Option<u16> {
+    let addr = addr.trim();
+    if addr.is_empty() {
+        return None;
+    }
+    addr.rsplit_once(':')?
+        .1
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0)
+}
+
+/// Ports a `mode=port` tunnel may never claim: the gateway port plus every
+/// ingress address that is actually switched on. An empty ingress address
+/// means "no listener", so its port stays available.
+pub fn reserved_ports(cfg: &ServerConfig) -> std::collections::BTreeSet<u16> {
+    let mut out = std::collections::BTreeSet::new();
+    for addr in [
+        cfg.gateway_listen.as_str(),
+        cfg.ingress_http_listen.as_str(),
+        cfg.ingress_https_listen.as_str(),
+    ] {
+        if let Some(p) = listen_port(addr) {
+            out.insert(p);
+        }
+    }
+    out
 }
 
 /// `StatsSnapshot` exactly as defined in §3.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// `Eq` is intentionally not derived: the borrow-wait statistics carry
+/// fractional milliseconds.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StatsSnapshot {
     pub ts: u64,
     pub uptime_sec: u64,
     pub gateway_listen: String,
     pub tunnel_listen: String,
     pub active_streams: u32,
+    pub relay: RelaySnapshot,
     pub clients: BTreeMap<String, ClientSnapshot>,
     pub tunnels: BTreeMap<String, TunnelSnapshot>,
+    pub ingress: IngressSnapshot,
 }
 
 #[cfg(test)]
@@ -305,6 +402,8 @@ mod tests {
         let cfg: ServerConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.gateway_listen, "0.0.0.0:8443");
         assert_eq!(cfg.tunnel_listen, "0.0.0.0:7000");
+        assert_eq!(cfg.ingress_http_listen, "0.0.0.0:80");
+        assert_eq!(cfg.ingress_https_listen, "0.0.0.0:443");
         assert_eq!(cfg.pool_target, 32);
         assert_eq!(cfg.pool_low, 8);
         assert_eq!(cfg.pool_max, 128);
@@ -314,6 +413,77 @@ mod tests {
         assert!(cfg.certs.is_empty());
         assert!(cfg.clients.is_empty());
         assert!(cfg.tunnels.is_empty());
+    }
+
+    #[test]
+    fn ingress_keys_parse_and_default_independently() {
+        let cfg: ServerConfig = serde_json::from_str(
+            r#"{"ingress_http_listen":"0.0.0.0:8080","ingress_https_listen":""}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.ingress_http_listen, "0.0.0.0:8080");
+        assert_eq!(cfg.ingress_https_listen, "");
+    }
+
+    #[test]
+    fn reserved_ports_follow_enabled_ingress_addresses() {
+        // Both ingress entries switched off: neither 80 nor 443 is reserved.
+        let cfg = ServerConfig {
+            ingress_http_listen: String::new(),
+            ingress_https_listen: String::new(),
+            ..ServerConfig::default()
+        };
+        let ports = reserved_ports(&cfg);
+        assert!(!ports.contains(&80), "{ports:?}");
+        assert!(!ports.contains(&443), "{ports:?}");
+        assert!(
+            ports.contains(&8443),
+            "gateway port must stay reserved: {ports:?}"
+        );
+
+        // Default config: 80 + 443 + 8443 are all reserved.
+        let ports = reserved_ports(&ServerConfig::default());
+        assert!(ports.contains(&80), "{ports:?}");
+        assert!(ports.contains(&443), "{ports:?}");
+        assert!(ports.contains(&8443), "{ports:?}");
+
+        // Only the https ingress switched off: 80 stays, 443 frees up.
+        let cfg = ServerConfig {
+            ingress_https_listen: String::new(),
+            ..ServerConfig::default()
+        };
+        let ports = reserved_ports(&cfg);
+        assert!(ports.contains(&80), "{ports:?}");
+        assert!(!ports.contains(&443), "{ports:?}");
+    }
+
+    #[test]
+    fn listen_port_ignores_empty_and_invalid_addresses() {
+        assert_eq!(listen_port("0.0.0.0:80"), Some(80));
+        assert_eq!(listen_port(" 127.0.0.1:8443 "), Some(8443));
+        assert_eq!(listen_port("[::1]:443"), Some(443));
+        assert_eq!(listen_port(""), None);
+        assert_eq!(listen_port("   "), None);
+        assert_eq!(listen_port("0.0.0.0:0"), None);
+        assert_eq!(listen_port("nonsense"), None);
+    }
+
+    #[test]
+    fn c5_fields_default_when_absent() {
+        let raw = r#"{
+          "online": true, "remote_addr": "", "connected_at": 0,
+          "work_conns": 1, "idle_conns": 0, "version": "0.1.0"
+        }"#;
+        let c: ClientSnapshot = serde_json::from_str(raw).unwrap();
+        assert_eq!(c.borrow_hits, 0);
+        assert_eq!(c.wait_ms_max, 0.0);
+        let raw = r#"{
+          "rx_bytes": 1, "tx_bytes": 2, "requests": 3, "errors": 4,
+          "active_streams": 5, "online": true, "error": ""
+        }"#;
+        let t: TunnelSnapshot = serde_json::from_str(raw).unwrap();
+        assert_eq!(t.reuse_hits, 0);
+        assert_eq!(t.copy_conns, 0);
     }
 
     #[test]
@@ -332,6 +502,13 @@ mod tests {
                     connected_at: 1767225000,
                     work_conns: 4,
                     idle_conns: 3,
+                    ready_conns: 2,
+                    reuse_conns: 1,
+                    borrow_hits: 1280,
+                    borrow_waits: 3,
+                    borrow_timeouts: 0,
+                    wait_ms_avg: 0.8,
+                    wait_ms_max: 4.2,
                     version: "0.1.0".into(),
                 },
             )]),
@@ -345,8 +522,30 @@ mod tests {
                     active_streams: 1,
                     online: true,
                     error: String::new(),
+                    reuse_hits: 199,
+                    reuse_misses: 1,
+                    splice_conns: 0,
+                    copy_conns: 12,
                 },
             )]),
+            relay: RelaySnapshot {
+                splice_enabled: false,
+                pipe_capacity: 8192,
+                splice_conns: 0,
+                copy_conns: 1234,
+            },
+            ingress: IngressSnapshot {
+                http: IngressEntry {
+                    addr: "0.0.0.0:80".into(),
+                    listening: true,
+                    error: String::new(),
+                },
+                https: IngressEntry {
+                    addr: String::new(),
+                    listening: false,
+                    error: "bind_failed: address in use".into(),
+                },
+            },
         };
         let v = serde_json::to_value(&snap).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(|s| s.as_str()).collect();
@@ -358,12 +557,25 @@ mod tests {
                 "active_streams",
                 "clients",
                 "gateway_listen",
+                "ingress",
+                "relay",
                 "ts",
                 "tunnel_listen",
                 "tunnels",
                 "uptime_sec"
             ]
         );
+        // Shape mirror: ingress.http.addr / listening / error, always present.
+        assert_eq!(v["ingress"]["http"]["addr"], "0.0.0.0:80");
+        assert_eq!(v["ingress"]["http"]["listening"], true);
+        assert_eq!(v["ingress"]["http"]["error"], "");
+        assert_eq!(v["ingress"]["https"]["addr"], "");
+        assert_eq!(v["ingress"]["https"]["listening"], false);
+        assert_eq!(
+            v["ingress"]["https"]["error"],
+            "bind_failed: address in use"
+        );
+        assert_eq!(v["ingress"]["http"].as_object().unwrap().len(), 3);
         let c = &v["clients"]["home"];
         assert_eq!(c["online"], true);
         assert_eq!(c["remote_addr"], "1.2.3.4:5555");
@@ -371,6 +583,20 @@ mod tests {
         assert_eq!(c["work_conns"], 4);
         assert_eq!(c["idle_conns"], 3);
         assert_eq!(c["version"], "0.1.0");
+        assert_eq!(c["ready_conns"], 2);
+        assert_eq!(c["reuse_conns"], 1);
+        assert_eq!(c["borrow_hits"], 1280);
+        assert_eq!(c["borrow_waits"], 3);
+        assert_eq!(c["borrow_timeouts"], 0);
+        assert_eq!(c["wait_ms_avg"], 0.8);
+        assert_eq!(c["wait_ms_max"], 4.2);
+        assert_eq!(c.as_object().unwrap().len(), 13);
+        let r = &v["relay"];
+        assert_eq!(r["splice_enabled"], false);
+        assert_eq!(r["pipe_capacity"], 8192);
+        assert_eq!(r["splice_conns"], 0);
+        assert_eq!(r["copy_conns"], 1234);
+        assert_eq!(r.as_object().unwrap().len(), 4);
         let t = &v["tunnels"]["web1"];
         assert_eq!(t["rx_bytes"], 1024);
         assert_eq!(t["tx_bytes"], 2048);
@@ -379,5 +605,10 @@ mod tests {
         assert_eq!(t["active_streams"], 1);
         assert_eq!(t["online"], true);
         assert_eq!(t["error"], "");
+        assert_eq!(t["reuse_hits"], 199);
+        assert_eq!(t["reuse_misses"], 1);
+        assert_eq!(t["splice_conns"], 0);
+        assert_eq!(t["copy_conns"], 12);
+        assert_eq!(t.as_object().unwrap().len(), 11);
     }
 }

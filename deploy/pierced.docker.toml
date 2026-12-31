@@ -4,8 +4,11 @@ data_dir        = "/data"           # SQLite、证书、JWT 密钥、控制口 s
 rust_bin        = "/usr/local/bin/pierce-server"
 gateway_listen  = "0.0.0.0:8443"   # 公开网关端口（按 SNI/Host 路由）
 tunnel_listen   = "0.0.0.0:7000"   # 客户端接入端口（也可用 8443 + ALPN pierce/1）
-vhost_http_listen  = "0.0.0.0:80"   # 域名分流入口：明文 HTTP 按 Host（留空 = 不启用）
-vhost_https_listen = "0.0.0.0:443"  # 域名分流入口：HTTPS 按 SNI（留空 = 不启用）
+# 域名分流入口开关：打开即自动占用 80/443 做域名分流（按 Host / SNI 转发到对应隧道）；
+# 关闭后完全不占用 80/443，这两个端口可留给 port 模式；库里保存的地址保留，再打开即恢复。
+ingress_enabled      = true
+ingress_http_listen  = "0.0.0.0:80"   # 明文 HTTP 按 Host（启用且留空时用默认 0.0.0.0:80）
+ingress_https_listen = "0.0.0.0:443"  # HTTPS 按 SNI（启用且留空时用默认 0.0.0.0:443）
 admin_user      = "admin"
 admin_password  = "admin123"        # 首次启动写入 SQLite，登录后请在控制台改密码
 web_dir         = "/app/web"

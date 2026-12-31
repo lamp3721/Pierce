@@ -113,22 +113,30 @@ func (s *Server) portAllowed(port int) bool {
 	return config.PortRangeAllows(s.effectivePortRange(), port)
 }
 
-// portReserved reports whether port is owned by a domain-routing entry:
-// 80/443 (the vhost HTTP/HTTPS entries) or the configured gateway / vhost
-// listen ports. `mode=port` tunnels can never bind them.
+// portReserved reports whether port is owned by the gateway or by an enabled
+// ingress (domain-routing) listener. `mode=port` tunnels can never bind them;
+// when ingress is disabled its ports are not reserved.
 func (s *Server) portReserved(port int) bool {
-	if port == 80 || port == 443 {
-		return true
-	}
-	var addrs []string
-	if rs, err := s.effectiveSettings(); err == nil {
-		addrs = []string{rs.GatewayListen, rs.VhostHTTPListen, rs.VhostHTTPSListen}
+	var rs store.RuntimeSettings
+	if eff, err := s.effectiveSettings(); err == nil {
+		rs = eff
 	} else if s.cfg != nil {
-		addrs = []string{s.cfg.GatewayListen, s.cfg.VhostHTTPListen, s.cfg.VhostHTTPSListen}
+		rs = store.RuntimeSettings{
+			GatewayListen:      s.cfg.GatewayListen,
+			IngressEnabled:     s.cfg.IngressEnabled,
+			IngressHTTPListen:  s.cfg.IngressHTTPListen,
+			IngressHTTPSListen: s.cfg.IngressHTTPSListen,
+		}
 	}
+	ingressHTTP, ingressHTTPS := config.ResolveIngressAddrs(rs.IngressEnabled, rs.IngressHTTPListen, rs.IngressHTTPSListen)
+	addrs := []string{rs.GatewayListen, ingressHTTP, ingressHTTPS}
 	want := strconv.Itoa(port)
 	for _, a := range addrs {
-		if _, p, err := net.SplitHostPort(strings.TrimSpace(a)); err == nil && p == want {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			continue
+		}
+		if _, p, err := net.SplitHostPort(a); err == nil && p == want {
 			return true
 		}
 	}

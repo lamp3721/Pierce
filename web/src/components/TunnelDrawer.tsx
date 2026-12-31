@@ -3,6 +3,7 @@ import { Check, ChevronDown, Globe, Lock, Plug, ShieldCheck, X } from 'lucide-re
 import { Drawer } from './Drawer';
 import { StatusDot } from './StatusDot';
 import { Switch } from './Switch';
+import { TunnelPreview } from './TunnelPreview';
 import { useToast } from './Toast';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
@@ -240,6 +241,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
   };
 
   const preview = buildPreview(mode, domains, pathPrefix, local, bindPort, bindAddr);
+  const selectedClient = clients.find((c) => c.id === clientId);
 
   // 就地校验：提交时全量校验，出错后边改边复验
   const checkName = (v: string) => {
@@ -358,7 +360,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
     <Drawer
       open={open}
       title={editing ? `编辑隧道 · ${editing.name}` : '新建隧道'}
-      subtitle="先选模式，再填参数；下方预览条实时显示最终效果"
+      subtitle="先选模式，再填参数；下方链路预览实时显示最终效果"
       onClose={onClose}
       width={620}
       footer={
@@ -403,10 +405,18 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
         </div>
       </section>
 
-      <div className="preview-bar">
-        <span className="preview-tag">效果预览</span>
-        <span className="preview-text mono">{preview}</span>
-      </div>
+      <TunnelPreview
+        key={mode}
+        mode={mode}
+        domains={domains}
+        pathPrefix={pathPrefix}
+        local={local}
+        bindPort={bindPort}
+        bindAddr={bindAddr}
+        clientName={selectedClient?.name}
+        clientOnline={selectedClient?.online ?? false}
+        summary={preview}
+      />
 
       <section className="drawer-section">
         <div className="drawer-section-title">2 · 填写参数</div>

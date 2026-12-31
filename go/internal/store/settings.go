@@ -8,30 +8,32 @@ import (
 
 // Settings keys stored in the settings table.
 const (
-	SettingGatewayListen     = "gateway_listen"
-	SettingTunnelListen      = "tunnel_listen"
-	SettingVhostHTTPListen   = "vhost_http_listen"
-	SettingVhostHTTPSListen  = "vhost_https_listen"
-	SettingPoolTarget        = "pool_target"
-	SettingPoolLow           = "pool_low"
-	SettingPoolMax           = "pool_max"
-	SettingHTTPIdlePerTunnel = "http_idle_per_tunnel"
-	SettingPortRange         = "port_range"
-	SettingHeartbeatSec      = "heartbeat_sec"
+	SettingGatewayListen      = "gateway_listen"
+	SettingTunnelListen       = "tunnel_listen"
+	SettingIngressEnabled     = "ingress_enabled"
+	SettingIngressHTTPListen  = "ingress_http_listen"
+	SettingIngressHTTPSListen = "ingress_https_listen"
+	SettingPoolTarget         = "pool_target"
+	SettingPoolLow            = "pool_low"
+	SettingPoolMax            = "pool_max"
+	SettingHTTPIdlePerTunnel  = "http_idle_per_tunnel"
+	SettingPortRange          = "port_range"
+	SettingHeartbeatSec       = "heartbeat_sec"
 )
 
 // RuntimeSettings are the data-plane settings editable from the console.
 type RuntimeSettings struct {
-	GatewayListen     string
-	TunnelListen      string
-	VhostHTTPListen   string
-	VhostHTTPSListen  string
-	PoolTarget        int
-	PoolLow           int
-	PoolMax           int
-	HTTPIdlePerTunnel int
-	PortRange         string
-	HeartbeatSec      int
+	GatewayListen      string
+	TunnelListen       string
+	IngressEnabled     bool
+	IngressHTTPListen  string
+	IngressHTTPSListen string
+	PoolTarget         int
+	PoolLow            int
+	PoolMax            int
+	HTTPIdlePerTunnel  int
+	PortRange          string
+	HeartbeatSec       int
 }
 
 // AllSettings returns every key/value pair in the settings table.
@@ -94,11 +96,20 @@ func (s *Store) EffectiveSettings(defaults RuntimeSettings) (RuntimeSettings, er
 	if v, ok := vals[SettingTunnelListen]; ok {
 		out.TunnelListen = v
 	}
-	if v, ok := vals[SettingVhostHTTPListen]; ok {
-		out.VhostHTTPListen = v
+	if v, ok := vals[SettingIngressEnabled]; ok {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "0", "false", "off", "no":
+			out.IngressEnabled = false
+		default:
+			// "1", "true", empty or malformed all mean enabled (default true).
+			out.IngressEnabled = true
+		}
 	}
-	if v, ok := vals[SettingVhostHTTPSListen]; ok {
-		out.VhostHTTPSListen = v
+	if v, ok := vals[SettingIngressHTTPListen]; ok {
+		out.IngressHTTPListen = v
+	}
+	if v, ok := vals[SettingIngressHTTPSListen]; ok {
+		out.IngressHTTPSListen = v
 	}
 	if v, ok := vals[SettingPortRange]; ok {
 		out.PortRange = v

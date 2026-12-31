@@ -259,17 +259,33 @@ fn make_upstream_request(
 /// Borrow an upstream HTTP/1.1 connection: reuse a parked one when possible,
 /// otherwise take a work connection from the pool and handshake on it.
 async fn checkout(state: &Arc<ServerState>, client_id: &str, tunnel: &str) -> Option<HttpSender> {
+    let stats = state.stats.get_or_create(tunnel);
     if let Some(sender) = state.pool.take_reuse(tunnel) {
+        stats.reuse_hits.fetch_add(1, Ordering::Relaxed);
         return Some(sender);
     }
     // During a burst the client may still be refilling its pool: wait briefly
     // and nudge it with NEED_WORK instead of failing the request.
     let deadline = tokio::time::Instant::now() + ATTACH_WAIT;
+    let wait_started = tokio::time::Instant::now();
     let borrowed = loop {
         match state.pool.borrow(client_id, tunnel, "http").await {
-            Ok(b) => break b,
+            Ok(b) => {
+                if wait_started.elapsed() > Duration::from_millis(1) {
+                    state
+                        .pool
+                        .note_borrow_wait(client_id, wait_started.elapsed().as_micros() as u64);
+                } else {
+                    state.pool.note_borrow_hit(client_id);
+                }
+                break b;
+            }
             Err(e) => {
                 if tokio::time::Instant::now() >= deadline {
+                    state
+                        .pool
+                        .note_borrow_wait(client_id, wait_started.elapsed().as_micros() as u64);
+                    state.pool.note_borrow_timeout(client_id);
                     tracing::debug!(error = %e, tunnel, "no work connection");
                     return None;
                 }
@@ -278,8 +294,8 @@ async fn checkout(state: &Arc<ServerState>, client_id: &str, tunnel: &str) -> Op
             }
         }
     };
+    stats.reuse_misses.fetch_add(1, Ordering::Relaxed);
     state.maybe_replenish(client_id, false);
-    let stats = state.stats.get_or_create(tunnel);
     let guard = stats.stream_guard();
     let counted = CountingStream::new(borrowed.io, stats.clone(), guard);
     // `borrowed.cancel` fires when the client's control connection dies; the
