@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"pierce/pierced/internal/updater"
 )
 
-// handleEvents streams the Overview as SSE `event: stats` every 2 seconds.
+// handleEvents streams the Overview as SSE `event: stats` every 2 seconds and
+// auto-update status changes as `event: version`.
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -21,7 +24,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	send := func() bool {
+	sendStats := func() bool {
 		ov, err := s.buildOverview()
 		if err != nil {
 			s.log.Error("build overview for SSE failed", "err", err)
@@ -38,10 +41,35 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		return true
 	}
+	sendVersion := func(st updater.Status) bool {
+		data, err := json.Marshal(struct {
+			Version updater.Status `json:"version"`
+		}{Version: st})
+		if err != nil {
+			s.log.Error("encode version for SSE failed", "err", err)
+			return true
+		}
+		if _, err := fmt.Fprintf(w, "event: version\ndata: %s\n\n", data); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
 
-	if !send() {
+	var versionCh <-chan updater.Status
+	if s.updater != nil {
+		ch, unsubscribe := s.updater.Subscribe()
+		defer unsubscribe()
+		versionCh = ch
+	}
+
+	if !sendStats() {
 		return
 	}
+	if versionCh == nil && !sendVersion(s.versionStatus()) {
+		return
+	}
+
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -49,7 +77,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
-			if !send() {
+			if !sendStats() {
+				return
+			}
+		case st := <-versionCh:
+			if !sendVersion(st) {
 				return
 			}
 		}

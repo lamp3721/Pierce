@@ -50,6 +50,9 @@ type Supervisor struct {
 	conn         net.Conn
 	connected    bool
 	shutdownSent bool
+	applyAck     bool
+	connSeq      uint64
+	currentCmd   *exec.Cmd
 	portErrors   map[string]string
 	snapshot     StatsSnapshot
 	series       []SeriesPoint
@@ -79,8 +82,14 @@ func New(opts Options) *Supervisor {
 	if abs, err := filepath.Abs(dataDir); err == nil {
 		dataDir = abs
 	}
+	rustBin := opts.RustBin
+	if rustBin != "" {
+		if abs, err := filepath.Abs(rustBin); err == nil {
+			rustBin = abs
+		}
+	}
 	return &Supervisor{
-		rustBin:       opts.RustBin,
+		rustBin:       rustBin,
 		sockPath:      filepath.Join(dataDir, "control.sock"),
 		gatewayListen: opts.GatewayListen,
 		tunnelListen:  opts.TunnelListen,
@@ -97,6 +106,9 @@ func New(opts Options) *Supervisor {
 
 // SocketPath returns the control socket path.
 func (s *Supervisor) SocketPath() string { return s.sockPath }
+
+// BinPath returns the absolute path of the supervised data-plane binary.
+func (s *Supervisor) BinPath() string { return s.rustBin }
 
 // Start launches the supervision loop in the background.
 func (s *Supervisor) Start(parent context.Context) {
@@ -133,6 +145,88 @@ func (s *Supervisor) Stop(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// Restart stops the current pierce-server generation (graceful shutdown op,
+// falling back to kill), waits for a fresh process to connect and complete its
+// initial apply, and returns nil only when the data plane is healthy again.
+// timeout covers both the restart and health wait.
+func (s *Supervisor) Restart(ctx context.Context, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	s.mu.Lock()
+	prevSeq := s.connSeq
+	conn := s.conn
+	cmd := s.currentCmd
+	s.mu.Unlock()
+
+	if conn != nil {
+		if err := s.writeLine(conn, map[string]any{"op": "shutdown"}); err != nil {
+			s.log.Warn("send shutdown for restart failed", "err", err)
+			killProcess(cmd)
+		} else {
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) && ctx.Err() == nil {
+				s.mu.Lock()
+				cur := s.currentCmd
+				connected := s.connected
+				s.mu.Unlock()
+				if cur != cmd || !connected {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			s.mu.Lock()
+			cur := s.currentCmd
+			s.mu.Unlock()
+			if cur == cmd {
+				killProcess(cmd)
+			}
+		}
+	} else if cmd != nil {
+		killProcess(cmd)
+	}
+	return s.waitReady(ctx, prevSeq, timeout)
+}
+
+func killProcess(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Kill()
+}
+
+func (s *Supervisor) waitReady(ctx context.Context, afterSeq uint64, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		s.mu.Lock()
+		ready := s.connected && s.applyAck && s.connSeq > afterSeq
+		s.mu.Unlock()
+		if ready {
+			// Small stability window so a new binary that crashes immediately
+			// after connecting is treated as a failed health check.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(200 * time.Millisecond):
+			}
+			s.mu.Lock()
+			still := s.connected && s.applyAck && s.connSeq > afterSeq
+			s.mu.Unlock()
+			if still {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("data plane did not become ready within %s", timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 }
 
@@ -307,6 +401,9 @@ func (s *Supervisor) spawn() (*generation, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	s.mu.Lock()
+	s.currentCmd = cmd
+	s.mu.Unlock()
 	gen := &generation{cmd: cmd, done: make(chan struct{})}
 	go func() {
 		err := cmd.Wait()
@@ -316,6 +413,9 @@ func (s *Supervisor) spawn() (*generation, error) {
 		close(gen.done)
 		// Wake up the reader if the process died while connected.
 		s.mu.Lock()
+		if s.currentCmd == cmd {
+			s.currentCmd = nil
+		}
 		conn := s.conn
 		s.mu.Unlock()
 		if conn != nil {
@@ -352,6 +452,8 @@ func (s *Supervisor) attach(conn net.Conn) {
 	s.conn = conn
 	s.connected = true
 	s.shutdownSent = false
+	s.applyAck = false
+	s.connSeq++
 	s.mu.Unlock()
 }
 
@@ -360,6 +462,7 @@ func (s *Supervisor) detach(conn net.Conn) {
 	if s.conn == conn {
 		s.conn = nil
 		s.connected = false
+		s.applyAck = false
 		s.offlineLocked()
 		s.lastRxBps = 0
 		s.lastTxBps = 0
@@ -372,6 +475,7 @@ func (s *Supervisor) detach(conn net.Conn) {
 func (s *Supervisor) markOffline() {
 	s.mu.Lock()
 	s.connected = false
+	s.applyAck = false
 	s.offlineLocked()
 	s.lastRxBps = 0
 	s.lastTxBps = 0
@@ -583,6 +687,9 @@ func (s *Supervisor) handleLine(line string) {
 	}
 	if m.Op == "apply" && (m.Ok == nil || *m.Ok) {
 		s.setPortErrors(m.PortErrors)
+		s.mu.Lock()
+		s.applyAck = true
+		s.mu.Unlock()
 		for name, msg := range m.PortErrors {
 			s.log.Warn("tunnel port bind error", "tunnel", name, "error", msg)
 		}

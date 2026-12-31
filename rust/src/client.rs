@@ -58,8 +58,33 @@ pub struct ClientFileConfig {
     /// Force bound direct mode even with more than one tunnel configured.
     #[serde(default)]
     pub direct: Option<bool>,
+    /// Manifest URL for self-update. Empty (default) disables the loop.
+    /// Must be `https://…/manifest.json`.
+    #[serde(default)]
+    pub update_url: String,
+    /// Self-update check interval in seconds (min 60, default 3600).
+    #[serde(default = "default_update_interval_sec")]
+    pub update_interval_sec: u64,
+    /// HTTP(S) fetch timeout for manifest and archive (default 300).
+    #[serde(default = "default_update_timeout_sec")]
+    pub update_timeout_sec: u64,
+    /// How many previous binaries to keep as `.bak0`, `.bak1`, … (default 1).
+    #[serde(default = "default_update_keep_backups")]
+    pub update_keep_backups: usize,
     #[serde(default)]
     pub tunnels: Vec<ClientTunnelCfg>,
+}
+
+fn default_update_interval_sec() -> u64 {
+    3600
+}
+
+fn default_update_timeout_sec() -> u64 {
+    300
+}
+
+fn default_update_keep_backups() -> usize {
+    1
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -140,6 +165,19 @@ pub fn render_client_toml(cfg: &ClientFileConfig) -> String {
     if let Some(d) = cfg.direct {
         out.push_str(&format!("direct    = {d}\n"));
     }
+    out.push_str(&format!("update_url        = {}\n", q(&cfg.update_url)));
+    out.push_str(&format!(
+        "update_interval_sec = {}\n",
+        cfg.update_interval_sec
+    ));
+    out.push_str(&format!(
+        "update_timeout_sec  = {}\n",
+        cfg.update_timeout_sec
+    ));
+    out.push_str(&format!(
+        "update_keep_backups = {}\n",
+        cfg.update_keep_backups
+    ));
     for t in &cfg.tunnels {
         out.push_str(&format!(
             "\n[[tunnels]]\nname  = {}\nmode  = {}\nlocal = {}\n",
@@ -372,6 +410,10 @@ impl State {
             pool: Some(self.pool_target.load(Ordering::Relaxed)),
             pool_max: Some(self.pool_max.load(Ordering::Relaxed)),
             direct,
+            update_url: self.cfg.update_url.clone(),
+            update_interval_sec: self.cfg.update_interval_sec,
+            update_timeout_sec: self.cfg.update_timeout_sec,
+            update_keep_backups: self.cfg.update_keep_backups,
             tunnels,
         };
         let text = render_client_toml(&cfg);

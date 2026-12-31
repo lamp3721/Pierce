@@ -26,14 +26,16 @@ import (
 	"pierce/pierced/internal/config"
 	"pierce/pierced/internal/store"
 	"pierce/pierced/internal/supervisor"
+	"pierce/pierced/internal/updater"
 )
 
 type testEnv struct {
-	t   *testing.T
-	srv *httptest.Server
-	st  *store.Store
-	cfg *config.Config
-	sup *supervisor.Supervisor
+	t      *testing.T
+	srv    *httptest.Server
+	st     *store.Store
+	cfg    *config.Config
+	sup    *supervisor.Supervisor
+	apiSrv *api.Server
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -102,7 +104,7 @@ func newTestEnvWith(t *testing.T, mutate func(*config.Config)) *testEnv {
 		_ = st.Close()
 	})
 
-	return &testEnv{t: t, srv: srv, st: st, cfg: cfg, sup: sup}
+	return &testEnv{t: t, srv: srv, st: st, cfg: cfg, sup: sup, apiSrv: apiSrv}
 }
 
 func (e *testEnv) do(method, path string, body any, token string) (*http.Response, []byte) {
@@ -1127,6 +1129,56 @@ func TestIngressSettingsAndReservedPorts(t *testing.T) {
 	}
 	if sc.IngressHTTPListen != "0.0.0.0:80" || sc.IngressHTTPSListen != "127.0.0.1:18444" {
 		t.Fatalf("empty enabled ingress addr should default: %q/%q", sc.IngressHTTPListen, sc.IngressHTTPSListen)
+	}
+}
+
+func TestVersionEndpoint(t *testing.T) {
+	e := newTestEnv(t)
+
+	resp, _ := e.do(http.MethodGet, "/api/version", nil, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("version without token: status %d", resp.StatusCode)
+	}
+	token := e.login("admin", "admin123")
+	resp, body := e.do(http.MethodGet, "/api/version", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET version: status %d body %s", resp.StatusCode, body)
+	}
+	for _, key := range []string{
+		`"version"`, `"state"`, `"current_version"`, `"latest_version"`,
+		`"last_checked_at"`, `"last_updated_at"`, `"last_error"`, `"note"`, `"check_url"`,
+	} {
+		if !strings.Contains(string(body), key) {
+			t.Fatalf("version response missing %s: %s", key, body)
+		}
+	}
+	var env struct {
+		Version updater.Status `json:"version"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("decode version: %v", err)
+	}
+	if env.Version.State != updater.StateIdle || env.Version.CurrentVersion == "" {
+		t.Fatalf("unexpected default version status: %+v", env.Version)
+	}
+
+	up := updater.New(updater.Options{
+		URL:            "",
+		CurrentVersion: "v9.0.0",
+		BinaryPath:     filepath.Join(t.TempDir(), "pierce-server"),
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	e.apiSrv.SetUpdater(up)
+	resp, body = e.do(http.MethodGet, "/api/version", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET version with updater: status %d", resp.StatusCode)
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("decode version: %v", err)
+	}
+	if env.Version.CurrentVersion != "v9.0.0" || env.Version.CheckURL != "" ||
+		!strings.Contains(env.Version.Note, "disabled") {
+		t.Fatalf("unexpected disabled updater status: %+v", env.Version)
 	}
 }
 

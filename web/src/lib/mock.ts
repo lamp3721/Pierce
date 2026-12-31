@@ -1,6 +1,16 @@
 // dev 下 API 不可用时的本地 mock，仅用于界面预览（不参与生产构建逻辑）
 import { ApiError } from './errors';
-import type { Cert, Client, Overview, SeriesPoint, Settings, Tunnel, TunnelInput, TunnelMode } from './types';
+import type {
+  Cert,
+  Client,
+  Overview,
+  SeriesPoint,
+  Settings,
+  Tunnel,
+  TunnelInput,
+  TunnelMode,
+  VersionInfo,
+} from './types';
 
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
 const uid = (len = 8) =>
@@ -45,6 +55,7 @@ interface MockState {
   totals: { rx_bytes: number; tx_bytes: number; requests: number; errors: number };
   startedAt: number;
   active_streams: number;
+  version: VersionInfo;
 }
 
 function createState(): MockState {
@@ -193,6 +204,15 @@ function createState(): MockState {
     totals: { rx_bytes: 1_372_440, tx_bytes: 8_805_110, requests: 1284, errors: 3 },
     startedAt: t - 5400,
     active_streams: 3,
+    version: {
+      state: 'idle',
+      current_version: 'v1.0.0',
+      latest_version: 'v1.1.0',
+      last_error: '',
+      check_url: 'https://example.com/pierce/releases.json',
+      last_checked_at: t - 600,
+      last_updated_at: t - 86400 * 5,
+    },
   };
 }
 
@@ -324,6 +344,11 @@ export function mockEvents(): Overview {
   return mockOverview();
 }
 
+/** 供 SSE 的 version 事件使用（mock 下状态稳定，只在首次推送） */
+export function mockVersion(): VersionInfo {
+  return { ...state.version };
+}
+
 const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
 const normMode = (m: unknown): TunnelMode =>
@@ -361,6 +386,7 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
   if (m === 'GET' && path === '/api/auth/me') return { user: { username: state.username } } as T;
   if (m === 'GET' && path === '/api/overview') return mockOverview() as T;
   if (m === 'GET' && path === '/api/health') return { ok: true } as T;
+  if (m === 'GET' && path === '/api/version') return { version: { ...state.version } } as T;
 
   if (path === '/api/settings') {
     if (m === 'GET') return { settings: { ...state.settings } } as T;

@@ -124,9 +124,54 @@ jobs:
           ls -la dist
           ( cd dist && sha256sum *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt )
 
+          # 生成版本清单 manifest.json（schema 见 docs/contracts.md §7.1）
+          # 说明：pierced 已打入 pierce-server 服务端包内，清单不再单列 pierced 条目。
+          TARGETS_JSON=""
+          for d in artifacts/bin-*; do
+            target="${d#artifacts/bin-}"
+            server_pkg="pierce-server-${VERSION}-${target}.tar.gz"
+            client_pkg="pierce-client-${VERSION}-${target}.tar.gz"
+            [ -f "dist/${server_pkg}" ] || { echo "missing dist/${server_pkg}" >&2; exit 1; }
+            [ -f "dist/${client_pkg}" ] || { echo "missing dist/${client_pkg}" >&2; exit 1; }
+            server_sha=$(sha256sum "dist/${server_pkg}" | awk '{print $1}')
+            server_size=$(stat -c %s "dist/${server_pkg}")
+            client_sha=$(sha256sum "dist/${client_pkg}" | awk '{print $1}')
+            client_size=$(stat -c %s "dist/${client_pkg}")
+            # Manifest target id 与 pierced / pierce-client 的解析规则一致（docs/contracts.md §7.1）
+            case "$target" in
+              x86_64-unknown-linux-gnu)  manifest_target="linux-x86_64" ;;
+              aarch64-unknown-linux-gnu) manifest_target="linux-aarch64" ;;
+              x86_64-apple-darwin)       manifest_target="darwin-x86_64" ;;
+              aarch64-apple-darwin)      manifest_target="darwin-aarch64" ;;
+              *)                         manifest_target="$target" ;;
+            esac
+            entry=$(printf '{"id":"%s","server":{"name":"%s","sha256":"%s","size":%s},"client":{"name":"%s","sha256":"%s","size":%s},"docker":{"server_image":"ghcr.io/%s/pierce-server","client_image":"ghcr.io/%s/pierce-client","tag":"%s"}}' \
+              "$manifest_target" "$server_pkg" "$server_sha" "$server_size" "$client_pkg" "$client_sha" "$client_size" "$GITHUB_REPOSITORY_OWNER" "$GITHUB_REPOSITORY_OWNER" "$VERSION")
+            if [ -z "$TARGETS_JSON" ]; then
+              TARGETS_JSON="$entry"
+            else
+              TARGETS_JSON="${TARGETS_JSON},${entry}"
+            fi
+          done
+          PUBLISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          NOTES="Pierce ${VERSION} release"
+          {
+            printf '{\n'
+            printf '  "schema": 1,\n'
+            printf '  "version": "%s",\n' "${VERSION}"
+            printf '  "published_at": "%s",\n' "${PUBLISHED_AT}"
+            printf '  "min_supported": "v0.1.0",\n'
+            printf '  "notes": "%s",\n' "${NOTES}"
+            printf '  "url_base": "https://github.com/%s/releases/download/%s",\n' "${GITHUB_REPOSITORY}" "${VERSION}"
+            printf '  "targets": [%s]\n' "${TARGETS_JSON}"
+            printf '}\n'
+          } > dist/manifest.json
+          cat dist/manifest.json
+
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/*.tar.gz
             dist/SHA256SUMS.txt
+            dist/manifest.json
           generate_release_notes: true

@@ -20,6 +20,8 @@ import (
 	"pierce/pierced/internal/config"
 	"pierce/pierced/internal/store"
 	"pierce/pierced/internal/supervisor"
+	"pierce/pierced/internal/updater"
+	"pierce/pierced/internal/version"
 )
 
 func main() {
@@ -90,7 +92,23 @@ func run() error {
 	defer rootCancel()
 
 	sup.Start(rootCtx)
+
+	up := updater.New(updater.Options{
+		URL:            cfg.UpdateURL,
+		Interval:       time.Duration(cfg.UpdateIntervalSec) * time.Second,
+		Timeout:        time.Duration(cfg.UpdateTimeoutSec) * time.Second,
+		KeepBackups:    cfg.UpdateKeepBackups,
+		Insecure:       cfg.UpdateCheckInsecure,
+		CurrentVersion: version.Version,
+		BinaryPath:     sup.BinPath(),
+		Supervisor:     sup,
+		HealthTimeout:  30 * time.Second,
+		Logger:         logger,
+	})
+	up.Start(rootCtx)
+
 	apiSrv := api.New(cfg, st, authMgr, sup, logger)
+	apiSrv.SetUpdater(up)
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           apiSrv.Handler(),
@@ -102,7 +120,8 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("pierced listening", "addr", cfg.Listen, "data_dir", cfg.DataDir, "web_dir", cfg.WebDir)
+		logger.Info("pierced listening", "addr", cfg.Listen, "version", version.Version,
+			"data_dir", cfg.DataDir, "web_dir", cfg.WebDir)
 		err := httpSrv.ListenAndServe()
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
@@ -126,6 +145,12 @@ func run() error {
 	}
 
 	rootCancel()
+
+	upCtx, upCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := up.Stop(upCtx); err != nil {
+		logger.Warn("updater shutdown", "err", err)
+	}
+	upCancel()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()

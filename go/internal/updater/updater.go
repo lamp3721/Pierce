@@ -1,0 +1,495 @@
+package updater
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"pierce/pierced/internal/version"
+)
+
+// Update states exposed via /api/version and SSE.
+const (
+	StateIdle       = "idle"
+	StateChecking   = "checking"
+	StateUpdating   = "updating"
+	StateUpdated    = "updated"
+	StateFailed     = "failed"
+	StateRolledBack = "rolled_back"
+)
+
+// Supervisor is the subset of supervisor.Supervisor required by the updater.
+type Supervisor interface {
+	Restart(ctx context.Context, timeout time.Duration) error
+}
+
+// Options configures an Updater.
+type Options struct {
+	URL            string
+	Interval       time.Duration
+	Timeout        time.Duration
+	KeepBackups    int
+	Insecure       bool
+	CurrentVersion string
+	BinaryPath     string
+	TargetID       string
+	HealthTimeout  time.Duration
+	Supervisor     Supervisor
+	Logger         *slog.Logger
+}
+
+// Status is the auto-update status exposed by /api/version and SSE.
+type Status struct {
+	State          string `json:"state"`
+	CurrentVersion string `json:"current_version"`
+	LatestVersion  string `json:"latest_version"`
+	LastCheckedAt  int64  `json:"last_checked_at"`
+	LastUpdatedAt  int64  `json:"last_updated_at"`
+	LastError      string `json:"last_error"`
+	Note           string `json:"note"`
+	CheckURL       string `json:"check_url"`
+}
+
+// DefaultStatus returns the status used when no updater is attached.
+func DefaultStatus(currentVersion, checkURL string) Status {
+	if strings.TrimSpace(currentVersion) == "" {
+		currentVersion = version.Version
+	}
+	st := Status{
+		State:          StateIdle,
+		CurrentVersion: currentVersion,
+		CheckURL:       strings.TrimSpace(checkURL),
+	}
+	if st.CheckURL == "" {
+		st.Note = "auto-update disabled (update_url is empty)"
+	}
+	return st
+}
+
+// Updater periodically pulls the release manifest and updates pierce-server.
+type Updater struct {
+	opts   Options
+	client *http.Client
+	log    *slog.Logger
+
+	mu         sync.Mutex
+	status     Status
+	subs       map[chan Status]struct{}
+	failStreak int
+
+	runMu  sync.Mutex
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// New creates an Updater. Call Start to begin the periodic check loop.
+func New(opts Options) *Updater {
+	log := opts.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	if opts.CurrentVersion == "" {
+		opts.CurrentVersion = version.Version
+	}
+	if opts.Interval <= 0 {
+		opts.Interval = time.Hour
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = 5 * time.Minute
+	}
+	if opts.HealthTimeout <= 0 {
+		opts.HealthTimeout = 30 * time.Second
+	}
+	if opts.TargetID == "" {
+		opts.TargetID = CurrentTargetID()
+	}
+	if opts.KeepBackups < 0 {
+		opts.KeepBackups = 0
+	}
+	if opts.BinaryPath != "" {
+		if abs, err := filepath.Abs(opts.BinaryPath); err == nil {
+			opts.BinaryPath = abs
+		}
+	}
+	opts.URL = strings.TrimSpace(opts.URL)
+	return &Updater{
+		opts:   opts,
+		client: newHTTPClient(opts.Insecure),
+		log:    log,
+		status: DefaultStatus(opts.CurrentVersion, opts.URL),
+		subs:   make(map[chan Status]struct{}),
+	}
+}
+
+// Status returns the current status snapshot.
+func (u *Updater) Status() Status {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.status
+}
+
+// Subscribe returns a channel receiving status changes and an unsubscribe func.
+func (u *Updater) Subscribe() (<-chan Status, func()) {
+	ch := make(chan Status, 8)
+	u.mu.Lock()
+	u.subs[ch] = struct{}{}
+	initial := u.status
+	u.mu.Unlock()
+	select {
+	case ch <- initial:
+	default:
+	}
+	return ch, func() {
+		u.mu.Lock()
+		delete(u.subs, ch)
+		u.mu.Unlock()
+	}
+}
+
+func (u *Updater) updateStatus(fn func(*Status)) Status {
+	u.mu.Lock()
+	fn(&u.status)
+	u.status.CheckURL = u.opts.URL
+	st := u.status
+	subs := make([]chan Status, 0, len(u.subs))
+	for ch := range u.subs {
+		subs = append(subs, ch)
+	}
+	u.mu.Unlock()
+	for _, ch := range subs {
+		select {
+		case ch <- st:
+		default:
+		}
+	}
+	return st
+}
+
+// Start performs an initial check and then checks every Interval until ctx is cancelled.
+func (u *Updater) Start(parent context.Context) {
+	u.runMu.Lock()
+	if u.cancel != nil {
+		u.runMu.Unlock()
+		return
+	}
+	if u.opts.URL == "" {
+		u.updateStatus(func(s *Status) {
+			s.State = StateIdle
+			s.CurrentVersion = u.opts.CurrentVersion
+			s.LatestVersion = ""
+			s.LastError = ""
+			s.Note = "auto-update disabled (update_url is empty)"
+		})
+		u.runMu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	u.cancel = cancel
+	u.wg.Add(1)
+	u.runMu.Unlock()
+	go func() {
+		defer u.wg.Done()
+		u.run(ctx)
+	}()
+}
+
+// Stop cancels the check loop and waits for it to finish or ctx to expire.
+func (u *Updater) Stop(ctx context.Context) error {
+	u.runMu.Lock()
+	cancel := u.cancel
+	u.cancel = nil
+	u.runMu.Unlock()
+	if cancel == nil {
+		return nil
+	}
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		u.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (u *Updater) run(ctx context.Context) {
+	u.CheckOnce(ctx)
+	ticker := time.NewTicker(u.opts.Interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			u.CheckOnce(ctx)
+		}
+	}
+}
+
+// CheckOnce performs one manifest check and, if a newer target exists,
+// downloads/verifies/installs/restarts with rollback on failure.
+func (u *Updater) CheckOnce(ctx context.Context) {
+	if u.opts.URL == "" {
+		u.updateStatus(func(s *Status) {
+			s.State = StateIdle
+			s.CheckURL = ""
+			s.LastError = ""
+			s.Note = "auto-update disabled (update_url is empty)"
+		})
+		return
+	}
+	prev := u.Status()
+	u.updateStatus(func(s *Status) {
+		s.State = StateChecking
+		s.CheckURL = u.opts.URL
+		s.LastError = ""
+		s.Note = ""
+	})
+	u.log.Info("checking for updates", "url", u.opts.URL, "current_version", prev.CurrentVersion)
+
+	manifest, err := u.fetchManifest(ctx)
+	if err != nil {
+		u.log.Warn("update check failed", "url", u.opts.URL, "err", err)
+		u.updateStatus(func(s *Status) {
+			if prev.State != "" && prev.State != StateChecking {
+				s.State = prev.State
+			} else {
+				s.State = StateIdle
+			}
+			s.LastCheckedAt = time.Now().Unix()
+			s.LastError = err.Error()
+		})
+		return
+	}
+
+	target, ok := FindTarget(manifest, u.opts.TargetID)
+	if !ok {
+		msg := fmt.Sprintf("target %q not found in manifest %s", u.opts.TargetID, manifest.Version)
+		u.log.Warn("update target not found", "target", u.opts.TargetID, "version", manifest.Version)
+		u.failStreak++
+		u.updateStatus(func(s *Status) {
+			s.State = StateFailed
+			s.LatestVersion = manifest.Version
+			s.LastCheckedAt = time.Now().Unix()
+			s.LastError = msg
+			s.Note = manifest.Notes
+		})
+		return
+	}
+
+	curVer := prev.CurrentVersion
+	if curVer == "" {
+		curVer = u.opts.CurrentVersion
+	}
+	cmp := CompareVersions(manifest.Version, curVer)
+	switch {
+	case cmp == 0:
+		u.failStreak = 0
+		u.updateStatus(func(s *Status) {
+			s.State = StateIdle
+			s.LatestVersion = manifest.Version
+			s.LastCheckedAt = time.Now().Unix()
+			s.LastError = ""
+			s.Note = manifest.Notes
+		})
+		u.log.Info("already up to date", "version", curVer)
+		return
+	case cmp < 0:
+		u.failStreak = 0
+		msg := fmt.Sprintf("manifest version %s is behind current %s", manifest.Version, curVer)
+		u.log.Warn("清单版本落后，不执行更新", "manifest_version", manifest.Version, "current_version", curVer)
+		u.updateStatus(func(s *Status) {
+			s.State = StateIdle
+			s.LatestVersion = manifest.Version
+			s.LastCheckedAt = time.Now().Unix()
+			s.LastError = ""
+			s.Note = msg
+		})
+		return
+	}
+
+	u.updateStatus(func(s *Status) {
+		s.State = StateUpdating
+		s.LatestVersion = manifest.Version
+		s.LastCheckedAt = time.Now().Unix()
+		s.LastError = ""
+		s.Note = manifest.Notes
+	})
+	u.log.Info("new version available", "current", curVer, "latest", manifest.Version)
+	u.updateServer(ctx, manifest, target, curVer)
+}
+
+func (u *Updater) updateServer(ctx context.Context, manifest *Manifest, target *Target, oldVersion string) {
+	if u.opts.Supervisor == nil {
+		u.failUpdate(manifest.Version, errors.New("supervisor is not configured"))
+		return
+	}
+	if u.opts.BinaryPath == "" {
+		u.failUpdate(manifest.Version, errors.New("binary path is empty"))
+		return
+	}
+	if target.Server == nil || strings.TrimSpace(target.Server.Name) == "" || strings.TrimSpace(target.Server.SHA256) == "" {
+		u.failUpdate(manifest.Version, fmt.Errorf("manifest target %q has no server asset", u.opts.TargetID))
+		return
+	}
+
+	start := time.Now()
+	var (
+		backupPath string
+		lastErr    error
+	)
+	// Allow one retry for transient download/verify/install failures within
+	// this cycle; after two consecutive failures give up until next cycle.
+	for attempt := 1; attempt <= 2; attempt++ {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
+		bp, err := u.installAttempt(ctx, manifest, target.Server)
+		if err == nil {
+			backupPath = bp
+			lastErr = nil
+			break
+		}
+		lastErr = err
+		u.log.Warn("update attempt failed", "attempt", attempt, "err", err)
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if backupPath == "" {
+		u.failStreak++
+		if lastErr == nil {
+			lastErr = errors.New("update failed")
+		}
+		if u.failStreak >= 2 {
+			u.log.Warn("连续失败 2 次，本次周期放弃，等待下一周期", "err", lastErr)
+		}
+		u.failUpdate(manifest.Version, lastErr)
+		return
+	}
+
+	healthCtx, cancel := context.WithTimeout(ctx, u.opts.HealthTimeout)
+	restartErr := u.opts.Supervisor.Restart(healthCtx, u.opts.HealthTimeout)
+	cancel()
+	if restartErr == nil {
+		pruneBackups(backupPath, u.opts.KeepBackups)
+		now := time.Now().Unix()
+		elapsed := time.Since(start).Round(time.Millisecond)
+		u.failStreak = 0
+		note := fmt.Sprintf("updated %s -> %s in %s", oldVersion, manifest.Version, elapsed)
+		if strings.TrimSpace(manifest.Notes) != "" {
+			note += "; " + strings.TrimSpace(manifest.Notes)
+		}
+		u.updateStatus(func(s *Status) {
+			s.State = StateUpdated
+			s.CurrentVersion = manifest.Version
+			s.LatestVersion = manifest.Version
+			s.LastCheckedAt = now
+			s.LastUpdatedAt = now
+			s.LastError = ""
+			s.Note = note
+		})
+		u.log.Info("pierce-server updated", "from", oldVersion, "to", manifest.Version, "elapsed", elapsed.String())
+		return
+	}
+
+	u.log.Warn("new pierce-server failed health check, rolling back", "err", restartErr)
+	if err := u.rollback(backupPath, manifest.Version, oldVersion, restartErr); err != nil {
+		u.failStreak++
+		msg := fmt.Sprintf("rollback failed: %v (new health check: %v)", err, restartErr)
+		if u.failStreak >= 2 {
+			u.log.Warn("连续失败 2 次，本次周期放弃，等待下一周期", "err", err)
+		}
+		u.updateStatus(func(s *Status) {
+			s.State = StateFailed
+			s.CurrentVersion = oldVersion
+			s.LatestVersion = manifest.Version
+			s.LastCheckedAt = time.Now().Unix()
+			s.LastUpdatedAt = time.Now().Unix()
+			s.LastError = msg
+			s.Note = fmt.Sprintf("rollback failed; old version %s restored on disk but restart failed", oldVersion)
+		})
+		u.log.Error("rollback failed", "err", err)
+		return
+	}
+	u.failStreak++
+	now := time.Now().Unix()
+	msg := fmt.Sprintf("health check failed: %v; rolled back to %s", restartErr, oldVersion)
+	u.updateStatus(func(s *Status) {
+		s.State = StateRolledBack
+		s.CurrentVersion = oldVersion
+		s.LatestVersion = manifest.Version
+		s.LastCheckedAt = now
+		s.LastUpdatedAt = now
+		s.LastError = msg
+		s.Note = fmt.Sprintf("rolled back to %s", oldVersion)
+	})
+	u.log.Warn("回滚到旧版本", "version", oldVersion, "reason", restartErr)
+}
+
+func (u *Updater) failUpdate(latestVersion string, err error) {
+	u.updateStatus(func(s *Status) {
+		s.State = StateFailed
+		s.LatestVersion = latestVersion
+		s.LastCheckedAt = time.Now().Unix()
+		s.LastError = err.Error()
+	})
+	u.log.Error("update failed", "err", err)
+}
+
+func (u *Updater) installAttempt(ctx context.Context, manifest *Manifest, asset *Asset) (string, error) {
+	binDir := filepath.Dir(u.opts.BinaryPath)
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		return "", fmt.Errorf("create binary dir: %w", err)
+	}
+	tmpDir, err := os.MkdirTemp(binDir, ".pierce-update-*")
+	if err != nil {
+		return "", fmt.Errorf("create update temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	pkgPath := filepath.Join(tmpDir, "package.tar.gz")
+	if err := u.downloadAsset(ctx, manifest, asset, pkgPath); err != nil {
+		return "", err
+	}
+	extracted, err := extractServerBinary(pkgPath, tmpDir)
+	if err != nil {
+		return "", err
+	}
+	backupPath, err := installNewBinary(extracted, u.opts.BinaryPath, u.opts.KeepBackups)
+	if err != nil {
+		return "", err
+	}
+	return backupPath, nil
+}
+
+func (u *Updater) rollback(backupPath, latestVersion, oldVersion string, newErr error) error {
+	if err := restoreBackup(u.opts.BinaryPath, backupPath); err != nil {
+		return fmt.Errorf("restore backup: %w", err)
+	}
+	var lastErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		healthCtx, cancel := context.WithTimeout(context.Background(), u.opts.HealthTimeout)
+		err := u.opts.Supervisor.Restart(healthCtx, u.opts.HealthTimeout)
+		cancel()
+		if err == nil {
+			pruneBackups(backupPath, u.opts.KeepBackups)
+			return nil
+		}
+		lastErr = err
+		u.log.Warn("rollback restart failed", "attempt", attempt, "version", oldVersion, "latest", latestVersion, "err", err)
+	}
+	return fmt.Errorf("old binary restart failed after rollback: %w", lastErr)
+}

@@ -5,6 +5,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -12,47 +13,60 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
+// DefaultUpdateURL is the stable latest-release manifest endpoint.
+const DefaultUpdateURL = "https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json"
+
 // Config is the pierced control-plane configuration (go/pierced.toml).
 type Config struct {
-	Listen             string `toml:"listen"`
-	DataDir            string `toml:"data_dir"`
-	RustBin            string `toml:"rust_bin"`
-	GatewayListen      string `toml:"gateway_listen"`
-	TunnelListen       string `toml:"tunnel_listen"`
-	IngressEnabled     bool   `toml:"ingress_enabled"`
-	IngressHTTPListen  string `toml:"ingress_http_listen"`
-	IngressHTTPSListen string `toml:"ingress_https_listen"`
-	AdminUser          string `toml:"admin_user"`
-	AdminPassword      string `toml:"admin_password"`
-	PoolTarget         int    `toml:"pool_target"`
-	PoolLow            int    `toml:"pool_low"`
-	PoolMax            int    `toml:"pool_max"`
-	HTTPIdlePerTunnel  int    `toml:"http_idle_per_tunnel"`
-	PortRange          string `toml:"port_range"`
-	HeartbeatSec       int    `toml:"heartbeat_sec"`
-	WebDir             string `toml:"web_dir"`
+	Listen              string `toml:"listen"`
+	DataDir             string `toml:"data_dir"`
+	RustBin             string `toml:"rust_bin"`
+	GatewayListen       string `toml:"gateway_listen"`
+	TunnelListen        string `toml:"tunnel_listen"`
+	IngressEnabled      bool   `toml:"ingress_enabled"`
+	IngressHTTPListen   string `toml:"ingress_http_listen"`
+	IngressHTTPSListen  string `toml:"ingress_https_listen"`
+	AdminUser           string `toml:"admin_user"`
+	AdminPassword       string `toml:"admin_password"`
+	PoolTarget          int    `toml:"pool_target"`
+	PoolLow             int    `toml:"pool_low"`
+	PoolMax             int    `toml:"pool_max"`
+	HTTPIdlePerTunnel   int    `toml:"http_idle_per_tunnel"`
+	PortRange           string `toml:"port_range"`
+	HeartbeatSec        int    `toml:"heartbeat_sec"`
+	WebDir              string `toml:"web_dir"`
+	UpdateURL           string `toml:"update_url"`
+	UpdateIntervalSec   int    `toml:"update_interval_sec"`
+	UpdateTimeoutSec    int    `toml:"update_timeout_sec"`
+	UpdateKeepBackups   int    `toml:"update_keep_backups"`
+	UpdateCheckInsecure bool   `toml:"update_check_insecure"`
 }
 
 // Default returns the contract defaults.
 func Default() *Config {
 	return &Config{
-		Listen:             "0.0.0.0:8080",
-		DataDir:            "./data",
-		RustBin:            "../rust/target/release/pierce-server",
-		GatewayListen:      "0.0.0.0:8443",
-		TunnelListen:       "0.0.0.0:7000",
-		IngressEnabled:     true,
-		IngressHTTPListen:  "0.0.0.0:80",
-		IngressHTTPSListen: "0.0.0.0:443",
-		AdminUser:          "admin",
-		AdminPassword:      "admin123",
-		PoolTarget:         32,
-		PoolLow:            8,
-		PoolMax:            128,
-		HTTPIdlePerTunnel:  32,
-		PortRange:          "",
-		HeartbeatSec:       15,
-		WebDir:             "../web/dist",
+		Listen:              "0.0.0.0:8080",
+		DataDir:             "./data",
+		RustBin:             "../rust/target/release/pierce-server",
+		GatewayListen:       "0.0.0.0:8443",
+		TunnelListen:        "0.0.0.0:7000",
+		IngressEnabled:      true,
+		IngressHTTPListen:   "0.0.0.0:80",
+		IngressHTTPSListen:  "0.0.0.0:443",
+		AdminUser:           "admin",
+		AdminPassword:       "admin123",
+		PoolTarget:          32,
+		PoolLow:             8,
+		PoolMax:             128,
+		HTTPIdlePerTunnel:   32,
+		PortRange:           "",
+		HeartbeatSec:        15,
+		WebDir:              "../web/dist",
+		UpdateURL:           DefaultUpdateURL,
+		UpdateIntervalSec:   3600,
+		UpdateTimeoutSec:    300,
+		UpdateKeepBackups:   1,
+		UpdateCheckInsecure: false,
 	}
 }
 
@@ -72,6 +86,7 @@ func Load(path string) (*Config, error) {
 	if err := applyEnv(cfg); err != nil {
 		return nil, err
 	}
+	cfg.UpdateURL = strings.TrimSpace(cfg.UpdateURL)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -116,7 +131,13 @@ func applyEnv(cfg *Config) error {
 	str("PIERCE_ADMIN_PASSWORD", &cfg.AdminPassword)
 	str("PIERCE_PORT_RANGE", &cfg.PortRange)
 	str("PIERCE_WEB_DIR", &cfg.WebDir)
+	if v, ok := os.LookupEnv("PIERCE_UPDATE_URL"); ok {
+		cfg.UpdateURL = strings.TrimSpace(v)
+	}
 	if err := boolVal("PIERCE_INGRESS_ENABLED", &cfg.IngressEnabled); err != nil {
+		return err
+	}
+	if err := boolVal("PIERCE_UPDATE_CHECK_INSECURE", &cfg.UpdateCheckInsecure); err != nil {
 		return err
 	}
 	if err := intVal("PIERCE_POOL_TARGET", &cfg.PoolTarget); err != nil {
@@ -132,6 +153,15 @@ func applyEnv(cfg *Config) error {
 		return err
 	}
 	if err := intVal("PIERCE_HEARTBEAT_SEC", &cfg.HeartbeatSec); err != nil {
+		return err
+	}
+	if err := intVal("PIERCE_UPDATE_INTERVAL_SEC", &cfg.UpdateIntervalSec); err != nil {
+		return err
+	}
+	if err := intVal("PIERCE_UPDATE_TIMEOUT_SEC", &cfg.UpdateTimeoutSec); err != nil {
+		return err
+	}
+	if err := intVal("PIERCE_UPDATE_KEEP_BACKUPS", &cfg.UpdateKeepBackups); err != nil {
 		return err
 	}
 	return nil
@@ -204,6 +234,21 @@ func (c *Config) Validate() error {
 	}
 	if c.AdminUser == "" {
 		return fmt.Errorf("admin_user must not be empty")
+	}
+	if c.UpdateIntervalSec < 60 {
+		return fmt.Errorf("update_interval_sec must be >= 60")
+	}
+	if c.UpdateTimeoutSec <= 0 {
+		return fmt.Errorf("update_timeout_sec must be > 0")
+	}
+	if c.UpdateKeepBackups < 0 {
+		return fmt.Errorf("update_keep_backups must be >= 0")
+	}
+	if strings.TrimSpace(c.UpdateURL) != "" {
+		u, err := url.Parse(strings.TrimSpace(c.UpdateURL))
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("update_url must be a valid https URL (or empty to disable)")
+		}
 	}
 	return nil
 }

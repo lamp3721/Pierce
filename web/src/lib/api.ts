@@ -1,6 +1,6 @@
 import { ApiError } from './errors';
-import { mockEnabled, mockEvents, mockRequest } from './mock';
-import type { Cert, Client, LoginResponse, Overview, Settings, Tunnel, TunnelInput, User } from './types';
+import { mockEnabled, mockEvents, mockRequest, mockVersion } from './mock';
+import type { Cert, Client, LoginResponse, Overview, Settings, Tunnel, TunnelInput, User, VersionInfo } from './types';
 
 const TOKEN_KEY = 'pierce.token';
 const USER_KEY = 'pierce.user';
@@ -137,6 +137,8 @@ export const api = {
   changePassword: (old_password: string, new_password: string) =>
     request<void>('POST', '/api/auth/password', { old_password, new_password }),
 
+  version: () => request<{ version: VersionInfo }>('GET', '/api/version'),
+
   certs: () => request<{ certs: Cert[] }>('GET', '/api/certs'),
   createCert: (domain: string, cert_pem: string, key_pem: string) =>
     request<Cert>('POST', '/api/certs', { domain, cert_pem, key_pem }),
@@ -149,7 +151,11 @@ export type SseStatus = 'connecting' | 'connected' | 'error';
  * 订阅 /api/events。EventSource 无法携带 Authorization 头，因此用 fetch 流式读取 SSE，
  * 断线指数退避重连，401 交给统一处理。
  */
-export function subscribeEvents(onStats: (o: Overview) => void, onStatus: (s: SseStatus) => void): () => void {
+export function subscribeEvents(
+  onStats: (o: Overview) => void,
+  onStatus: (s: SseStatus) => void,
+  onVersion?: (v: VersionInfo) => void,
+): () => void {
   let stopped = false;
   let controller: AbortController | null = null;
   let retryTimer: number | undefined;
@@ -172,6 +178,15 @@ export function subscribeEvents(onStats: (o: Overview) => void, onStatus: (s: Ss
       else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
     }
     if (!dataLines.length) return;
+    // version 事件与 stats 同一条连接推送，形状不同，分开解析
+    if (event === 'version') {
+      try {
+        onVersion?.(JSON.parse(dataLines.join('\n')) as VersionInfo);
+      } catch {
+        /* 忽略坏帧 */
+      }
+      return;
+    }
     if (event !== 'stats' && event !== 'message') return;
     try {
       onStats(JSON.parse(dataLines.join('\n')) as Overview);
@@ -185,6 +200,7 @@ export function subscribeEvents(onStats: (o: Overview) => void, onStatus: (s: Ss
     if (await mockEnabled()) {
       onStatus('connected');
       onStats(mockEvents());
+      onVersion?.(mockVersion());
       mockTimer = window.setInterval(() => {
         if (!stopped) onStats(mockEvents());
       }, 2000);

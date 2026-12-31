@@ -23,6 +23,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{self, ClientFileConfig, ClientStatus, SharedStatus};
+use crate::client_update::{self, SharedUpdateStatus, UpdateRunner};
 
 const INDEX_HTML: &str = include_str!("client_webui.html");
 
@@ -40,7 +41,9 @@ pub struct Webui {
     config_path: PathBuf,
     config: RwLock<Option<ClientFileConfig>>,
     status: SharedStatus,
+    update_status: SharedUpdateStatus,
     tx: watch::Sender<Option<ClientFileConfig>>,
+    shutdown: CancellationToken,
 }
 
 /// Bootstrap fields editable from the local WebUI. Server-managed fields
@@ -55,24 +58,74 @@ struct ConfigInput {
     tls: bool,
     #[serde(default)]
     ca_file: Option<String>,
+    #[serde(default)]
+    update_url: String,
+    #[serde(default = "default_update_interval_sec")]
+    update_interval_sec: u64,
+    #[serde(default = "default_update_timeout_sec")]
+    update_timeout_sec: u64,
+    #[serde(default = "default_update_keep_backups")]
+    update_keep_backups: usize,
+}
+
+fn default_update_interval_sec() -> u64 {
+    3600
+}
+
+fn default_update_timeout_sec() -> u64 {
+    300
+}
+
+fn default_update_keep_backups() -> usize {
+    1
 }
 
 impl Webui {
     pub fn new(config_path: PathBuf, initial: Option<ClientFileConfig>) -> Arc<Webui> {
         let (tx, _rx) = watch::channel(initial.clone());
+        // Load any update status persisted by a previous (possibly replaced)
+        // process so the WebUI shows it right after a restart.
+        let update_status: SharedUpdateStatus = Arc::new(RwLock::new(
+            client_update::load_status(&config_path).unwrap_or_default(),
+        ));
         Arc::new(Webui {
             config_path,
             config: RwLock::new(initial),
             status: Arc::new(RwLock::new(ClientStatus::default())),
+            update_status,
             tx,
+            shutdown: CancellationToken::new(),
         })
     }
 
-    /// Start the client supervisor: runs the client whenever a config is
-    /// present, and restarts it with the new config on every save.
+    /// Start the client supervisor and the self-update loop.
     pub fn start(self: &Arc<Self>) {
         let me = self.clone();
         tokio::spawn(async move { me.supervise().await });
+
+        let runner = self.update_runner();
+        let r = runner.clone();
+        tokio::spawn(async move { client_update::run_update_loop(r).await });
+    }
+
+    /// Build the update runner: replace/restart the current executable, reusing
+    /// the current command line for the replacement process.
+    pub fn update_runner(&self) -> Arc<UpdateRunner> {
+        let exe = std::env::current_exe().unwrap_or_else(|_| {
+            // Fallback: the config dir's `pierce-client`.
+            self.config_path
+                .parent()
+                .map(|d| d.join("pierce-client"))
+                .unwrap_or_else(|| PathBuf::from("pierce-client"))
+        });
+        let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+        Arc::new(UpdateRunner::new(
+            self.update_status.clone(),
+            self.config_path.clone(),
+            exe,
+            args,
+            self.shutdown.clone(),
+        ))
     }
 
     async fn supervise(self: Arc<Self>) {
@@ -116,6 +169,12 @@ impl Webui {
                         return;
                     }
                 }
+                _ = self.shutdown.cancelled() => {
+                    cancel.cancel();
+                    let _ = run.await;
+                    tracing::info!("client stopped for self-update");
+                    return;
+                }
             }
         }
     }
@@ -131,7 +190,13 @@ impl Webui {
             "client webui listening"
         );
         loop {
-            let (stream, _) = listener.accept().await?;
+            let (stream, _) = tokio::select! {
+                r = listener.accept() => r?,
+                _ = self.shutdown.cancelled() => {
+                    tracing::info!("client webui stopping for self-update");
+                    return Ok(());
+                }
+            };
             let me = self.clone();
             tokio::spawn(async move {
                 let svc = service_fn(move |req| {
@@ -151,6 +216,7 @@ impl Webui {
             (Method::GET, "/") | (Method::GET, "/index.html") => html(INDEX_HTML),
             (Method::GET, "/api/config") => json_resp(200, &self.config_json()),
             (Method::GET, "/api/status") => json_resp(200, &self.status_json()),
+            (Method::GET, "/api/update") => json_resp(200, &self.update_json()),
             (Method::PUT, "/api/config") | (Method::POST, "/api/config") => {
                 let body = match req.into_body().collect().await {
                     Ok(b) => b.to_bytes(),
@@ -187,6 +253,10 @@ impl Webui {
                 "pool": c.pool,
                 "pool_max": c.pool_max,
                 "direct": c.direct,
+                "update_url": c.update_url,
+                "update_interval_sec": c.update_interval_sec,
+                "update_timeout_sec": c.update_timeout_sec,
+                "update_keep_backups": c.update_keep_backups,
                 "tunnels": c.tunnels.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
                 "config_path": self.config_path,
             }),
@@ -200,6 +270,10 @@ impl Webui {
                 "pool": null,
                 "pool_max": null,
                 "direct": null,
+                "update_url": "",
+                "update_interval_sec": 3600,
+                "update_timeout_sec": 300,
+                "update_keep_backups": 1,
                 "tunnels": [],
                 "config_path": self.config_path,
             }),
@@ -223,6 +297,22 @@ impl Webui {
             "last_error": st.last_error,
             "configured": configured,
             "config_path": self.config_path,
+            "update": self.update_json(),
+        })
+    }
+
+    fn update_json(&self) -> serde_json::Value {
+        let st = self
+            .update_status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        json!({
+            "state": st.state.as_str(),
+            "current_version": st.current_version,
+            "latest_version": st.latest_version,
+            "last_error": st.last_error,
+            "last_updated_at": st.last_updated_at,
         })
     }
 
@@ -251,8 +341,15 @@ impl Webui {
             pool: old.as_ref().and_then(|c| c.pool),
             pool_max: old.as_ref().and_then(|c| c.pool_max),
             direct: old.as_ref().and_then(|c| c.direct),
+            update_url: input.update_url.trim().to_string(),
+            update_interval_sec: input.update_interval_sec.clamp(60, 86_400),
+            update_timeout_sec: input.update_timeout_sec.clamp(30, 3_600),
+            update_keep_backups: input.update_keep_backups.min(10),
             tunnels: old.map(|c| c.tunnels).unwrap_or_default(),
         };
+        if !cfg.update_url.is_empty() && !cfg.update_url.starts_with("https://") {
+            return err_json(400, "update_url must start with https://");
+        }
         let text = client::render_client_toml(&cfg);
         if let Err(e) = client::parse_client_config(&text) {
             return err_json(400, &e.to_string());

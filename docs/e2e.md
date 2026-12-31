@@ -1,6 +1,6 @@
 # Pierce 端到端验收记录
 
-- 日期：2027-01-01（v1.2 ingress 开关 + v1.3 通信优化复测）
+- 日期：2027-01-01（v1.2 ingress + v1.3 通信优化 + v1.4 自动更新复测）
 - 环境：本机环回，12 核，Linux 容器；`pierce-server` / `pierce-client` release、`pierced`、`web/dist` 均为当前 HEAD 构建
 - 复现：`bash scripts/e2e.sh`（或 `make e2e`），退出码 0 = 全过
 - 截图：`docs/shots/`（Chromium 无头实拍：登录 / 概览 / 隧道 / 新建隧道抽屉 / 客户端 / 证书 / 设置）
@@ -23,7 +23,7 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 | ssh | tcp（SNI 透传） | 8443，SNI `ssh.example.com` | 127.0.0.1:19003（TLS，openssl s_server） |
 | nas-http | port（端口直达） | 独占端口 18081 | 127.0.0.1:19001（HTTP） |
 
-## 2. 功能验收：28/28 PASS
+## 2. 功能验收：30/30 PASS
 
 | # | 用例 | 结果 |
 |---|---|---|
@@ -54,7 +54,15 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 Rust 侧 `cargo test`：**50 单测 + 16 集成全绿**（新增 splice 4MiB 逐字节校验、ALPN `pierce/1` 自签入口、P3「连续 2 请求内网 dial 次数==1」、C7 死连接重试、C6 借连接等待/超时/补池）。
 `cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`go vet`、`go test -race`、`npx tsc --noEmit` 全绿。
 
-## 2b. 通信优化（v1.3，`scripts/bench.sh`：基线见 `docs/bench-baseline.json`）
+## 2b. 自动更新（v1.4，服务端 + 客户端）
+
+- **服务端**：`pierced` 按 `manifest.json` 定时检查，下载 `pierce-server` 包 → 校验 sha256 → 原子替换（旧文件留 `.bak`）→ 重启 → 健康检查通过记 `updated`，失败回滚记 `rolled_back`。`GET /api/version` + SSE `version` 事件。
+- **客户端**：`pierce-client` 同清单自更新，`GET /api/update` + `/api/status` 内嵌 `update`，状态落盘 `update_state.json`，重启继承。
+- **Docker**：`docker.yml` 镜像推送成功后 POST Portainer stack webhook（`vars.DEPLOY_WEBHOOK`），main 分支自动触发。
+- **发版**：`release.yml` 生成 `dist/manifest.json` 随 Release 资产发布（url_base 指向该 Release），稳定 URL `releases/latest/download/manifest.json`。
+- e2e 含本地假清单演练（2b 节准备清单 + 4a 节服务端更新断言）：`state=updated`、`current_version=v99.0.0`、重启成功、`.bak` 保留。
+
+## 2c. 通信优化（v1.3，`scripts/bench.sh`：基线见 `docs/bench-baseline.json`）
 
 | 指标 | 基线（v1.1） | 修复后 | 结论 |
 |---|---|---|---|

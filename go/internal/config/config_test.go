@@ -28,6 +28,11 @@ gateway_listen = "127.0.0.1:8443"
 	t.Setenv("PIERCE_INGRESS_ENABLED", "false")
 	t.Setenv("PIERCE_INGRESS_HTTP_LISTEN", "127.0.0.1:18091")
 	t.Setenv("PIERCE_INGRESS_HTTPS_LISTEN", "127.0.0.1:18444")
+	t.Setenv("PIERCE_UPDATE_URL", "https://example.com/manifest.json")
+	t.Setenv("PIERCE_UPDATE_INTERVAL_SEC", "120")
+	t.Setenv("PIERCE_UPDATE_TIMEOUT_SEC", "90")
+	t.Setenv("PIERCE_UPDATE_KEEP_BACKUPS", "2")
+	t.Setenv("PIERCE_UPDATE_CHECK_INSECURE", "true")
 
 	cfg, err := config.Load(path)
 	if err != nil {
@@ -69,6 +74,11 @@ gateway_listen = "127.0.0.1:8443"
 		t.Fatalf("env ingress overrides = %v/%q/%q",
 			cfg.IngressEnabled, cfg.IngressHTTPListen, cfg.IngressHTTPSListen)
 	}
+	if cfg.UpdateURL != "https://example.com/manifest.json" || cfg.UpdateIntervalSec != 120 ||
+		cfg.UpdateTimeoutSec != 90 || cfg.UpdateKeepBackups != 2 || !cfg.UpdateCheckInsecure {
+		t.Fatalf("env update overrides = %q/%d/%d/%d/%v",
+			cfg.UpdateURL, cfg.UpdateIntervalSec, cfg.UpdateTimeoutSec, cfg.UpdateKeepBackups, cfg.UpdateCheckInsecure)
+	}
 }
 
 func TestLoadMissingFileUsesDefaults(t *testing.T) {
@@ -88,6 +98,37 @@ func TestLoadMissingFileUsesDefaults(t *testing.T) {
 	if !cfg.IngressEnabled || cfg.IngressHTTPListen != "0.0.0.0:80" || cfg.IngressHTTPSListen != "0.0.0.0:443" {
 		t.Fatalf("unexpected ingress defaults: %v/%q/%q",
 			cfg.IngressEnabled, cfg.IngressHTTPListen, cfg.IngressHTTPSListen)
+	}
+	if cfg.UpdateURL != config.DefaultUpdateURL || cfg.UpdateIntervalSec != 3600 ||
+		cfg.UpdateTimeoutSec != 300 || cfg.UpdateKeepBackups != 1 || cfg.UpdateCheckInsecure {
+		t.Fatalf("unexpected update defaults: %+v", cfg)
+	}
+}
+
+func TestUpdateConfigValidation(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		return p
+	}
+	if _, err := config.Load(write("http.toml", `update_url = "http://example.com/manifest.json"`)); err == nil {
+		t.Fatalf("http update_url must be rejected")
+	}
+	if _, err := config.Load(write("interval.toml", `update_interval_sec = 59`)); err == nil {
+		t.Fatalf("update_interval_sec < 60 must be rejected")
+	}
+	if _, err := config.Load(write("timeout.toml", `update_timeout_sec = 0`)); err == nil {
+		t.Fatalf("update_timeout_sec <= 0 must be rejected")
+	}
+	cfg, err := config.Load(write("disabled.toml", `update_url = ""`))
+	if err != nil {
+		t.Fatalf("empty update_url should disable update: %v", err)
+	}
+	if cfg.UpdateURL != "" {
+		t.Fatalf("update_url = %q, want empty", cfg.UpdateURL)
 	}
 }
 

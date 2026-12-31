@@ -278,8 +278,9 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 | DELETE | `/api/certs/{id}` | | 204 |
 | GET | `/api/settings` | | `{settings:Settings}` |
 | PUT | `/api/settings` | Settings 的子集（缺省字段不变） | `{settings:Settings}`，保存后立即 `apply` 热生效 |
+| GET | `/api/version` | | `{version:VersionStatus}`（自动更新状态） |
 | POST | `/api/auth/password` | `{old_password,new_password}` | 204 |
-| GET | `/api/events` | | SSE，`event: stats`，data = Overview，每 2s |
+| GET | `/api/events` | | SSE，`event: stats`（data = Overview，每 2s）与 `event: version`（data 同 `GET /api/version`，状态变化时推送） |
 | GET | `/api/health` | | `{ok:true}` |
 
 ```ts
@@ -297,6 +298,10 @@ Settings = { gateway_listen:string, tunnel_listen:string, ingress_enabled:boolea
              ingress_http_listen:string, ingress_https_listen:string,
              pool_target:number, pool_low:number, pool_max:number, http_idle_per_tunnel:number,
              port_range:string, heartbeat_sec:number }
+VersionStatus = { state:"idle"|"checking"|"updating"|"updated"|"failed"|"rolled_back",
+                  current_version:string, latest_version:string,
+                  last_checked_at:number, last_updated_at:number,
+                  last_error:string, note:string, check_url:string }
 Overview = { server:{uptime_sec:number, gateway_listen:string, tunnel_listen:string,
                      relay:{splice_enabled:boolean,pipe_capacity:number,splice_conns:number,copy_conns:number},
                      ingress:{enabled:boolean,
@@ -337,6 +342,11 @@ pool_max        = 128
 http_idle_per_tunnel = 32
 heartbeat_sec   = 15
 web_dir         = "../web/dist"
+update_url          = "https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json"
+update_interval_sec = 3600
+update_timeout_sec  = 300
+update_keep_backups = 1
+update_check_insecure = false
 ```
 
 ### `pierce-client` 的 TOML（接入信息 + 服务端下发的运行配置）
@@ -368,3 +378,109 @@ local = "127.0.0.1:8080"
 ├─ scripts/         启动与联调脚本
 └─ reference/frp/   frp 上游源码（只读参考，不入库）
 ```
+
+---
+
+## 7. 版本清单与自动更新（v1.4）
+
+### 7.1 版本清单 manifest.json
+
+Release 工作流在发布时生成并随 Release 资产上传，稳定 URL：
+
+```
+https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json
+```
+
+精确 schema（字段名固定）：
+
+```json
+{
+  "schema": 1,
+  "version": "v1.0.0",
+  "published_at": "2027-01-01T00:00:00Z",
+  "min_supported": "v0.1.0",
+  "notes": "一句话说明",
+  "url_base": "https://github.com/lamp3721/Pierce/releases/download/v1.0.0",
+  "targets": [
+    {
+      "id": "linux-x86_64",
+      "server": {
+        "name": "pierce-server-v1.0.0-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "<hex>",
+        "size": 0
+      },
+      "client": {
+        "name": "pierce-client-v1.0.0-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "<hex>",
+        "size": 0
+      },
+      "docker": {
+        "server_image": "ghcr.io/lamp3721/pierce-server",
+        "client_image": "ghcr.io/lamp3721/pierce-client",
+        "tag": "v1.0.0"
+      }
+    }
+  ]
+}
+```
+
+说明：清单中只有 `server` 与 `client` 两个包条目——`pierced` 已打进服务端包 `pierce-server-*.tar.gz`，不再单独发布或列在清单里；`server` 供服务端自动更新，`client` 供客户端自动更新。`sha256`/`size` 与同一 Release 中实际可下载的 tar.gz 资产一致。
+
+解析规则：只取 `manifest.targets` 中 `id` 匹配本机的项（Linux amd64 → `linux-x86_64`，arm64 → `linux-aarch64`）；找不到 target → 状态 `failed`，记录错误并告警，不更新、不改二进制。下载地址 = `url_base` 去掉末尾 `/` 后拼 `/` + `server.name`。
+
+### 7.2 配置项（`pierced.toml` / `PIERCE_*`）
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `update_url` | `https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json` | 清单 URL；**留空 `""` 关闭自动更新**；非空必须是合法 HTTPS URL |
+| `update_interval_sec` | `3600` | 检查周期（秒），最小 `60` |
+| `update_timeout_sec` | `300` | 清单拉取 / 下载 / 校验超时（秒） |
+| `update_keep_backups` | `1` | 保留 `rust_bin + ".bak"` 等历史备份个数；默认保留上一版 `.bak` 用于回滚 |
+| `update_check_insecure` | `false` | 默认校验证书；仅自签内网测试可设 `true` 跳过 TLS 校验 |
+
+对应环境变量：`PIERCE_UPDATE_URL`（可设为空以关闭）、`PIERCE_UPDATE_INTERVAL_SEC`、`PIERCE_UPDATE_TIMEOUT_SEC`、`PIERCE_UPDATE_KEEP_BACKUPS`、`PIERCE_UPDATE_CHECK_INSECURE`。
+
+### 7.3 版本比对与更新流程
+
+- `pierced` 启动时立刻拉取一次清单，之后每 `update_interval_sec` 拉取；拉取失败不致命，保留上次状态并记录 `last_error`（`/api/version` 可见 + 日志），下个周期重试。
+- 版本比较：与当前版本比较 `manifest.version` —— 相同 → `idle`；低于当前 → 只告警「清单版本落后」并保持 `idle`，不动作；有新版 → 进入 `updating`。
+- 仅更新 `rust_bin` 指向的 `pierce-server` 二进制（不碰配置目录、SQLite、证书、`web/dist`）：
+  1. 下载 `server` tar.gz 到二进制同目录临时目录；
+  2. 校验 `sha256`（可选校验 `size`），不匹配直接失败，绝不替换；
+  3. 解压其中的 `pierce-server`，写临时文件、`fsync`、设为可执行；
+  4. 旧二进制改名为 `rust_bin + ".bak"`（按 `update_keep_backups` 轮转 `.bak.1`…），原子 `rename` 新二进制覆盖；
+  5. 重启 `pierce-server`（复用 supervisor：控制口 shutdown → 新进程拉起 → 重连并收到 `apply` 成功响应）。
+- 健康检查通过 → 状态 `updated`，记录 old→new 与耗时（`last_updated_at`、`note`），`current_version` 变为清单版本（后续周期不再重复更新）。
+- 健康检查失败 → 用 `.bak` 还原旧二进制并重启；旧进程恢复后状态 `rolled_back`，`last_error` 记录原因，日志明确「回滚到旧版本」；连续失败 2 次后本周期放弃，等待下一周期重试。下载/校验失败最多本周期重试 2 次，仍失败则 `failed`。
+
+### 7.4 查询接口与 SSE
+
+`GET /api/version`（受保护）返回：
+
+```json
+{
+  "version": {
+    "state": "idle",
+    "current_version": "v1.4.0",
+    "latest_version": "",
+    "last_checked_at": 0,
+    "last_updated_at": 0,
+    "last_error": "",
+    "note": "",
+    "check_url": "https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json"
+  }
+}
+```
+
+- `state` 取值：`idle` / `checking` / `updating` / `updated` / `failed` / `rolled_back`。
+- SSE `/api/events` 在连接建立时及状态变化时推送 `event: version`，`data` 为与 `GET /api/version` 相同的 `{"version": VersionStatus}` JSON。
+
+### 7.5 Docker 部署触发
+
+`.github/workflows/docker.yml` 在镜像构建推送成功后：仅当分支为 `main`（非 PR）且本次推送的是 `pierce-server` 镜像时，读取仓库 Variable `vars.DEPLOY_WEBHOOK`；未配置则跳过并输出提示，已配置则用 `curl -fsS --retry 3` POST：
+
+```json
+{"image":"ghcr.io/<owner>/pierce-server","tag":"<本次 tag>"}
+```
+
+webhook URL 不写死，只来自仓库 Variables；非 2xx 响应使工作流失败（不忽略错误），从而阻塞失败的部署触发。

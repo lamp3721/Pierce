@@ -173,6 +173,21 @@ export interface Overview {
   tunnels: Tunnel[];
 }
 
+/** 版本 / 自动更新状态（GET /api/version 与 SSE version 事件同形状） */
+export type VersionState = 'idle' | 'checking' | 'updating' | 'updated' | 'failed' | 'rolled_back';
+
+export interface VersionInfo {
+  state: VersionState;
+  current_version: string;
+  latest_version: string;
+  /** 非空表示最近一次失败 / 回滚的原因 */
+  last_error: string;
+  /** 版本清单地址 */
+  check_url: string;
+  last_checked_at: number;
+  last_updated_at: number;
+}
+
 export interface ApiErrorBody {
   error: {
     code: string;

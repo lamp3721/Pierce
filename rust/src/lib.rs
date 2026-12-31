@@ -17,6 +17,7 @@ pub mod util;
 pub mod server;
 
 pub mod client;
+pub mod client_update;
 pub mod client_webui;
 
 /// Version reported to the control plane (`StatsSnapshot.clients.*.version`).

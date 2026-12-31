@@ -25,6 +25,7 @@ cleanup() {
   pkill -f "$BIN/pierced" 2>/dev/null
   pkill -f "pierce-server --control unix:$WORK/data/control.sock" 2>/dev/null
   pkill -f "pierce-client --config $WORK/client.toml" 2>/dev/null
+  pkill -f "$WORK/update/serve.py" 2>/dev/null
   pkill -f "http.server 1900" 2>/dev/null
   pgrep -x openssl | xargs -r kill 2>/dev/null
 }
@@ -38,6 +39,8 @@ say "0. 构建"
 ( cd "$ROOT/go" && go build -o "$BIN/pierced" ./cmd/pierced ) || { echo "go build failed"; exit 1; }
 [ -x "$ROOT/rust/target/release/pierce-server" ] && [ -x "$ROOT/rust/target/release/pierce-client" ] || ( cd "$ROOT/rust" && cargo build --release ) || exit 1
 [ -f "$ROOT/web/dist/index.html" ] || ( cd "$ROOT/web" && npm run build ) || exit 1
+cp "$ROOT/rust/target/release/pierce-server" "$BIN/pierce-server"
+chmod +x "$BIN/pierce-server"
 echo "  pierced / pierce-server / pierce-client / web dist 就绪"
 
 say "1. 生成自签证书（app.example.com + *.example.com；ssh.example.com 给透传用）"
@@ -57,11 +60,55 @@ sleep 1
 curl -sf http://127.0.0.1:19001/ | grep -q WEB1-OK && echo "  19001 ok" || echo "  19001 FAIL"
 curl -sf http://127.0.0.1:19002/ | grep -q WEB2-OK && echo "  19002 ok" || echo "  19002 FAIL"
 
+say "2b. 准备本地假版本清单（自动更新演练）"
+mkdir -p "$WORK/update/download/v99.0.0" "$WORK/update/certs" "$WORK/update/pkg/pierce-server-v99.0.0-linux-x86_64"
+cp "$BIN/pierce-server" "$WORK/update/pkg/pierce-server-v99.0.0-linux-x86_64/pierce-server"
+UPKG="$WORK/update/download/v99.0.0/pierce-server-v99.0.0-linux-x86_64.tar.gz"
+tar -czf "$UPKG" -C "$WORK/update/pkg" "pierce-server-v99.0.0-linux-x86_64"
+USHA=$(sha256sum "$UPKG" | awk '{print $1}')
+USIZE=$(stat -c %s "$UPKG")
+cat > "$WORK/update/manifest.json" <<EOF
+{
+  "schema": 1,
+  "version": "v99.0.0",
+  "published_at": "2027-01-01T00:00:00Z",
+  "min_supported": "v0.1.0",
+  "notes": "local e2e update drill",
+  "url_base": "https://127.0.0.1:18092/download/v99.0.0",
+  "targets": [{
+    "id": "linux-x86_64",
+    "server": {"name": "pierce-server-v99.0.0-linux-x86_64.tar.gz", "sha256": "$USHA", "size": $USIZE},
+    "pierced": {"name": "pierced-v99.0.0-linux-x86_64.tar.gz", "sha256": "$USHA", "size": $USIZE},
+    "client": {"name": "pierce-client-v99.0.0-linux-x86_64.tar.gz", "sha256": "$USHA", "size": $USIZE},
+    "docker": {"server_image": "ghcr.io/lamp3721/pierce-server", "client_image": "ghcr.io/lamp3721/pierce-client", "tag": "v99.0.0"}
+  }]
+}
+EOF
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=127.0.0.1" \
+  -addext "subjectAltName=IP:127.0.0.1" \
+  -keyout "$WORK/update/certs/server.key" -out "$WORK/update/certs/server.crt" 2>/dev/null
+cat > "$WORK/update/serve.py" <<'PY'
+import http.server, os, ssl, sys
+root, port, cert, key = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+os.chdir(root)
+httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), http.server.SimpleHTTPRequestHandler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+httpd.serve_forever()
+PY
+python3 "$WORK/update/serve.py" "$WORK/update" 18092 "$WORK/update/certs/server.crt" "$WORK/update/certs/server.key" > "$WORK/update/server.log" 2>&1 &
+for i in $(seq 1 20); do
+  curl -skf --max-time 1 "https://127.0.0.1:18092/manifest.json" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+curl -sk --max-time 2 "https://127.0.0.1:18092/manifest.json" | grep -q "v99.0.0" && echo "  update manifest ok" || echo "  update manifest FAIL"
+
 say "3. 写配置并启动 pierced"
 cat > "$WORK/pierced.toml" <<EOF
 listen          = "127.0.0.1:18080"
 data_dir        = "$WORK/data"
-rust_bin        = "$ROOT/rust/target/release/pierce-server"
+rust_bin        = "$BIN/pierce-server"
 gateway_listen  = "$GW"
 tunnel_listen   = "$TUNNEL"
 ingress_enabled      = true
@@ -75,6 +122,11 @@ pool_max        = 128
 http_idle_per_tunnel = 32
 port_range      = "18081-18100"
 web_dir         = "$ROOT/web/dist"
+update_url          = "https://127.0.0.1:18092/manifest.json"
+update_interval_sec = 60
+update_timeout_sec  = 60
+update_keep_backups = 1
+update_check_insecure = true
 EOF
 "$BIN/pierced" --config "$WORK/pierced.toml" > "$WORK/pierced.log" 2>&1 &
 for i in $(seq 1 50); do curl -sf "$API/api/health" >/dev/null 2>&1 && break; sleep 0.2; done
@@ -85,6 +137,35 @@ TOKEN=$(curl -s -X POST "$API/api/auth/login" -H 'Content-Type: application/json
   -d '{"username":"admin","password":"admin123"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
 [ -n "$TOKEN" ] && ok "登录拿到 JWT" || bad "登录失败"
 AUTH="Authorization: Bearer $TOKEN"
+
+say "4a. 服务端自动更新（本地假清单）"
+VER_OK=0; STATE=""; VER=""
+for i in $(seq 1 80); do
+  VER=$(curl -s "$API/api/version" -H "$AUTH")
+  STATE=$(python3 -c 'import sys,json;print(json.load(sys.stdin)["version"]["state"])' <<<"$VER" 2>/dev/null || true)
+  if [ "$STATE" = "updated" ] || [ "$STATE" = "rolled_back" ] || [ "$STATE" = "failed" ]; then VER_OK=1; break; fi
+  sleep 0.5
+done
+if [ "$VER_OK" = "1" ] && python3 - "$VER" <<'PY'
+import json,sys
+st=json.loads(sys.argv[1])["version"]
+state=st["state"]; cur=st["current_version"]
+if state == "updated":
+    sys.exit(0 if cur == "v99.0.0" else 1)
+if state == "rolled_back":
+    sys.exit(0 if cur != "v99.0.0" else 1)
+sys.exit(1)
+PY
+then
+  ok "自动更新完成：state=$STATE current_version=$(python3 -c 'import sys,json;print(json.load(sys.stdin)["version"]["current_version"])' <<<"$VER")"
+else
+  bad "自动更新未成功（state=$STATE）: $VER"
+fi
+if pgrep -f "$BIN/pierce-server --control unix:$WORK/data/control.sock" >/dev/null; then
+  ok "更新/重启后 pierce-server 进程仍在运行"
+else
+  bad "更新/重启后 pierce-server 进程不存在"
+fi
 
 CLIENT_JSON=$(curl -s -X POST "$API/api/clients" -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"home"}')
 CID=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["client"]["id"])' "$CLIENT_JSON")

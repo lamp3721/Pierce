@@ -28,28 +28,28 @@ const MODES: {
   {
     value: 'port',
     title: 'port 端口直达',
-    desc: '独占一个公开端口，accept 后直接搬字节，不解析',
+    desc: 'Server 端独占一个公开端口，不看也不改内容，原样转给内网',
     use: 'SSH / 数据库 / RDP / 裸 80·443',
     icon: Plug,
   },
   {
     value: 'tcp',
-    title: 'tcp SNI 透传',
-    desc: '按 SNI 透传，端到端加密，内网自己持证书',
+    title: 'tcp 透传（只看域名）',
+    desc: 'Server 端只看域名（SNI）决定转给谁，内容不解密，证书在内网',
     use: '内网自带 TLS 的 HTTPS / 任意 TLS 协议',
     icon: Lock,
   },
   {
     value: 'https',
-    title: 'https 终止直通',
-    desc: '边缘终止 TLS 后字节直通内网 HTTP（默认）',
+    title: 'https 解开转发（默认）',
+    desc: 'Server 端用托管证书解开 HTTPS，再以明文转给内网 HTTP 服务（默认）',
     use: '内网只有 HTTP、要对外 HTTPS：省 CPU',
     icon: ShieldCheck,
   },
   {
     value: 'http',
-    title: 'http L7 转发',
-    desc: '边缘解析 HTTP，支持路径路由、X-Forwarded-*、HTTP/2',
+    title: 'http 读懂再转发',
+    desc: 'Server 端解开 HTTPS 并读懂 HTTP：可按路径分流、给内网带真实客户端 IP（X-Forwarded-For）、支持 HTTP/2',
     use: '需要 path 路由、请求头透传、h2',
     icon: Globe,
   },
@@ -89,11 +89,13 @@ function buildPreview(
   if (mode === 'port') {
     const port = bindPort.trim() || '<端口>';
     const pub = bindAddr.trim() ? `${bindAddr.trim()}:${port}` : `:${port}`;
-    return `公网 ${pub} → ${target}（独占端口，不解析）`;
+    return `公网 ${pub} → 内网 ${target}：端口直达，不看也不改内容`;
   }
-  if (mode === 'tcp') return `tcp://${domain}${more}（SNI 透传）→ ${target} · 端到端加密，内网自带证书`;
-  if (mode === 'https') return `https://${domain}${more} → ${target} · 边缘终止 TLS 后字节直通 · 内网 HTTP`;
-  return `https://${domain}${more}${pathPrefix.trim() || '/'} → ${target} · 边缘解析 HTTP（h2/h1）· 补 X-Forwarded-*`;
+  if (mode === 'tcp') {
+    return `tls://${domain}${more} → ${target} · Server 端只看域名（SNI）决定转给谁，内容不解密，证书在内网`;
+  }
+  if (mode === 'https') return `https://${domain}${more} → ${target} · Server 端用托管证书解开 HTTPS，再以明文转给内网 HTTP 服务`;
+  return `https://${domain}${more}${pathPrefix.trim() || '/'} → ${target} · Server 端解开 HTTPS 并读懂 HTTP：按路径分流、带真实客户端 IP（X-Forwarded-For）`;
 }
 
 interface ClientPickerProps {

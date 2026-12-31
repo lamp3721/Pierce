@@ -19,3 +19,9 @@ http_idle_per_tunnel = 32
 port_range      = ""                 # optional bind_port allowlist, e.g. "10000-20000"; empty = unrestricted
 heartbeat_sec   = 15
 web_dir         = "../web/dist"
+# 服务端自动更新（v1.4）：拉取版本清单并只替换 rust_bin 指向的 pierce-server；update_url = "" 可关闭
+update_url          = "https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json"
+update_interval_sec = 3600            # 最小 60
+update_timeout_sec  = 300             # 下载/校验超时（秒）
+update_keep_backups = 1               # 保留上一版 .bak 以便回滚
+update_check_insecure = false         # true 时跳过清单/下载的 TLS 校验（仅自签内网测试用）

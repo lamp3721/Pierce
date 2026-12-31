@@ -47,6 +47,13 @@
 - 绑定是尽力而为：若 80/443 被其他服务占用，不会阻断其它配置，控制台概览会显示绑定失败原因（`ingress.http/https.error`）。
 - 入口端口（网关端口 + 开启时的 ingress 端口）保留，`mode=port` 申请会返回 `400 port_reserved`。
 
+### 服务端自动更新（v1.4）
+
+- `pierced` 启动即拉取 release 的 `manifest.json`（默认 `https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json`），之后默认每小时检查一次；有新版时只下载并替换 `rust_bin` 指向的 `pierce-server`（校验 sha256，旧版保留为 `.bak`），重启并做健康检查，失败自动回滚到旧版本。
+- 状态可在控制台 `GET /api/version` / SSE `version` 事件查看（`state=updated` 即自动更新成功，`rolled_back` 表示已回滚）。
+- **关闭自动更新**：把 `pierced.toml` 里的 `update_url` 设为空字符串 `""`（或环境变量 `PIERCE_UPDATE_URL=""`）；相关参数：`update_interval_sec`（默认 3600，最小 60）、`update_timeout_sec`（默认 300）、`update_keep_backups`（默认 1）、`update_check_insecure`（默认 false）。
+- Docker 部署可在仓库 Variables 配置 `DEPLOY_WEBHOOK`（Portainer stack webhook）；`main` 分支服务端镜像推送成功后会 POST 触发栈自动拉新镜像。
+
 ---
 
 ## 快速开始

@@ -16,10 +16,10 @@ import { formatBytes, formatNumber } from '../lib/format';
 import { useLoader } from '../lib/useLoader';
 
 const MODE_HINT: Record<TunnelMode, string> = {
-  port: '端口直达：独占公开端口，直接搬字节，不解析',
-  tcp: 'SNI 透传：端到端加密，内网自带证书',
-  https: '边缘终止 HTTPS 后字节直通内网 HTTP（默认）',
-  http: '边缘解析 HTTP，支持路径路由与 HTTP/2',
+  port: '端口直达：Server 端不看也不改内容，原样转发',
+  tcp: 'Server 端只看域名（SNI）决定转给谁，内容不解密，证书在内网',
+  https: 'Server 端用托管证书解开 HTTPS，再以明文转给内网 HTTP 服务（默认）',
+  http: 'Server 端解开 HTTPS 并读懂 HTTP：可按路径分流、给内网带真实客户端 IP（X-Forwarded-For）、支持 HTTP/2',
 };
 
 function toInput(t: Tunnel, patch: Partial<TunnelInput> = {}): TunnelInput {

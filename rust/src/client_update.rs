@@ -1,0 +1,1112 @@
+//! Self-update for `pierce-client` (v1.4).
+//!
+//! The client pulls a version manifest over HTTPS on a schedule, compares it
+//! with its own [`crate::VERSION`], and — when a newer release is published —
+//! downloads, verifies and atomically replaces its own executable, then
+//! restarts itself in place. Nothing here touches the data plane: the loop
+//! runs as an independent background task.
+//!
+//! The manifest schema is shared with the server and the console:
+//!
+//! ```json
+//! {
+//!   "schema": 1,
+//!   "version": "v1.0.0",
+//!   "published_at": "2027-01-01T00:00:00Z",
+//!   "min_supported": "v0.1.0",
+//!   "notes": "one line",
+//!   "url_base": "https://github.com/lamp3721/Pierce/releases/download/v1.0.0",
+//!   "targets": [
+//!     {
+//!       "id": "linux-x86_64",
+//!       "server": { "name": "...", "sha256": "<hex>", "size": 0 },
+//!       "pierced": { "name": "...", "sha256": "<hex>", "size": 0 },
+//!       "client": { "name": "...", "sha256": "<hex>", "size": 0 },
+//!       "docker": { "server_image": "...", "client_image": "...", "tag": "v1.0.0" }
+//!     }
+//!   ]
+//! }
+//! ```
+
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, Context, Result};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Empty};
+use hyper::{Method, Request};
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
+
+use crate::VERSION;
+
+/// Schema version this client understands.
+pub const MANIFEST_SCHEMA: u32 = 1;
+/// How long the freshly spawned replacement process gets to prove it started
+/// before the current process treats the restart as failed.
+const RESTART_GRACE: Duration = Duration::from_secs(5);
+/// Upper bound on a downloaded release archive.
+const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// Manifest
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Manifest {
+    pub schema: u32,
+    pub version: String,
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub min_supported: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub url_base: String,
+    #[serde(default)]
+    pub targets: Vec<ManifestTarget>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ManifestTarget {
+    pub id: String,
+    #[serde(default)]
+    pub server: Option<ManifestArtifact>,
+    #[serde(default)]
+    pub pierced: Option<ManifestArtifact>,
+    #[serde(default)]
+    pub client: Option<ManifestArtifact>,
+    #[serde(default)]
+    pub docker: Option<ManifestDocker>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ManifestArtifact {
+    pub name: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ManifestDocker {
+    #[serde(default)]
+    pub server_image: String,
+    #[serde(default)]
+    pub client_image: String,
+    #[serde(default)]
+    pub tag: String,
+}
+
+/// Target platform id, e.g. `linux-x86_64`.
+pub fn target_id() -> String {
+    let os = if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "unknown"
+    };
+    let arch = if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "arm") {
+        "arm"
+    } else {
+        "unknown"
+    };
+    format!("{os}-{arch}")
+}
+
+/// Pick the manifest entry matching this host.
+pub fn select_target<'a>(manifest: &'a Manifest, id: &str) -> Option<&'a ManifestTarget> {
+    manifest.targets.iter().find(|t| t.id == id)
+}
+
+/// Compare `vX.Y.Z` versions (an optional leading `v` is allowed). Returns
+/// `true` when `latest` is strictly newer than `current`.
+pub fn is_newer(latest: &str, current: &str) -> bool {
+    let parse = |s: &str| -> Option<Vec<u64>> {
+        let s = s.trim().trim_start_matches('v');
+        let mut parts = Vec::new();
+        for p in s.split('.') {
+            parts.push(p.parse::<u64>().ok()?);
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts)
+        }
+    };
+    match (parse(latest), parse(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+/// Parse a manifest document and reject a schema this client cannot read.
+pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
+    let manifest: Manifest = serde_json::from_slice(bytes).context("parse version manifest")?;
+    if manifest.schema != MANIFEST_SCHEMA {
+        bail!(
+            "manifest schema {} unsupported (expected {MANIFEST_SCHEMA})",
+            manifest.schema
+        );
+    }
+    if manifest.version.trim().is_empty() {
+        bail!("manifest has no version");
+    }
+    Ok(manifest)
+}
+
+/// Fetch and parse the manifest at `url` (must be HTTPS).
+pub async fn fetch_manifest(url: &str, timeout: Duration) -> Result<Manifest> {
+    let bytes = fetch_https(url, timeout).await?;
+    parse_manifest(&bytes).with_context(|| format!("read manifest from {url}"))
+}
+
+/// Download an artifact to memory (HTTPS only).
+pub async fn download(url: &str, timeout: Duration) -> Result<Vec<u8>> {
+    fetch_https(url, timeout).await
+}
+
+/// sha256 hex digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    use ring::digest::{digest, SHA256};
+    let d = digest(&SHA256, data);
+    let mut out = String::with_capacity(d.as_ref().len() * 2);
+    for b in d.as_ref() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Verify `data` against an expected lowercase hex sha256.
+pub fn verify_sha256(data: &[u8], expected: &str) -> Result<()> {
+    let got = sha256_hex(data);
+    if !got.eq_ignore_ascii_case(expected.trim()) {
+        bail!("sha256 mismatch: expected {expected}, got {got}");
+    }
+    Ok(())
+}
+
+/// Extract the `pierce-client` executable from a `.tar.gz` archive.
+///
+/// Only regular-file entries are considered; the match is on the basename so
+/// both `pierce-client` and `./pierce-client` work.
+pub fn extract_binary(tar_gz: &[u8], wanted: &str) -> Result<Vec<u8>> {
+    let raw = gzip_decompress(tar_gz)?;
+    let mut rd = Cursor::new(raw.as_slice());
+    let mut buf = [0u8; 512];
+    loop {
+        rd.read_exact(&mut buf).context("tar header truncated")?;
+        if buf.iter().all(|&b| b == 0) {
+            bail!("binary {wanted} not found in archive");
+        }
+        let name = tar_string(&buf[0..100]);
+        if name.is_empty() {
+            // Long-name (GNU 'L') or unexpected entry: skip its body.
+        }
+        let typeflag = buf[156] as char;
+        let size = tar_octal(&buf[124..136])?;
+        // A ustar long name may be split across the prefix field.
+        let full = if name.is_empty() {
+            tar_string(&buf[345..500])
+        } else {
+            let prefix = tar_string(&buf[345..500]);
+            if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+        if typeflag == 'L' {
+            // GNU long name: the body holds the real name; skip it.
+            std::io::copy(&mut rd.by_ref().take(size), &mut std::io::sink()).ok();
+            continue;
+        }
+        if (typeflag == '0' || typeflag == '\0')
+            && Path::new(&full)
+                .file_name()
+                .map(|n| n == wanted)
+                .unwrap_or(false)
+        {
+            let mut body = vec![0u8; size as usize];
+            rd.read_exact(&mut body).context("tar body truncated")?;
+            return Ok(body);
+        }
+        // Skip this entry's body (rounded up to 512).
+        let skip = ((size + 511) / 512) * 512;
+        std::io::copy(&mut rd.by_ref().take(skip), &mut std::io::sink())
+            .context("skip tar entry")?;
+    }
+}
+
+fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>> {
+    let mut dec = flate2::read::GzDecoder::new(Cursor::new(data));
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out)
+        .context("gunzip release archive")?;
+    Ok(out)
+}
+
+fn tar_string(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
+}
+
+fn tar_octal(bytes: &[u8]) -> Result<u64> {
+    let s = tar_string(bytes);
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(&s, 8).with_context(|| format!("bad tar size {s:?}"))
+}
+
+// ---------------------------------------------------------------------------
+// Atomic replacement + backups
+// ---------------------------------------------------------------------------
+
+/// Shift existing `.bakN` files up by one (`.bak0` → `.bak1`, …), dropping
+/// any beyond `keep`, so the current executable can become the new `.bak0`.
+fn rotate_backups(exe: &Path, keep: usize) -> Result<()> {
+    if keep == 0 {
+        return Ok(());
+    }
+    let name = exe
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let mut paths: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(exe.parent().unwrap_or(Path::new("."))) {
+        for e in entries.flatten() {
+            let file_name = e.file_name();
+            let Some(s) = file_name.to_str() else {
+                continue;
+            };
+            let prefix = format!("{name}.bak");
+            if let Some(idx) = s.strip_prefix(&prefix).and_then(|r| r.parse::<u32>().ok()) {
+                paths.push((idx, e.path()));
+            }
+        }
+    }
+    paths.sort_by_key(|(i, _)| *i);
+    // Walk from the highest index down: shifting `i` to `i + 1` must not
+    // clobber a file we have not moved yet, and anything that would land on
+    // index `keep` (or beyond) is out of the window and is dropped.
+    for (i, p) in paths.iter().rev() {
+        if *i as usize + 1 >= keep {
+            let _ = std::fs::remove_file(p);
+            continue;
+        }
+        let target = exe.with_file_name(format!("{name}.bak{}", i + 1));
+        if target != *p {
+            std::fs::rename(p, &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Atomically replace the executable at `exe` with `new`, keeping up to
+/// `keep` backups of the previous binary.
+pub fn replace_binary(exe: &Path, new: &[u8], keep: usize) -> Result<()> {
+    let dir = exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("create dir {}", dir.display()))?;
+    rotate_backups(exe, keep)?;
+    // Preserve the current binary as `.bak0` (if any backups are kept).
+    if keep > 0 && exe.exists() {
+        let bak = exe.with_file_name(format!(
+            "{}.bak0",
+            exe.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        std::fs::rename(exe, &bak).with_context(|| format!("backup {}", bak.display()))?;
+    }
+    let tmp = dir.join(format!(
+        ".{}.update.tmp",
+        exe.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)
+            .with_context(|| format!("create temp {}", tmp.display()))?;
+        f.write_all(new)?;
+        f.sync_all().context("fsync temp update file")?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .context("chmod replacement binary")?;
+    }
+    std::fs::rename(&tmp, exe).with_context(|| format!("atomic replace {}", exe.display()))?;
+    Ok(())
+}
+
+/// Restore the newest `.bak` over `exe` (rollback).
+pub fn rollback_binary(exe: &Path) -> Result<()> {
+    let name = exe
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let bak = exe.with_file_name(format!("{name}.bak0"));
+    if !bak.exists() {
+        bail!("no backup to roll back to at {}", bak.display());
+    }
+    std::fs::rename(&bak, exe).with_context(|| format!("rollback {}", exe.display()))?;
+    // The rolled-back file is now in place; move the bad binary aside as bak0
+    // so the next cycle starts from a known-good file.
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Update status
+// ---------------------------------------------------------------------------
+
+/// Lifecycle state of the self-update loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    Updating,
+    Updated,
+    Failed,
+    RolledBack,
+}
+
+impl UpdateState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            UpdateState::Idle => "idle",
+            UpdateState::Checking => "checking",
+            UpdateState::Updating => "updating",
+            UpdateState::Updated => "updated",
+            UpdateState::Failed => "failed",
+            UpdateState::RolledBack => "rolled_back",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateStatus {
+    pub state: UpdateState,
+    pub current_version: String,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_updated_at: Option<u64>,
+    /// Release that was installed once and rolled back. The loop refuses to
+    /// install it again until a different version is published, so a restart
+    /// cannot turn a bad release into a restart storm.
+    #[serde(default)]
+    pub skipped_version: Option<String>,
+}
+
+impl UpdateStatus {
+    pub fn new() -> Self {
+        Self {
+            state: UpdateState::Idle,
+            current_version: VERSION.to_string(),
+            latest_version: None,
+            last_error: None,
+            last_updated_at: None,
+            skipped_version: None,
+        }
+    }
+
+    fn set_state(&mut self, state: UpdateState) {
+        self.state = state;
+        if state != UpdateState::Checking && state != UpdateState::Updating {
+            self.last_updated_at = Some(now_unix());
+        }
+    }
+}
+
+impl Default for UpdateStatus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub type SharedUpdateStatus = Arc<RwLock<UpdateStatus>>;
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Path of the state file inside the config directory.
+pub fn state_file(config_path: &Path) -> PathBuf {
+    match config_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join("update_state.json"),
+        _ => PathBuf::from("update_state.json"),
+    }
+}
+
+pub fn save_status(config_path: &Path, status: &UpdateStatus) -> Result<()> {
+    let text = serde_json::to_string_pretty(status)?;
+    crate::client::write_atomic(&state_file(config_path), &text)
+        .map_err(|e| anyhow!("write update status: {e}"))
+}
+
+pub fn load_status(config_path: &Path) -> Option<UpdateStatus> {
+    let text = std::fs::read_to_string(state_file(config_path)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Runner
+// ---------------------------------------------------------------------------
+
+/// Everything the update loop needs: where the binary is, how to restart it,
+/// and the shared status.
+pub struct UpdateRunner {
+    pub status: SharedUpdateStatus,
+    pub config_path: PathBuf,
+    /// Executable to replace and to (re)start.
+    pub exe: PathBuf,
+    /// Args to pass to the restarted process (from the current command line).
+    pub args: Vec<std::ffi::OsString>,
+    /// Cancelled right before a restart so the WebUI and the client run stop
+    /// and release their listeners first.
+    pub shutdown: CancellationToken,
+}
+
+impl UpdateRunner {
+    pub fn new(
+        status: SharedUpdateStatus,
+        config_path: PathBuf,
+        exe: PathBuf,
+        args: Vec<std::ffi::OsString>,
+        shutdown: CancellationToken,
+    ) -> Self {
+        Self {
+            status,
+            config_path,
+            exe,
+            args,
+            shutdown,
+        }
+    }
+
+    fn with_status(&self, f: impl FnOnce(&mut UpdateStatus)) {
+        if let Ok(mut st) = self.status.write() {
+            f(&mut st);
+        }
+    }
+
+    /// Load the on-disk config (so config edits via the WebUI take effect next
+    /// cycle without restarting the loop).
+    fn disk_config(&self) -> Option<crate::client::ClientFileConfig> {
+        crate::client::load_client_config(&self.config_path.to_string_lossy()).ok()
+    }
+
+    fn persist(&self, status: &UpdateStatus) {
+        if let Err(e) = save_status(&self.config_path, status) {
+            tracing::warn!(error = %e, "cannot persist update status");
+        }
+    }
+
+    fn set(&self, state: UpdateState, error: Option<String>) {
+        self.with_status(|st| {
+            st.set_state(state);
+            if error.is_some() {
+                st.last_error = error;
+            }
+        });
+        let st = self
+            .status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.persist(&st);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTPS fetch
+// ---------------------------------------------------------------------------
+
+struct ParsedUrl {
+    host: String,
+    port: u16,
+    target: String,
+}
+
+fn parse_https_url(url: &str) -> Result<ParsedUrl> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| anyhow!("update url must use https://"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (userinfo, hostport) = match authority.find('@') {
+        Some(i) => (Some(&authority[..i]), &authority[i + 1..]),
+        None => (None, authority),
+    };
+    if userinfo.is_some() {
+        bail!("userinfo in update url is not supported");
+    }
+    let (host, port) = match hostport.rfind(':') {
+        Some(i) if hostport[i + 1..].parse::<u16>().is_ok() => {
+            (&hostport[..i], hostport[i + 1..].parse::<u16>()?)
+        }
+        _ => (hostport, 443),
+    };
+    if host.is_empty() {
+        bail!("empty host in update url");
+    }
+    Ok(ParsedUrl {
+        host: host.to_string(),
+        port,
+        target: path.to_string(),
+    })
+}
+
+fn root_store() -> Result<RootCertStore> {
+    crate::server::tls::init_crypto_provider();
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // A private mirror (and the local drill) may be signed by a CA that is not
+    // in the public webpki bundle. The transport still has to be TLS; only the
+    // trust anchor moves.
+    if let Ok(path) = std::env::var("PIERCE_UPDATE_CA_FILE") {
+        if !path.is_empty() {
+            let pem = std::fs::read(&path).with_context(|| format!("read update CA {path}"))?;
+            let mut rd = Cursor::new(pem);
+            for cert in rustls_pemfile::certs(&mut rd) {
+                roots
+                    .add(cert.context("parse update CA")?)
+                    .context("add update CA to the trust anchors")?;
+            }
+        }
+    }
+    Ok(roots)
+}
+
+/// Minimal HTTPS GET returning the whole response body.
+pub async fn fetch_https(url: &str, timeout: Duration) -> Result<Vec<u8>> {
+    let u = parse_https_url(url)?;
+    let fut = async move {
+        let addr = format!("{}:{}", u.host, u.port);
+        let tcp = TcpStream::connect(&addr)
+            .await
+            .with_context(|| format!("connect {addr}"))?;
+        #[allow(deprecated)] // ring provider + builder, see server::tls::init_crypto_provider
+        let tls_config = ClientConfig::builder()
+            .with_root_certificates(root_store()?)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(tls_config));
+        let name = ServerName::try_from(u.host.clone())
+            .map_err(|e| anyhow!("bad update host {}: {e}", u.host))?;
+        let tls = connector
+            .connect(name, tcp)
+            .await
+            .context("tls handshake")?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .context("http handshake")?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let target_path = u.target.clone();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(target_path)
+            .header("host", u.host)
+            .body(Empty::<Bytes>::new())
+            .context("build request")?;
+        let resp = sender.send_request(req).await.context("send request")?;
+        if !resp.status().is_success() {
+            bail!("update fetch {}: HTTP {}", u.target, resp.status());
+        }
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .context("read response body")?
+            .to_bytes();
+        if body.len() as u64 > MAX_ARCHIVE {
+            bail!("update payload too large ({} bytes)", body.len());
+        }
+        Ok(body.to_vec())
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| anyhow!("update fetch timed out after {}s", timeout.as_secs()))?
+}
+
+// ---------------------------------------------------------------------------
+// One update pass
+// ---------------------------------------------------------------------------
+
+/// Verify, extract and atomically install a release archive. Shared by the
+/// live path and the offline drill so both exercise the same code.
+pub fn apply_archive(
+    exe: &Path,
+    archive: &[u8],
+    artifact: &ManifestArtifact,
+    keep_backups: usize,
+) -> Result<()> {
+    verify_sha256(archive, &artifact.sha256)?;
+    let bin = extract_binary(archive, "pierce-client")?;
+    replace_binary(exe, &bin, keep_backups)
+}
+
+/// Run one update check and apply it if a newer release is available.
+/// Returns `Some(new_version)` when the binary was replaced, `None` when the
+/// running version is already the newest.
+pub async fn update_once(
+    runner: &UpdateRunner,
+    update_url: &str,
+    timeout: Duration,
+    keep_backups: usize,
+) -> Result<Option<String>> {
+    runner.set(UpdateState::Checking, None);
+
+    let manifest = fetch_manifest(update_url, timeout).await?;
+    let tid = target_id();
+    let Some(target) = select_target(&manifest, &tid) else {
+        bail!("manifest has no target for {tid}");
+    };
+    let Some(artifact) = target.client.as_ref() else {
+        bail!("target {tid} has no client artifact");
+    };
+    let skipped = runner
+        .status
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .skipped_version
+        .clone();
+    if skipped.as_deref() == Some(manifest.version.as_str()) {
+        runner.with_status(|s| {
+            s.latest_version = Some(manifest.version.clone());
+            s.set_state(UpdateState::RolledBack);
+            s.last_error = Some(format!(
+                "{} was rolled back earlier; waiting for a different release",
+                manifest.version
+            ));
+        });
+        runner.persist(
+            &runner
+                .status
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        );
+        tracing::warn!(version = %manifest.version, "skipping a release that failed before");
+        return Ok(None);
+    }
+
+    if !is_newer(&manifest.version, VERSION) {
+        tracing::info!(
+            version = %manifest.version,
+            current = VERSION,
+            "no update needed"
+        );
+        runner.with_status(|s| {
+            s.latest_version = Some(manifest.version.clone());
+            s.last_error = None;
+            s.set_state(UpdateState::Idle);
+        });
+        runner.persist(
+            &runner
+                .status
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        );
+        return Ok(None);
+    }
+
+    runner.with_status(|s| {
+        s.latest_version = Some(manifest.version.clone());
+        s.set_state(UpdateState::Updating);
+    });
+    runner.persist(
+        &runner
+            .status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    );
+
+    let url = format!(
+        "{}/{}",
+        manifest.url_base.trim_end_matches('/'),
+        artifact.name
+    );
+    tracing::info!(version = %manifest.version, url = %url, "downloading update");
+    let data = download(&url, timeout).await?;
+    apply_archive(&runner.exe, &data, artifact, keep_backups)?;
+    tracing::info!(version = %manifest.version, "binary replaced; restarting");
+
+    runner.with_status(|s| {
+        s.latest_version = Some(manifest.version.clone());
+    });
+    runner.persist(
+        &runner
+            .status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    );
+    Ok(Some(manifest.version))
+}
+
+/// Spawn the replacement process and wait for it to prove it started.
+/// Returns `Ok(true)` when the child is alive after the grace period (the
+/// caller should exit), `Ok(false)` when the child already died.
+///
+/// No status is recorded here: this is also the retry used after a rollback,
+/// where the state must stay `rolled_back`.
+pub async fn spawn_replacement(runner: &UpdateRunner) -> Result<bool> {
+    runner.shutdown.cancel();
+    // Give the WebUI and the client run a moment to release their sockets.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut child = Command::new(&runner.exe)
+        .args(&runner.args)
+        .stdout(Stdio::inherit())
+        .spawn()
+        .with_context(|| format!("spawn replacement {}", runner.exe.display()))?;
+    // Poll until the grace period elapses or the child exits.
+    let deadline = std::time::Instant::now() + RESTART_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => return Ok(false),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return Ok(true);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => return Err(anyhow!("poll child: {e}")),
+        }
+    }
+}
+
+/// Restart into a freshly installed binary and record the outcome: the update
+/// only counts as `updated` once the new process survived the grace period.
+pub async fn restart_self(runner: &UpdateRunner) -> Result<bool> {
+    let alive = spawn_replacement(runner).await?;
+    if alive {
+        runner.set(UpdateState::Updated, None);
+    }
+    Ok(alive)
+}
+
+/// Roll the binary back to the previous version (used after a failed restart).
+pub fn rollback(runner: &UpdateRunner) -> Result<()> {
+    let st = runner
+        .status
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let version = st.latest_version.clone();
+    rollback_binary(&runner.exe)?;
+    runner.with_status(|s| s.skipped_version = version.clone());
+    runner.set(UpdateState::RolledBack, None);
+    tracing::warn!(version = %version.unwrap_or_default(), "update rolled back");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Background loop
+// ---------------------------------------------------------------------------
+
+/// Run the self-update loop forever: check on start and every interval.
+/// Never touches the data plane; failures are recorded and retried next cycle.
+pub async fn run_update_loop(runner: Arc<UpdateRunner>) {
+    let interval = Duration::from_secs(3600);
+    loop {
+        let Some(cfg) = runner.disk_config() else {
+            tracing::debug!("no config yet; deferring update check");
+            tokio::time::sleep(interval).await;
+            continue;
+        };
+        let url = cfg.update_url.trim().to_string();
+        if url.is_empty() {
+            runner.with_status(|s| s.set_state(UpdateState::Idle));
+            runner.persist(
+                &runner
+                    .status
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            );
+            tokio::time::sleep(interval).await;
+            continue;
+        }
+        let interval = Duration::from_secs(cfg.update_interval_sec.clamp(60, 86_400));
+        let timeout = Duration::from_secs(cfg.update_timeout_sec.clamp(30, 3_600));
+        let keep = cfg.update_keep_backups.min(10);
+        match update_once(&runner, &url, timeout, keep).await {
+            Ok(None) => {
+                // Already current: nothing to restart.
+            }
+            Ok(Some(version)) => {
+                tracing::info!(version = %version, "update applied");
+                match restart_self(&runner).await {
+                    Ok(true) => {
+                        // The replacement is up; hand over by exiting.
+                        std::process::exit(0);
+                    }
+                    Ok(false) => {
+                        // Replacement died: roll back and retry the restart once.
+                        if rollback(&runner).is_ok() {
+                            match spawn_replacement(&runner).await {
+                                Ok(true) => std::process::exit(0),
+                                Ok(false) => {
+                                    runner.set(
+                                        UpdateState::Failed,
+                                        Some("rollback restart also failed".into()),
+                                    );
+                                    // Both binaries are unusable from here on:
+                                    // exit so systemd / docker restarts us
+                                    // cleanly instead of leaving a half-dead
+                                    // process with no WebUI and no data plane.
+                                    std::process::exit(1);
+                                }
+                                Err(e) => {
+                                    runner.set(UpdateState::Failed, Some(e.to_string()));
+                                    std::process::exit(1);
+                                }
+                            }
+                        } else {
+                            runner.set(UpdateState::Failed, Some("rollback failed".into()));
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "restart failed");
+                        runner.set(UpdateState::Failed, Some(e.to_string()));
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "update check failed");
+                runner.set(UpdateState::Failed, Some(e.to_string()));
+            }
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MANIFEST_JSON: &str = r#"{
+      "schema": 1,
+      "version": "v1.2.3",
+      "published_at": "2027-01-01T00:00:00Z",
+      "min_supported": "v0.1.0",
+      "notes": "test",
+      "url_base": "https://example.test/releases/download/v1.2.3",
+      "targets": [
+        {
+          "id": "linux-x86_64",
+          "server": {"name": "s.tar.gz", "sha256": "aa", "size": 1},
+          "pierced": {"name": "p.tar.gz", "sha256": "bb", "size": 2},
+          "client": {"name": "c.tar.gz", "sha256": "cc", "size": 3},
+          "docker": {"server_image": "i/s", "client_image": "i/c", "tag": "v1.2.3"}
+        }
+      ]
+    }"#;
+
+    #[test]
+    fn manifest_parses_and_selects_the_host_target() {
+        let m = parse_manifest(MANIFEST_JSON.as_bytes()).expect("manifest must parse");
+        assert_eq!(m.schema, 1);
+        assert_eq!(m.version, "v1.2.3");
+        assert_eq!(m.url_base, "https://example.test/releases/download/v1.2.3");
+        let t = select_target(&m, "linux-x86_64").expect("target present");
+        assert_eq!(t.client.as_ref().unwrap().name, "c.tar.gz");
+        assert_eq!(t.client.as_ref().unwrap().size, 3);
+        assert_eq!(t.docker.as_ref().unwrap().tag, "v1.2.3");
+        assert!(select_target(&m, "plan9-vax").is_none(), "unknown target");
+        assert_eq!(target_id().split('-').count(), 2);
+    }
+
+    #[test]
+    fn manifest_rejects_unknown_schema_and_missing_version() {
+        let bad = MANIFEST_JSON.replace("\"schema\": 1", "\"schema\": 9");
+        let err = parse_manifest(bad.as_bytes()).expect_err("schema 9 must be rejected");
+        assert!(err.to_string().contains("schema 9"), "{err}");
+        let nover = MANIFEST_JSON.replace("\"version\": \"v1.2.3\"", "\"version\": \"\"");
+        let err = parse_manifest(nover.as_bytes()).expect_err("empty version must be rejected");
+        assert!(err.to_string().contains("no version"), "{err}");
+        assert!(parse_manifest(b"not json").is_err());
+    }
+
+    #[test]
+    fn version_comparison_only_moves_forward() {
+        assert!(is_newer("v1.2.3", "1.2.2"));
+        assert!(is_newer("1.2.3", "1.2.2"));
+        assert!(is_newer("v2.0.0", "1.99.99"));
+        assert!(!is_newer("v1.2.3", "1.2.3"), "same version is not newer");
+        assert!(
+            !is_newer("v1.2.2", "1.2.3"),
+            "an older release must not downgrade"
+        );
+        assert!(!is_newer("garbage", "1.2.3"), "unparseable never wins");
+    }
+
+    fn tar_entry(name: &str, body: &[u8]) -> Vec<u8> {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[100..108].copy_from_slice(b"0000755\0");
+        let size = format!("{:011o}\0", body.len());
+        h[124..136].copy_from_slice(size.as_bytes());
+        h[156] = b'0';
+        for b in h[148..156].iter_mut() {
+            *b = b' ';
+        }
+        let sum: u32 = h.iter().map(|&b| b as u32).sum();
+        let cs = format!("{:06o}\0 ", sum);
+        h[148..156].copy_from_slice(cs.as_bytes());
+        let mut out = h.to_vec();
+        out.extend_from_slice(body);
+        let pad = (512 - body.len() % 512) % 512;
+        out.extend(std::iter::repeat(0u8).take(pad));
+        out
+    }
+
+    fn tar_gz(name: &str, body: &[u8]) -> Vec<u8> {
+        let mut t = tar_entry("README.md", b"not the binary");
+        t.extend(tar_entry(name, body));
+        t.extend(std::iter::repeat(0u8).take(1024));
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        use std::io::Write;
+        enc.write_all(&t).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn archive_extracts_the_client_binary_and_rejects_a_bad_sha() {
+        let archive = tar_gz("./pierce-client", b"#!/bin/sh\necho v2\n");
+        let body = extract_binary(&archive, "pierce-client").expect("binary found");
+        assert_eq!(body, b"#!/bin/sh\necho v2\n");
+        assert!(extract_binary(&archive, "pierced").is_err(), "other name");
+        verify_sha256(&archive, &sha256_hex(&archive)).expect("matching digest");
+
+        let dir = std::env::temp_dir().join(format!("pierce-sha-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("pierce-client");
+        std::fs::write(&exe, b"old").unwrap();
+        let mut art = ManifestArtifact {
+            name: "c.tar.gz".into(),
+            sha256: "11".repeat(32),
+            size: archive.len() as u64,
+        };
+        let err = apply_archive(&exe, &archive, &art, 1).expect_err("sha mismatch must fail");
+        assert!(err.to_string().contains("sha256 mismatch"), "{err}");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old", "file untouched");
+        assert!(!dir.join("pierce-client.bak0").exists());
+        art.sha256 = sha256_hex(&archive);
+        apply_archive(&exe, &archive, &art, 1).expect("good archive installs");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho v2\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacement_is_atomic_and_rollback_restores_the_previous_binary() {
+        let dir = std::env::temp_dir().join(format!("pierce-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("pierce-client");
+        std::fs::write(&exe, b"v1").unwrap();
+
+        replace_binary(&exe, b"v2", 2).expect("first replace");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"v2");
+        assert_eq!(
+            std::fs::read(dir.join("pierce-client.bak0")).unwrap(),
+            b"v1"
+        );
+        assert!(!dir.join(".pierce-client.update.tmp").exists());
+
+        replace_binary(&exe, b"v3", 2).expect("second replace");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"v3");
+        assert_eq!(
+            std::fs::read(dir.join("pierce-client.bak0")).unwrap(),
+            b"v2"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("pierce-client.bak1")).unwrap(),
+            b"v1"
+        );
+        assert!(
+            !dir.join("pierce-client.bak2").exists(),
+            "only 2 backups kept"
+        );
+
+        rollback_binary(&exe).expect("rollback");
+        assert_eq!(
+            std::fs::read(&exe).unwrap(),
+            b"v2",
+            "previous binary restored"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_moves_through_its_states_and_round_trips_on_disk() {
+        let dir = std::env::temp_dir().join(format!("pierce-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("client.toml");
+
+        let mut st = UpdateStatus::new();
+        assert_eq!(st.state, UpdateState::Idle);
+        assert_eq!(st.current_version, VERSION);
+        assert_eq!(st.state.as_str(), "idle");
+        assert!(st.last_updated_at.is_none());
+
+        st.set_state(UpdateState::Checking);
+        assert!(
+            st.last_updated_at.is_none(),
+            "in-flight states are not a result"
+        );
+        st.latest_version = Some("v9.9.9".into());
+        st.set_state(UpdateState::Updating);
+        st.last_error = Some("boom".into());
+        st.set_state(UpdateState::Failed);
+        assert!(st.last_updated_at.is_some());
+
+        save_status(&cfg, &st).expect("persist");
+        let back = load_status(&cfg).expect("reload");
+        assert_eq!(back.state, UpdateState::Failed);
+        assert_eq!(back.state.as_str(), "failed");
+        assert_eq!(back.latest_version.as_deref(), Some("v9.9.9"));
+        assert_eq!(back.last_error.as_deref(), Some("boom"));
+        assert_eq!(state_file(&cfg), dir.join("update_state.json"));
+
+        let mut rb = UpdateStatus::new();
+        rb.set_state(UpdateState::RolledBack);
+        assert_eq!(rb.state.as_str(), "rolled_back");
+        let mut up = UpdateStatus::new();
+        up.set_state(UpdateState::Updated);
+        assert_eq!(up.state.as_str(), "updated");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

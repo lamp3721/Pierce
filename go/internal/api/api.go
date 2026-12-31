@@ -11,17 +11,19 @@ import (
 	"pierce/pierced/internal/config"
 	"pierce/pierced/internal/store"
 	"pierce/pierced/internal/supervisor"
+	"pierce/pierced/internal/updater"
 )
 
 // Server wires the REST API handlers to the store, auth manager and
 // supervisor.
 type Server struct {
-	cfg    *config.Config
-	store  *store.Store
-	auth   *auth.Manager
-	sup    *supervisor.Supervisor
-	log    *slog.Logger
-	webDir string
+	cfg     *config.Config
+	store   *store.Store
+	auth    *auth.Manager
+	sup     *supervisor.Supervisor
+	updater *updater.Updater
+	log     *slog.Logger
+	webDir  string
 }
 
 // New creates an API server.
@@ -60,6 +62,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("DELETE /api/certs/{id}", s.handleDeleteCert)
 	protected.HandleFunc("GET /api/settings", s.handleGetSettings)
 	protected.HandleFunc("PUT /api/settings", s.handlePutSettings)
+	protected.HandleFunc("GET /api/version", s.handleVersion)
 	protected.HandleFunc("GET /api/events", s.handleEvents)
 	protected.HandleFunc("/api/", s.handleAPINotFound)
 

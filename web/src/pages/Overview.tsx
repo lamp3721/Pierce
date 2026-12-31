@@ -7,6 +7,7 @@ import type { Column } from '../components/Table';
 import { Onboarding } from '../components/Onboarding';
 import { LoadingState } from '../components/State';
 import { StatusDot } from '../components/StatusDot';
+import { VersionStrip } from '../components/VersionStrip';
 import { useEvents } from '../lib/events';
 import type { Tunnel } from '../lib/types';
 import { formatBps, formatBytes, formatClock, formatDuration, formatNumber } from '../lib/format';
@@ -89,7 +90,7 @@ const columns: Column<Tunnel>[] = [
 ];
 
 export function Overview() {
-  const { overview, status, lastUpdate } = useEvents();
+  const { overview, status, lastUpdate, version } = useEvents();
 
   if (!overview) {
     return (
@@ -106,6 +107,8 @@ export function Overview() {
 
   return (
     <>
+      <VersionStrip version={version} />
+
       {showOnboarding && (
         <Onboarding
           clientsTotal={server.clients_total}

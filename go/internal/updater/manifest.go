@@ -1,0 +1,166 @@
+package updater
+
+import (
+	"encoding/json"
+	"fmt"
+	"runtime"
+	"strconv"
+	"strings"
+)
+
+// Manifest is the release manifest schema (v1) published with each release.
+type Manifest struct {
+	Schema       int      `json:"schema"`
+	Version      string   `json:"version"`
+	PublishedAt  string   `json:"published_at"`
+	MinSupported string   `json:"min_supported"`
+	Notes        string   `json:"notes"`
+	URLBase      string   `json:"url_base"`
+	Targets      []Target `json:"targets"`
+}
+
+// Target is one platform entry in the manifest.
+type Target struct {
+	ID      string        `json:"id"`
+	Server  *Asset        `json:"server,omitempty"`
+	Pierced *Asset        `json:"pierced,omitempty"`
+	Client  *Asset        `json:"client,omitempty"`
+	Docker  *DockerTarget `json:"docker,omitempty"`
+}
+
+// Asset describes a downloadable release archive.
+type Asset struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+// DockerTarget carries the image coordinates for a release target.
+type DockerTarget struct {
+	ServerImage string `json:"server_image"`
+	ClientImage string `json:"client_image"`
+	Tag         string `json:"tag"`
+}
+
+// ParseManifest decodes and validates the manifest envelope.
+func ParseManifest(data []byte) (*Manifest, error) {
+	var m Manifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, fmt.Errorf("decode manifest: %w", err)
+	}
+	if m.Schema != 1 {
+		return nil, fmt.Errorf("unsupported manifest schema %d", m.Schema)
+	}
+	if strings.TrimSpace(m.Version) == "" {
+		return nil, fmt.Errorf("manifest version is empty")
+	}
+	if strings.TrimSpace(m.URLBase) == "" {
+		return nil, fmt.Errorf("manifest url_base is empty")
+	}
+	if len(m.Targets) == 0 {
+		return nil, fmt.Errorf("manifest has no targets")
+	}
+	return &m, nil
+}
+
+// CurrentTargetID returns the manifest target id for the running platform
+// (e.g. linux-x86_64).
+func CurrentTargetID() string {
+	return targetIDFor(runtime.GOOS, runtime.GOARCH)
+}
+
+func targetIDFor(goos, goarch string) string {
+	arch := goarch
+	switch goarch {
+	case "amd64":
+		arch = "x86_64"
+	case "arm64":
+		arch = "aarch64"
+	case "386":
+		arch = "i686"
+	}
+	return goos + "-" + arch
+}
+
+// FindTarget returns the target whose id matches id.
+func FindTarget(m *Manifest, id string) (*Target, bool) {
+	if m == nil {
+		return nil, false
+	}
+	for i := range m.Targets {
+		if m.Targets[i].ID == id {
+			return &m.Targets[i], true
+		}
+	}
+	return nil, false
+}
+
+// CompareVersions compares two release versions (leading "v" optional).
+// It returns -1 if a < b, 0 if equal, 1 if a > b.
+func CompareVersions(a, b string) int {
+	na, pa, oka := parseVersion(a)
+	nb, pb, okb := parseVersion(b)
+	if !oka || !okb {
+		return strings.Compare(strings.TrimSpace(a), strings.TrimSpace(b))
+	}
+	maxLen := len(na)
+	if len(nb) > maxLen {
+		maxLen = len(nb)
+	}
+	for i := 0; i < maxLen; i++ {
+		x, y := 0, 0
+		if i < len(na) {
+			x = na[i]
+		}
+		if i < len(nb) {
+			y = nb[i]
+		}
+		if x < y {
+			return -1
+		}
+		if x > y {
+			return 1
+		}
+	}
+	switch {
+	case pa == "" && pb != "":
+		return 1
+	case pa != "" && pb == "":
+		return -1
+	case pa < pb:
+		return -1
+	case pa > pb:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func parseVersion(s string) ([]int, string, bool) {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
+	if i := strings.IndexByte(s, '+'); i >= 0 {
+		s = s[:i]
+	}
+	pre := ""
+	if i := strings.IndexByte(s, '-'); i >= 0 {
+		pre = s[i+1:]
+		s = s[:i]
+	}
+	if s == "" {
+		return nil, pre, false
+	}
+	parts := strings.Split(s, ".")
+	nums := make([]int, 0, len(parts))
+	for _, p := range parts {
+		if p == "" {
+			return nil, pre, false
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return nil, pre, false
+		}
+		nums = append(nums, n)
+	}
+	return nums, pre, true
+}

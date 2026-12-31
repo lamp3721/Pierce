@@ -1637,10 +1637,10 @@ table.data-table tbody tr:hover {
 
 .tp-card {
   --tp-accent: var(--accent);
-  --tp-dur: 2.4s;
+  --tp-dur: 1.4s;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   flex: 0 0 auto;
   min-height: 132px;
   min-width: 0;
@@ -1725,8 +1725,7 @@ table.data-table tbody tr:hover {
 
 .tp-node-label {
   font-size: 9.5px;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
   color: var(--text-faint);
   white-space: nowrap;
 }
@@ -1934,9 +1933,9 @@ table.data-table tbody tr:hover {
   }
 }
 
-/* ---------- 边缘签名动作 ----------
-   请求包每 0.5 个周期到达一次边缘，效果动画与请求同周期、
-   延迟一个周期起跳，keyframes 在 0% 与 50% 各做一次动作，正好对上。 */
+/* ---------- Server 端处理动作 ----------
+   请求包每 0.5 个周期到达一次 Server 端，效果动画与请求同周期、
+   负延迟让进页面立刻开始动，keyframes 在 0% 与 50% 各做一次动作，正好对上。 */
 
 .tp-locks {
   position: relative;
@@ -1957,12 +1956,12 @@ table.data-table tbody tr:hover {
 
 .tp-edge--unlock .tp-lock-closed {
   animation: tp-lock-close var(--tp-dur) ease-out infinite;
-  animation-delay: var(--tp-dur);
+  animation-delay: calc(var(--tp-dur) * -0.98);
 }
 
 .tp-edge--unlock .tp-lock-open {
   animation: tp-lock-open var(--tp-dur) ease-out infinite;
-  animation-delay: var(--tp-dur);
+  animation-delay: calc(var(--tp-dur) * -0.98);
 }
 
 @keyframes tp-lock-close {
@@ -2031,7 +2030,7 @@ table.data-table tbody tr:hover {
   border: 1px solid var(--tp-accent);
   opacity: 0;
   animation: tp-ring var(--tp-dur) ease-out infinite;
-  animation-delay: var(--tp-dur);
+  animation-delay: calc(var(--tp-dur) * -0.98);
   pointer-events: none;
 }
 
@@ -2076,7 +2075,7 @@ table.data-table tbody tr:hover {
   box-shadow: 0 0 10px var(--tp-accent);
   opacity: 0;
   animation: tp-scan var(--tp-dur) linear infinite;
-  animation-delay: var(--tp-dur);
+  animation-delay: calc(var(--tp-dur) * -0.98);
   pointer-events: none;
 }
 
@@ -2125,7 +2124,7 @@ table.data-table tbody tr:hover {
   text-overflow: ellipsis;
   opacity: 0.62;
   animation: tp-sni-flash var(--tp-dur) ease-out infinite;
-  animation-delay: var(--tp-dur);
+  animation-delay: calc(var(--tp-dur) * -0.98);
 }
 
 @keyframes tp-sni-flash {
@@ -2164,7 +2163,7 @@ table.data-table tbody tr:hover {
   background: rgba(34, 211, 238, 0.16);
   color: #a5f3fc;
   animation: tp-xff-pop var(--tp-dur) ease-out infinite;
-  animation-delay: var(--tp-dur);
+  animation-delay: calc(var(--tp-dur) * -0.98);
 }
 
 @keyframes tp-xff-pop {
@@ -2252,6 +2251,57 @@ table.data-table tbody tr:hover {
   to {
     background-position-x: 13px;
   }
+}
+
+/* ---------- 图例 ---------- */
+
+.tp-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-faint);
+}
+
+.tp-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.tp-legend-seal {
+  display: grid;
+  place-items: center;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  border: 1px dashed var(--text-dim);
+  color: var(--text-dim);
+  flex: 0 0 auto;
+}
+
+.tp-legend-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  flex: 0 0 auto;
+}
+
+.tp-legend-chip {
+  font-family: var(--mono);
+  font-size: 9px;
+  line-height: 1.5;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-dim);
+  background: rgba(255, 255, 255, 0.03);
 }
 
 /* ---------- 领域 chip 的一次性 pulse ---------- */
@@ -2930,5 +2980,126 @@ table.data-table tbody tr:hover {
     justify-content: space-between;
     padding-top: 2px;
     border-top: 1px dashed var(--border);
+  }
+}
+
+/* ------------------------- 版本 / 自动更新状态条 ------------------------- */
+
+.ver-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 7px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.022);
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.ver-strip.is-new {
+  border-color: rgba(77, 159, 255, 0.34);
+  background: var(--accent-soft);
+}
+
+.ver-icon {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-faint);
+  flex: 0 0 auto;
+}
+
+.ver-strip.is-new .ver-icon {
+  color: var(--accent);
+  background: rgba(77, 159, 255, 0.16);
+}
+
+.ver-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.ver-label {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.ver-num {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.ver-num.is-latest {
+  color: var(--accent);
+}
+
+.ver-arrow {
+  color: var(--text-faint);
+  flex: 0 0 auto;
+}
+
+.ver-hint {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.ver-note {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  font-family: var(--mono);
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ver-error {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 240px;
+  font-size: 11px;
+  color: #fca5a5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ver-pill {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.ver-spin {
+  animation: spin 1.1s linear infinite;
+}
+
+@media (max-width: 720px) {
+  .ver-strip {
+    flex-wrap: wrap;
+    gap: 6px 10px;
+  }
+
+  .ver-note {
+    order: 4;
+    flex: 1 1 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ver-spin {
+    animation: none;
   }
 }

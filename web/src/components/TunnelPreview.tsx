@@ -24,22 +24,22 @@ const ACCENT: Record<TunnelMode, string> = {
 
 const BADGE: Record<TunnelMode, string> = {
   port: 'port 端口直达',
-  tcp: 'tcp SNI 透传',
-  https: 'https 终止直通',
-  http: 'http L7 转发',
+  tcp: 'tcp 透传（只看域名）',
+  https: 'https 解开转发（默认）',
+  http: 'http 读懂再转发',
 };
 
 const DURATION: Record<TunnelMode, string> = {
-  port: '1.6s',
-  tcp: '2.4s',
-  https: '2.4s',
-  http: '2.4s',
+  port: '1.0s',
+  tcp: '1.4s',
+  https: '1.4s',
+  http: '1.4s',
 };
 
 const EDGE: Record<'tcp' | 'https' | 'http', { label: string; note: string }> = {
-  tcp: { label: 'SNI 透传', note: '只看门牌，不拆信' },
-  https: { label: 'TLS 终止', note: '开箱后明文进内网' },
-  http: { label: '解析 HTTP', note: '开箱 · 补 XFF' },
+  tcp: { label: '只看域名，不解密', note: '加密内容原样转给内网' },
+  https: { label: '解开 HTTPS', note: '之后明文给内网' },
+  http: { label: '解开并读懂 HTTP', note: '按路径转发 · 告诉内网真实 IP' },
 };
 
 /** 密封 = 虚线 + 锁；明文 = 实心点；请求 chip = GET + 路径 */
@@ -96,14 +96,15 @@ export function TunnelPreview({
   const outLocal = local.trim() || '<本地目标>';
   const requestLabel = `GET ${pathPrefix.trim() || '/'}`;
 
-  // 公网侧（浏览器 ↔ 边缘）对 tcp/https/http 都是 TLS 密文 =
+  // 公网侧（浏览器 ↔ Server 端）对 tcp/https/http 都是 TLS 密文 =
   // 密封；内网侧只有 tcp 仍然密封，https 已开箱为明文，http 是解析后的请求
   const preFwd: PacketKind = 'sealed';
   const preBack: PacketKind = 'sealed';
   const postFwd: PacketKind = mode === 'tcp' ? 'sealed' : mode === 'https' ? 'plain' : 'chip';
   const postBack: PacketKind = mode === 'tcp' ? 'sealed' : 'plain';
 
-  // 请求包间隔 = 半个周期，边缘效果也用半个周期，两者相位对齐
+  // 请求包间隔 = 半个周期，Server 端处理效果也用半个周期，两者相位对齐
+  // 负延迟：进抽屉时包已经在路上、Server 端动作立刻触发，之后每圈仍与包到达对齐
   const packets = (track: string, count: number, dir: 'fwd' | 'back', kind: PacketKind) =>
     Array.from({ length: count }, (_, i) => (
       <Packet
@@ -111,7 +112,7 @@ export function TunnelPreview({
         dir={dir}
         kind={kind}
         label={requestLabel}
-        delay={dir === 'fwd' ? `${(i * 0.5).toFixed(2)}` : `${(0.25 + i * 0.5).toFixed(2)}`}
+        delay={dir === 'fwd' ? `${(-0.98 + i * 0.5).toFixed(2)}` : `${(-0.73 + i * 0.5).toFixed(2)}`}
       />
     ));
 
@@ -123,7 +124,7 @@ export function TunnelPreview({
       className={`tp-card${missing ? ' is-degraded' : ''}${clientOnline ? '' : ' is-offline'}`}
       style={{
         ['--tp-accent' as string]: ACCENT[mode],
-        ['--tp-dur' as string]: missing ? '4.2s' : DURATION[mode],
+        ['--tp-dur' as string]: missing ? '2.6s' : DURATION[mode],
       }}
     >
       <div className="tp-head">
@@ -135,7 +136,7 @@ export function TunnelPreview({
 
       <div className="tp-flow">
         <div className="tp-node tp-node--in">
-          <span className="tp-node-label">公网入口</span>
+          <span className="tp-node-label">Server 端入口</span>
           <span className="tp-node-main">
             <span className="tp-node-value tp-pulse" key={inValue} title={inValue}>
               {inValue}
@@ -150,7 +151,7 @@ export function TunnelPreview({
               <span className="tp-pipe-lane tp-pipe-lane--fwd" />
               <span className="tp-pipe-lane tp-pipe-lane--back" />
             </span>
-            <span className="tp-pipe-tag">直通 · 不解析</span>
+            <span className="tp-pipe-tag">不看内容，原样转发</span>
           </div>
         ) : (
           <>
@@ -160,7 +161,7 @@ export function TunnelPreview({
             </Track>
 
             <div className={`tp-node tp-node--edge ${mode === 'tcp' ? 'tp-edge--scan' : 'tp-edge--unlock'}`}>
-              <span className="tp-node-label">边缘动作</span>
+              <span className="tp-node-label">Server 端处理</span>
               <span className="tp-edge-main">
                 {mode === 'tcp' ? (
                   <Eye size={12} />
@@ -195,7 +196,7 @@ export function TunnelPreview({
         )}
 
         <div className="tp-node tp-node--out">
-          <span className="tp-node-label">内网</span>
+          <span className="tp-node-label">内网服务</span>
           <span className="tp-node-main">
             <span className={`tp-node-dot${clientOnline ? ' is-on' : ''}`} />
             <span className="tp-node-value" title={`${outName} · ${outLocal}`}>
@@ -203,6 +204,23 @@ export function TunnelPreview({
             </span>
           </span>
         </div>
+      </div>
+
+      <div className="tp-legend" aria-hidden>
+        <span className="tp-legend-item">
+          <span className="tp-legend-seal">
+            <Lock size={5} strokeWidth={3} />
+          </span>
+          加密内容
+        </span>
+        <span className="tp-legend-item">
+          <span className="tp-legend-dot" />
+          明文
+        </span>
+        <span className="tp-legend-item">
+          <span className="tp-legend-chip">GET /api</span>
+          已读懂的请求
+        </span>
       </div>
     </div>
   );

@@ -64,6 +64,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: 构建并推送
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -74,3 +75,20 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
           platforms: linux/amd64
+
+      # 仅在 main 分支镜像推送成功后触发 Portainer Stack webhook；URL 用仓库 Variables 的 DEPLOY_WEBHOOK，不写死在代码里。
+      - name: 触发 Portainer 自动更新（main）
+        if: success() && steps.build.outcome == 'success' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && matrix.name == 'pierce-server'
+        env:
+          DEPLOY_WEBHOOK: ${{ vars.DEPLOY_WEBHOOK }}
+          IMAGE: ghcr.io/${{ github.repository_owner }}/pierce-server
+          TAG: ${{ steps.meta.outputs.version }}
+        run: |
+          if [ -z "${DEPLOY_WEBHOOK:-}" ]; then
+            echo "::notice::vars.DEPLOY_WEBHOOK 未配置，跳过 Portainer stack webhook"
+            exit 0
+          fi
+          echo "POST Portainer stack webhook: image=${IMAGE} tag=${TAG}"
+          curl -fsS --retry 3 -X POST "$DEPLOY_WEBHOOK" \
+            -H 'Content-Type: application/json' \
+            --data "{\"image\":\"${IMAGE}\",\"tag\":\"${TAG}\"}"

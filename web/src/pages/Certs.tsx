@@ -151,7 +151,7 @@ export function Certs() {
     <>
       <Card
         title="TLS 证书"
-        subtitle="https / http 模式在边缘终止 TLS 需要证书；tcp 透传与 port 直达不需要证书"
+        subtitle="https / http 模式由 Server 端解开 HTTPS，需要在这里托管证书；tcp 透传与 port 直达不需要证书"
         flush
         actions={
           <>

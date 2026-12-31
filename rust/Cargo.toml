@@ -37,6 +37,8 @@ anyhow = "1"
 thiserror = "1"
 ring = "0.17"
 libc = "0.2"
+flate2 = "1"
+webpki-roots = "1"
 
 [profile.release]
 opt-level = 3

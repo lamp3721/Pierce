@@ -151,6 +151,34 @@
             <span class="hint" id="managed">连上服务端后，隧道、连接池等由服务端控制台管理：保存即通过控制连接下发，客户端热生效并写回本文件</span>
           </div>
         </div>
+
+        <div class="switch full" style="align-items:flex-start">
+          <div class="txt">
+            <b>自动更新</b>
+            <span class="hint">填清单地址即开启：按周期拉取 manifest.json，发现新版就下载、校验 sha256、原子替换自身并重启；留空则关闭</span>
+          </div>
+        </div>
+
+        <label class="field full">
+          <span class="lbl">更新清单地址</span>
+          <input id="update_url" type="text" class="mono" placeholder="https://example.com/releases/latest/download/manifest.json">
+          <span class="hint">只接受 https；当前版本 <code id="curVer">—</code>，更新状态 <code id="updState">—</code></span>
+        </label>
+
+        <label class="field">
+          <span class="lbl">检查周期（秒，最小 60）</span>
+          <input id="update_interval_sec" type="number" min="60" step="60">
+        </label>
+
+        <label class="field">
+          <span class="lbl">下载超时（秒）</span>
+          <input id="update_timeout_sec" type="number" min="30" step="30">
+        </label>
+
+        <label class="field">
+          <span class="lbl">保留备份个数（0–10）</span>
+          <input id="update_keep_backups" type="number" min="0" max="10" step="1">
+        </label>
       </div>
 
       <div class="actions">
@@ -192,6 +220,10 @@ async function loadConfig() {
     const poolMax = c.pool_max == null ? '默认 128' : c.pool_max;
     const tun = (c.tunnels || []);
     $('managed').textContent = `连接池 ${pool} / ${poolMax} · 隧道 ${tun.length} 条${tun.length ? '（' + tun.join('、') + '）' : ''} —— 由服务端控制台管理，自动下发并写回本文件`;
+    $('update_url').value = c.update_url || '';
+    $('update_interval_sec').value = c.update_interval_sec == null ? 3600 : c.update_interval_sec;
+    $('update_timeout_sec').value = c.update_timeout_sec == null ? 300 : c.update_timeout_sec;
+    $('update_keep_backups').value = c.update_keep_backups == null ? 1 : c.update_keep_backups;
     if (!c.configured) {
       showBanner('还没有配置文件：填好下面的内容点「保存并应用」，会自动生成配置文件并立即连接。', 'info');
     }
@@ -204,6 +236,12 @@ async function pollStatus() {
   try {
     const r = await fetch('/api/status');
     const s = await r.json();
+    const u = s.update || {};
+    $('curVer').textContent = u.current_version || '—';
+    let line = u.state || 'idle';
+    if (u.latest_version && u.latest_version !== u.current_version) line += ' → ' + u.latest_version;
+    if (u.last_error) line += '（' + u.last_error + '）';
+    $('updState').textContent = line;
     const pill = $('pill');
     if (s.online) {
       pill.className = 'pill ok'; $('pillText').textContent = '已连接';
@@ -231,6 +269,10 @@ form.addEventListener('submit', async (ev) => {
     client_id: $('client_id').value.trim(),
     token: $('token').value.trim(),
     tls: $('tls').checked,
+    update_url: $('update_url').value.trim(),
+    update_interval_sec: Number($('update_interval_sec').value) || 3600,
+    update_timeout_sec: Number($('update_timeout_sec').value) || 300,
+    update_keep_backups: Number($('update_keep_backups').value) || 0,
   };
   if (!payload.server || !payload.client_id) {
     msg.textContent = '服务器地址和客户端 ID 必填';

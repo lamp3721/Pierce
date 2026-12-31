@@ -17,7 +17,7 @@ npm run preview  # 预览生产构建（:4173，同样代理 /api → :8080）
 | 路由 | 说明 |
 |---|---|
 | `/login` | 登录，token 存 `localStorage`（`pierce.token`） |
-| `/` | 概览：首次使用三步引导、统计卡、近 120s 手写 SVG 折线趋势、隧道流量表；SSE `/api/events` 实时刷新 |
+| `/` | 概览：顶部版本状态条（当前/最新版本、自动更新状态徽标）、首次使用三步引导、统计卡、近 120s 手写 SVG 折线趋势、隧道流量表；SSE `/api/events` 实时刷新 |
 | `/clients` | 客户端列表（在线、remote_addr、连接池 空闲/总数、版本）；新建后弹窗给出一次性 token、可复制的 `client.toml` 与启动命令 |
 | `/tunnels` | 隧道列表（四色模式徽标、在线点、流量、`stats.error` 红色 pill + tooltip、行内开关、编辑/删除）；新建/编辑为右侧抽屉：四张模式卡片（port/tcp/https/http）+ 动画链路预览（TunnelPreview，三节点 + 轨道跑包，切换模式重放）+ 就地校验 |
 | `/certs` | 证书列表（域名、到期时间、剩余天数徽标，<15 天变黄）、粘贴或选文件上传 PEM、删除确认 |
