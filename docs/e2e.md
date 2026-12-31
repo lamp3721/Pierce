@@ -10,6 +10,7 @@
 ```
 curl ──:18443（SNI/Host 网关）──┐
 curl ──:18081（mode=port 独占）─┤   pierce-server ──:17000（或 :18443 + ALPN pierce/1）── pierce-client ──▶ 19001/19002/19003
+curl ──:18091（vhost http 按 Host）/ :18444（vhost https 按 SNI）──┤
 pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierce-server
 ```
 
@@ -22,7 +23,7 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 | ssh | tcp（SNI 透传） | 8443，SNI `ssh.example.com` | 127.0.0.1:19003（TLS，openssl s_server） |
 | nas-http | port（端口直达） | 独占端口 18081 | 127.0.0.1:19001（HTTP） |
 
-## 2. 功能验收：14/14 PASS
+## 2. 功能验收：17/17 PASS
 
 | # | 用例 | 结果 |
 |---|---|---|
@@ -40,6 +41,9 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 | 12 | 端口冲突：该隧道 `online=false, error="bind_failed: Address already in use"`，其它隧道不受影响 | PASS |
 | 13 | **同端口隧道入口**：客户端改连 `18443 + TLS + ALPN pierce/1` 后仍上线（32 条 work 连接），https / port 模式照常通 | PASS |
 | 14 | 设置接口与改密码（Go 单测覆盖：读写/校验/apply 字段变化/旧密码错） | PASS |
+| 15 | **vhost 80 入口**：`vhost_http_listen` 按 Host 分流 → `WEB2-OK` | PASS |
+| 16 | **vhost 443 入口**：`vhost_https_listen` 按 SNI 分流 → `WEB1-OK` | PASS |
+| 17 | **保留端口**：`port` 模式申请 `bind_port=80` 被拒（`400 port_reserved`） | PASS |
 
 Rust 侧 `cargo test`：**38 单测 + 16 集成全绿**（新增 splice 4MiB 逐字节校验、ALPN `pierce/1` 自签入口、P3「连续 2 请求内网 dial 次数==1」）。
 `cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`go vet`、`go test -race`、`npx tsc --noEmit` 全绿。

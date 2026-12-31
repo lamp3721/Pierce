@@ -64,6 +64,8 @@ data_dir        = "$WORK/data"
 rust_bin        = "$ROOT/rust/target/release/pierce-server"
 gateway_listen  = "$GW"
 tunnel_listen   = "$TUNNEL"
+vhost_http_listen  = "127.0.0.1:18091"
+vhost_https_listen = "127.0.0.1:18444"
 admin_user      = "admin"
 admin_password  = "admin123"
 pool_target     = 32
@@ -126,8 +128,18 @@ check "tcp 模式：SNI 透传（TLS 由内网 s_server 终止）" "s_server" "$
 R=$(curl -s --max-time 5 "http://127.0.0.1:$PORT_TUNNEL/")
 check "port 模式：独占端口直达 → WEB1" "WEB1-OK" "$R"
 
+R=$(curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18091/")
+check "vhost 80 入口：明文 HTTP 按 Host 分流 → WEB2" "WEB2-OK" "$R"
+
+R=$(curl -sk --max-time 5 --resolve "app.example.com:18444:127.0.0.1" "https://app.example.com:18444/")
+check "vhost 443 入口：HTTPS 按 SNI 分流 → WEB1" "WEB1-OK" "$R"
+
 R=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H 'Host: unknown.example.com' "http://127.0.0.1:18443/")
 [ "$R" = "404" ] && ok "未知域名明文 HTTP 回 404" || bad "未知域名应回 404，实际 $R"
+
+R=$(curl -s -o "$WORK/reserved.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"name\":\"p80\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":80,\"local\":\"127.0.0.1:19001\",\"enabled\":true}")
+if [ "$R" = "400" ] && grep -q "port_reserved" "$WORK/reserved.out"; then ok "port 模式不能占用 80/443（port_reserved）"; else bad "port 模式占用 80 应被拒绝，实际 $R $(cat "$WORK/reserved.out")"; fi
 
 say "7. 连接复用与统计"
 for i in 1 2 3; do curl -sk --max-time 5 --resolve "app.example.com:18443:127.0.0.1" "https://app.example.com:18443/" >/dev/null; done

@@ -10,6 +10,8 @@ import (
 const (
 	SettingGatewayListen     = "gateway_listen"
 	SettingTunnelListen      = "tunnel_listen"
+	SettingVhostHTTPListen   = "vhost_http_listen"
+	SettingVhostHTTPSListen  = "vhost_https_listen"
 	SettingPoolTarget        = "pool_target"
 	SettingPoolLow           = "pool_low"
 	SettingPoolMax           = "pool_max"
@@ -22,6 +24,8 @@ const (
 type RuntimeSettings struct {
 	GatewayListen     string
 	TunnelListen      string
+	VhostHTTPListen   string
+	VhostHTTPSListen  string
 	PoolTarget        int
 	PoolLow           int
 	PoolMax           int
@@ -89,6 +93,12 @@ func (s *Store) EffectiveSettings(defaults RuntimeSettings) (RuntimeSettings, er
 	}
 	if v, ok := vals[SettingTunnelListen]; ok {
 		out.TunnelListen = v
+	}
+	if v, ok := vals[SettingVhostHTTPListen]; ok {
+		out.VhostHTTPListen = v
+	}
+	if v, ok := vals[SettingVhostHTTPSListen]; ok {
+		out.VhostHTTPSListen = v
 	}
 	if v, ok := vals[SettingPortRange]; ok {
 		out.PortRange = v

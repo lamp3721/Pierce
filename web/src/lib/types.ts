@@ -75,6 +75,8 @@ export interface Cert {
 export interface Settings {
   gateway_listen: string;
   tunnel_listen: string;
+  vhost_http_listen: string;
+  vhost_https_listen: string;
   pool_target: number;
   pool_low: number;
   pool_max: number;

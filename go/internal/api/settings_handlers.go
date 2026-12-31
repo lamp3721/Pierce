@@ -15,6 +15,8 @@ import (
 type SettingsDTO struct {
 	GatewayListen     string `json:"gateway_listen"`
 	TunnelListen      string `json:"tunnel_listen"`
+	VhostHTTPListen   string `json:"vhost_http_listen"`
+	VhostHTTPSListen  string `json:"vhost_https_listen"`
 	PoolTarget        int    `json:"pool_target"`
 	PoolLow           int    `json:"pool_low"`
 	PoolMax           int    `json:"pool_max"`
@@ -26,6 +28,8 @@ type SettingsDTO struct {
 type settingsPatch struct {
 	GatewayListen     *string `json:"gateway_listen"`
 	TunnelListen      *string `json:"tunnel_listen"`
+	VhostHTTPListen   *string `json:"vhost_http_listen"`
+	VhostHTTPSListen  *string `json:"vhost_https_listen"`
 	PoolTarget        *int    `json:"pool_target"`
 	PoolLow           *int    `json:"pool_low"`
 	PoolMax           *int    `json:"pool_max"`
@@ -38,6 +42,8 @@ func settingsDTO(rs store.RuntimeSettings) SettingsDTO {
 	return SettingsDTO{
 		GatewayListen:     rs.GatewayListen,
 		TunnelListen:      rs.TunnelListen,
+		VhostHTTPListen:   rs.VhostHTTPListen,
+		VhostHTTPSListen:  rs.VhostHTTPSListen,
 		PoolTarget:        rs.PoolTarget,
 		PoolLow:           rs.PoolLow,
 		PoolMax:           rs.PoolMax,
@@ -56,6 +62,8 @@ func (s *Server) settingsDefaults() store.RuntimeSettings {
 	rs := store.RuntimeSettings{
 		GatewayListen:     cfg.GatewayListen,
 		TunnelListen:      cfg.TunnelListen,
+		VhostHTTPListen:   cfg.VhostHTTPListen,
+		VhostHTTPSListen:  cfg.VhostHTTPSListen,
 		PoolTarget:        cfg.PoolTarget,
 		PoolLow:           cfg.PoolLow,
 		PoolMax:           cfg.PoolMax,
@@ -68,6 +76,12 @@ func (s *Server) settingsDefaults() store.RuntimeSettings {
 	}
 	if rs.TunnelListen == "" {
 		rs.TunnelListen = def.TunnelListen
+	}
+	if rs.VhostHTTPListen == "" {
+		rs.VhostHTTPListen = def.VhostHTTPListen
+	}
+	if rs.VhostHTTPSListen == "" {
+		rs.VhostHTTPSListen = def.VhostHTTPSListen
 	}
 	if rs.PoolTarget <= 0 {
 		rs.PoolTarget = def.PoolTarget
@@ -125,6 +139,14 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		cur.TunnelListen = strings.TrimSpace(*patch.TunnelListen)
 		updates[store.SettingTunnelListen] = cur.TunnelListen
 	}
+	if patch.VhostHTTPListen != nil {
+		cur.VhostHTTPListen = strings.TrimSpace(*patch.VhostHTTPListen)
+		updates[store.SettingVhostHTTPListen] = cur.VhostHTTPListen
+	}
+	if patch.VhostHTTPSListen != nil {
+		cur.VhostHTTPSListen = strings.TrimSpace(*patch.VhostHTTPSListen)
+		updates[store.SettingVhostHTTPSListen] = cur.VhostHTTPSListen
+	}
 	if patch.PoolTarget != nil {
 		cur.PoolTarget = *patch.PoolTarget
 		updates[store.SettingPoolTarget] = strconv.Itoa(cur.PoolTarget)
@@ -174,6 +196,12 @@ func validateRuntimeSettings(rs store.RuntimeSettings) error {
 	if err := validateListenAddr("tunnel_listen", rs.TunnelListen); err != nil {
 		return err
 	}
+	if err := validateOptionalListenAddr("vhost_http_listen", rs.VhostHTTPListen); err != nil {
+		return err
+	}
+	if err := validateOptionalListenAddr("vhost_https_listen", rs.VhostHTTPSListen); err != nil {
+		return err
+	}
 	if rs.PoolTarget <= 0 {
 		return fmt.Errorf("pool_target must be > 0")
 	}
@@ -198,6 +226,14 @@ func validateRuntimeSettings(rs store.RuntimeSettings) error {
 		}
 	}
 	return nil
+}
+
+// validateOptionalListenAddr accepts an empty address (listener disabled).
+func validateOptionalListenAddr(field, addr string) error {
+	if strings.TrimSpace(addr) == "" {
+		return nil
+	}
+	return validateListenAddr(field, addr)
 }
 
 func validateListenAddr(field, addr string) error {

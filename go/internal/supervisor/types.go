@@ -6,6 +6,8 @@ package supervisor
 type ServerConfig struct {
 	GatewayListen     string       `json:"gateway_listen"`
 	TunnelListen      string       `json:"tunnel_listen"`
+	VhostHTTPListen   string       `json:"vhost_http_listen"`
+	VhostHTTPSListen  string       `json:"vhost_https_listen"`
 	PoolTarget        int          `json:"pool_target"`
 	PoolLow           int          `json:"pool_low"`
 	PoolMax           int          `json:"pool_max"`

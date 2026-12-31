@@ -41,6 +41,8 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	defaults := store.RuntimeSettings{
 		GatewayListen:     cfg.GatewayListen,
 		TunnelListen:      cfg.TunnelListen,
+		VhostHTTPListen:   cfg.VhostHTTPListen,
+		VhostHTTPSListen:  cfg.VhostHTTPSListen,
 		PoolTarget:        poolTarget,
 		PoolLow:           poolLow,
 		PoolMax:           poolMax,
@@ -54,6 +56,12 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	if defaults.TunnelListen == "" {
 		defaults.TunnelListen = "0.0.0.0:7000"
 	}
+	if defaults.VhostHTTPListen == "" {
+		defaults.VhostHTTPListen = "0.0.0.0:80"
+	}
+	if defaults.VhostHTTPSListen == "" {
+		defaults.VhostHTTPSListen = "0.0.0.0:443"
+	}
 	rs, err := st.EffectiveSettings(defaults)
 	if err != nil {
 		return ServerConfig{}, fmt.Errorf("resolve settings: %w", err)
@@ -62,6 +70,8 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	sc := ServerConfig{
 		GatewayListen:     rs.GatewayListen,
 		TunnelListen:      rs.TunnelListen,
+		VhostHTTPListen:   rs.VhostHTTPListen,
+		VhostHTTPSListen:  rs.VhostHTTPSListen,
 		PoolTarget:        rs.PoolTarget,
 		PoolLow:           rs.PoolLow,
 		PoolMax:           rs.PoolMax,

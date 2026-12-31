@@ -136,12 +136,20 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 ### `mode=port`（端口直达，独占端口）
 
 - 服务端为该隧道**独占绑定**一个公开端口 `bind_port`（1–65535，缺省监听 `0.0.0.0`，可用 `bind_addr` 指定某个地址）。**不嗅探、不解析、不路由**：accept 到连接 → 借一条 work 连接 → 双向裸字节转发（splice）。这是全系统最快的一条路径。
-- `port` 隧道**不参与** 8443 端口的 SNI/Host 路由；`bind_port` 与 `gateway_listen` / `tunnel_listen` / 其它隧道端口冲突时，该隧道 `bind_failed`，**不影响**其它隧道。
+- `port` 隧道**不参与**域名分流入口的 SNI/Host 路由；`bind_port` 与 `tunnel_listen` / 其它隧道端口冲突时，该隧道 `bind_failed`，**不影响**其它隧道。
+- **保留端口**：`80`、`443` 以及当前生效的 `gateway_listen` / `vhost_http_listen` / `vhost_https_listen` 端口永远保留给域名分流入口，`mode=port` 不能占用——API 创建/修改直接 `400 port_reserved`；若绕过 API 下发，`port_errors` 回报 `port_reserved: <port> 是域名分流入口（80/443），port 模式不能占用`。
 - `local` 是客户端拨号目标（如 `127.0.0.1:80`、`127.0.0.1:443`、`127.0.0.1:22`）。
 - `apply` 热生效：新增/删除隧道或改 `bind_port` → 关旧监听、开新监听，**在途连接不断**。
 - 绑定失败（端口占用 / 无权限 <1024 / 非法端口）→ `apply` 仍返回 `ok:true`，但在 `port_errors` 里回报；该隧道统计 `online:false, error:"bind_failed: ..."`（见 §3）。
 - 统计：字节、并发连接数；`requests` 记 0。
 - 可选限制：`ServerConfig.port_range`（如 `"10000-20000"`）非空时，`bind_port` 必须落在范围内，否则 `port_errors` 回报 `port_not_allowed`。
+
+### 域名分流入口（80 / 443）
+
+- `vhost_http_listen`（默认 `0.0.0.0:80`）：明文 HTTP 入口，按 `Host` 查路由表（`http` 模式走 L7 转发，`https` 模式直通字节，其它模式同网关）。
+- `vhost_https_listen`（默认 `0.0.0.0:443`）：TLS 入口，按 SNI 查路由表（`https` 终止直通 / `http` 终止后 L7 / `tcp` SNI 透传；也接受 ALPN `pierce/1` 作为隧道入口）。
+- 两者与 `gateway_listen`（默认 `0.0.0.0:8443`，同端口同时接 HTTP/HTTPS + ALPN 隧道入口）共用同一套路由表与处理逻辑；每个入口单独监听、可单独留空（`""` = 不启用）。
+- **绑定是尽力而为（best-effort）**：vhost 入口绑定失败（如 80/443 被别的服务占用）不阻断 `apply`，记一条 `warn` 日志事件，其余配置照常生效；`gateway_listen` / `tunnel_listen` 绑定失败仍使 `apply` 返回 `bind_failed`。
 
 ### 快路径硬要求（“用尽一切办法加快传输速度”）
 1. **零握手**：绑定直连 = 0 帧直通；多隧道 = 乐观 ATTACH，不等确认即转发首包。
@@ -184,6 +192,8 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 {
   "gateway_listen": "0.0.0.0:8443",
   "tunnel_listen": "0.0.0.0:7000",
+  "vhost_http_listen": "0.0.0.0:80",
+  "vhost_https_listen": "0.0.0.0:443",
   "pool_target": 32,
   "pool_low": 8,
   "pool_max": 128,
@@ -261,8 +271,9 @@ Tunnel = { id:string, name:string, client_id:string, mode:"http"|"https"|"tcp"|"
 Client = { id:string, name:string, online:boolean, remote_addr:string, connected_at:number|null,
            work_conns:number, version:string, created_at:number }
 Cert   = { id:string, domain:string, not_after:number|null, created_at:number }
-Settings = { gateway_listen:string, tunnel_listen:string, pool_target:number, pool_low:number,
-             pool_max:number, http_idle_per_tunnel:number, port_range:string, heartbeat_sec:number }
+Settings = { gateway_listen:string, tunnel_listen:string, vhost_http_listen:string, vhost_https_listen:string,
+             pool_target:number, pool_low:number, pool_max:number, http_idle_per_tunnel:number,
+             port_range:string, heartbeat_sec:number }
 Overview = { server:{uptime_sec:number, gateway_listen:string, tunnel_listen:string,
                      clients_online:number, clients_total:number, tunnels_total:number,
                      tunnels_enabled:number, active_streams:number, rx_bps:number, tx_bps:number},
@@ -274,7 +285,7 @@ Overview = { server:{uptime_sec:number, gateway_listen:string, tunnel_listen:str
 静态资源：`GET /` 及非 `/api` 路径返回 `web/dist`（SPA 回退 index.html）。
 
 **配置的唯一入口是控制台**：`pierced.toml` 只放启动所需的最小项（`listen`、`data_dir`、`rust_bin`、`web_dir`、首次启动的 `admin_*`）；
-其余运行参数（`gateway_listen`、`tunnel_listen`、池参数、`port_range`、`heartbeat_sec`）在控制台「设置」里改，写 SQLite 后立刻 `apply`。
+其余运行参数（`gateway_listen`、`tunnel_listen`、`vhost_http_listen`、`vhost_https_listen`、池参数、`port_range`、`heartbeat_sec`）在控制台「设置」里改，写 SQLite 后立刻 `apply`。
 `pierced.toml` 里的同名字段只作为首次启动的默认值（settings 表为空时采用）。
 
 ---

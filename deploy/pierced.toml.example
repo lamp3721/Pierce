@@ -4,6 +4,8 @@ data_dir        = "./data"          # SQLite、证书、JWT 密钥、控制口 s
 rust_bin        = "./pierce-server"  # 数据面服务端二进制
 gateway_listen  = "0.0.0.0:8443"   # 公开网关端口（按 SNI/Host 路由）
 tunnel_listen   = "0.0.0.0:7000"   # 客户端接入端口（也可用 8443 + ALPN pierce/1）
+vhost_http_listen  = "0.0.0.0:80"   # 域名分流入口：明文 HTTP 按 Host（留空 = 不启用）
+vhost_https_listen = "0.0.0.0:443"  # 域名分流入口：HTTPS 按 SNI（留空 = 不启用）
 admin_user      = "admin"
 admin_password  = "admin123"        # 首次启动写入 SQLite，登录后请在控制台改密码
 web_dir         = "./web"           # 控制台静态产物

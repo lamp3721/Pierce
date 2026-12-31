@@ -7,6 +7,8 @@ services:
     container_name: pierce-server
     restart: unless-stopped
     ports:
+      - "80:80"       # 域名分流入口（明文 HTTP 按 Host）
+      - "443:443"     # 域名分流入口（HTTPS 按 SNI）
       - "8080:8080"   # 控制台 + REST API
       - "8443:8443"   # 公开网关（SNI/Host 路由；也可作 ALPN pierce/1 隧道入口）
       - "7000:7000"   # 客户端接入

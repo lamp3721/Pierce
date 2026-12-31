@@ -12,6 +12,16 @@ pub fn default_tunnel_listen() -> String {
     "0.0.0.0:7000".to_string()
 }
 
+/// Vhost entry for plain HTTP (domain routing by Host). Empty disables it.
+pub fn default_vhost_http_listen() -> String {
+    "0.0.0.0:80".to_string()
+}
+
+/// Vhost entry for HTTPS (domain routing by SNI). Empty disables it.
+pub fn default_vhost_https_listen() -> String {
+    "0.0.0.0:443".to_string()
+}
+
 pub fn default_heartbeat_sec() -> u64 {
     15
 }
@@ -132,6 +142,12 @@ pub struct ServerConfig {
     pub gateway_listen: String,
     #[serde(default = "default_tunnel_listen")]
     pub tunnel_listen: String,
+    /// Domain-routing entry for plain HTTP (`:80`). Empty = disabled.
+    #[serde(default = "default_vhost_http_listen")]
+    pub vhost_http_listen: String,
+    /// Domain-routing entry for HTTPS (`:443`). Empty = disabled.
+    #[serde(default = "default_vhost_https_listen")]
+    pub vhost_https_listen: String,
     /// Idle work connections a client pre-builds and keeps warm.
     #[serde(default = "default_pool_target")]
     pub pool_target: u32,
@@ -164,6 +180,8 @@ impl Default for ServerConfig {
         ServerConfig {
             gateway_listen: default_gateway_listen(),
             tunnel_listen: default_tunnel_listen(),
+            vhost_http_listen: default_vhost_http_listen(),
+            vhost_https_listen: default_vhost_https_listen(),
             pool_target: default_pool_target(),
             pool_low: default_pool_low(),
             pool_max: default_pool_max(),

@@ -42,6 +42,11 @@ const listenErr = (v: string) => {
   return '';
 };
 
+const optionalListenErr = (v: string) => {
+  if (!v) return '';
+  return listenErr(v);
+};
+
 const portRangeErr = (v: string) => {
   if (!v) return '';
   const m = /^(\d{1,5})-(\d{1,5})$/.exec(v);
@@ -57,14 +62,28 @@ const GROUPS: GroupDef[] = [
   {
     id: 'gateway',
     title: '网关',
-    subtitle: '公开侧只暴露一个端口，按 Host / SNI 路由到内网服务',
+    subtitle: '按域名（Host / SNI）分流：80/443 是标准入口，8443 是合并入口',
     icon: Globe,
     fields: [
+      {
+        key: 'vhost_http_listen',
+        kind: 'text',
+        example: '0.0.0.0:80',
+        hint: '域名分流入口（明文 HTTP）：按 Host 路由到 http / https 模式的隧道；留空 = 不启用',
+        validate: optionalListenErr,
+      },
+      {
+        key: 'vhost_https_listen',
+        kind: 'text',
+        example: '0.0.0.0:443',
+        hint: '域名分流入口（HTTPS）：按 SNI 路由到 https / http / tcp 模式的隧道；留空 = 不启用',
+        validate: optionalListenErr,
+      },
       {
         key: 'gateway_listen',
         kind: 'text',
         example: '0.0.0.0:8443',
-        hint: '对外唯一的公开端口：HTTPS 终止、SNI 路由、明文 HTTP 都从这里进',
+        hint: '合并入口：同一端口同时接 HTTPS 终止、SNI 路由、明文 HTTP（还可兼作 ALPN 隧道入口）',
         validate: listenErr,
       },
       {
@@ -122,7 +141,7 @@ const GROUPS: GroupDef[] = [
         key: 'port_range',
         kind: 'text',
         example: '10000-20000（留空 = 不限制）',
-        hint: 'port 模式的 bind_port 必须落在该范围，否则报 bind_failed: port_not_allowed',
+        hint: 'port 模式的 bind_port 必须落在该范围，否则报 port_not_allowed；80/443 与网关/分流入口端口永远保留，port 模式不能占用',
         validate: portRangeErr,
       },
     ],
@@ -149,6 +168,8 @@ const ALL_FIELDS = GROUPS.flatMap((g) => g.fields);
 const toDraft = (s: Settings): Record<SettingKey, string> => ({
   gateway_listen: s.gateway_listen,
   tunnel_listen: s.tunnel_listen,
+  vhost_http_listen: s.vhost_http_listen,
+  vhost_https_listen: s.vhost_https_listen,
   pool_target: String(s.pool_target),
   pool_low: String(s.pool_low),
   pool_max: String(s.pool_max),

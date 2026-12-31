@@ -24,6 +24,8 @@ function seedSeries(): SeriesPoint[] {
 const DEFAULT_SETTINGS: Settings = {
   gateway_listen: '0.0.0.0:8443',
   tunnel_listen: '0.0.0.0:7000',
+  vhost_http_listen: '0.0.0.0:80',
+  vhost_https_listen: '0.0.0.0:443',
   pool_target: 32,
   pool_low: 8,
   pool_max: 128,

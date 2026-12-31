@@ -4,6 +4,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -18,6 +19,8 @@ type Config struct {
 	RustBin           string `toml:"rust_bin"`
 	GatewayListen     string `toml:"gateway_listen"`
 	TunnelListen      string `toml:"tunnel_listen"`
+	VhostHTTPListen   string `toml:"vhost_http_listen"`
+	VhostHTTPSListen  string `toml:"vhost_https_listen"`
 	AdminUser         string `toml:"admin_user"`
 	AdminPassword     string `toml:"admin_password"`
 	PoolTarget        int    `toml:"pool_target"`
@@ -37,6 +40,8 @@ func Default() *Config {
 		RustBin:           "../rust/target/release/pierce-server",
 		GatewayListen:     "0.0.0.0:8443",
 		TunnelListen:      "0.0.0.0:7000",
+		VhostHTTPListen:   "0.0.0.0:80",
+		VhostHTTPSListen:  "0.0.0.0:443",
 		AdminUser:         "admin",
 		AdminPassword:     "admin123",
 		PoolTarget:        32,
@@ -115,6 +120,26 @@ func applyEnv(cfg *Config) error {
 	return nil
 }
 
+// validateOptionalListen accepts an empty address (listener disabled) or host:port.
+func validateOptionalListen(field, addr string) error {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return nil
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("%s must be in host:port format (or empty to disable)", field)
+	}
+	if strings.ContainsAny(host, " \t") {
+		return fmt.Errorf("%s has an invalid host", field)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("%s must have a port between 1 and 65535", field)
+	}
+	return nil
+}
+
 // Validate checks the invariants required by the data plane.
 func (c *Config) Validate() error {
 	if c.Listen == "" {
@@ -128,6 +153,12 @@ func (c *Config) Validate() error {
 	}
 	if c.TunnelListen == "" {
 		return fmt.Errorf("tunnel_listen must not be empty")
+	}
+	if err := validateOptionalListen("vhost_http_listen", c.VhostHTTPListen); err != nil {
+		return err
+	}
+	if err := validateOptionalListen("vhost_https_listen", c.VhostHTTPSListen); err != nil {
+		return err
 	}
 	if c.PoolTarget <= 0 {
 		return fmt.Errorf("pool_target must be > 0")

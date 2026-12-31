@@ -80,6 +80,10 @@ struct ListenerTask {
 struct Listeners {
     gateway: Option<ListenerTask>,
     tunnel: Option<ListenerTask>,
+    /// `:80`-style vhost entry (plain HTTP, Host routing). Best-effort bind.
+    vhost_http: Option<ListenerTask>,
+    /// `:443`-style vhost entry (TLS, SNI routing). Best-effort bind.
+    vhost_https: Option<ListenerTask>,
     ports: HashMap<String, PortListener>,
 }
 
@@ -113,6 +117,8 @@ fn bind_listeners(addr: &str, n: usize) -> std::io::Result<Vec<TcpListener>> {
 enum ListenerKind {
     Gateway,
     Tunnel,
+    VhostHttp,
+    VhostHttps,
 }
 
 pub struct ServerState {
@@ -206,13 +212,17 @@ impl ServerState {
         let client_ids: Vec<String> = cfg.clients.iter().map(|c| c.id.clone()).collect();
 
         // --- bind changed listeners first (so failure leaves us untouched) --
-        let (cur_gw, cur_tl) = {
+        let (cur_gw, cur_tl, cur_vh, cur_vs) = {
             let l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
             (
                 l.gateway.as_ref().map(|t| t.addr.clone()),
                 l.tunnel.as_ref().map(|t| t.addr.clone()),
+                l.vhost_http.as_ref().map(|t| t.addr.clone()),
+                l.vhost_https.as_ref().map(|t| t.addr.clone()),
             )
         };
+        let vh_addr = cfg.vhost_http_listen.trim().to_string();
+        let vs_addr = cfg.vhost_https_listen.trim().to_string();
         let new_gw = if cur_gw.as_deref() != Some(cfg.gateway_listen.as_str()) {
             Some(
                 bind_listeners(&cfg.gateway_listen, accept_loops()).map_err(|e| {
@@ -234,8 +244,53 @@ impl ServerState {
         } else {
             None
         };
+        // Vhost entries (`:80` / `:443`): binding is best-effort. If the port
+        // is taken (e.g. by another web server) the rest of the config still
+        // applies and the failure is surfaced as a warning event.
+        let bind_vhost = |addr: &str, label: &str| -> Option<Option<Vec<TcpListener>>> {
+            if addr.is_empty() {
+                return Some(None);
+            }
+            match bind_listeners(addr, accept_loops()) {
+                Ok(l) => Some(Some(l)),
+                Err(e) => {
+                    tracing::warn!(listen = %addr, error = %e, "vhost listener bind failed");
+                    self.log_event("warn", &format!("{label} {addr}: {e}"));
+                    Some(None)
+                }
+            }
+        };
+        let new_vh = if cur_vh.as_deref() != Some(vh_addr.as_str()) && !vh_addr.is_empty() {
+            bind_vhost(&vh_addr, "vhost http")
+        } else if vh_addr.is_empty() && cur_vh.is_some() {
+            Some(None)
+        } else {
+            None
+        };
+        let new_vs = if cur_vs.as_deref() != Some(vs_addr.as_str()) && !vs_addr.is_empty() {
+            bind_vhost(&vs_addr, "vhost https")
+        } else if vs_addr.is_empty() && cur_vs.is_some() {
+            Some(None)
+        } else {
+            None
+        };
         let port_range = ports::parse_port_range(&cfg.port_range)
             .map_err(|e| ApplyError::new("invalid_config", e))?;
+
+        // Ports owned by the domain-routing entries are never available to
+        // `mode=port` tunnels: 80/443 (HTTP/HTTPS vhost) plus the configured
+        // gateway / vhost listener ports.
+        let mut reserved_ports: std::collections::HashSet<u16> =
+            [80u16, 443u16].into_iter().collect();
+        for a in [
+            cfg.gateway_listen.as_str(),
+            vh_addr.as_str(),
+            vs_addr.as_str(),
+        ] {
+            if let Some(p) = a.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()) {
+                reserved_ports.insert(p);
+            }
+        }
 
         let active = Arc::new(ActiveConfig {
             pool_target: cfg.pool_target.max(1),
@@ -282,6 +337,13 @@ impl ServerState {
                 port_errors.insert(
                     t.name.clone(),
                     "bind_failed: missing or invalid bind_port".to_string(),
+                );
+                continue;
+            }
+            if reserved_ports.contains(&port) {
+                port_errors.insert(
+                    t.name.clone(),
+                    format!("port_reserved: {port} 是域名分流入口（80/443），port 模式不能占用"),
                 );
                 continue;
             }
@@ -371,6 +433,30 @@ impl ServerState {
                 &format!("tunnel listening on {}", cfg.tunnel_listen),
             );
         }
+        if let Some(l) = new_vh {
+            let ok = l.is_some();
+            self.replace_listener(
+                ListenerKind::VhostHttp,
+                l.unwrap_or_default(),
+                vh_addr.clone(),
+            )
+            .await;
+            if ok {
+                self.log_event("info", &format!("vhost http listening on {vh_addr}"));
+            }
+        }
+        if let Some(l) = new_vs {
+            let ok = l.is_some();
+            self.replace_listener(
+                ListenerKind::VhostHttps,
+                l.unwrap_or_default(),
+                vs_addr.clone(),
+            )
+            .await;
+            if ok {
+                self.log_event("info", &format!("vhost https listening on {vs_addr}"));
+            }
+        }
 
         // --- nudge clients to rebuild their idle pools --------------------
         for id in &client_ids {
@@ -412,16 +498,21 @@ impl ServerState {
     ) {
         let cancel = CancellationToken::new();
         let mut handles = Vec::new();
+        let is_gateway = matches!(
+            kind,
+            ListenerKind::Gateway | ListenerKind::VhostHttp | ListenerKind::VhostHttps
+        );
         for listener in listeners {
             let st = self.clone();
             let c2 = cancel.clone();
-            let h = match kind {
-                ListenerKind::Gateway => tokio::spawn(async move {
+            let h = if is_gateway {
+                tokio::spawn(async move {
                     gateway::run_gateway(listener, st, c2).await;
-                }),
-                ListenerKind::Tunnel => tokio::spawn(async move {
+                })
+            } else {
+                tokio::spawn(async move {
                     tunnel::run_tunnel(listener, st, c2).await;
-                }),
+                })
             };
             handles.push(h);
         }
@@ -430,12 +521,18 @@ impl ServerState {
             let slot = match kind {
                 ListenerKind::Gateway => &mut l.gateway,
                 ListenerKind::Tunnel => &mut l.tunnel,
+                ListenerKind::VhostHttp => &mut l.vhost_http,
+                ListenerKind::VhostHttps => &mut l.vhost_https,
             };
-            slot.replace(ListenerTask {
-                addr,
-                cancel,
-                handles,
-            })
+            if handles.is_empty() {
+                slot.take()
+            } else {
+                slot.replace(ListenerTask {
+                    addr,
+                    cancel,
+                    handles,
+                })
+            }
         };
         if let Some(old) = old {
             old.cancel.cancel();

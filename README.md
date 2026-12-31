@@ -8,7 +8,7 @@
 
 ## 特性
 
-- **单端口网关**：默认只暴露 `:8443`（也支持纯 HTTP `:8080`），按 SNI / Host 路由到内网多个服务；一个端口还能兼作隧道入口（TLS ALPN `pierce/1`），防火墙只开一个口。
+- **按域名分流的网关**：`vhost_http_listen`（默认 `:80`，按 Host）与 `vhost_https_listen`（默认 `:443`，按 SNI）是标准入口，把请求分流到各隧道的域名；另有合并入口 `gateway_listen`（默认 `:8443`，同一端口同时接 HTTP/HTTPS，还能兼作隧道入口 ALPN `pierce/1`）。**80/443（以及网关/分流入口端口）永远保留给域名分流，`port` 模式不能占用**。
 - **四档隧道模式**：`port` 端口直达 / `tcp` SNI 透传 / `https` 终止后字节直通（默认）/ `http` L7 转发——按「要不要解析 HTTP」付费，默认不解析。
 - **连接池零握手**：客户端启动即建满 `pool_target`(32) 条 work 连接；单隧道客户端是**绑定直连**（预拨内网，网关零帧 `splice` 直通），多隧道是**乐观 ATTACH**（不等确认就转发首包）。新连接 0 额外 RTT。
 - **网页快**：直通路径双向 `splice(2)` 零拷贝、`TCP_NODELAY`/`TCP_QUICKACK`/`SO_REUSEPORT`/backlog ≥ 4096、TLS 1.3 会话复用、响应流式不整包缓冲、`mode=http` 有按隧道的 keep-alive 复用池（下个请求不重拨内网）。
@@ -35,9 +35,9 @@
 
 | mode | 入口 | 边缘做什么 | 内网侧 | 适用 |
 |---|---|---|---|---|
-| `https`（默认） | `:8443` + SNI | 托管证书终止 TLS，随后**字节直通**（不解析 HTTP） | 明文 HTTP | 内网只有 HTTP、要对外 HTTPS |
-| `http` | `:8443` + SNI/Host | 终止 TLS + **解析 HTTP**（h2/h1），补 `X-Forwarded-*`、按 `path_prefix` 路由 | HTTP/1.1（复用池） | 要 h2 / path 路由 / 转发头 |
-| `tcp` | `:8443` + SNI | **TLS 透传**（端到端加密，证书在内网） | 自带证书的 HTTPS / 任意 TLS | 内网自己能上 TLS |
+| `https`（默认） | `:443`（或 `:8443`）+ SNI | 托管证书终止 TLS，随后**字节直通**（不解析 HTTP） | 明文 HTTP | 内网只有 HTTP、要对外 HTTPS |
+| `http` | `:80` / `:443`（或 `:8443`）+ SNI/Host | 终止 TLS + **解析 HTTP**（h2/h1），补 `X-Forwarded-*`、按 `path_prefix` 路由 | HTTP/1.1（复用池） | 要 h2 / path 路由 / 转发头 |
+| `tcp` | `:443`（或 `:8443`）+ SNI | **TLS 透传**（端到端加密，证书在内网） | 自带证书的 HTTPS / 任意 TLS | 内网自己能上 TLS |
 | `port` | 独占 `bind_port` | accept 即搬字节，**不嗅探、不解析、不路由** | 任意 TCP 端口 | 端口 1:1 映射：SSH / DB / RDP / 裸 80、443 |
 
 ---
@@ -84,7 +84,7 @@ bash scripts/e2e.sh
 ```bash
 # 服务端
 docker run -d --name pierce-server \
-  -p 8080:8080 -p 8443:8443 -p 7000:7000 \
+  -p 80:80 -p 443:443 -p 8080:8080 -p 8443:8443 -p 7000:7000 \
   -v /opt/pierce-server/data:/data \
   -e PIERCE_ADMIN_PASSWORD=change-me \
   ghcr.io/lamp3721/pierce-server:latest
@@ -105,7 +105,7 @@ docker build -f Dockerfile.client -t pierce-client:local .
 > Portainer 里没有 shell 的 `$PWD`，请把 `-v` 左边写成宿主机绝对路径（如 `/opt/pierce-server/data:/data`、`/opt/pierce-client:/etc/pierce`），或改用命名卷。
 
 服务端镜像里：`/usr/local/bin/pierced`、`/usr/local/bin/pierce-server`、`/app/web`（控制台产物），配置 `/etc/pierce/pierced.toml`，数据卷 `/data`。
-端口：`8080` 控制台 / `8443` 公开网关 / `7000` 客户端接入 / 客户端 `8081` 本地配置 WebUI；`mode=port` 的独占端口按需再映射（如 `-p 2222:2222`）。
+端口：`80` + `443` 域名分流入口 / `8443` 合并网关 / `8080` 控制台 / `7000` 客户端接入 / 客户端 `8081` 本地配置 WebUI；`mode=port` 的独占端口按需再映射（如 `-p 2222:2222`）。
 
 ### 二进制发布版（两个包）
 
@@ -147,7 +147,7 @@ admin_user      = "admin"           # 仅首次启动写入 SQLite（bcrypt）�
 admin_password  = "admin123"
 ```
 
-> **配置的唯一入口是控制台**：启动后打开 `http://127.0.0.1:8080`，在「**设置**」里改 `gateway_listen` / `tunnel_listen` / `pool_target` / `pool_low` / `pool_max` / `http_idle_per_tunnel` / `port_range` / `heartbeat_sec`（`PUT /api/settings`，写 SQLite 后立刻 `apply` 热生效）；在「隧道 / 客户端 / 证书」页管理对应资源。
+> **配置的唯一入口是控制台**：启动后打开 `http://127.0.0.1:8080`，在「**设置**」里改 `vhost_http_listen` / `vhost_https_listen` / `gateway_listen` / `tunnel_listen` / `pool_target` / `pool_low` / `pool_max` / `http_idle_per_tunnel` / `port_range` / `heartbeat_sec`（`PUT /api/settings`，写 SQLite 后立刻 `apply` 热生效）；在「隧道 / 客户端 / 证书」页管理对应资源。
 > `pierced.toml` 里的同名运行字段（`gateway_listen`、`pool_*` 等）只作为**首次启动的默认值**（settings 表为空时采用），不必手改；也可用 REST 等价操作：`GET/PUT /api/settings`、`POST /api/auth/password`。
 
 `client.toml`（服务端 `CONFIG` 帧优先，这里只是兜底）：

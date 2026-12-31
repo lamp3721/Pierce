@@ -831,6 +831,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	}
 	want := api.SettingsDTO{
 		GatewayListen: "0.0.0.0:8443", TunnelListen: "0.0.0.0:7000",
+		VhostHTTPListen: "0.0.0.0:80", VhostHTTPSListen: "0.0.0.0:443",
 		PoolTarget: 32, PoolLow: 8, PoolMax: 128,
 		HTTPIdlePerTunnel: 32, PortRange: "", HeartbeatSec: 15,
 	}

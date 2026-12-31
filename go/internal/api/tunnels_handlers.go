@@ -131,6 +131,11 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if f.mode == "port" && s.portReserved(*f.bindPort) {
+		writeError(w, http.StatusBadRequest, "port_reserved",
+			fmt.Sprintf("bind_port %d 保留给域名分流入口（80/443），port 模式不能占用", *f.bindPort))
+		return
+	}
 	if f.mode == "port" && !s.portAllowed(*f.bindPort) {
 		writeError(w, http.StatusBadRequest, "port_not_allowed",
 			fmt.Sprintf("bind_port %d is not within port_range %q", *f.bindPort, s.effectivePortRange()))
@@ -212,6 +217,11 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := f.applyDefaults(existingMode); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if f.mode == "port" && s.portReserved(*f.bindPort) {
+		writeError(w, http.StatusBadRequest, "port_reserved",
+			fmt.Sprintf("bind_port %d 保留给域名分流入口（80/443），port 模式不能占用", *f.bindPort))
 		return
 	}
 	if f.mode == "port" && !s.portAllowed(*f.bindPort) {

@@ -2,7 +2,9 @@ package api
 
 import (
 	"log/slog"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"pierce/pierced/internal/auth"
@@ -108,4 +110,26 @@ func (s *Server) effectivePortRange() string {
 
 func (s *Server) portAllowed(port int) bool {
 	return config.PortRangeAllows(s.effectivePortRange(), port)
+}
+
+// portReserved reports whether port is owned by a domain-routing entry:
+// 80/443 (the vhost HTTP/HTTPS entries) or the configured gateway / vhost
+// listen ports. `mode=port` tunnels can never bind them.
+func (s *Server) portReserved(port int) bool {
+	if port == 80 || port == 443 {
+		return true
+	}
+	var addrs []string
+	if rs, err := s.effectiveSettings(); err == nil {
+		addrs = []string{rs.GatewayListen, rs.VhostHTTPListen, rs.VhostHTTPSListen}
+	} else if s.cfg != nil {
+		addrs = []string{s.cfg.GatewayListen, s.cfg.VhostHTTPListen, s.cfg.VhostHTTPSListen}
+	}
+	want := strconv.Itoa(port)
+	for _, a := range addrs {
+		if _, p, err := net.SplitHostPort(strings.TrimSpace(a)); err == nil && p == want {
+			return true
+		}
+	}
+	return false
 }
