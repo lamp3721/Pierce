@@ -53,8 +53,10 @@ export function VersionStrip({ version }: VersionStripProps) {
   if (!version) return null;
 
   const info = override ?? version;
+  // 服务端字段可能缺失（旧版本后端 / SSE 帧被裁剪），一律先兜底成字符串，
+  // 否则 .trim() 会抛异常并让整棵树被 ErrorBoundary 换掉。
   const busy = info.state === 'checking' || info.state === 'updating';
-  const error = info.last_error.trim();
+  const error = (info.last_error ?? '').trim();
   // failed 且拿不到最新版本 = 清单拉取失败（不是更新失败），文案要与「更新失败」区分开
   const checkFailed = info.state === 'failed' && !info.latest_version;
   const meta = checkFailed

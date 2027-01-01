@@ -1,6 +1,6 @@
 /** 版本号归一化：去两端空白与 v 前缀，分段数字去前导零，非数字段忽略大小写 */
-export function normVersion(raw: string): string {
-  const s = raw.trim().replace(/^v/i, '').trim();
+export function normVersion(raw: string | null | undefined): string {
+  const s = (raw ?? '').trim().replace(/^v/i, '').trim();
   if (!s) return '';
   return s
     .split('.')
@@ -34,8 +34,8 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-/** 客户端版本不旧于清单版本（相等或本地更新都视为无需更新） */
-export function isVersionUpToDate(current: string, latest: string): boolean {
+/** 客户端版本不旧于清单版本（相等或本地更新都视为无需更新）；任一侧缺失则视为「不是最新」 */
+export function isVersionUpToDate(current: string | null | undefined, latest: string | null | undefined): boolean {
   const c = normVersion(current);
   const l = normVersion(latest);
   if (!c || !l) return false;

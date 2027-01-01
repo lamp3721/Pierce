@@ -196,10 +196,14 @@ export function subscribeEvents(
       else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
     }
     if (!dataLines.length) return;
-    // version 事件与 stats 同一条连接推送，形状不同，分开解析
+    // version 事件与 stats 同一条连接推送，形状不同，分开解析。
+    // 服务端（Go events.go）推的是 {"version": VersionInfo}，与 GET /api/version
+    // 同形；这里必须拆掉外层 version，否则各字段都是 undefined。
     if (event === 'version') {
       try {
-        onVersion?.(JSON.parse(dataLines.join('\n')) as VersionInfo);
+        const raw = JSON.parse(dataLines.join('\n')) as VersionInfo | { version?: VersionInfo };
+        const payload = (raw as { version?: VersionInfo }).version ?? (raw as VersionInfo);
+        if (payload && typeof payload === 'object') onVersion?.(payload);
       } catch {
         /* 忽略坏帧 */
       }
