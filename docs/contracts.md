@@ -628,6 +628,8 @@ webhook URL 不写死，只来自仓库 Variables；非 2xx 响应使工作流�
   - `DELETE /api/clients/{id}/update` → 204 取消尚未执行的指令（已上报 `updating` 后无法撤销 → 409 `update_in_progress`）。
 - **独立性**：服务端自更新 `pierce-server`（§7.3）与客户端下发是两条独立路径——只共用 manifest 拉取/解析与 `FindTarget`/资产查找，客户端下发不触碰 `rust_bin` 二进制、不改变 `/api/version` 状态机。两条路径读不同的版本字段：服务端看 `server_version`，客户端看 `client_version`；客户端包名里的版本也是 `client_version`。
 
+- **传输与来源**：**清单必须 `https://`**（`update_url` 是信任根，客户端拒绝 `http://` 清单）；**发布包下载允许 `http://` 与 `https://`**。服务端下发的指令 `url` 由 `<update_base_url>/update/<包名>` 拼出，`update_base_url` 允许 `http://`（控制台自身也常是 HTTP），因此客户端对自托管 http 包必须能下载。方案放宽不降级完整性：下载到的包一律先校验 `sha256`（可选 `size`），校验失败不替换任何文件；不支持 scheme 报错 `update download url must use http:// or https://`。
+
 #### 7.6.1 客户端启动器 `pierce-client-init`（Rust，生命绑定监督）
 
 客户端进程链：`pierce-client-init`（常驻启动器，Rust）→ `pierce-client`。启动器与客户端**同生共死**：它只在“客户端要求重启”时主动重启，其余情况让整个单元一起下线，交给 systemd / docker 的外部监督者。

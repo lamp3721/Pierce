@@ -36,6 +36,13 @@
 //! Schema 1 `version` is still accepted as a fallback for old manifests and
 //! rollbacks; `server_version` / `client_version` win when present. Schema 2
 //! remains supported (both version fields required).
+//!
+//! Transport rules: the **manifest itself must be `https://`** (its `update_url`
+//! is the trust root), while **release archives may be downloaded over
+//! `http://` or `https://`** — a self-hosted mirror (`<update_base_url>/update/…`)
+//! is commonly plain HTTP. Archive integrity never depends on the transport:
+//! the downloaded bytes are always checked against the manifest/directive
+//! `sha256` before the binary is replaced.
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -234,9 +241,14 @@ pub async fn fetch_manifest(url: &str, timeout: Duration) -> Result<Manifest> {
     parse_manifest(&bytes).with_context(|| format!("read manifest from {url}"))
 }
 
-/// Download an artifact to memory (HTTPS only).
+/// Download a release archive to memory.
+///
+/// Unlike the manifest (HTTPS only), the archive may be fetched over `http://`
+/// or `https://`: self-hosted update mirrors are commonly plain HTTP. The
+/// archive is still verified against the manifest/directive `sha256` before it
+/// is installed, so integrity does not depend on the transport.
 pub async fn download(url: &str, timeout: Duration) -> Result<Vec<u8>> {
-    fetch_https(url, timeout).await
+    fetch_download(url, timeout).await
 }
 
 /// sha256 hex digest of `data`.
@@ -906,19 +918,42 @@ impl UpdateRunner {
 }
 
 // ---------------------------------------------------------------------------
-// HTTPS fetch
+// HTTP(S) fetch
 // ---------------------------------------------------------------------------
 
-struct ParsedUrl {
+/// Scheme of a parsed update URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlScheme {
+    Http,
+    Https,
+}
+
+#[derive(Debug)]
+pub struct ParsedUrl {
+    scheme: UrlScheme,
     host: String,
     port: u16,
     target: String,
 }
 
-fn parse_https_url(url: &str) -> Result<ParsedUrl> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| anyhow!("update url must use https://"))?;
+/// Parse an update URL.
+///
+/// `allow_http` is `false` for the manifest (HTTPS only, contract §7.6) and
+/// `true` for release archives: a self-hosted mirror is usually plain HTTP,
+/// and archive integrity is enforced by sha256 rather than by the transport.
+fn parse_url(url: &str, allow_http: bool) -> Result<ParsedUrl> {
+    let (scheme, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (UrlScheme::Https, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        if !allow_http {
+            bail!("update url must use https://");
+        }
+        (UrlScheme::Http, rest)
+    } else if allow_http {
+        bail!("update download url must use http:// or https://");
+    } else {
+        bail!("update url must use https://");
+    };
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
@@ -930,20 +965,35 @@ fn parse_https_url(url: &str) -> Result<ParsedUrl> {
     if userinfo.is_some() {
         bail!("userinfo in update url is not supported");
     }
+    let default_port = match scheme {
+        UrlScheme::Https => 443,
+        UrlScheme::Http => 80,
+    };
     let (host, port) = match hostport.rfind(':') {
         Some(i) if hostport[i + 1..].parse::<u16>().is_ok() => {
             (&hostport[..i], hostport[i + 1..].parse::<u16>()?)
         }
-        _ => (hostport, 443),
+        _ => (hostport, default_port),
     };
     if host.is_empty() {
         bail!("empty host in update url");
     }
     Ok(ParsedUrl {
+        scheme,
         host: host.to_string(),
         port,
         target: path.to_string(),
     })
+}
+
+/// Manifest URL: HTTPS only.
+fn parse_https_url(url: &str) -> Result<ParsedUrl> {
+    parse_url(url, false)
+}
+
+/// Archive download URL: `http://` or `https://`.
+pub fn parse_download_url(url: &str) -> Result<ParsedUrl> {
+    parse_url(url, true)
 }
 
 fn root_store() -> Result<RootCertStore> {
@@ -967,56 +1017,79 @@ fn root_store() -> Result<RootCertStore> {
     Ok(roots)
 }
 
-/// Minimal HTTPS GET returning the whole response body.
-pub async fn fetch_https(url: &str, timeout: Duration) -> Result<Vec<u8>> {
-    let u = parse_https_url(url)?;
+/// One GET on an established connection; returns the whole body.
+async fn http_get_body<IO>(io: IO, host: &str, target: &str) -> Result<Vec<u8>>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+        .await
+        .context("http handshake")?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(target.to_string())
+        .header("host", host)
+        .body(Empty::<Bytes>::new())
+        .context("build request")?;
+    let resp = sender.send_request(req).await.context("send request")?;
+    if !resp.status().is_success() {
+        bail!("update fetch {target}: HTTP {}", resp.status());
+    }
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .context("read response body")?
+        .to_bytes();
+    if body.len() as u64 > MAX_ARCHIVE {
+        bail!("update payload too large ({} bytes)", body.len());
+    }
+    Ok(body.to_vec())
+}
+
+async fn fetch_url(u: ParsedUrl, timeout: Duration) -> Result<Vec<u8>> {
     let fut = async move {
         let addr = format!("{}:{}", u.host, u.port);
         let tcp = TcpStream::connect(&addr)
             .await
             .with_context(|| format!("connect {addr}"))?;
-        #[allow(deprecated)] // ring provider + builder, see server::tls::init_crypto_provider
-        let tls_config = ClientConfig::builder()
-            .with_root_certificates(root_store()?)
-            .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(tls_config));
-        let name = ServerName::try_from(u.host.clone())
-            .map_err(|e| anyhow!("bad update host {}: {e}", u.host))?;
-        let tls = connector
-            .connect(name, tcp)
-            .await
-            .context("tls handshake")?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-            .await
-            .context("http handshake")?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let target_path = u.target.clone();
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(target_path)
-            .header("host", u.host)
-            .body(Empty::<Bytes>::new())
-            .context("build request")?;
-        let resp = sender.send_request(req).await.context("send request")?;
-        if !resp.status().is_success() {
-            bail!("update fetch {}: HTTP {}", u.target, resp.status());
+        let host = u.host.clone();
+        let target = u.target.clone();
+        match u.scheme {
+            UrlScheme::Https => {
+                #[allow(deprecated)]
+                // ring provider + builder, see server::tls::init_crypto_provider
+                let tls_config = ClientConfig::builder()
+                    .with_root_certificates(root_store()?)
+                    .with_no_client_auth();
+                let connector = TlsConnector::from(Arc::new(tls_config));
+                let name = ServerName::try_from(host.clone())
+                    .map_err(|e| anyhow!("bad update host {host}: {e}"))?;
+                let tls = connector
+                    .connect(name, tcp)
+                    .await
+                    .context("tls handshake")?;
+                http_get_body(tls, &host, &target).await
+            }
+            UrlScheme::Http => http_get_body(tcp, &host, &target).await,
         }
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .context("read response body")?
-            .to_bytes();
-        if body.len() as u64 > MAX_ARCHIVE {
-            bail!("update payload too large ({} bytes)", body.len());
-        }
-        Ok(body.to_vec())
     };
     tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| anyhow!("update fetch timed out after {}s", timeout.as_secs()))?
+}
+
+/// Minimal HTTPS GET returning the whole response body (manifest path).
+pub async fn fetch_https(url: &str, timeout: Duration) -> Result<Vec<u8>> {
+    fetch_url(parse_https_url(url)?, timeout).await
+}
+
+/// Archive download: `http://` or `https://`.
+async fn fetch_download(url: &str, timeout: Duration) -> Result<Vec<u8>> {
+    fetch_url(parse_download_url(url)?, timeout).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1661,6 +1734,59 @@ mod tests {
             MANIFEST_JSON_V2.replace("\"server_version\": \"v2.4.0\"", "\"server_version\": \"\"");
         let err = parse_manifest(no_server.as_bytes()).expect_err("missing server_version");
         assert!(err.to_string().contains("no server_version"), "{err}");
+    }
+
+    #[test]
+    fn download_url_accepts_http_and_https() {
+        let h = parse_download_url("http://127.0.0.1:8080/update/pierce-client.tar.gz")
+            .expect("http download url");
+        assert_eq!(h.scheme, UrlScheme::Http);
+        assert_eq!(h.host, "127.0.0.1");
+        assert_eq!(h.port, 8080);
+        assert_eq!(h.target, "/update/pierce-client.tar.gz");
+
+        let s = parse_download_url("https://example.test/a.tgz").expect("https download url");
+        assert_eq!(s.scheme, UrlScheme::Https);
+        assert_eq!(s.port, 443);
+        assert_eq!(s.target, "/a.tgz");
+
+        // Default ports follow the scheme.
+        assert_eq!(
+            parse_download_url("http://example.test/a.tgz")
+                .unwrap()
+                .port,
+            80
+        );
+    }
+
+    #[test]
+    fn download_url_rejects_other_schemes_with_a_clear_error() {
+        for url in [
+            "ftp://example.test/a.tgz",
+            "file:///tmp/a.tgz",
+            "example.test/a",
+        ] {
+            let err = parse_download_url(url).expect_err("unsupported scheme");
+            assert!(
+                err.to_string().contains("http:// or https://"),
+                "{url}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_url_stays_https_only() {
+        let err = parse_https_url("http://127.0.0.1:8080/manifest.json")
+            .expect_err("manifest must be https");
+        assert!(err.to_string().contains("https://"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn fetch_manifest_rejects_http_without_touching_the_network() {
+        let err = fetch_manifest("http://127.0.0.1:9/manifest.json", Duration::from_secs(1))
+            .await
+            .expect_err("http manifest must be rejected");
+        assert!(err.to_string().contains("https://"), "{err}");
     }
 
     #[test]

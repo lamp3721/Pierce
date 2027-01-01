@@ -4168,3 +4168,14 @@ table.data-table tbody tr:hover td:first-child {
     row-gap: 2px;
   }
 }
+
+/* 客户端更新失败原因：单行截断，完整文本在 title 里 */
+.client-update-error {
+  display: block;
+  width: 150px;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #fca5a5;
+}

@@ -52,6 +52,7 @@
 - **双版本号**：服务端版本 = 发布 tag（`v*`，驱动 `pierce-server` 自更新）；客户端版本 = `go/internal/version.ClientVersion`（只有客户端代码变化才 bump，驱动客户端下发指令）。清单为 **schema 2**（`server_version` / `client_version`；解析端兼容 schema 1 仅 `version` 与 schema 1 双字段，便于回滚/读旧清单），两条升级路径各看自己的字段；`/api/version` 的 `current_version` 是服务端版本，`latest_client_version` 是当前可下发的客户端版本。
 - **服务端**：`pierce-server-init` 常驻启动器拉起 `pierced`（**生命绑定**：主体退出码 76 → 启动器立即重启；其它退出码含崩溃 → 启动器同码跟退，由 systemd/docker 重拉，启动器自身无崩溃计数/退避），`pierced` 定时检查更新，**优先用 `update_dir` 里的 `pierce-server-<版本>-<target>.tar.gz`（直接读磁盘，离线可用）**，没有才拉 release 的 `manifest.json`；有新版时先替换 `pierce-server`（sha256 校验、保留 `.bak`、重启失败自动回滚），再原子替换同目录的 `pierced`（备份 `pierced.bak-<旧版本>`）并退出码 76 交给 `pierce-server-init` 立即重启；启动器只在“因 76 重启”这条路径上轮询 `/api/health`，新控制面不健康会自动还原 `.bak` 并写 `rolled_back` 标记，健康则记 `updated` 并清理多余备份。目录只读（如只读挂载）时只更新 `pierce-server`，`note` 提示控制面需重建镜像/手动替换。远程下载支持 `Range` 断点续传 + 3 次重试。
 - **客户端**：服务端可经 `CONFIG.update` 主动下发客户端更新（客户端页「更新」/「全部更新」），客户端下载 → 校验 sha256 → 原子替换 → 重启存活判定 → 失败回滚，并用 `STATS.update` 回报状态；客户端自检定时兜底。
+  传输口径：**清单必须 `https://`**（`update_url` 是信任根）；**发布包可走 `http://` 或 `https://`**——自托管时 `<update_base_url>/update/<包名>` 常是 HTTP（控制台本身也多为 HTTP），客户端同样能下载。放宽 scheme 不降级完整性：下载后仍强制校验清单/指令里的 `sha256`，失败不替换。
 - 完整配置项（`update_*`）、接口、状态机与失败语义以 **`docs/contracts.md` §7** 为准（本文不重复）。
 
 #### 自托管更新包（不依赖 GitHub）

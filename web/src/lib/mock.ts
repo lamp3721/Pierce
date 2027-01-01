@@ -95,8 +95,8 @@ function createState(): MockState {
       created_at: t - 86400 * 2,
       update: {
         state: 'failed',
-        target_version: 'v1.5.0',
-        error: '客户端离线，等待重连后再试',
+        target_version: 'v2.3.1',
+        error: '下载更新包超时（30s），sha256 校验未通过，已保留旧版本，等待下次心跳重试',
         requested_at: t - 3600,
         updated_at: t - 3200,
       },

@@ -295,13 +295,20 @@ export function Clients() {
                 : u.state === 'updated'
                   ? { tone: 'pill--ok', label: `已更新${u.target_version ? ` ${u.target_version}` : ''}`, title: undefined }
                   : { tone: 'pill--err', label: '更新失败', title: u.error || undefined };
+        const failed = u?.state === 'failed';
+        const failReason = failed ? (u?.error?.trim() || '客户端未上报失败原因') : '';
         return (
           <div className="cell-stack client-version-cell">
             <span className="mono">{c.version || '—'}</span>
             {pill && (
-              <span className={`pill client-update-pill ${pill.tone}`.trim()} title={pill.title}>
+              <span className={`pill client-update-pill ${pill.tone}`.trim()} title={failed ? failReason : pill.title}>
                 {active && <span className="spinner" style={{ width: 9, height: 9, borderWidth: 1.5 }} />}
                 {pill.label}
+              </span>
+            )}
+            {failed && (
+              <span className="cell-sub client-update-error" title={failReason}>
+                {failReason}
               </span>
             )}
           </div>
