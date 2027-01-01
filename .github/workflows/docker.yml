@@ -39,7 +39,10 @@ jobs:
           - name: pierce-client
             dockerfile: Dockerfile.client
     steps:
+      # 需要完整历史与 tag：分支构建要用 git tag 回落到最新版本号
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: docker/setup-buildx-action@v3
 
@@ -63,17 +66,28 @@ jobs:
             type=sha,format=short
             type=raw,value=latest,enable={{is_default_branch}}
 
-      # 把镜像 tag 归一成版本号：semver tag（meta 输出 1.4.1）补 v 前缀，
-      # 分支（main 等）输出空串，由 Dockerfile 里的守卫跳过注入、保留默认版本。
+      # 解析要注入二进制的版本号：
+      # - tag 构建（ref v1.4.1）直接用该 tag；
+      # - 分支构建（main，也就是 latest 镜像的来源）回落到仓库里最新的 v* tag，
+      #   否则 latest 镜像里的版本号会退回代码默认值，自更新比对就会错版本。
       - name: 解析注入版本号
         id: ver
         run: |
-          V="${{ steps.meta.outputs.version }}"
-          case "$V" in
-            v[0-9]*) echo "version=${V}" >> "$GITHUB_OUTPUT" ;;
-            [0-9]*)  echo "version=v${V}" >> "$GITHUB_OUTPUT" ;;
-            *)       echo "version=" >> "$GITHUB_OUTPUT" ;;
+          set -uo pipefail
+          V=""
+          case "${GITHUB_REF_NAME}" in
+            v[0-9]*) V="${GITHUB_REF_NAME}" ;;
+            [0-9]*)  V="v${GITHUB_REF_NAME}" ;;
           esac
+          if [ -z "$V" ]; then
+            V=$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n1)
+          fi
+          case "$V" in
+            v[0-9]*) ;;
+            *) V="" ;;
+          esac
+          echo "version=${V}" >> "$GITHUB_OUTPUT"
+          echo "注入版本号=${V:-<空，保留代码默认值>}"
 
       - name: 构建并推送
         id: build
