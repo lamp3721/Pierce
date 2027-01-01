@@ -748,7 +748,12 @@ async fn connect_tunnel(state: &Arc<State>) -> Result<Box<dyn Stream>> {
     let connector = tokio_rustls::TlsConnector::from(cfg);
     let name = rustls::pki_types::ServerName::try_from(state.cfg.server_host())
         .unwrap_or_else(|_| rustls::pki_types::ServerName::try_from("pierce.local").unwrap());
-    let stream = tokio::time::timeout(Duration::from_secs(10), connector.connect(name, tcp))
+    // Same send-buffer limit as the server side (rustls exposes it on the
+    // connection, so configure it through `connect_with`).
+    let connect = connector.connect_with(name, tcp, |conn| {
+        conn.set_buffer_limit(Some(crate::server::tls::TLS_BUF_LIMIT))
+    });
+    let stream = tokio::time::timeout(Duration::from_secs(10), connect)
         .await
         .map_err(|_| anyhow!("tls handshake timeout"))?
         .map_err(|e| anyhow!("tls handshake: {e}"))?;
@@ -1445,6 +1450,24 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for LocalCounting<S> {
             }
         }
         r
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &r {
+            if *n > 0 {
+                self.stats.tx_bytes.fetch_add(*n as u64, Ordering::Relaxed);
+            }
+        }
+        r
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {

@@ -286,6 +286,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
     "copy_conns": 1234
   },
   "active_streams": 3,
+  "rejected": 0,
   "clients": {
     "home": {"online": true, "remote_addr":"1.2.3.4:5555", "connected_at":1767225000,
              "work_conns":4, "idle_conns":3, "ready_conns":0, "reuse_conns":2,
@@ -294,14 +295,20 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
              "update":{"state":"updating","target_version":"v1.5.0","error":""}}
   },
   "tunnels": {
-    "web1": {"rx_bytes":1024,"tx_bytes":2048,"requests":12,"errors":0,"active_streams":1,"online":true,"error":"",
+    "web1": {"rx_bytes":1024,"tx_bytes":2048,"requests":12,"errors":0,"busy":0,"active_streams":1,"online":true,"error":"",
              "reuse_hits":199,"reuse_misses":1,"splice_conns":0,"copy_conns":12},
-    "nas-ssh": {"rx_bytes":0,"tx_bytes":0,"requests":0,"errors":0,"active_streams":0,"online":false,"error":"bind_failed: address in use",
+    "nas-ssh": {"rx_bytes":0,"tx_bytes":0,"requests":0,"errors":0,"busy":0,"active_streams":0,"online":false,"error":"bind_failed: address in use",
                 "reuse_hits":0,"reuse_misses":0,"splice_conns":0,"copy_conns":0}
   }
 }
 ```
-`rx_bytes` = 从浏览器/公网收进；`tx_bytes` = 发回公网。`stats.tunnels` 的键是**线路由条目名**：站点明文侧 `<站点名>`、TLS 侧 `<站点名>#https`；`GET /api/tunnels` 会把两份归并回站点（求和、`online` 取或、`error` 合并），控制台看不到后缀。
+`rx_bytes` = 从浏览器/公网收进；`tx_bytes` = 发回公网。
+
+- `rejected`（快照顶层）= 累计因下游连接上限（`max_public_conns`）被拒的公网连接数（不摊进 relay/隧道计数）。
+- `busy`（每隧道）= 该隧道因每隧道上游配额耗尽而返回 **503** 的次数（与 `errors` 分开计，`502` 仍只记 `errors`）。
+- 两个字段都允许缺省（旧数据面不发时按 `0` 处理）。
+
+`stats.tunnels` 的键是**线路由条目名**：站点明文侧 `<站点名>`、TLS 侧 `<站点名>#https`；`GET /api/tunnels` 会把两份归并回站点（求和、`online` 取或、`error` 合并，`busy` 同样是两侧求和），控制台看不到后缀。
 
 ---
 
@@ -361,7 +368,7 @@ Tunnel = { id:string, name:string, client_id:string, kind:"site"|"port",
                     ports?:number[] },
            bind_port?:number, bind_addr?:string, proto?:"tcp"|"udp",   // kind=port
            upstream?:string,                                  // kind=port 的拨号目标
-           stats?:{rx_bytes:number,tx_bytes:number,requests:number,errors:number,active_streams:number,online:boolean,
+           stats?:{rx_bytes:number,tx_bytes:number,requests:number,errors:number,busy:number,active_streams:number,online:boolean,
                    error:string,reuse_hits:number,reuse_misses:number,splice_conns:number,copy_conns:number} }
 ```
 站点是一行：`stats` 已把数据面的 `<name>` 与 `<name>#https` 两份按字节/请求/连接求和、`online` 取或、`error` 合并，控制台看不到 `#https` 后缀（`server.apply.port_errors` 与写接口响应的 `port_errors` 键也同样归并回站点名）。
@@ -391,7 +398,7 @@ Overview = { server:{uptime_sec:number,
                      apply:{ok:boolean, pending:boolean, error:string,
                             port_errors:{[tunnel_name:string]:string}, at:number},   // 最近一次 apply 的结果（at = Unix 秒，0 = 尚未 apply 过）
                      clients_online:number, clients_total:number, tunnels_total:number,
-                     tunnels_enabled:number, active_streams:number, rx_bps:number, tx_bps:number},
+                     tunnels_enabled:number, active_streams:number, rejected:number, rx_bps:number, tx_bps:number},   // rejected = 因下游连接上限被拒的累计数
              totals:{rx_bytes:number, tx_bytes:number, requests:number, errors:number},
              series:[{t:number, rx_bps:number, tx_bps:number, reqs:number}],   // 最近 60 点，2s 间隔
              tunnels:[Tunnel] }

@@ -105,6 +105,19 @@ impl AsyncWrite for PrefixedStream {
         std::pin::Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
     fn poll_flush(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -125,5 +138,93 @@ impl AsyncWrite for PrefixedStream {
 impl Stream for PrefixedStream {
     fn raw_fd(&self) -> Option<RawFd> {
         self.inner.raw_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::IoSlice;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWriteExt;
+
+    #[derive(Default)]
+    struct VectoredLog {
+        writes: Vec<Vec<u8>>,
+        vectored: bool,
+    }
+
+    struct VectoredSink {
+        log: Arc<Mutex<VectoredLog>>,
+    }
+
+    impl AsyncRead for VectoredSink {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for VectoredSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.log.lock().unwrap().writes.push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            let mut log = self.log.lock().unwrap();
+            log.vectored = true;
+            let mut n = 0;
+            for b in bufs {
+                log.writes.push(b.to_vec());
+                n += b.len();
+            }
+            Poll::Ready(Ok(n))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for VectoredSink {}
+
+    #[tokio::test]
+    async fn prefixed_stream_forwards_vectored_writes() {
+        let log = Arc::new(Mutex::new(VectoredLog::default()));
+        let sink = VectoredSink { log: log.clone() };
+        let mut stream = PrefixedStream::new(Bytes::new(), Box::new(sink));
+        assert!(stream.is_write_vectored());
+        let bufs = [IoSlice::new(b"ab"), IoSlice::new(b"cd")];
+        let n = stream.write_vectored(&bufs).await.unwrap();
+        assert_eq!(n, 4);
+        let log = log.lock().unwrap();
+        assert!(log.vectored, "write_vectored must reach the inner stream");
+        assert_eq!(
+            log.writes,
+            vec![b"ab".to_vec(), b"cd".to_vec()],
+            "slices must not be flattened"
+        );
     }
 }

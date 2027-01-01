@@ -18,6 +18,8 @@ import (
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:29001", "listen address")
+	tlsCert := flag.String("tls-cert", "", "serve TLS with this certificate (PEM)")
+	tlsKey := flag.String("tls-key", "", "serve TLS with this private key (PEM)")
 	flag.Parse()
 
 	small := make([]byte, 1024)
@@ -100,8 +102,16 @@ func main() {
 		// No read/idle timeouts: pre-dialed ready-pool connections must stay
 		// usable while idle (a local idle timeout would be a separate test).
 	}
-	fmt.Fprintf(os.Stderr, "backend listening on %s\n", *addr)
-	if err := srv.ListenAndServe(); err != nil {
+	fmt.Fprintf(os.Stderr, "backend listening on %s tls=%v\n", *addr, *tlsCert != "")
+	var err error
+	if *tlsCert != "" && *tlsKey != "" {
+		// ServeTLS enables HTTP/2 automatically (NextProtos h2 + http/1.1),
+		// which is what the passthrough backend needs for h2 measurements.
+		err = srv.ListenAndServeTLS(*tlsCert, *tlsKey)
+	} else {
+		err = srv.ListenAndServe()
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

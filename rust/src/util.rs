@@ -97,6 +97,19 @@ impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<R, W> {
         Pin::new(&mut this.w).poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.w).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.w.is_write_vectored()
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         Pin::new(&mut this.w).poll_flush(cx)
@@ -108,8 +121,35 @@ impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<R, W> {
     }
 }
 
+/// Ask Linux to defer the accept wakeup until the peer sends data (bounded by
+/// the kernel's ~1 s fallback). Removes the first `read` + epoll round trip on
+/// client-first protocols (HTTP, TLS, Pierce frames).
+#[cfg(target_os = "linux")]
+fn enable_tcp_defer_accept<S: std::os::fd::AsRawFd>(sock: &S) {
+    let on: libc::c_int = 1;
+    // Safety: `sock` owns a live TCP socket and `on` is a valid int option.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_DEFER_ACCEPT,
+            &on as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        tracing::trace!(
+            error = %std::io::Error::last_os_error(),
+            "TCP_DEFER_ACCEPT failed"
+        );
+    }
+}
+
 /// Bind a TCP listener with a large backlog (and `SO_REUSEPORT` when asked).
 /// Falls back to tokio's resolver-based bind for non-literal addresses.
+///
+/// Listener-level tuning: `TCP_NODELAY` (Linux inherits it to accepted
+/// sockets) and `TCP_DEFER_ACCEPT` on Linux. Both are best-effort.
 pub fn bind_listener_socket(
     addr: &str,
     backlog: i32,
@@ -120,6 +160,12 @@ pub fn bind_listener_socket(
         Ok(a) => a,
         Err(_) => {
             let std_listener = std::net::TcpListener::bind(addr)?;
+            let sref = socket2::SockRef::from(&std_listener);
+            if let Err(e) = sref.set_tcp_nodelay(true) {
+                tracing::trace!(error = %e, "listener TCP_NODELAY failed");
+            }
+            #[cfg(target_os = "linux")]
+            enable_tcp_defer_accept(&std_listener);
             std_listener.set_nonblocking(true)?;
             return tokio::net::TcpListener::from_std(std_listener);
         }
@@ -127,6 +173,11 @@ pub fn bind_listener_socket(
     use socket2::{Domain, Protocol, Socket, Type};
     let domain = Domain::for_address(sockaddr);
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    if let Err(e) = socket.set_tcp_nodelay(true) {
+        tracing::trace!(error = %e, "listener TCP_NODELAY failed");
+    }
+    #[cfg(target_os = "linux")]
+    enable_tcp_defer_accept(&socket);
     socket.set_reuse_address(true)?;
     #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
     if reuse_port {
@@ -149,6 +200,9 @@ pub fn bind_listener_socket(
 /// the old PING/IDLE_MAX scheme never covered. All best-effort: a failure is
 /// traced but never fails the connection.
 pub fn tune_tcp(stream: &tokio::net::TcpStream) {
+    // The listening socket now sets TCP_NODELAY (Linux inherits it to accepted
+    // sockets), but keep the per-socket call as a portable safety net for
+    // platforms/kernels that do not inherit it — do not gamble on it.
     let _ = stream.set_nodelay(true);
     #[cfg(target_os = "linux")]
     {
@@ -267,6 +321,43 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn listener_sets_nodelay_and_defer_accept() {
+        use std::os::fd::AsRawFd;
+        let listener = bind_listener_socket("127.0.0.1:0", 16, false).expect("bind listener");
+        let fd = listener.as_raw_fd();
+        let mut nodelay: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                &mut nodelay as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt TCP_NODELAY");
+        assert_eq!(
+            nodelay, 1,
+            "listener must carry TCP_NODELAY for inheritance"
+        );
+        let mut defer: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_DEFER_ACCEPT,
+                &mut defer as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt TCP_DEFER_ACCEPT");
+        assert_eq!(defer, 1, "listener must defer accept until first data");
+    }
 
     #[test]
     fn hex_helpers() {

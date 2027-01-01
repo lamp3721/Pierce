@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::server::tls::CertPair;
+use crate::server::tls::{CertPair, TLS_BUF_LIMIT};
 
 /// Handshake timeout (§10 ruling 5).
 const TLS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,7 +22,10 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     cfg: Arc<rustls::ServerConfig>,
 ) -> Option<tokio_rustls::server::TlsStream<S>> {
     let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
-    match tokio::time::timeout(TLS_TIMEOUT, acceptor.accept(io)).await {
+    // `accept_with` configures the ServerConnection before the handshake; this
+    // is where rustls 0.23 accepts a send-buffer limit.
+    let accept = acceptor.accept_with(io, |conn| conn.set_buffer_limit(Some(TLS_BUF_LIMIT)));
+    match tokio::time::timeout(TLS_TIMEOUT, accept).await {
         Ok(Ok(t)) => Some(t),
         Ok(Err(e)) => {
             tracing::debug!(error = %e, "tls handshake failed");

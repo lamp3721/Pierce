@@ -44,6 +44,8 @@ fn load_key(path: &str) -> Result<PrivateKeyDer<'static>> {
         .ok_or_else(|| anyhow!("no private key found in {path}"))
 }
 
+pub use crate::tuning::TLS_BUF_LIMIT;
+
 #[allow(deprecated)] // `ServerConfig::builder()` resolves the installed provider
 fn build_base(cert_file: &str, key_file: &str) -> Result<TlsServerConfig> {
     init_crypto_provider();

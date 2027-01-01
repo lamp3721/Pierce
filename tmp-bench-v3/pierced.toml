@@ -1,0 +1,13 @@
+listen               = "127.0.0.1:18180"
+data_dir             = "/workspace/pierce/tmp-bench-v3/data"
+rust_bin             = "/workspace/pierce/tmp-bench-v3/bin/pierce-server"
+tunnel_listen        = ["127.0.0.1:19100"]
+public_listen        = ["127.0.0.1:18200", "127.0.0.1:18243"]
+admin_user           = "admin"
+admin_password       = "admin123"
+pool_target          = 64
+pool_low             = 16
+pool_max             = 512
+http_idle_per_tunnel = 256
+port_range           = "18281-18290"
+web_dir              = "/workspace/pierce/tmp-bench-v3/web"

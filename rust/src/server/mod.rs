@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -222,7 +222,7 @@ fn accept_loops() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
-        .clamp(1, 4)
+        .clamp(1, crate::tuning::ACCEPT_LOOPS_MAX)
 }
 
 /// Bind `n` listeners on the same address with a large backlog; when `n > 1`
@@ -258,18 +258,38 @@ pub struct ServerState {
     control_conns: Mutex<Vec<mpsc::UnboundedSender<String>>>,
     pub shutdown: CancellationToken,
     log_seq: AtomicU64,
+    /// Downstream (public) connection budget (C2). One permit is acquired
+    /// before accepting and held for the connection lifetime.
+    pub(crate) public_conns: Arc<Semaphore>,
+    /// Downstream connections rejected because `public_conns` was exhausted.
+    pub(crate) public_rejected: AtomicU64,
 }
 
 impl ServerState {
     pub fn new() -> Arc<ServerState> {
         tls::init_crypto_provider();
+        crate::tuning::init_stats_enabled();
         // One line so operators can tell which relay path is active: splice is
-        // only worth it when the kernel gives us a >=64 KiB pipe.
+        // only worth it when the kernel actually granted a >=64 KiB pipe after
+        // the startup F_SETPIPE_SZ attempt (containers usually deny it).
+        let splice = crate::splice::diagnostics();
         tracing::info!(
-            splice = crate::splice::usable(),
-            pipe_capacity = crate::splice::pipe_capacity(),
+            requested = splice.requested,
+            effective = splice.effective,
+            enabled = splice.enabled,
             "data plane relay path"
         );
+        let public_max = crate::tuning::public_max_conns();
+        let public_idle_sec = crate::tuning::public_idle_timeout()
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        tracing::info!(
+            public_max,
+            public_idle_sec,
+            upstream_max = crate::tuning::upstream_max_per_tunnel(),
+            "connection budgets"
+        );
+        let public_conns = Arc::new(Semaphore::new(public_max));
         Arc::new(ServerState {
             started_at: now_unix(),
             active: RwLock::new(Arc::new(ActiveConfig {
@@ -294,6 +314,8 @@ impl ServerState {
             control_conns: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
             log_seq: AtomicU64::new(0),
+            public_conns,
+            public_rejected: AtomicU64::new(0),
         })
     }
 
@@ -737,9 +759,17 @@ impl ServerState {
         upstream: Option<&str>,
     ) -> Result<Borrowed, PierceError> {
         let deadline = Instant::now() + BORROW_WAIT;
+        let notify = self.pool.refill_waiter(client_id);
         let session_cancel = self.pool.session_token(client_id);
         let mut wait_started: Option<Instant> = None;
         loop {
+            // Arm the wakeup *before* checking the pool. `notify_waiters()`
+            // leaves no permit, so a work connection registered between a
+            // failed borrow and the wait must still wake this waiter.
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+
             match self
                 .pool
                 .borrow(client_id, tunnel, mode, proto, upstream)
@@ -758,7 +788,8 @@ impl ServerState {
                     if wait_started.is_none() {
                         wait_started = Some(Instant::now());
                     }
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         let us = wait_started
                             .map(|t| t.elapsed().as_micros() as u64)
                             .unwrap_or(0);
@@ -768,13 +799,12 @@ impl ServerState {
                     }
                     // Ask for a replacement right away; the pool is dry now.
                     self.maybe_replenish(client_id, true);
-                    // A client going offline cancels its session token: stop
-                    // waiting instead of making the browser sit out the budget.
-                    let sleep = tokio::time::sleep(Duration::from_millis(15));
-                    match &session_cancel {
+                    let remaining = deadline.saturating_duration_since(now);
+                    let woke = match &session_cancel {
                         Some(tok) => {
                             tokio::select! {
-                                _ = sleep => {}
+                                _ = &mut notified => true,
+                                _ = tokio::time::sleep(remaining) => false,
                                 _ = tok.cancelled() => {
                                     let us = wait_started
                                         .map(|t| t.elapsed().as_micros() as u64)
@@ -784,7 +814,31 @@ impl ServerState {
                                 }
                             }
                         }
-                        None => sleep.await,
+                        None => {
+                            tokio::select! {
+                                _ = &mut notified => true,
+                                _ = tokio::time::sleep(remaining) => false,
+                            }
+                        }
+                    };
+                    if !woke {
+                        let us = wait_started
+                            .map(|t| t.elapsed().as_micros() as u64)
+                            .unwrap_or(0);
+                        self.pool.note_borrow_wait(client_id, us);
+                        self.pool.note_borrow_timeout(client_id);
+                        return Err(e);
+                    }
+                    // 1 ms floor: notifications arrive one per registered work
+                    // connection; avoid a tight retry storm while still waking
+                    // well before the old 15 ms poll.
+                    let floor = Duration::from_millis(1);
+                    let since = now.elapsed();
+                    if since < floor {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if !left.is_zero() {
+                            tokio::time::sleep((floor - since).min(left)).await;
+                        }
                     }
                 }
             }
@@ -804,10 +858,12 @@ impl ServerState {
         tunnel: &str,
         mode: &str,
         proto: &str,
+        upstream: Option<&str>,
     ) -> Result<Borrowed, PierceError> {
         for attempt in 0..2 {
-            let Borrowed { io, lease, cancel } =
-                self.acquire(client_id, tunnel, mode, proto, None).await?;
+            let Borrowed { io, lease, cancel } = self
+                .acquire(client_id, tunnel, mode, proto, upstream)
+                .await?;
             let (early, dead, raw) = crate::relay::probe_now(io).await;
             if dead {
                 drop(lease);
@@ -833,6 +889,41 @@ impl ServerState {
     /// one connection, and with `pool_low = 8` out of 32 the water mark never
     /// fired, so the pool drained and every request after that failed (§12 C6).
     /// `pool_low` is kept only as an advisory early trigger.
+    /// Periodic repair for lost `NEED_WORK` batches (F2).
+    ///
+    /// A client dial failure has no reply; after `REFILL_REPAIR_AFTER` (one
+    /// local dial timeout) the still-missing amount is re-sent once per repair
+    /// window, capped per batch. The amount is recomputed from the normal
+    /// reconcile balance and replaces `pending_refill` (never doubles it).
+    pub fn repair_pending_refills(&self) {
+        self.repair_pending_refills_at(now_ms());
+    }
+
+    fn repair_pending_refills_at(&self, now: u64) {
+        let active = self.active();
+        let after_ms = crate::tuning::REFILL_REPAIR_AFTER.as_millis() as u64;
+        for client_id in self.pool.clients_with_pending() {
+            let target = active.pool_target_for(&client_id);
+            let pool_max = active.pool_max_for(&client_id);
+            let Some(tx) = self.pool.control_tx(&client_id) else {
+                continue;
+            };
+            let Some(count) = self.pool.repair_refill(
+                &client_id,
+                target,
+                pool_max,
+                now,
+                after_ms,
+                crate::tuning::REFILL_MAX_REPAIRS,
+            ) else {
+                continue;
+            };
+            if let Ok(f) = Frame::json(FrameType::NeedWork, 0, &NeedWorkPayload { count }) {
+                let _ = tx.send(f);
+            }
+        }
+    }
+
     pub fn maybe_replenish(&self, client_id: &str, force: bool) {
         let active = self.active();
         let pool_target = active.pool_target_for(client_id);
@@ -924,6 +1015,7 @@ impl ServerState {
                 .clone(),
             active_streams,
             relay,
+            rejected: self.public_rejected.load(Ordering::Relaxed),
             clients,
             tunnels,
         }
@@ -976,6 +1068,29 @@ impl ServerState {
         let line = json!({"event":"log","level":level,"msg":msg}).to_string();
         self.push_control_line(line);
     }
+}
+
+/// Background pool maintenance: reap idle reused upstream connections (F1)
+/// and repair lost `NEED_WORK` batches (F2). Exits with the server token.
+pub fn spawn_pool_maintenance(state: Arc<ServerState>, cancel: CancellationToken) {
+    tokio::spawn(async move {
+        let mut reap = tokio::time::interval(crate::tuning::REUSE_REAP_INTERVAL);
+        let mut repair = tokio::time::interval(crate::tuning::REFILL_CHECK_INTERVAL);
+        reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = reap.tick() => {
+                    let n = state.pool.reap_reuse();
+                    if n > 0 {
+                        tracing::debug!(n, "reaped idle reused upstream connections");
+                    }
+                }
+                _ = repair.tick() => state.repair_pending_refills(),
+            }
+        }
+    });
 }
 
 /// Periodically push `{"event":"stats"}` to every control connection (every 2s).
@@ -1101,7 +1216,7 @@ mod tests {
 
         let stats = state.stats.get_or_create("web1");
         let borrowed = state
-            .acquire_live("home", "web1", "port", "")
+            .acquire_live("home", "web1", "port", "", None)
             .await
             .expect("the dead connection must be dropped and the live one used");
         assert_eq!(
@@ -1129,6 +1244,182 @@ mod tests {
         assert_eq!(snap["home"].borrow_waits, 1, "{:?}", snap["home"]);
         assert_eq!(snap["home"].borrow_timeouts, 1, "{:?}", snap["home"]);
         assert!(snap["home"].wait_ms_max > 0.0, "{:?}", snap["home"]);
+    }
+
+    fn set_pool_limits(state: &Arc<ServerState>, target: u32, max: u32) {
+        let cur = state.active();
+        let mut cfg = cur.cfg.clone();
+        cfg.pool_target = target;
+        cfg.pool_max = max;
+        *state.active.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(ActiveConfig {
+            cfg,
+            routes: cur.routes.clone(),
+            certs: cur.certs.clone(),
+            tokens: cur.tokens.clone(),
+            tunnels: cur.tunnels.clone(),
+            client_ids: cur.client_ids.clone(),
+            pool_target: target,
+            pool_low: cur.pool_low,
+            pool_max: max,
+            http_idle_per_tunnel: cur.http_idle_per_tunnel,
+            heartbeat_sec: cur.heartbeat_sec,
+        });
+    }
+
+    fn spawn_refill_client(
+        state: &Arc<ServerState>,
+        mut rx: mpsc::UnboundedReceiver<crate::proto::Frame>,
+        client_id: &'static str,
+    ) {
+        let st = state.clone();
+        tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                if frame.typ != crate::proto::FrameType::NeedWork {
+                    continue;
+                }
+                let count = frame
+                    .json_payload::<NeedWorkPayload>()
+                    .map(|p| p.count)
+                    .unwrap_or(0);
+                for _ in 0..count {
+                    let (_id, mut wrx) = st.pool.register_work(client_id, Some("web1".into()));
+                    tokio::spawn(async move {
+                        if let Some(WorkCmd::Take { reply }) = wrx.recv().await {
+                            let (a, b) = tokio::io::duplex(64);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                drop(b);
+                            });
+                            let _ = reply.send(RawWorkConn {
+                                io: Box::new(a),
+                                leftover: Bytes::new(),
+                            });
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    async fn serve_work_leftover(
+        state: &Arc<ServerState>,
+        client_id: &str,
+        leftover: &'static [u8],
+    ) {
+        let (_id, mut rx) = state.pool.register_work(client_id, Some("web1".into()));
+        tokio::spawn(async move {
+            if let Some(WorkCmd::Take { reply }) = rx.recv().await {
+                let (a, b) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    drop(b);
+                });
+                let _ = reply.send(RawWorkConn {
+                    io: Box::new(a),
+                    leftover: Bytes::copy_from_slice(leftover),
+                });
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn l7_acquire_live_retries_a_dead_ready_connection() {
+        let state = ServerState::new();
+        online_client(&state, "home");
+        serve_work(&state, "home", true).await;
+        serve_work(&state, "home", false).await;
+
+        let borrowed = state
+            .acquire_live("home", "web1", "http", "", Some("127.0.0.1:8080"))
+            .await
+            .expect("the dead connection must be dropped and the live one used");
+        drop(borrowed);
+        let snap = state.pool.snapshot(&[]);
+        assert_eq!(snap["home"].borrow_hits, 2, "{:?}", snap["home"]);
+        assert_eq!(snap["home"].borrow_waits, 0, "{:?}", snap["home"]);
+    }
+
+    #[tokio::test]
+    async fn acquire_live_preserves_probe_prefix() {
+        use tokio::io::AsyncReadExt;
+        let state = ServerState::new();
+        online_client(&state, "home");
+        serve_work_leftover(&state, "home", b"EARLY").await;
+
+        let mut borrowed = state
+            .acquire_live("home", "web1", "http", "", Some("127.0.0.1:8080"))
+            .await
+            .expect("the live connection must be borrowed");
+        let mut buf = [0u8; 5];
+        borrowed.io.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"EARLY", "probe prefix must stay on the stream");
+    }
+
+    #[tokio::test]
+    async fn lost_need_work_is_repaired_once_then_stops() {
+        let state = ServerState::new();
+        set_pool_limits(&state, 2, 8);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        state
+            .pool
+            .register_control("home", "127.0.0.1:1", "test", tx);
+
+        // Simulate the original NEED_WORK{2} batch being sent at t=1000 ms.
+        assert_eq!(state.pool.reconcile_refill("home", 2, 8, 1_000), Some(2));
+        state.repair_pending_refills_at(5_999);
+        assert!(rx.try_recv().is_err(), "not due before 5 s");
+        state.repair_pending_refills_at(6_000);
+        let frame = rx.try_recv().expect("repair frame");
+        assert_eq!(frame.typ, FrameType::NeedWork);
+        let p: NeedWorkPayload = frame.json_payload().expect("need_work payload");
+        assert_eq!(p.count, 2, "repair resends only what is still owed");
+        state.repair_pending_refills_at(6_500);
+        assert!(rx.try_recv().is_err(), "one repair per repair window");
+
+        // Client recovers: two registrations complete the batch.
+        let (_id1, _rx1) = state.pool.register_work("home", Some("web1".into()));
+        let (_id2, _rx2) = state.pool.register_work("home", Some("web1".into()));
+        assert_eq!(state.pool.reconcile_refill("home", 2, 8, 12_000), None);
+        state.repair_pending_refills_at(12_000);
+        assert!(rx.try_recv().is_err(), "no repair after recovery");
+        let snap = state.pool.snapshot(&[]);
+        assert_eq!(snap["home"].work_conns, 2, "pool is back at target");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_concurrent_borrows_wake_on_refill() {
+        let state = ServerState::new();
+        set_pool_limits(&state, 32, 512);
+        let (tx, rx) = mpsc::unbounded_channel();
+        state
+            .pool
+            .register_control("home", "127.0.0.1:1", "test", tx);
+        spawn_refill_client(&state, rx, "home");
+
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..500 {
+            let st = state.clone();
+            set.spawn(async move { st.acquire("home", "web1", "port", "", None).await });
+        }
+        let mut held = Vec::new();
+        while let Some(r) = set.join_next().await {
+            if let Ok(Ok(b)) = r {
+                held.push(b);
+            }
+        }
+        assert_eq!(held.len(), 500, "all 500 concurrent borrows must be served");
+        let snap = state.pool.snapshot(&[]);
+        let wait_ms_max = snap["home"].wait_ms_max;
+        println!(
+            "500 concurrent borrows: wait_ms_max={wait_ms_max} waits={} timeouts={}",
+            snap["home"].borrow_waits, snap["home"].borrow_timeouts
+        );
+        assert!(
+            wait_ms_max < 1000.0,
+            "event-driven refill must keep wait_ms_max below 1 s, got {wait_ms_max} ({:?})",
+            snap["home"]
+        );
+        drop(held);
     }
 
     #[tokio::test]

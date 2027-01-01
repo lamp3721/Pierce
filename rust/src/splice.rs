@@ -18,10 +18,6 @@ mod imp {
     use tokio::io::unix::AsyncFd;
     use tokio_util::sync::CancellationToken;
 
-    /// Chunk size per splice call: never more than the pipe can hold.
-    fn chunk() -> usize {
-        super::pipe_capacity().clamp(1, 1024 * 1024)
-    }
     const FLAGS: u32 = libc::SPLICE_F_NONBLOCK | libc::SPLICE_F_MOVE;
 
     struct OwnedFd(RawFd);
@@ -54,18 +50,34 @@ mod imp {
         AsyncFd::new(OwnedFd(d))
     }
 
-    fn new_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    fn new_pipe() -> io::Result<(OwnedFd, OwnedFd, usize)> {
         let mut fds = [0i32; 2];
         // Safety: pipe2 hands us two fresh fds.
         let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        // Best effort: a bigger pipe means fewer round trips through the
-        // reactor. Failure is harmless (we just keep the default capacity).
+        // Ask for the real target (1 MiB), not the current default: the old
+        // code passed the default size back to F_SETPIPE_SZ, so it never
+        // enlarged anything. Failure (EPERM / pipe-max-size) is harmless.
         // Safety: fds[1] is a valid pipe end we own.
-        let _ = unsafe { libc::fcntl(fds[1], libc::F_SETPIPE_SZ, chunk() as libc::c_int) };
-        Ok((OwnedFd(fds[0]), OwnedFd(fds[1])))
+        let _ = unsafe {
+            libc::fcntl(
+                fds[1],
+                libc::F_SETPIPE_SZ,
+                super::TARGET_PIPE_CAPACITY as libc::c_int,
+            )
+        };
+        // The kernel may cap or refuse the request; use the actual capacity
+        // for this pipe's splice calls.
+        // Safety: fds[1] is still a valid pipe end.
+        let effective = unsafe { libc::fcntl(fds[1], libc::F_GETPIPE_SZ) };
+        let chunk = if effective > 0 {
+            (effective as usize).min(super::TARGET_PIPE_CAPACITY)
+        } else {
+            super::chunk()
+        };
+        Ok((OwnedFd(fds[0]), OwnedFd(fds[1]), chunk.max(1)))
     }
 
     async fn splice_one_way(
@@ -74,7 +86,7 @@ mod imp {
         cancel: &CancellationToken,
         on_bytes: Arc<dyn Fn(u64) + Send + Sync>,
     ) -> io::Result<u64> {
-        let (pipe_r, pipe_w) = new_pipe()?;
+        let (pipe_r, pipe_w, chunk) = new_pipe()?;
         let mut total = 0u64;
         loop {
             // 1. socket → pipe
@@ -91,7 +103,7 @@ mod imp {
                             std::ptr::null_mut(),
                             pipe_w.as_raw_fd(),
                             std::ptr::null_mut(),
-                            chunk(),
+                            chunk,
                             FLAGS,
                         )
                     };
@@ -186,49 +198,83 @@ pub use imp::splice_bidirectional;
 /// Splice is Linux-only; everywhere else the caller keeps the userspace copy.
 pub const AVAILABLE: bool = cfg!(target_os = "linux");
 
-/// Minimum pipe capacity for `splice` to beat a 64 KiB `read`/`write` loop.
-///
-/// A `splice` call can never move more than the pipe's capacity, and every
-/// 8 KiB it moves costs two syscalls — that is 8× the syscall rate of the
-/// copy loop for the same bytes. Container sandboxes that deny
-/// `F_SETPIPE_SZ` (EPERM) leave the default pipe at 8 KiB, where splice is
-/// measurably *slower* than copying, so the relay picks the copy loop there.
-pub const MIN_PIPE_CAPACITY: usize = 64 * 1024;
+pub use crate::tuning::{MIN_PIPE_CAPACITY, TARGET_PIPE_CAPACITY};
 
-/// Capacity of a freshly created pipe (cached: it is a system-wide property).
+/// Effective pipe capacity for this process (cached).
+///
+/// This is **not** the system default: the probe first asks for
+/// [`TARGET_PIPE_CAPACITY`] (1 MiB) and then reads back what the kernel
+/// actually granted. A container that denies `F_SETPIPE_SZ` therefore reports
+/// the default (8 KiB here), which keeps [`usable`] honest instead of assuming
+/// the default is already large enough.
 pub fn pipe_capacity() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        #[cfg(target_os = "linux")]
-        {
-            let mut fds = [0i32; 2];
-            // Safety: pipe2 hands us two fresh fds that we close right away.
-            let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
-            if rc != 0 {
-                return 0;
-            }
-            // Safety: fds[0] is a valid pipe end.
-            let cap = unsafe { libc::fcntl(fds[0], libc::F_GETPIPE_SZ) };
-            unsafe {
-                libc::close(fds[0]);
-                libc::close(fds[1]);
-            }
-            if cap > 0 {
-                cap as usize
-            } else {
-                0
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            0
-        }
-    })
+    *CAP.get_or_init(probe_pipe_capacity)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_pipe_capacity() -> usize {
+    let mut fds = [0i32; 2];
+    // Safety: pipe2 hands us two fresh fds that we close right away.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if rc != 0 {
+        return 0;
+    }
+    // Safety: fds[1] is a valid pipe end; a refused resize just leaves the
+    // default capacity in place.
+    let _ = unsafe {
+        libc::fcntl(
+            fds[1],
+            libc::F_SETPIPE_SZ,
+            TARGET_PIPE_CAPACITY as libc::c_int,
+        )
+    };
+    // Safety: fds[0] is the read end of the same pipe.
+    let cap = unsafe { libc::fcntl(fds[0], libc::F_GETPIPE_SZ) };
+    unsafe {
+        libc::close(fds[0]);
+        libc::close(fds[1]);
+    }
+    if cap > 0 {
+        cap as usize
+    } else {
+        0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_pipe_capacity() -> usize {
+    0
+}
+
+/// Chunk size per splice call: the effective pipe capacity, never above the
+/// 1 MiB target.
+fn chunk() -> usize {
+    pipe_capacity().min(TARGET_PIPE_CAPACITY)
 }
 
 /// Whether the zero-copy relay is worth using on this host.
 pub fn usable() -> bool {
     AVAILABLE && pipe_capacity() >= MIN_PIPE_CAPACITY
+}
+
+/// Splice state for logs / the bench: what we asked for, what we got, and
+/// whether the relay will use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpliceDiagnostics {
+    pub requested: usize,
+    pub effective: usize,
+    pub enabled: bool,
+}
+
+/// Probe result in one call. `effective` is the value cached by
+/// [`pipe_capacity`] after the startup `F_SETPIPE_SZ` attempt.
+pub fn diagnostics() -> SpliceDiagnostics {
+    SpliceDiagnostics {
+        requested: TARGET_PIPE_CAPACITY,
+        effective: pipe_capacity(),
+        enabled: usable(),
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -239,6 +285,25 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn pipe_probe_matches_usability_and_chunk_bounds() {
+        let cap = pipe_capacity();
+        // On a host that refuses F_SETPIPE_SZ this is the default (8 KiB
+        // here); either way the probe must return a usable positive value.
+        assert!(cap > 0, "probe must fall back to the default pipe size");
+        assert_eq!(usable(), cap >= MIN_PIPE_CAPACITY);
+        assert!(chunk() <= TARGET_PIPE_CAPACITY);
+        assert!(chunk() <= cap);
+    }
+
+    #[test]
+    fn diagnostics_report_the_cached_probe() {
+        let d = diagnostics();
+        assert_eq!(d.requested, TARGET_PIPE_CAPACITY);
+        assert_eq!(d.effective, pipe_capacity());
+        assert_eq!(d.enabled, usable());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn splice_moves_bytes_both_ways() {

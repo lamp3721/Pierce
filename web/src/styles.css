@@ -4457,3 +4457,13 @@ table.data-table tbody tr:hover td:first-child {
     justify-self: end;
   }
 }
+
+/* 治理计数：拒绝连接 / 上游繁忙 */
+.kv b.is-warn {
+  color: var(--warn);
+}
+
+.metric-busy {
+  color: var(--warn);
+  white-space: nowrap;
+}

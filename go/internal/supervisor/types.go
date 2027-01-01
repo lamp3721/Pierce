@@ -110,13 +110,16 @@ type EntryStatus struct {
 
 // StatsSnapshot matches the control-protocol stats payload.
 type StatsSnapshot struct {
-	Ts            int64                  `json:"ts"`
-	UptimeSec     int64                  `json:"uptime_sec"`
-	Entry         []EntryStatus          `json:"entry"`
-	Relay         RelayStats             `json:"relay"`
-	ActiveStreams int64                  `json:"active_streams"`
-	Clients       map[string]ClientStats `json:"clients"`
-	Tunnels       map[string]TunnelStats `json:"tunnels"`
+	Ts            int64         `json:"ts"`
+	UptimeSec     int64         `json:"uptime_sec"`
+	Entry         []EntryStatus `json:"entry"`
+	Relay         RelayStats    `json:"relay"`
+	ActiveStreams int64         `json:"active_streams"`
+	// Rejected counts downstream public connections refused because
+	// max_public_conns was exhausted (Rust StatsSnapshot.rejected).
+	Rejected int64                  `json:"rejected"`
+	Clients  map[string]ClientStats `json:"clients"`
+	Tunnels  map[string]TunnelStats `json:"tunnels"`
 }
 
 // RelayStats is the data-plane relay/splice runtime state.
@@ -147,10 +150,13 @@ type ClientStats struct {
 
 // TunnelStats is per-tunnel runtime information.
 type TunnelStats struct {
-	RxBytes       int64  `json:"rx_bytes"`
-	TxBytes       int64  `json:"tx_bytes"`
-	Requests      int64  `json:"requests"`
-	Errors        int64  `json:"errors"`
+	RxBytes  int64 `json:"rx_bytes"`
+	TxBytes  int64 `json:"tx_bytes"`
+	Requests int64 `json:"requests"`
+	Errors   int64 `json:"errors"`
+	// Busy counts requests answered with 503 because the per-tunnel upstream
+	// quota stayed exhausted (Rust TunnelSnapshot.busy); separate from Errors.
+	Busy          int64  `json:"busy"`
 	ActiveStreams int64  `json:"active_streams"`
 	Online        bool   `json:"online"`
 	Error         string `json:"error"`

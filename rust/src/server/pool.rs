@@ -17,14 +17,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ClientSnapshot;
 use crate::error::PierceError;
 use crate::io::{PrefixedStream, Stream};
 use crate::proto::{Frame, FrameType};
-use crate::server::gateway::forward::HttpSender;
+use crate::server::gateway::forward::{ConnCounters, HttpSender};
 use crate::util::now_unix;
 
 /// How long the server waits for `ATTACH_OK` after sending `ATTACH`.
@@ -101,8 +101,9 @@ pub struct ControlHandle {
 enum WorkState {
     /// Unattached, generic: needs `ATTACH` before bytes flow.
     Idle,
-    /// Unattached, already dialed to this tunnel (bound direct mode).
-    Ready(String),
+    /// Unattached, already dialed to the bound tunnel (the tunnel name lives
+    /// in the `ready` queue entry, not here).
+    Ready,
     Attached,
 }
 
@@ -116,7 +117,13 @@ struct ClientSlot {
     control: Option<ControlHandle>,
     works: Vec<WorkEntry>,
     idle: VecDeque<u64>,
-    ready: VecDeque<u64>,
+    /// Ready (bound-direct) work connections: `(work_id, tunnel)`. Keeping the
+    /// tunnel next to the id lets `pop_ready` match by name without scanning
+    /// `works` for every ready entry (A3).
+    ready: VecDeque<(u64, String)>,
+    /// Woken whenever a new work connection registers, so borrow waiters retry
+    /// immediately instead of polling every 15 ms (A1).
+    refill_notify: Arc<Notify>,
     remote_addr: String,
     connected_at: u64,
     version: String,
@@ -128,7 +135,12 @@ struct ClientSlot {
     /// registered yet, so one reconciliation does not ask for the same
     /// connection twice (§12 C6).
     pending_refill: u32,
+    /// When the current pending batch was first requested (ms).
     pending_since_ms: u64,
+    /// How many NEED_WORK repairs were sent for the current batch (capped).
+    repair_count: u8,
+    /// Once the cap is reached, log it only once instead of every tick.
+    repair_limit_logged: bool,
     /// C5 borrow statistics. They live behind the same lock as the slot; a
     /// borrow happens once per connection, never in a hot loop.
     borrow_hits: u64,
@@ -145,6 +157,7 @@ impl Default for ClientSlot {
             works: Vec::new(),
             idle: VecDeque::new(),
             ready: VecDeque::new(),
+            refill_notify: Arc::new(Notify::new()),
             remote_addr: String::new(),
             connected_at: 0,
             version: String::new(),
@@ -152,6 +165,8 @@ impl Default for ClientSlot {
             last_need_ms: 0,
             pending_refill: 0,
             pending_since_ms: 0,
+            repair_count: 0,
+            repair_limit_logged: false,
             borrow_hits: 0,
             borrow_waits: 0,
             borrow_timeouts: 0,
@@ -170,7 +185,8 @@ impl ClientSlot {
             .retain(|w| matches!(w.state, WorkState::Attached) || !w.cmd.is_closed());
         let works = &self.works;
         self.idle.retain(|id| works.iter().any(|w| w.id == *id));
-        self.ready.retain(|id| works.iter().any(|w| w.id == *id));
+        self.ready
+            .retain(|(id, _)| works.iter().any(|w| w.id == *id));
     }
 }
 
@@ -180,16 +196,23 @@ pub struct Pool {
     /// Attached `mode=http` connections whose local side kept the connection
     /// alive, keyed by tunnel name (state three: reuse).
     reuse: Mutex<HashMap<String, Vec<ReuseEntry>>>,
+    /// Per-(client, tunnel) upstream connection quota (C3). Kept separate from
+    /// `inner` so acquiring a permit never blocks the pool bookkeeping lock.
+    upstream_limits: Mutex<HashMap<(String, String), Arc<Semaphore>>>,
     next_id: AtomicU64,
 }
 
 struct ReuseEntry {
     sender: HttpSender,
+    /// Per-connection byte counters shared with the connection task; flushed
+    /// when a response ends and passed along when the connection is reused.
+    counters: Arc<ConnCounters>,
     since: std::time::Instant,
 }
 
 /// Keep-alive upstream connections idle longer than this are dropped.
-const REUSE_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+const REUSE_IDLE: std::time::Duration =
+    std::time::Duration::from_secs(crate::tuning::REUSE_IDLE_SEC);
 
 impl Pool {
     fn next_id(&self) -> u64 {
@@ -229,6 +252,11 @@ impl Pool {
         }
         slot.idle.clear();
         slot.ready.clear();
+        // A new session starts a new pool; old pending refills are moot.
+        slot.pending_refill = 0;
+        slot.pending_since_ms = 0;
+        slot.repair_count = 0;
+        slot.repair_limit_logged = false;
         slot.control = Some(handle.clone());
         slot.remote_addr = remote_addr.to_string();
         slot.connected_at = now_unix();
@@ -259,6 +287,10 @@ impl Pool {
                 }
                 slot.idle.clear();
                 slot.ready.clear();
+                slot.pending_refill = 0;
+                slot.pending_since_ms = 0;
+                slot.repair_count = 0;
+                slot.repair_limit_logged = false;
             }
         }
     }
@@ -303,28 +335,86 @@ impl Pool {
     ) -> (u64, mpsc::UnboundedReceiver<WorkCmd>) {
         let id = self.next_id();
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = map.entry(client_id.to_string()).or_default();
-        match bound {
-            Some(tunnel) => {
-                slot.works.push(WorkEntry {
-                    id,
-                    cmd: tx,
-                    state: WorkState::Ready(tunnel),
-                });
-                slot.ready.push_back(id);
+        let notify = {
+            let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = map.entry(client_id.to_string()).or_default();
+            match bound {
+                Some(tunnel) => {
+                    slot.works.push(WorkEntry {
+                        id,
+                        cmd: tx,
+                        state: WorkState::Ready,
+                    });
+                    slot.ready.push_back((id, tunnel));
+                }
+                None => {
+                    slot.works.push(WorkEntry {
+                        id,
+                        cmd: tx,
+                        state: WorkState::Idle,
+                    });
+                    slot.idle.push_back(id);
+                }
             }
-            None => {
-                slot.works.push(WorkEntry {
-                    id,
-                    cmd: tx,
-                    state: WorkState::Idle,
-                });
-                slot.idle.push_back(id);
+            slot.pending_refill = slot.pending_refill.saturating_sub(1);
+            if slot.pending_refill == 0 {
+                slot.pending_since_ms = 0;
+                slot.repair_count = 0;
+                slot.repair_limit_logged = false;
             }
-        }
-        slot.pending_refill = slot.pending_refill.saturating_sub(1);
+            slot.refill_notify.clone()
+        };
+        // Notify after releasing `inner`: woken borrow waiters immediately
+        // re-lock the pool, so notifying under the lock just adds contention.
+        notify.notify_waiters();
         (id, rx)
+    }
+
+    /// Shared notification fired whenever a work connection registers.
+    pub fn refill_waiter(&self, client_id: &str) -> Arc<Notify> {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(client_id.to_string())
+            .or_default()
+            .refill_notify
+            .clone()
+    }
+
+    /// Per-`(client, tunnel)` upstream connection quota. Different tunnels of
+    /// the same client get different semaphores, so one busy tunnel cannot
+    /// starve the others (the frp client-level shared pool mistake).
+    pub fn upstream_semaphore(&self, client_id: &str, tunnel: &str) -> Arc<Semaphore> {
+        self.upstream_semaphore_with_limit(
+            client_id,
+            tunnel,
+            crate::tuning::upstream_max_per_tunnel(),
+        )
+    }
+
+    pub(crate) fn upstream_semaphore_with_limit(
+        &self,
+        client_id: &str,
+        tunnel: &str,
+        limit: usize,
+    ) -> Arc<Semaphore> {
+        let key = (client_id.to_string(), tunnel.to_string());
+        let mut map = self
+            .upstream_limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Semaphore::new(limit.max(1))))
+            .clone()
+    }
+
+    /// Watermark check for prefetch (A4): only ask for more work connections
+    /// when unattached connections are below the configured target.
+    pub fn need_prefetch(&self, client_id: &str, target: u32) -> bool {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = map.get_mut(client_id) else {
+            return false;
+        };
+        slot.prune();
+        ((slot.idle.len() + slot.ready.len()) as u32) < target
     }
 
     /// Drop a work connection from the registry (closed, refused or finished).
@@ -333,7 +423,7 @@ impl Pool {
         if let Some(slot) = map.get_mut(client_id) {
             slot.works.retain(|w| w.id != work_id);
             slot.idle.retain(|id| *id != work_id);
-            slot.ready.retain(|id| *id != work_id);
+            slot.ready.retain(|(id, _)| *id != work_id);
         }
     }
 
@@ -344,22 +434,23 @@ impl Pool {
     ) -> Option<(u64, mpsc::UnboundedSender<WorkCmd>)> {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slot = map.get_mut(client_id)?;
-        let found = slot.ready.iter().position(|id| {
-            slot.works
-                .iter()
-                .find(|w| w.id == *id)
-                .map(|w| {
-                    matches!(&w.state, WorkState::Ready(t) if t == tunnel) && !w.cmd.is_closed()
-                })
-                .unwrap_or(false)
-        })?;
-        let id = slot.ready.remove(found)?;
-        if let Some(w) = slot.works.iter_mut().find(|w| w.id == id) {
-            w.state = WorkState::Attached;
-            return Some((id, w.cmd.clone()));
+        loop {
+            // Match the tunnel name directly in `ready`; only the chosen id is
+            // looked up in `works` (A3).
+            let found = slot.ready.iter().position(|(_, t)| t == tunnel)?;
+            let (id, _) = slot.ready.remove(found)?;
+            match slot.works.iter_mut().find(|w| w.id == id) {
+                Some(w) if !w.cmd.is_closed() => {
+                    w.state = WorkState::Attached;
+                    return Some((id, w.cmd.clone()));
+                }
+                Some(_) => {
+                    // Closed while parked: drop it and look for another.
+                    slot.works.retain(|w| w.id != id);
+                }
+                None => {}
+            }
         }
-        slot.works.retain(|w| w.id != id);
-        None
     }
 
     fn pop_idle(&self, client_id: &str) -> Option<(u64, mpsc::UnboundedSender<WorkCmd>)> {
@@ -461,19 +552,25 @@ impl Pool {
     // ---- state three: attached keep-alive connections (mode=http) --------
 
     /// Take a reusable upstream connection for `tunnel`, if one is still good.
-    pub fn take_reuse(&self, tunnel: &str) -> Option<HttpSender> {
+    pub fn take_reuse(&self, tunnel: &str) -> Option<(HttpSender, Arc<ConnCounters>)> {
         let mut map = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
         let list = map.get_mut(tunnel)?;
         while let Some(entry) = list.pop() {
             if entry.since.elapsed() < REUSE_IDLE && !entry.sender.is_closed() {
-                return Some(entry.sender);
+                return Some((entry.sender, entry.counters));
             }
         }
         None
     }
 
     /// Return an upstream connection to the reuse pool (bounded per tunnel).
-    pub fn put_reuse(&self, tunnel: &str, sender: HttpSender, max: usize) {
+    pub fn put_reuse(
+        &self,
+        tunnel: &str,
+        sender: HttpSender,
+        counters: Arc<ConnCounters>,
+        max: usize,
+    ) {
         if sender.is_closed() {
             return;
         }
@@ -483,6 +580,7 @@ impl Pool {
         if list.len() < max.max(1) {
             list.push(ReuseEntry {
                 sender,
+                counters,
                 since: std::time::Instant::now(),
             });
         }
@@ -539,9 +637,6 @@ impl Pool {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slot = map.entry(client_id.to_string()).or_default();
         slot.prune();
-        if now_ms.saturating_sub(slot.pending_since_ms) > 2_000 {
-            slot.pending_refill = 0;
-        }
         let idle = (slot.idle.len() + slot.ready.len()) as u32;
         let total = slot.works.len() as u32;
         let pending = slot.pending_refill;
@@ -551,9 +646,128 @@ impl Pool {
         if want == 0 {
             return None;
         }
+        if pending == 0 || slot.pending_since_ms == 0 {
+            // New batch: remember when it started and reset the repair budget.
+            slot.pending_since_ms = now_ms;
+            slot.repair_count = 0;
+            slot.repair_limit_logged = false;
+        }
         slot.pending_refill = pending + want;
-        slot.pending_since_ms = now_ms;
         Some(want)
+    }
+
+    /// Client ids that currently have an outstanding `NEED_WORK` batch.
+    pub fn clients_with_pending(&self) -> Vec<String> {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter(|(_, slot)| slot.pending_refill > 0)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// One repair pass for a pending batch.
+    ///
+    /// Called once per second by the maintenance task. A batch older than
+    /// `repair_after_ms` is re-sent **once** per repair period: the old
+    /// `pending_refill` is replaced by the freshly recomputed shortfall (the
+    /// normal reconcile formula applied with pending=0), never added to it, so
+    /// a lost request cannot double the quota. After `max_repairs` attempts
+    /// the batch is only logged once and left for the client to recover.
+    pub fn repair_refill(
+        &self,
+        client_id: &str,
+        pool_target: u32,
+        pool_max: u32,
+        now_ms: u64,
+        repair_after_ms: u64,
+        max_repairs: u8,
+    ) -> Option<u32> {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = map.get_mut(client_id)?;
+        slot.prune();
+        if slot.pending_refill == 0 {
+            return None;
+        }
+        if now_ms.saturating_sub(slot.pending_since_ms) < repair_after_ms {
+            return None;
+        }
+        if slot.repair_count >= max_repairs {
+            if !slot.repair_limit_logged {
+                slot.repair_limit_logged = true;
+                tracing::warn!(
+                    client = %client_id,
+                    pending = slot.pending_refill,
+                    "NEED_WORK repair limit reached; not resending"
+                );
+            }
+            return None;
+        }
+        let idle = (slot.idle.len() + slot.ready.len()) as u32;
+        let total = slot.works.len() as u32;
+        let want = pool_target
+            .saturating_sub(idle)
+            .min(pool_max.saturating_sub(total));
+        if want == 0 {
+            // The pool is already at target/max; the old pending is stale.
+            slot.pending_refill = 0;
+            slot.pending_since_ms = 0;
+            slot.repair_count = 0;
+            slot.repair_limit_logged = false;
+            return None;
+        }
+        // Replace, do not add: the client still owes `want` connections.
+        slot.pending_refill = want;
+        slot.pending_since_ms = now_ms;
+        slot.repair_count = slot.repair_count.saturating_add(1);
+        Some(want)
+    }
+
+    /// Drop expired/closed parked upstream connections. Entries are removed
+    /// under the lock and dropped **after** it is released, so closing sockets
+    /// never runs while the reuse lock is held.
+    pub fn reap_reuse(&self) -> usize {
+        let expired: Vec<ReuseEntry> = {
+            let mut map = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
+            let mut expired = Vec::new();
+            for list in map.values_mut() {
+                let mut kept = Vec::with_capacity(list.len());
+                for entry in list.drain(..) {
+                    if entry.since.elapsed() >= REUSE_IDLE || entry.sender.is_closed() {
+                        expired.push(entry);
+                    } else {
+                        kept.push(entry);
+                    }
+                }
+                *list = kept;
+            }
+            map.retain(|_, list| !list.is_empty());
+            expired
+        };
+        let n = expired.len();
+        drop(expired);
+        n
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_reuse_for_test(
+        &self,
+        tunnel: &str,
+        sender: HttpSender,
+        counters: Arc<ConnCounters>,
+        since: std::time::Instant,
+    ) {
+        let mut map = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(tunnel.to_string()).or_default().push(ReuseEntry {
+            sender,
+            counters,
+            since,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_refill_for_test(&self, client_id: &str) -> u32 {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(client_id).map(|s| s.pending_refill).unwrap_or(0)
     }
 
     /// Attached keep-alive connections parked for `tunnel` (`mode=http`).
@@ -679,5 +893,109 @@ fn snapshot_of(slot: Option<&ClientSlot>) -> ClientSnapshot {
             version: String::new(),
             update: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    async fn test_sender() -> (
+        HttpSender,
+        tokio::task::JoinHandle<()>,
+        tokio::io::DuplexStream,
+    ) {
+        use crate::server::gateway::forward::HttpBody;
+        use hyper_util::rt::TokioIo;
+        let (client, server) = tokio::io::duplex(4096);
+        let (sender, conn) =
+            hyper::client::conn::http1::handshake::<_, HttpBody>(TokioIo::new(client))
+                .await
+                .expect("handshake");
+        let task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        (sender, task, server)
+    }
+
+    #[tokio::test]
+    async fn reuse_reaper_drops_expired_and_keeps_fresh() {
+        let pool = Pool::default();
+        let (expired, task1, _server1) = test_sender().await;
+        let (fresh, task2, _server2) = test_sender().await;
+        pool.insert_reuse_for_test(
+            "expired",
+            expired,
+            Arc::new(ConnCounters::default()),
+            std::time::Instant::now() - REUSE_IDLE - std::time::Duration::from_secs(1),
+        );
+        pool.insert_reuse_for_test(
+            "fresh",
+            fresh,
+            Arc::new(ConnCounters::default()),
+            std::time::Instant::now(),
+        );
+        assert_eq!(pool.reap_reuse(), 1);
+        assert!(!pool.reuse.lock().unwrap().contains_key("expired"));
+        assert_eq!(pool.reuse_count("expired"), 0);
+        assert_eq!(pool.reuse_count("fresh"), 1);
+        // A second sweep must not panic or touch the fresh entry.
+        assert_eq!(pool.reap_reuse(), 0);
+        assert_eq!(pool.reuse_count("fresh"), 1);
+        drop((task1, task2));
+    }
+
+    #[test]
+    fn repair_refill_resends_missing_without_doubling_and_is_capped() {
+        let pool = Pool::default();
+        assert_eq!(pool.reconcile_refill("home", 4, 8, 1_000), Some(4));
+        assert_eq!(pool.pending_refill_for_test("home"), 4);
+        assert_eq!(pool.repair_refill("home", 4, 8, 5_999, 5_000, 3), None);
+        assert_eq!(pool.repair_refill("home", 4, 8, 6_000, 5_000, 3), Some(4));
+        assert_eq!(
+            pool.pending_refill_for_test("home"),
+            4,
+            "repair must replace the owed count, not double it"
+        );
+        assert_eq!(pool.repair_refill("home", 4, 8, 6_500, 5_000, 3), None);
+        assert_eq!(pool.repair_refill("home", 4, 8, 11_000, 5_000, 3), Some(4));
+        assert_eq!(pool.repair_refill("home", 4, 8, 16_000, 5_000, 3), Some(4));
+        assert_eq!(pool.repair_refill("home", 4, 8, 21_000, 5_000, 3), None);
+        let mut rxs = Vec::new();
+        for _ in 0..4 {
+            let (_id, rx) = pool.register_work("home", Some("web1".into()));
+            rxs.push(rx);
+        }
+        assert_eq!(pool.pending_refill_for_test("home"), 0);
+        assert_eq!(pool.repair_refill("home", 4, 8, 30_000, 5_000, 3), None);
+        assert_eq!(pool.reconcile_refill("home", 4, 8, 30_000), None);
+        drop(rxs);
+    }
+
+    #[tokio::test]
+    async fn upstream_quota_is_per_tunnel_and_releases_on_early_exit() {
+        let pool = Pool::default();
+        let a = pool.upstream_semaphore_with_limit("home", "tunnel-a", 1);
+        let b = pool.upstream_semaphore_with_limit("home", "tunnel-b", 1);
+
+        let hold_a = a.clone().acquire_owned().await.expect("quota a");
+        assert_eq!(a.available_permits(), 0, "tunnel-a quota is fully used");
+        // Another tunnel of the same client must not be blocked by tunnel-a.
+        let hold_b = tokio::time::timeout(Duration::from_millis(100), b.clone().acquire_owned())
+            .await
+            .expect("tunnel-b must not wait for tunnel-a")
+            .expect("quota b");
+        assert_eq!(b.available_permits(), 0);
+
+        // Early exit: dropping the lease releases the permit without any
+        // extra cleanup task; the next connection can acquire it.
+        drop(hold_a);
+        assert_eq!(a.available_permits(), 1, "early exit must release quota");
+        let again = tokio::time::timeout(Duration::from_millis(100), a.clone().acquire_owned())
+            .await
+            .expect("released quota must be reusable")
+            .expect("quota a again");
+        drop((again, hold_b));
     }
 }

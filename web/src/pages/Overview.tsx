@@ -32,6 +32,12 @@ const columns: Column<Tunnel>[] = [
           {t.kind === 'port'
             ? `:${t.bind_port}/${t.proto} → ${t.upstream} · ${t.client_id}`
             : `${t.domains[0] ?? '—'}${t.domains.length > 1 ? ` +${t.domains.length - 1}` : ''} · ${t.client_id}`}
+          {(t.stats?.busy ?? 0) > 0 && (
+            <span className="metric-busy" title="达到单隧道并发上限，请求已排队或返回 503">
+              {' '}
+              · 繁忙 {formatNumber(t.stats?.busy ?? 0)}
+            </span>
+          )}
         </span>
       </div>
     ),
@@ -224,6 +230,11 @@ export function Overview() {
           <span className="kv">
             运行时长 <b>{formatDuration(server.uptime_sec)}</b>
           </span>
+          {(server.rejected ?? 0) > 0 && (
+            <span className="kv" title="达到连接上限被拒">
+              拒绝连接 <b className="is-warn">{formatNumber(server.rejected ?? 0)}</b>
+            </span>
+          )}
           <span className="kv kv-apply" title={applyTitle}>
             配置生效
             <StatusDot state={applyDot} />

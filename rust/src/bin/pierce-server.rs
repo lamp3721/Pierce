@@ -87,6 +87,7 @@ fn main() -> Result<()> {
             cancel.clone(),
         ));
         pierce_core::server::spawn_stats_pusher(state.clone(), cancel.clone());
+        pierce_core::server::spawn_pool_maintenance(state.clone(), cancel.clone());
 
         tokio::select! {
             _ = state.shutdown.cancelled() => { tracing::info!("shutdown requested"); }

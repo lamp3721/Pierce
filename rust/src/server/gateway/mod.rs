@@ -15,8 +15,9 @@ pub mod sniff;
 pub mod tls;
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::net::{TcpListener, TcpStream};
@@ -24,13 +25,83 @@ use tokio_util::sync::CancellationToken;
 
 use crate::io::{PrefixedStream, Stream};
 use crate::proto::ALPN_TUNNEL;
-use crate::relay::relay;
+use crate::relay::{relay, ByteCounter};
 use crate::server::routing::RouteEntry;
 use crate::server::ServerState;
 
 /// How long a fresh connection may stay silent before its first byte before we
 /// give up on it (keeps idle sockets from pinning a task).
 const FIRST_BYTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Per-connection "last real activity" clock used by the C2 idle permit TTL.
+///
+/// L7 requests/response bodies touch it; raw relays touch it per moved chunk.
+/// h2 keep-alive PINGs do not touch it, so an idle h2 connection is still
+/// reclaimed after the idle timeout.
+#[derive(Debug)]
+pub(crate) struct Activity {
+    base: tokio::time::Instant,
+    last_ms: AtomicU64,
+}
+
+impl Activity {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: tokio::time::Instant::now(),
+            last_ms: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn touch(&self) {
+        let ms = self.base.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        let now = self.base.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let last = self.last_ms.load(Ordering::Relaxed);
+        Duration::from_millis(now.saturating_sub(last))
+    }
+}
+
+/// Sleep until `activity` has been quiet for `idle`. Recomputes the remaining
+/// time after each wake, so it wakes at most once per idle window rather than
+/// per byte.
+pub(crate) async fn wait_idle(activity: Arc<Activity>, idle: Duration) {
+    loop {
+        let elapsed = activity.elapsed();
+        if elapsed >= idle {
+            return;
+        }
+        tokio::time::sleep(idle - elapsed).await;
+    }
+}
+
+/// Byte counter wrapper that also marks the connection active (C2 raw relay).
+struct IdleCounter {
+    inner: Arc<crate::server::stats::TunnelStats>,
+    activity: Arc<Activity>,
+}
+
+impl ByteCounter for IdleCounter {
+    fn add_rx(&self, n: u64) {
+        self.inner.add_rx(n);
+        if n > 0 {
+            self.activity.touch();
+        }
+    }
+
+    fn add_tx(&self, n: u64) {
+        self.inner.add_tx(n);
+        if n > 0 {
+            self.activity.touch();
+        }
+    }
+
+    fn add_path(&self, splice: bool) {
+        self.inner.add_path(splice);
+    }
+}
 
 /// Accept loop for one tunnel-only entry address.
 pub async fn run_tunnel_entry(
@@ -59,20 +130,47 @@ pub async fn run_tunnel_entry(
 }
 
 /// Accept loop for one public-only entry address.
+///
+/// C2: the downstream connection budget is acquired *before* `accept` so a
+/// saturated server leaves excess connections in the kernel backlog. If no
+/// permit can be obtained, the accepted connection is closed immediately and
+/// counted in `stats.rejected` (no task/FD is kept). The permit travels with
+/// the handler task and is released when the connection ends or is reaped for
+/// being idle.
 pub async fn run_public_entry(
     listener: TcpListener,
     state: Arc<ServerState>,
     cancel: CancellationToken,
 ) {
     loop {
+        let permit = state.public_conns.clone().try_acquire_owned().ok();
         tokio::select! {
             _ = cancel.cancelled() => break,
             res = listener.accept() => match res {
                 Ok((stream, peer)) => {
-                    let st = state.clone();
-                    tokio::spawn(async move {
-                        handle_public_entry_conn(stream, peer, st).await;
-                    });
+                    // If no permit was available before accept, re-check once:
+                    // a connection may have finished while we waited.
+                    let permit = match permit {
+                        Some(p) => Some(p),
+                        None => state.public_conns.clone().try_acquire_owned().ok(),
+                    };
+                    match permit {
+                        Some(permit) => {
+                            let st = state.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                handle_public_entry_conn(stream, peer, st).await;
+                            });
+                        }
+                        None => {
+                            state.public_rejected.fetch_add(1, Ordering::Relaxed);
+                            tracing::debug!(
+                                %peer,
+                                "public connection rejected: max_public_conns exhausted"
+                            );
+                            drop(stream);
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "public entry accept failed");
@@ -285,11 +383,7 @@ async fn dispatch(
     let public = PrefixedStream::new(buf.freeze(), io);
     match route {
         Some(r) if r.entry.has_paths() => {
-            let entry = RouteEntry {
-                local: r.upstream,
-                ..r.entry
-            };
-            forward::serve_l7(public, state, entry, sni, tls_scheme, peer_ip).await
+            forward::serve_l7(public, state, r.entry, sni, tls_scheme, peer_ip).await
         }
         Some(r) => passthrough(public, r.entry, state, true).await,
         None => {
@@ -313,10 +407,11 @@ pub(crate) async fn serve_raw(
     tunnel: &str,
     mode: &str,
     public: PrefixedStream,
+    idle: Option<Duration>,
 ) -> Option<PrefixedStream> {
     let stats = state.stats.get_or_create(tunnel);
     let _guard = stats.stream_guard();
-    let borrowed = match state.acquire_live(client_id, tunnel, mode, "").await {
+    let borrowed = match state.acquire_live(client_id, tunnel, mode, "", None).await {
         Ok(b) => b,
         Err(e) => {
             stats.errors.fetch_add(1, Ordering::Relaxed);
@@ -328,7 +423,33 @@ pub(crate) async fn serve_raw(
     // right away that a ready connection left the pool.
     state.maybe_replenish(client_id, true);
     let crate::server::pool::Borrowed { io, lease, cancel } = borrowed;
-    if let Err(e) = relay(public, io, cancel, stats.clone()).await {
+    let result = match idle {
+        Some(idle) if !idle.is_zero() => {
+            let activity = Activity::new();
+            let counter: Arc<dyn ByteCounter> = Arc::new(IdleCounter {
+                inner: stats.clone(),
+                activity: activity.clone(),
+            });
+            // Child token: cancelling it aborts this relay only, and lets the
+            // relay run its cleanup path (copy/splice tasks are aborted there).
+            let relay_cancel = cancel.child_token();
+            let relay_fut = relay(public, io, relay_cancel.clone(), counter);
+            tokio::pin!(relay_fut);
+            let mut idle_fired = false;
+            loop {
+                tokio::select! {
+                    r = &mut relay_fut => break r,
+                    _ = wait_idle(activity.clone(), idle), if !idle_fired => {
+                        tracing::debug!(tunnel, idle_sec = idle.as_secs(), "public relay idle, closing");
+                        relay_cancel.cancel();
+                        idle_fired = true;
+                    }
+                }
+            }
+        }
+        _ => relay(public, io, cancel, stats.clone()).await,
+    };
+    if let Err(e) = result {
         tracing::debug!(error = %e, tunnel, "passthrough ended");
     }
     drop(lease);
@@ -344,8 +465,15 @@ async fn passthrough(
     state: Arc<ServerState>,
     http_fallback: bool,
 ) {
-    if let Some(mut leftover) =
-        serve_raw(&state, &entry.client_id, &entry.tunnel, "site", public).await
+    if let Some(mut leftover) = serve_raw(
+        &state,
+        &entry.client_id,
+        &entry.tunnel,
+        "site",
+        public,
+        crate::tuning::public_idle_timeout(),
+    )
+    .await
     {
         if http_fallback {
             // §10 ruling 8: a failed attach maps to HTTP 502.

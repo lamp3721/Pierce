@@ -1,0 +1,24 @@
+# Pierce 客户端配置（首次启动自动生成；已存在则不会被覆盖）
+#
+# 默认 client.toml 放在 pierce-client 可执行文件同目录（与当前工作目录无关）；
+# 不带 --config 时在此生成这份文件，已存在就一字不改，可放心反复重启。
+#
+# 接入方式看端口：填服务端隧道端口（默认 5000）→ tls = false；
+# 填网关端口（和浏览器共用）→ tls = true，走 ALPN pierce/1。
+# 隧道、连接池等运行配置由服务端控制台下发并写回本文件，这里只填接入信息。
+
+server    = ""                  # 例如 "1.2.3.4:5000"
+client_id = ""                  # 控制台「客户端」页新建后得到的 id
+token     = ""                  # 控制台里生成的一次性 token
+tls       = false               # true 时用 TLS（ALPN pierce/1）连接 server
+# ca_file = "/path/ca.pem"      # 可选：校验服务端证书；留空则不校验（适配自签）
+pool      = 32                  # 预建的空闲连接数
+pool_max  = 128                 # 连接数上限
+
+# ---- 自动更新（可选）----
+# update_url 留空 = 关闭自动更新；填 https 清单地址才开启，例如：
+#   update_url = "https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json"
+update_url          = ""
+update_interval_sec = 3600      # 检查周期（秒，最小 60）
+update_timeout_sec  = 300       # 清单与安装包的下载超时（秒）
+update_keep_backups = 1         # 替换后保留几份旧二进制（.bak0…）

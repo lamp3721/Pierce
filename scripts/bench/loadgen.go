@@ -28,14 +28,14 @@ import (
 	"time"
 )
 
-func makeClient(addr, sni, host string, insecure, fresh bool, conc int) *http.Client {
+func makeClient(addr, sni, host string, insecure, fresh bool, conc int, http2 bool) *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	tr := &http.Transport{
 		DisableKeepAlives:     fresh,
 		MaxIdleConns:          conc * 2,
 		MaxIdleConnsPerHost:   conc * 2,
 		MaxConnsPerHost:       conc * 2,
-		ForceAttemptHTTP2:     false,
+		ForceAttemptHTTP2:     http2,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Second,
 		DialContext: func(ctx context.Context, network, a string) (net.Conn, error) {
@@ -45,11 +45,16 @@ func makeClient(addr, sni, host string, insecure, fresh bool, conc int) *http.Cl
 			return dialer.DialContext(ctx, network, a)
 		},
 	}
-	tr.TLSClientConfig = &tls.Config{
+	tlsCfg := &tls.Config{
 		InsecureSkipVerify: insecure,
 		ServerName:         sni,
-		NextProtos:         []string{"http/1.1"},
 	}
+	// Pin HTTP/1.1 unless HTTP/2 was requested. Leaving NextProtos empty lets
+	// net/http set up its built-in HTTP/2 transport (stdlib only, no x/net).
+	if !http2 {
+		tlsCfg.NextProtos = []string{"http/1.1"}
+	}
+	tr.TLSClientConfig = tlsCfg
 	return &http.Client{Transport: tr, Timeout: 60 * time.Second}
 }
 
@@ -89,10 +94,11 @@ func cmdLatency(args []string) {
 	insecure := fs.Bool("insecure", false, "skip TLS verify")
 	addr := fs.String("addr", "", "override dial address")
 	host := fs.String("host", "", "override Host header")
+	http2 := fs.Bool("http2", false, "negotiate HTTP/2 over TLS")
 	timeoutMs := fs.Int("timeout", 5000, "per-request timeout ms")
 	fs.Parse(args)
 
-	client := makeClient(*addr, *sni, *host, *insecure, *fresh, *conc)
+	client := makeClient(*addr, *sni, *host, *insecure, *fresh, *conc, *http2)
 	if *timeoutMs > 0 {
 		client.Timeout = time.Duration(*timeoutMs) * time.Millisecond
 	}
@@ -160,11 +166,13 @@ func cmdLatency(args []string) {
 	out := map[string]any{
 		"cmd":     "latency",
 		"fresh":   *fresh,
+		"http2":   *http2,
 		"conc":    *conc,
 		"total":   total,
 		"errors":  errs,
 		"p50_ms":  round3(percentile(lat, 0.50)),
 		"p90_ms":  round3(percentile(lat, 0.90)),
+		"p95_ms":  round3(percentile(lat, 0.95)),
 		"p99_ms":  round3(percentile(lat, 0.99)),
 		"max_ms":  round3(percentile(lat, 1.0)),
 		"rps":     round3(float64(total) / elapsed),
@@ -183,10 +191,11 @@ func cmdThroughput(args []string) {
 	insecure := fs.Bool("insecure", false, "skip TLS verify")
 	addr := fs.String("addr", "", "override dial address")
 	host := fs.String("host", "", "override Host header")
+	http2 := fs.Bool("http2", false, "negotiate HTTP/2 over TLS")
 	timeoutMs := fs.Int("timeout", 60000, "per-request timeout ms")
 	fs.Parse(args)
 
-	client := makeClient(*addr, *sni, *host, *insecure, true, *streams)
+	client := makeClient(*addr, *sni, *host, *insecure, true, *streams, *http2)
 	client.Timeout = time.Duration(*timeoutMs) * time.Millisecond
 	var wg sync.WaitGroup
 	var bytes int64

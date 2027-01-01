@@ -90,6 +90,7 @@ func (s *Server) buildOverview() (Overview, error) {
 			TunnelsTotal:   len(tunnels),
 			TunnelsEnabled: tunnelsEnabled,
 			ActiveStreams:  stats.ActiveStreams,
+			Rejected:       stats.Rejected,
 			RxBps:          state.RxBps,
 			TxBps:          state.TxBps,
 		},

@@ -1,0 +1,45 @@
+# pierced configuration.
+# 首次启动自动生成；已存在的文件永远不会被覆盖。
+# 所有字段都可用同名 PIERCE_* 环境变量覆盖。
+
+listen = "0.0.0.0:8080"   # 控制台 + REST API（管理面，独立安全域）
+
+data_dir = "./data"   # SQLite、证书、JWT 密钥、控制口 socket 的目录；相对路径按本配置文件所在目录解析（默认 ./data，留在解压目录内）
+
+rust_bin = "./pierce-server"   # 数据面 pierce-server 路径；相对路径按 pierced 所在目录解析（默认 ./pierce-server，发布包与 pierced 同目录）
+
+tunnel_listen = ["0.0.0.0:5000"]   # 客户端接入口：只接受 pierce 客户端（明文帧，或 TLS + ALPN pierce/1），不接受任何浏览器流量；默认只开 5000
+
+public_listen = ["0.0.0.0:80", "0.0.0.0:443"]   # 公网接入口：只接受浏览器/公网流量（按 Host/SNI 路由到隧道）；不需要公网访问就留空 []
+
+admin_user = "admin"   # 首次启动写入 SQLite 的管理员用户名，之后改密码走控制台
+
+admin_password = "admin123"   # 首次启动以 bcrypt 写入 SQLite，之后改密码走 POST /api/auth/password
+
+pool_target = 32   # 每个客户端预建 work 连接目标数
+
+pool_low = 8   # 空闲池低水位，低于此值触发 NEED_WORK 补池
+
+pool_max = 128   # 空闲池上限（idle+inflight 均不可超）
+
+http_idle_per_tunnel = 32   # mode=http 每隧道已附着连接复用上限
+
+heartbeat_sec = 15   # 控制连接心跳间隔（秒）
+
+web_dir = "./web"   # 控制台静态产物目录（SPA 回退 index.html）；相对路径按本配置文件所在目录解析（默认 ./web）
+
+port_range = ""   # 可选：port 模式 bind_port 允许范围，留空 = 不限（如 10000-20000）；tunnel/public 入口与控制台端口始终保留
+
+update_url = "https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json"   # 版本清单 URL；留空 = 关闭自动更新，非空必须是 https
+
+update_interval_sec = 3600   # 自动更新检查周期（秒），最小 60
+
+update_timeout_sec = 300   # 清单拉取/下载/校验超时（秒）
+
+update_keep_backups = 1   # 保留上一版 .bak 的个数，默认 1 以便回滚
+
+update_check_insecure = false   # true 时跳过清单/下载的 TLS 校验（仅自签内网测试用）
+
+update_dir = "./update"   # 自托管更新包目录：放进 pierce-server-<版本>-<target>.tar.gz 可离线自更新服务端，放进 pierce-client-<版本>-<target>.tar.gz 则客户端直接从本服务下载；相对路径按本配置文件所在目录解析（默认 ./update，留空则关闭自托管）
+
+update_base_url = ""   # 本服务对外基础 URL（如 https://pierce.example.com），用于拼自托管下载地址；留空则按请求的 scheme+Host 自动推导

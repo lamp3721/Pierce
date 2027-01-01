@@ -165,7 +165,7 @@ function createState(): MockState {
       enabled: true,
       created_at: t - 86400 * 6,
       updated_at: t - 3600,
-      stats: { rx_bytes: 1_284_320, tx_bytes: 8_402_112, requests: 1284, errors: 3, active_streams: 2, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 2 },
+      stats: { rx_bytes: 1_284_320, tx_bytes: 8_402_112, requests: 1284, errors: 3, active_streams: 2, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 2, busy: 3 },
     },
     {
       id: 't-nas',
@@ -181,7 +181,7 @@ function createState(): MockState {
       enabled: true,
       created_at: t - 86400 * 5,
       updated_at: t - 7200,
-      stats: { rx_bytes: 88_120, tx_bytes: 402_998, requests: 210, errors: 0, active_streams: 1, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 1 },
+      stats: { rx_bytes: 88_120, tx_bytes: 402_998, requests: 210, errors: 0, active_streams: 1, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 1, busy: 12 },
     },
     {
       id: 't-api',
@@ -387,6 +387,7 @@ export function mockOverview(): Overview {
       active_streams: state.active_streams,
       rx_bps: last?.rx_bps ?? 0,
       tx_bps: last?.tx_bps ?? 0,
+      rejected: 27,
     },
     totals: { ...state.totals },
     series: state.series.map((p) => ({ ...p })),

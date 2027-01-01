@@ -149,7 +149,8 @@ async fn handle_conn(
     // Exclusive port: no sniffing, no routing — borrow and relay. A failed
     // attach has nowhere to write an error, so the connection just closes.
     let public = PrefixedStream::boxed(Box::new(stream));
-    let _ = crate::server::gateway::serve_raw(&state, &client_id, &tunnel, "port", public).await;
+    let _ =
+        crate::server::gateway::serve_raw(&state, &client_id, &tunnel, "port", public, None).await;
 }
 
 // ---------------------------------------------------------------------------

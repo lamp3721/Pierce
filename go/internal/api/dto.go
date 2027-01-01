@@ -18,6 +18,7 @@ type TunnelStatsDTO struct {
 	TxBytes       int64  `json:"tx_bytes"`
 	Requests      int64  `json:"requests"`
 	Errors        int64  `json:"errors"`
+	Busy          int64  `json:"busy"`
 	ActiveStreams int64  `json:"active_streams"`
 	Online        bool   `json:"online"`
 	Error         string `json:"error"`
@@ -116,8 +117,11 @@ type ServerOverview struct {
 	TunnelsTotal   int        `json:"tunnels_total"`
 	TunnelsEnabled int        `json:"tunnels_enabled"`
 	ActiveStreams  int64      `json:"active_streams"`
-	RxBps          int64      `json:"rx_bps"`
-	TxBps          int64      `json:"tx_bps"`
+	// Rejected is the cumulative count of downstream public connections
+	// refused because max_public_conns was exhausted (data-plane snapshot).
+	Rejected int64 `json:"rejected"`
+	RxBps    int64 `json:"rx_bps"`
+	TxBps    int64 `json:"tx_bps"`
 }
 
 // ApplyDTO is Overview.server.apply: whether the last config push was
@@ -187,6 +191,7 @@ func (s *Server) tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelSta
 			TxBytes:       st.TxBytes,
 			Requests:      st.Requests,
 			Errors:        st.Errors,
+			Busy:          st.Busy,
 			ActiveStreams: st.ActiveStreams,
 			Online:        st.Online && t.Enabled,
 			Error:         st.Error,
@@ -236,6 +241,7 @@ func mergedTunnelStats(t store.Tunnel, stats map[string]supervisor.TunnelStats) 
 	out.TxBytes += https.TxBytes
 	out.Requests += https.Requests
 	out.Errors += https.Errors
+	out.Busy += https.Busy
 	out.ActiveStreams += https.ActiveStreams
 	out.ReuseHits += https.ReuseHits
 	out.ReuseMisses += https.ReuseMisses

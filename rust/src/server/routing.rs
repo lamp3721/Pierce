@@ -5,6 +5,7 @@
 //! serves `side=http`, TLS only ever serves `side=https`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::config::{Backend, PathCfg, Side, TunnelCfg};
 
@@ -18,6 +19,8 @@ pub struct RouteEntry {
     pub backend: Backend,
     /// Target when `paths` is empty (or when a path has no better match).
     pub local: String,
+    /// Precomputed reuse-pool key for `local`: `tunnel\0local`.
+    pub reuse_key: Arc<str>,
     /// L7 split (`side=http`, or `side=https backend=plain`); ignored on the
     /// TLS passthrough path.
     pub paths: Vec<PathCfg>,
@@ -50,25 +53,34 @@ impl RouteEntry {
         self.ports.is_empty() || self.ports.contains(&port)
     }
 
+    /// Selected upstream and its precomputed reuse key for `path`.
+    ///
+    /// `paths` is sorted longest-prefix-first at build time, so the first
+    /// match is the best one; no per-request String clone or `max_by_key`.
+    pub fn upstream_ref(&self, path: &str) -> Option<(&str, Arc<str>)> {
+        if self.paths.is_empty() {
+            return Some((&self.local, self.reuse_key.clone()));
+        }
+        for p in &self.paths {
+            if path_matches(&p.prefix, path) {
+                return Some((&p.local, p.reuse_key.clone()));
+            }
+        }
+        None
+    }
+
     /// Target for one request: the longest matching `paths[].local`, else the
     /// entry's own `local`.
-    pub fn upstream_for(&self, path: &str) -> Option<String> {
-        if self.paths.is_empty() {
-            return Some(self.local.clone());
-        }
-        self.paths
-            .iter()
-            .filter(|p| path_matches(&p.prefix, path))
-            .max_by_key(|p| p.prefix.len())
-            .map(|p| p.local.clone())
+    pub fn upstream_for(&self, path: &str) -> Option<&str> {
+        self.upstream_ref(path).map(|(upstream, _)| upstream)
     }
 }
 
-/// Plaintext route: the `http` line plus the upstream for this request path.
+/// Plaintext route: the `http` line. `handle_http` selects the per-path
+/// upstream (and its precomputed reuse key) from the entry itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlainRoute {
     pub entry: RouteEntry,
-    pub upstream: String,
 }
 
 /// Both sides of one host.
@@ -144,13 +156,19 @@ impl RouteTable {
             let Some(side) = t.side() else {
                 continue;
             };
+            let mut paths = t.paths.clone();
+            paths.sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()));
+            for p in &mut paths {
+                p.reuse_key = Arc::from(format!("{}\u{0}{}", t.name, p.local));
+            }
             let entry = RouteEntry {
                 tunnel: t.name.clone(),
                 client_id: t.client_id.clone(),
                 side,
                 backend: t.backend.unwrap_or(Backend::Plain),
                 local: t.local.clone(),
-                paths: t.paths.clone(),
+                reuse_key: Arc::from(format!("{}\u{0}{}", t.name, t.local)),
+                paths,
                 ports: t.ports.clone(),
                 legacy: t.legacy,
                 tls_unavailable: false,
@@ -186,13 +204,19 @@ impl RouteTable {
             if !t.enabled || !t.is_site() || t.side() != Some(Side::Https) {
                 continue;
             }
+            let mut paths = t.paths.clone();
+            paths.sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()));
+            for p in &mut paths {
+                p.reuse_key = Arc::from(format!("{}\u{0}{}", t.name, p.local));
+            }
             let entry = RouteEntry {
                 tunnel: t.name.clone(),
                 client_id: t.client_id.clone(),
                 side: Side::Https,
                 backend: t.backend.unwrap_or(Backend::Plain),
                 local: t.local.clone(),
-                paths: t.paths.clone(),
+                reuse_key: Arc::from(format!("{}\u{0}{}", t.name, t.local)),
+                paths,
                 ports: t.ports.clone(),
                 legacy: t.legacy,
                 tls_unavailable: true,
@@ -242,8 +266,12 @@ impl RouteTable {
         if !entry.serves_port(port) {
             return None;
         }
-        let upstream = entry.upstream_for(path)?;
-        Some(PlainRoute { entry, upstream })
+        // A path that matches no path entry is a 404 (never fall back to the
+        // entry's default local); the same rule `handle_http` applies.
+        if entry.has_paths() && entry.upstream_for(path).is_none() {
+            return None;
+        }
+        Some(PlainRoute { entry })
     }
 
     /// TLS (`SNI`) routing: only the `side=https` line, and only when it serves
@@ -296,6 +324,7 @@ mod tests {
                 .map(|(p, l)| PathCfg {
                     prefix: (*p).into(),
                     local: (*l).into(),
+                    reuse_key: Arc::from(""),
                 })
                 .collect(),
             ports: Vec::new(),
@@ -336,7 +365,7 @@ mod tests {
         // Plaintext only ever takes the http side ...
         let plain = table.lookup_plain("app.example.com", "/", 80).unwrap();
         assert_eq!(plain.entry.tunnel, "web");
-        assert_eq!(plain.upstream, "127.0.0.1:80");
+        assert_eq!(plain.entry.upstream_for("/").unwrap(), "127.0.0.1:80");
         // ... and TLS only the https side.
         let tls = table.lookup_tls("app.example.com", 443).unwrap();
         assert_eq!(tls.tunnel, "raw#https");
@@ -370,14 +399,18 @@ mod tests {
             table
                 .lookup_plain("app.example.com", "/x", 80)
                 .unwrap()
-                .upstream,
+                .entry
+                .upstream_for("/x")
+                .unwrap(),
             "127.0.0.1:80"
         );
         assert_eq!(
             table
                 .lookup_plain("app.example.com", "/api/v1", 80)
                 .unwrap()
-                .upstream,
+                .entry
+                .upstream_for("/api/v1")
+                .unwrap(),
             "127.0.0.1:8080"
         );
         // `/apifoo` is not inside `/api` (segment boundary).
@@ -385,7 +418,9 @@ mod tests {
             table
                 .lookup_plain("app.example.com", "/apifoo", 80)
                 .unwrap()
-                .upstream,
+                .entry
+                .upstream_for("/apifoo")
+                .unwrap(),
             "127.0.0.1:80"
         );
     }

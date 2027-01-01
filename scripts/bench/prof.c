@@ -43,6 +43,7 @@ static const char *names[S_COUNT] = {
 };
 static _Atomic unsigned long long calls[S_COUNT];
 
+#ifndef PIERCE_SYSCALLS_ONLY
 static _Atomic unsigned long long alloc_n, alloc_bytes, free_n;
 static _Atomic unsigned long long bkt_n[5], bkt_bytes[5];
 static int bucket(size_t n) {
@@ -67,6 +68,7 @@ void free(void *p) {
   if (p) atomic_fetch_add_explicit(&free_n, 1, memory_order_relaxed);
   __libc_free(p);
 }
+#endif  // PIERCE_SYSCALLS_ONLY
 
 // --- syscall wrappers (resolved in constructor) ---------------------------
 #define FN(ret, name, args, callargs) \
@@ -141,6 +143,9 @@ static void *dump_thread(void *unused) {
                       i ? "," : "", names[i],
                       atomic_load_explicit(&calls[i], memory_order_relaxed));
     }
+#ifdef PIERCE_SYSCALLS_ONLY
+    off += snprintf(buf + off, sizeof(buf) - off, "}}\n");
+#else
     off += snprintf(buf + off, sizeof(buf) - off,
                     "},\"alloc\":{\"n\":%llu,\"bytes\":%llu,\"free\":%llu,\"bucket_n\":[",
                     atomic_load_explicit(&alloc_n, memory_order_relaxed),
@@ -154,6 +159,7 @@ static void *dump_thread(void *unused) {
       off += snprintf(buf + off, sizeof(buf) - off, "%s%llu", i ? "," : "",
                       atomic_load_explicit(&bkt_bytes[i], memory_order_relaxed));
     off += snprintf(buf + off, sizeof(buf) - off, "]}}\n");
+#endif
     int fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
       (void)syscall(SYS_write, fd, buf, (size_t)off);

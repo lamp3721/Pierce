@@ -1,6 +1,7 @@
 //! Configuration and stats types shared with the Go control plane (§3).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -187,6 +188,10 @@ pub struct PathCfg {
     #[serde(default)]
     pub prefix: String,
     pub local: String,
+    /// Precomputed reuse-pool key (`tunnel\0local`) filled by the routing
+    /// build; never part of the wire/config shape.
+    #[serde(skip)]
+    pub reuse_key: Arc<str>,
 }
 
 impl TunnelCfg {
@@ -312,6 +317,7 @@ impl ServerConfig {
                         vec![PathCfg {
                             prefix,
                             local: t.local.clone(),
+                            reuse_key: Arc::from(""),
                         }]
                     } else {
                         Vec::new()
@@ -473,6 +479,11 @@ pub struct TunnelSnapshot {
     pub tx_bytes: u64,
     pub requests: u64,
     pub errors: u64,
+    /// Requests rejected with 503 because the per-tunnel upstream quota stayed
+    /// exhausted for the whole wait budget (C3). Not counted in `errors` so
+    /// "502 = 0" checks stay meaningful.
+    #[serde(default)]
+    pub busy: u64,
     pub active_streams: u32,
     pub online: bool,
     /// Empty when healthy; e.g. `"bind_failed: address in use"`.
@@ -499,7 +510,9 @@ pub struct TunnelSnapshot {
 pub struct RelaySnapshot {
     /// True when the kernel gave us a pipe large enough for zero copy.
     pub splice_enabled: bool,
-    /// Capacity of a freshly created pipe (`F_GETPIPE_SZ`).
+    /// Effective pipe capacity this process could obtain: the startup probe
+    /// asks for 1 MiB and reads back the actual value (default 8 KiB when the
+    /// container denies `F_SETPIPE_SZ`).
     pub pipe_capacity: u64,
     pub splice_conns: u64,
     pub copy_conns: u64,
@@ -572,6 +585,10 @@ pub struct StatsSnapshot {
     pub entry: Vec<EntrySnapshot>,
     pub active_streams: u32,
     pub relay: RelaySnapshot,
+    /// Downstream public connections rejected because `max_public_conns` was
+    /// exhausted (C2); kept out of relay/tunnel counters.
+    #[serde(default)]
+    pub rejected: u64,
     pub clients: BTreeMap<String, ClientSnapshot>,
     pub tunnels: BTreeMap<String, TunnelSnapshot>,
 }
@@ -903,6 +920,7 @@ mod tests {
                     tx_bytes: 2048,
                     requests: 12,
                     errors: 0,
+                    busy: 2,
                     active_streams: 1,
                     online: true,
                     error: String::new(),
@@ -919,6 +937,7 @@ mod tests {
                 splice_conns: 0,
                 copy_conns: 1234,
             },
+            rejected: 7,
         };
         let v = serde_json::to_value(&snap).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(|s| s.as_str()).collect();
@@ -930,6 +949,7 @@ mod tests {
                 "active_streams",
                 "clients",
                 "entry",
+                "rejected",
                 "relay",
                 "ts",
                 "tunnels",
@@ -961,6 +981,7 @@ mod tests {
         assert_eq!(c["wait_ms_avg"], 0.8);
         assert_eq!(c["wait_ms_max"], 4.2);
         assert_eq!(c.as_object().unwrap().len(), 13);
+        assert_eq!(v["rejected"], 7);
         let r = &v["relay"];
         assert_eq!(r["splice_enabled"], false);
         assert_eq!(r["pipe_capacity"], 8192);
@@ -972,6 +993,7 @@ mod tests {
         assert_eq!(t["tx_bytes"], 2048);
         assert_eq!(t["requests"], 12);
         assert_eq!(t["errors"], 0);
+        assert_eq!(t["busy"], 2);
         assert_eq!(t["active_streams"], 1);
         assert_eq!(t["online"], true);
         assert_eq!(t["error"], "");
@@ -979,6 +1001,6 @@ mod tests {
         assert_eq!(t["reuse_misses"], 1);
         assert_eq!(t["splice_conns"], 0);
         assert_eq!(t["copy_conns"], 12);
-        assert_eq!(t.as_object().unwrap().len(), 11);
+        assert_eq!(t.as_object().unwrap().len(), 12);
     }
 }

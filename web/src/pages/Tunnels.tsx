@@ -294,7 +294,18 @@ export function Tunnels() {
           <span className="num" style={{ color: 'var(--tx)' }}>
             ↑ {formatBytes(t.stats?.tx_bytes ?? 0)}
           </span>
-          <span className="cell-sub">{formatNumber(t.stats?.requests ?? 0)} 请求</span>
+          <span className="cell-sub">
+            {formatNumber(t.stats?.requests ?? 0)} 请求
+            {(t.stats?.busy ?? 0) > 0 && (
+              <span
+                className="metric-busy"
+                title="达到单隧道并发上限，请求已排队或返回 503"
+              >
+                {' '}
+                · 上游繁忙 {formatNumber(t.stats?.busy ?? 0)}
+              </span>
+            )}
+          </span>
           <span className="cell-sub c5-line mono">
             复用 {formatNumber(t.stats?.reuse_hits ?? 0)}/{formatNumber(t.stats?.reuse_misses ?? 0)} · splice{' '}
             {formatNumber(t.stats?.splice_conns ?? 0)} · copy {formatNumber(t.stats?.copy_conns ?? 0)}

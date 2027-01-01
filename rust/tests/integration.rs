@@ -457,6 +457,9 @@ async fn spawn_http_backend() -> HttpBackend {
                         .to_string();
                     let resp_body: Vec<u8> = if path == "/big" {
                         vec![b'x'; 200_000]
+                    } else if path == "/slow" {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        b"slow ok".to_vec()
                     } else if path == "/echo" {
                         format!("HEAD\n{head}\nBODY\n{}", String::from_utf8_lossy(&body))
                             .into_bytes()
@@ -831,9 +834,43 @@ async fn tls_termination_http1_and_h2() {
         .await
         .expect("h2 response timeout")
         .expect("h2 request failed");
+    assert_eq!(
+        resp.version(),
+        hyper::Version::HTTP_2,
+        "the L7 builder must negotiate HTTP/2 for an h2 client"
+    );
     assert_eq!(resp.status(), 200);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"hello from backend: /h2");
+
+    // C1: max_concurrent_streams = pool_max/2 = 8. 200 concurrent h2 streams
+    // must be queued by the server's SETTINGS instead of all borrowing work
+    // connections at once (which would exhaust pool_max=16 and produce 502s).
+    let mut handles = Vec::new();
+    for i in 0..200 {
+        let mut s = sender.clone();
+        let req = hyper::Request::builder()
+            .uri(format!("http://secure.test.example/slow?i={i}"))
+            .header("host", "secure.test.example")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        handles.push(tokio::spawn(async move {
+            let resp = s.send_request(req).await.expect("queued h2 request");
+            let status = resp.status();
+            let _ = resp.into_body().collect().await;
+            status
+        }));
+    }
+    for h in handles {
+        let status = timeout(Duration::from_secs(5), h)
+            .await
+            .expect("queued h2 request timed out")
+            .expect("h2 task panicked");
+        assert_eq!(status, 200, "queued h2 stream must not 502");
+    }
+    let st = stats(&server.control).await;
+    assert_eq!(st["tunnels"]["web1"]["errors"], 0, "{st}");
+    assert_eq!(st["tunnels"]["web1"]["busy"], 0, "{st}");
 }
 
 // ---------------------------------------------------------------------------

@@ -15,6 +15,8 @@ pub struct TunnelStats {
     pub tx_bytes: AtomicU64,
     pub requests: AtomicU64,
     pub errors: AtomicU64,
+    /// 503 `upstream busy` (per-tunnel quota wait expired), separate from 502.
+    pub busy: AtomicU64,
     pub active_streams: AtomicI64,
     /// Reported by the client via `STATS`.
     pub dial_errors: AtomicU64,
@@ -36,6 +38,7 @@ impl TunnelStats {
             tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
             requests: self.requests.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed) + self.dial_errors.load(Ordering::Relaxed),
+            busy: self.busy.load(Ordering::Relaxed),
             active_streams: self.active_streams.load(Ordering::Relaxed).max(0) as u32,
             online,
             error: error.to_string(),

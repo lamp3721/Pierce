@@ -24,6 +24,8 @@ export interface TunnelStats {
   /** 零拷贝 / 用户态 copy 承载的连接数 */
   splice_conns: number;
   copy_conns: number;
+  /** 因每隧道上游配额返回 503 的累计次数；旧快照可能缺失 */
+  busy?: number;
 }
 
 /** v3：隧道只有两种形态：域名站点 / 端口映射 */
@@ -226,6 +228,8 @@ export interface OverviewServer {
   active_streams: number;
   rx_bps: number;
   tx_bps: number;
+  /** 下游连接因超出上限被拒的累计数；旧快照可能缺失 */
+  rejected?: number;
 }
 
 export interface OverviewTotals {
