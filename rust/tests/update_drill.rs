@@ -7,11 +7,12 @@
 //! mechanics: verify → extract → atomic replace → spawn → rollback.
 #![cfg(unix)]
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -209,14 +210,34 @@ fn replace_binary_rotates_backups() {
 // End-to-end: the server pushes a release over CONFIG
 // ---------------------------------------------------------------------------
 
+/// Allocate a TCP port never handed out before in this process and currently
+/// bindable. The probe is still a TOCTOU window (see `integration.rs`), so the
+/// stack start retries the apply with fresh ports when it loses the race.
 fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
+    let base = 20_000u32 + (std::process::id() % 400) * 100;
+    for _ in 0..200 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed) as u32;
+        let cand = (20_000 + (base - 20_000 + n) % 40_000) as u16;
+        {
+            let mut set = used.lock().unwrap_or_else(|e| e.into_inner());
+            if !set.insert(cand) {
+                continue;
+            }
+        }
+        if std::net::TcpListener::bind(("127.0.0.1", cand)).is_ok() {
+            return cand;
+        }
+    }
+    panic!("free_port: no free port in 200 attempts");
 }
 
 struct Stack {
     server: Child,
     control: PathBuf,
+    gateway_port: u16,
     tunnel_port: u16,
 }
 
@@ -229,8 +250,6 @@ impl Drop for Stack {
 impl Stack {
     async fn start(dir: &Path) -> Stack {
         let control = dir.join("control.sock");
-        let gw = free_port();
-        let tun = free_port();
         let server = Command::new(env!("CARGO_BIN_EXE_pierce-server"))
             .args([
                 "--control",
@@ -251,23 +270,41 @@ impl Stack {
             );
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
-        let stack = Stack {
+        let mut stack = Stack {
             server,
             control,
-            tunnel_port: tun,
+            gateway_port: 0,
+            tunnel_port: 0,
         };
-        stack
-            .apply(json!({
-                "gateway_listen": format!("127.0.0.1:{gw}"),
-                "tunnel_listen": format!("127.0.0.1:{tun}"),
-                "ingress_http_listen": "",
-                "ingress_https_listen": "",
-                "heartbeat_sec": 1,
-                "clients": [{"id":"upd","token":"t"}],
-                "tunnels": []
-            }))
-            .await;
-        stack
+        let mut last = String::new();
+        for attempt in 1..=3 {
+            let gw = free_port();
+            let tun = free_port();
+            let resp = stack
+                .call(json!({"op":"apply","config": {
+                    "gateway_listen": format!("127.0.0.1:{gw}"),
+                    "tunnel_listen": format!("127.0.0.1:{tun}"),
+                    "ingress_http_listen": "",
+                    "ingress_https_listen": "",
+                    "heartbeat_sec": 1,
+                    "clients": [{"id":"upd","token":"t"}],
+                    "tunnels": []
+                }}))
+                .await;
+            if resp["ok"] == true {
+                stack.gateway_port = gw;
+                stack.tunnel_port = tun;
+                return stack;
+            }
+            let code = resp["error"]["code"].as_str().unwrap_or("");
+            let msg = resp["error"]["message"].as_str().unwrap_or("");
+            last = resp["error"].to_string();
+            if !(code == "bind_failed" && msg.contains("Address already in use")) {
+                panic!("apply failed: {last}");
+            }
+            eprintln!("update_drill: bind race on attempt {attempt}: {last}");
+        }
+        panic!("apply failed after 3 attempts: {last}");
     }
 
     async fn call(&self, req: Value) -> Value {
@@ -419,7 +456,7 @@ async fn config_directive_is_acknowledged_over_stats_without_restarting() {
     let same = format!("v{}", pierce_core::VERSION);
     stack
         .apply(json!({
-            "gateway_listen": format!("127.0.0.1:{}", free_port()),
+            "gateway_listen": format!("127.0.0.1:{}", stack.gateway_port),
             "tunnel_listen": format!("127.0.0.1:{}", stack.tunnel_port),
             "ingress_http_listen": "",
             "ingress_https_listen": "",
@@ -511,7 +548,7 @@ async fn config_directive_replaces_the_binary_and_restarts_the_process() {
 
     stack
         .apply(json!({
-            "gateway_listen": format!("127.0.0.1:{}", free_port()),
+            "gateway_listen": format!("127.0.0.1:{}", stack.gateway_port),
             "tunnel_listen": format!("127.0.0.1:{}", stack.tunnel_port),
             "ingress_http_listen": "",
             "ingress_https_listen": "",
