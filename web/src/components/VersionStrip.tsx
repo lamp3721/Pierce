@@ -25,10 +25,15 @@ interface VersionStripProps {
 export function VersionStrip({ version }: VersionStripProps) {
   if (!version) return null;
 
-  const meta = STATE_META[version.state] ?? STATE_META.idle;
-  const hasUpdate = !!version.latest_version && version.latest_version !== version.current_version;
   const busy = version.state === 'checking' || version.state === 'updating';
   const error = version.last_error.trim();
+  // failed 且拿不到最新版本 = 清单拉取失败（不是更新失败），文案要与「更新失败」区分开
+  const checkFailed = version.state === 'failed' && !version.latest_version;
+  const meta = checkFailed
+    ? { text: '检查失败', tone: 'pill--err' as const, note: '无法获取版本清单，稍后自动重试' }
+    : (STATE_META[version.state] ?? STATE_META.idle);
+  const hasUpdate = !!version.latest_version && version.latest_version !== version.current_version;
+  const unknown = !hasUpdate && !!error;
 
   const title = [
     `状态：${meta.text}`,
@@ -55,6 +60,8 @@ export function VersionStrip({ version }: VersionStripProps) {
             <span className="ver-label">最新</span>
             <b className="ver-num mono is-latest">{version.latest_version}</b>
           </>
+        ) : unknown ? (
+          <span className="ver-hint">版本未知</span>
         ) : (
           <span className="ver-hint">已是最新</span>
         )}
