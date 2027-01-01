@@ -9,7 +9,6 @@ import type {
   Settings,
   Tunnel,
   TunnelInput,
-  TunnelMode,
   VersionInfo,
 } from './types';
 
@@ -159,39 +158,38 @@ function createState(): MockState {
       id: 't-web1',
       name: 'web1',
       client_id: 'home',
-      mode: 'https',
-      bind_port: null,
+      kind: 'site',
       domains: ['app.example.com', 'www.example.com'],
-      path_prefix: '',
-      local: '127.0.0.1:8080',
+      http: { upstream: '127.0.0.1:8080' },
+      https: { upstream: '127.0.0.1:8443', backend: 'plain' },
       enabled: true,
       created_at: t - 86400 * 6,
       updated_at: t - 3600,
       stats: { rx_bytes: 1_284_320, tx_bytes: 8_402_112, requests: 1284, errors: 3, active_streams: 2, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 2 },
     },
     {
-      id: 't-ssh',
-      name: 'ssh',
+      id: 't-nas',
+      name: 'nas',
       client_id: 'home',
-      mode: 'tcp',
-      bind_port: null,
-      domains: ['ssh.example.com'],
-      path_prefix: '',
-      local: '127.0.0.1:22',
+      kind: 'site',
+      domains: ['nas.example.com'],
+      http: {
+        upstream: '127.0.0.1:80',
+        paths: [{ prefix: '/api', upstream: '127.0.0.1:8080' }],
+      },
+      https: { upstream: '127.0.0.1:443', backend: 'tls' },
       enabled: true,
       created_at: t - 86400 * 5,
       updated_at: t - 7200,
-      stats: { rx_bytes: 88_120, tx_bytes: 402_998, requests: 0, errors: 0, active_streams: 1, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 1 },
+      stats: { rx_bytes: 88_120, tx_bytes: 402_998, requests: 210, errors: 0, active_streams: 1, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 1 },
     },
     {
       id: 't-api',
       name: 'api',
       client_id: 'office-nas',
-      mode: 'http',
-      bind_port: null,
+      kind: 'site',
       domains: ['api.example.com'],
-      path_prefix: '/v1',
-      local: '10.0.0.12:9000',
+      http: { upstream: '10.0.0.12:9000', paths: [{ prefix: '/v1', upstream: '10.0.0.12:9000' }] },
       enabled: false,
       created_at: t - 86400,
       updated_at: t - 1800,
@@ -201,12 +199,11 @@ function createState(): MockState {
       id: 't-nas-ssh',
       name: 'nas-ssh',
       client_id: 'home',
-      mode: 'port',
+      kind: 'port',
       bind_port: 2222,
       bind_addr: '',
-      domains: [],
-      path_prefix: '',
-      local: '127.0.0.1:22',
+      proto: 'tcp',
+      upstream: '127.0.0.1:22',
       enabled: true,
       created_at: t - 86400 * 3,
       updated_at: t - 900,
@@ -216,12 +213,11 @@ function createState(): MockState {
       id: 't-db',
       name: 'db',
       client_id: 'home',
-      mode: 'port',
+      kind: 'port',
       bind_port: 3306,
       bind_addr: '',
-      domains: [],
-      path_prefix: '',
-      local: '127.0.0.1:3306',
+      proto: 'tcp',
+      upstream: '127.0.0.1:3306',
       enabled: true,
       created_at: t - 86400,
       updated_at: t - 600,
@@ -337,10 +333,10 @@ export function mockTick() {
       ...tunnel.stats,
       rx_bytes: tunnel.stats.rx_bytes + Math.round(rx * 2 * share),
       tx_bytes: tunnel.stats.tx_bytes + Math.round(tx * 2 * share),
-      requests: tunnel.stats.requests + (tunnel.mode === 'http' ? Math.round(point.reqs * share) : 0),
+      requests: tunnel.stats.requests + (tunnel.kind === 'site' ? Math.round(point.reqs * share) : 0),
       active_streams: Math.max(0, tunnel.stats.active_streams + (Math.random() < 0.3 ? 1 : Math.random() < 0.3 ? -1 : 0)),
-      reuse_hits: tunnel.stats.reuse_hits + (tunnel.mode === 'http' ? Math.round(point.reqs * share * 0.8) : 0),
-      reuse_misses: tunnel.stats.reuse_misses + (tunnel.mode === 'http' && Math.random() < 0.2 ? 1 : 0),
+      reuse_hits: tunnel.stats.reuse_hits + (tunnel.kind === 'site' ? Math.round(point.reqs * share * 0.8) : 0),
+      reuse_misses: tunnel.stats.reuse_misses + (tunnel.kind === 'site' && Math.random() < 0.2 ? 1 : 0),
       // 本机 splice 未启用，全部走用户态 copy
       splice_conns: 0,
       copy_conns: Math.max(0, tunnel.stats.active_streams),
@@ -410,20 +406,83 @@ export function mockVersion(): VersionInfo {
 
 const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
-const normMode = (m: unknown): TunnelMode =>
-  m === 'http' ? 'http' : m === 'tcp' ? 'tcp' : m === 'port' ? 'port' : 'https';
+const EMPTY_STATS = {
+  rx_bytes: 0,
+  tx_bytes: 0,
+  requests: 0,
+  errors: 0,
+  active_streams: 0,
+  online: false,
+  error: '',
+  reuse_hits: 0,
+  reuse_misses: 0,
+  splice_conns: 0,
+  copy_conns: 0,
+};
 
-/** 端口直达：校验 bind_port，并模拟「端口被别的隧道占用 → bind_failed」 */
-function normalizePortBinding(mode: TunnelMode, input: TunnelInput, selfId: string | null) {
-  if (mode !== 'port') return { bind_port: null as number | null, bind_addr: undefined as string | undefined, error: '' };
-  const bindPort = input.bind_port == null ? NaN : Number(input.bind_port);
-  if (!Number.isInteger(bindPort) || bindPort < 1 || bindPort > 65535)
-    throw new ApiError(400, 'bad_request', 'mode=port 必须指定 bind_port（1–65535）');
-  const clash = state.tunnels.some((t) => t.id !== selfId && t.mode === 'port' && t.bind_port === bindPort);
+function normalizeTunnel(input: TunnelInput, selfId: string | null, prev?: Tunnel): Tunnel {
+  const t = now();
+  const base = {
+    id: prev?.id ?? `t-${uid(6)}`,
+    name: input.name.trim(),
+    client_id: input.client_id,
+    enabled: !!input.enabled,
+    created_at: prev?.created_at ?? t,
+    updated_at: t,
+  };
+  const prevStats = prev?.stats ?? EMPTY_STATS;
+
+  if (input.kind === 'site') {
+    const domains = (input.domains ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean);
+    if (domains.length === 0) throw new ApiError(400, 'bad_request', '站点至少需要一个域名');
+    const conflict = state.tunnels.find(
+      (x) => x.id !== selfId && x.kind === 'site' && x.domains.some((d) => domains.includes(d)),
+    );
+    if (conflict) {
+      const d = domains.find((x) => conflict.kind === 'site' && conflict.domains.includes(x));
+      throw new ApiError(409, 'conflict', `域名 ${d} 已被站点 ${conflict.name} 使用`);
+    }
+    const http = input.http?.upstream
+      ? {
+          upstream: input.http.upstream.trim(),
+          ...(input.http.ports?.length ? { ports: [...input.http.ports] } : {}),
+          ...(input.http.paths?.length
+            ? { paths: input.http.paths.map((p) => ({ prefix: p.prefix, upstream: p.upstream })) }
+            : {}),
+        }
+      : undefined;
+    const https = input.https?.upstream
+      ? {
+          upstream: input.https.upstream.trim(),
+          backend: input.https.backend === 'tls' ? ('tls' as const) : ('plain' as const),
+          ...(input.https.ports?.length ? { ports: [...input.https.ports] } : {}),
+        }
+      : undefined;
+    if (!http && !https) throw new ApiError(400, 'bad_request', '站点至少需要 80 或 443 一侧的上游');
+    return {
+      ...base,
+      kind: 'site',
+      domains,
+      ...(http ? { http } : {}),
+      ...(https ? { https } : {}),
+      stats: { ...prevStats, online: !!input.enabled && !prevStats.error, error: prevStats.error ?? '' },
+    };
+  }
+
+  const bindPort = Number(input.bind_port);
+  if (!Number.isInteger(bindPort) || bindPort < 1 || bindPort > 65535) {
+    throw new ApiError(400, 'bad_request', 'bind_port 必须是 1–65535 的整数');
+  }
+  const clash = state.tunnels.some((x) => x.kind === 'port' && x.bind_port === bindPort && x.id !== selfId);
+  const error = clash ? 'bind_failed: address in use' : '';
   return {
-    bind_port: bindPort as number | null,
-    bind_addr: (input.bind_addr ?? '') as string | undefined,
-    error: clash ? 'bind_failed: address in use' : '',
+    ...base,
+    kind: 'port',
+    bind_port: bindPort,
+    bind_addr: (input.bind_addr ?? '').trim(),
+    proto: input.proto === 'udp' ? 'udp' : 'tcp',
+    upstream: input.upstream.trim(),
+    stats: { ...prevStats, online: !!input.enabled && !error, active_streams: error ? 0 : prevStats.active_streams, error },
   };
 }
 
@@ -596,39 +655,9 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
     if (m === 'GET') return { tunnels: clone(state.tunnels) } as T;
     if (m === 'POST') {
       const b = body<TunnelInput>(input);
-      if (!b.name) throw new ApiError(400, 'bad_request', '名称不能为空');
-      if (state.tunnels.some((t) => t.name === b.name)) throw new ApiError(409, 'conflict', '隧道名称已存在');
-      const t = now();
-      const mode = normMode(b.mode);
-      const port = normalizePortBinding(mode, b, null);
-      const tunnel: Tunnel = {
-        id: `t-${uid(6)}`,
-        name: b.name,
-        client_id: b.client_id,
-        mode,
-        proto: mode === 'port' && b.proto === 'udp' ? 'udp' : 'tcp',
-        bind_port: port.bind_port,
-        bind_addr: port.bind_addr,
-        domains: mode === 'port' ? [] : b.domains ?? [],
-        path_prefix: b.path_prefix ?? '',
-        local: b.local ?? '',
-        enabled: !!b.enabled,
-        created_at: t,
-        updated_at: t,
-        stats: {
-          rx_bytes: 0,
-          tx_bytes: 0,
-          requests: 0,
-          errors: 0,
-          active_streams: 0,
-          online: mode === 'port' && !!b.enabled && !port.error,
-          error: port.error,
-          reuse_hits: 0,
-          reuse_misses: 0,
-          splice_conns: 0,
-          copy_conns: 0,
-        },
-      };
+      if (!b.name?.trim()) throw new ApiError(400, 'bad_request', '名称不能为空');
+      if (state.tunnels.some((t) => t.name === b.name.trim())) throw new ApiError(409, 'conflict', '隧道名称已存在');
+      const tunnel = normalizeTunnel(b, null);
       state.tunnels.push(tunnel);
       return clone(tunnel) as T;
     }
@@ -640,31 +669,10 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
     if (idx < 0) throw new ApiError(404, 'not_found', '隧道不存在');
     if (m === 'PUT') {
       const b = body<TunnelInput>(input);
-      if (state.tunnels.some((t) => t.name === b.name && t.id !== id)) throw new ApiError(409, 'conflict', '隧道名称已存在');
-      const prev = state.tunnels[idx];
-      const mode = normMode(b.mode);
-      const port = normalizePortBinding(mode, b, id);
-      const prevStats = prev.stats ?? { rx_bytes: 0, tx_bytes: 0, requests: 0, errors: 0, active_streams: 0, online: false, reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 0 };
-      const updated: Tunnel = {
-        ...prev,
-        name: b.name,
-        client_id: b.client_id,
-        mode,
-        proto: mode === 'port' && b.proto === 'udp' ? 'udp' : 'tcp',
-        bind_port: port.bind_port,
-        bind_addr: port.bind_addr,
-        domains: mode === 'port' ? [] : b.domains ?? [],
-        path_prefix: b.path_prefix ?? '',
-        local: b.local ?? '',
-        enabled: !!b.enabled,
-        updated_at: now(),
-        stats: {
-          ...prevStats,
-          online: mode === 'port' ? !!b.enabled && !port.error : prevStats.online,
-          active_streams: mode === 'port' && port.error ? 0 : prevStats.active_streams,
-          error: port.error,
-        },
-      };
+      if (state.tunnels.some((t) => t.name === b.name?.trim() && t.id !== id)) {
+        throw new ApiError(409, 'conflict', '隧道名称已存在');
+      }
+      const updated = normalizeTunnel(b, id, state.tunnels[idx]);
       state.tunnels[idx] = updated;
       return clone(updated) as T;
     }

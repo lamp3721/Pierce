@@ -3,26 +3,14 @@ package api_test
 import (
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
+
+	"pierce/pierced/internal/supervisor"
 )
 
-func tunnelBody(name, mode string, domains []string, pathPrefix, local string) map[string]any {
-	body := map[string]any{
-		"name":      name,
-		"client_id": "home",
-		"mode":      mode,
-		"domains":   domains,
-		"local":     local,
-		"enabled":   true,
-	}
-	if pathPrefix != "" {
-		body["path_prefix"] = pathPrefix
-	}
-	return body
-}
-
-func mustCreateTunnel(t *testing.T, e *testEnv, token string, body map[string]any) string {
+func mustCreateSite(t *testing.T, e *testEnv, token string, body map[string]any) string {
 	t.Helper()
 	resp, raw := e.do(http.MethodPost, "/api/tunnels", body, token)
 	if resp.StatusCode != http.StatusCreated {
@@ -37,88 +25,147 @@ func mustCreateTunnel(t *testing.T, e *testEnv, token string, body map[string]an
 	return created.ID
 }
 
-func expectRouteConflict(t *testing.T, e *testEnv, token, domain, otherName string, body map[string]any) {
-	t.Helper()
-	resp, raw := e.do(http.MethodPost, "/api/tunnels", body, token)
+func TestSiteDomainConflictRejectsSecondSite(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+	mustCreateSite(t, e, token, siteBody("web1", "home",
+		[]string{"app.example.com"}, "127.0.0.1:8080", "", ""))
+
+	// Same domain, a different site record: 409 naming the occupying site.
+	resp, body := e.do(http.MethodPost, "/api/tunnels", siteBody("web2", "home",
+		[]string{"APP.Example.com:443"}, "127.0.0.1:8081", "", ""), token)
 	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("want 409 conflict for %v, got %d body %s", body["name"], resp.StatusCode, raw)
+		t.Fatalf("second site on the same domain: status %d body %s", resp.StatusCode, body)
 	}
-	text := string(raw)
-	for _, want := range []string{`"conflict"`, domain, otherName} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("conflict message missing %q: %s", want, text)
+	for _, want := range []string{"conflict", "app.example.com", "web1"} {
+		if !strings.Contains(string(body), want) {
+			t.Fatalf("conflict message missing %q: %s", want, body)
 		}
 	}
+
+	// A wildcard is a literal domain and does not collide with an exact one.
+	mustCreateSite(t, e, token, siteBody("wild", "home",
+		[]string{"*.app.example.com"}, "127.0.0.1:8082", "", ""))
 }
 
-func TestTunnelRouteConflictRejectsDuplicateTCP(t *testing.T) {
+func TestSiteDomainConflictUpdateExcludesSelf(t *testing.T) {
 	e := newTestEnv(t)
 	token := e.login("admin", "admin123")
-	mustCreateTunnel(t, e, token, tunnelBody("ssh1", "tcp", []string{"ssh.example.com"}, "", "127.0.0.1:22"))
-	expectRouteConflict(t, e, token, "ssh.example.com", "ssh1",
-		tunnelBody("ssh2", "tcp", []string{"SSH.Example.com:443"}, "", "127.0.0.1:2222"))
-}
+	id := mustCreateSite(t, e, token, siteBody("web1", "home",
+		[]string{"app.example.com"}, "127.0.0.1:8080", "", ""))
+	mustCreateSite(t, e, token, siteBody("api", "home",
+		[]string{"api.example.com"}, "127.0.0.1:8081", "", ""))
 
-func TestTunnelRouteConflictRejectsSameDomainSamePath(t *testing.T) {
-	e := newTestEnv(t)
-	token := e.login("admin", "admin123")
-	mustCreateTunnel(t, e, token, tunnelBody("web1", "https", []string{"app.example.com"}, "/", "127.0.0.1:8080"))
-	// Same https, same path ("" normalizes to "/").
-	expectRouteConflict(t, e, token, "app.example.com", "web1",
-		tunnelBody("web2", "https", []string{"app.example.com"}, "", "127.0.0.1:8081"))
-	// https + http are the same class: same domain + same path conflicts too.
-	expectRouteConflict(t, e, token, "app.example.com", "web1",
-		tunnelBody("web3", "http", []string{"app.example.com"}, "/", "127.0.0.1:8082"))
-}
-
-func TestTunnelRouteConflictAllowsTCPAndPlainCoexistence(t *testing.T) {
-	e := newTestEnv(t)
-	token := e.login("admin", "admin123")
-	mustCreateTunnel(t, e, token, tunnelBody("web1", "https", []string{"dual.example.com"}, "/", "127.0.0.1:8080"))
-	mustCreateTunnel(t, e, token, tunnelBody("tls1", "tcp", []string{"dual.example.com"}, "", "127.0.0.1:8443"))
-}
-
-func TestTunnelRouteConflictAllowsDifferentPathPrefixes(t *testing.T) {
-	e := newTestEnv(t)
-	token := e.login("admin", "admin123")
-	mustCreateTunnel(t, e, token, tunnelBody("root", "https", []string{"app.example.com"}, "/", "127.0.0.1:8080"))
-	mustCreateTunnel(t, e, token, tunnelBody("api", "https", []string{"app.example.com"}, "/api", "127.0.0.1:8081"))
-	// "/api/" normalizes to "/api" and conflicts with the api tunnel.
-	expectRouteConflict(t, e, token, "app.example.com", "api",
-		tunnelBody("api2", "http", []string{"app.example.com"}, "/api/", "127.0.0.1:8082"))
-}
-
-func TestTunnelRouteConflictUpdateExcludesSelf(t *testing.T) {
-	e := newTestEnv(t)
-	token := e.login("admin", "admin123")
-	id := mustCreateTunnel(t, e, token, tunnelBody("web1", "https", []string{"app.example.com"}, "/", "127.0.0.1:8080"))
-
-	// Updating the tunnel itself (same domain/path) must not conflict with itself.
-	resp, raw := e.do(http.MethodPut, "/api/tunnels/"+id, map[string]any{
-		"name":        "web1",
-		"client_id":   "home",
-		"mode":        "https",
-		"domains":     []string{"app.example.com"},
-		"path_prefix": "/",
-		"local":       "127.0.0.1:9090",
-		"enabled":     true,
-	}, token)
+	// Updating a site with its own domain must not conflict with itself.
+	resp, body := e.do(http.MethodPut, "/api/tunnels/"+id, siteBody("web1", "home",
+		[]string{"app.example.com"}, "127.0.0.1:9090", "", ""), token)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("update self: status %d body %s", resp.StatusCode, raw)
+		t.Fatalf("update self: status %d body %s", resp.StatusCode, body)
 	}
 
-	// Changing the path of an existing tunnel onto another tunnel's path is rejected.
-	mustCreateTunnel(t, e, token, tunnelBody("api", "https", []string{"app.example.com"}, "/api", "127.0.0.1:8081"))
-	resp, raw = e.do(http.MethodPut, "/api/tunnels/"+id, map[string]any{
-		"name":        "web1",
-		"client_id":   "home",
-		"mode":        "https",
-		"domains":     []string{"app.example.com"},
-		"path_prefix": "/api",
-		"local":       "127.0.0.1:9090",
-		"enabled":     true,
-	}, token)
-	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(raw), "api") {
-		t.Fatalf("update onto another tunnel's path: status %d body %s", resp.StatusCode, raw)
+	// Taking another site's domain is rejected.
+	resp, body = e.do(http.MethodPut, "/api/tunnels/"+id, siteBody("web1", "home",
+		[]string{"api.example.com"}, "127.0.0.1:9090", "", ""), token)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "api") {
+		t.Fatalf("update onto another site's domain: status %d body %s", resp.StatusCode, body)
+	}
+}
+
+func TestSiteOneRecordCoversBothSides(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	// One site = 80 and 443 upstreams on the same record; no second row needed.
+	mustCreateSite(t, e, token, siteBody("nas", "home", []string{"nas.example.com"},
+		"127.0.0.1:19001", "127.0.0.1:19003", "tls"))
+
+	resp, body := e.do(http.MethodGet, "/api/tunnels", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list tunnels: status %d body %s", resp.StatusCode, body)
+	}
+	var list struct {
+		Tunnels []map[string]any `json:"tunnels"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatalf("decode tunnels: %v", err)
+	}
+	if len(list.Tunnels) != 1 {
+		t.Fatalf("one site must be one row, got %d: %s", len(list.Tunnels), body)
+	}
+	row := list.Tunnels[0]
+	httpBlock, _ := row["http"].(map[string]any)
+	httpsBlock, _ := row["https"].(map[string]any)
+	if httpBlock == nil || httpsBlock == nil ||
+		httpBlock["upstream"] != "127.0.0.1:19001" ||
+		httpsBlock["upstream"] != "127.0.0.1:19003" || httpsBlock["backend"] != "tls" {
+		t.Fatalf("site sides not rendered on one row: %s", body)
+	}
+	if _, ok := row["mode"]; ok {
+		t.Fatalf("v3 row must not expose mode: %s", body)
+	}
+}
+
+// TestSitePortsMatchApplyWire pins the two views together: the ports exposed
+// by GET /api/tunnels are exactly the ports pushed in the line entries.
+func TestSitePortsMatchApplyWire(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	httpBlock := map[string]any{
+		"upstream": "127.0.0.1:80",
+		"ports":    []int{18091, 80},
+	}
+	httpsBlock := map[string]any{
+		"upstream": "127.0.0.1:443",
+		"backend":  "plain",
+		"ports":    []int{18444},
+	}
+	mustCreateSite(t, e, token, siteBodyFull("nas", "home", []string{"nas.example.com"}, httpBlock, httpsBlock))
+
+	resp, body := e.do(http.MethodGet, "/api/tunnels", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list tunnels: status %d body %s", resp.StatusCode, body)
+	}
+	var list struct {
+		Tunnels []struct {
+			Name string `json:"name"`
+			HTTP struct {
+				Ports []int `json:"ports"`
+			} `json:"http"`
+			HTTPS struct {
+				Ports []int `json:"ports"`
+			} `json:"https"`
+		} `json:"tunnels"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatalf("decode tunnels: %v", err)
+	}
+	if len(list.Tunnels) != 1 {
+		t.Fatalf("tunnels = %s", body)
+	}
+	wantHTTP := []int{18091, 80}
+	wantHTTPS := []int{18444}
+	if !reflect.DeepEqual(list.Tunnels[0].HTTP.Ports, wantHTTP) ||
+		!reflect.DeepEqual(list.Tunnels[0].HTTPS.Ports, wantHTTPS) {
+		t.Fatalf("DTO ports = %v / %v, want %v / %v",
+			list.Tunnels[0].HTTP.Ports, list.Tunnels[0].HTTPS.Ports, wantHTTP, wantHTTPS)
+	}
+
+	sc, err := supervisor.BuildConfig(e.st, e.cfg)
+	if err != nil {
+		t.Fatalf("build config: %v", err)
+	}
+	var gotHTTP, gotHTTPS []int
+	for _, tc := range sc.Tunnels {
+		switch tc.Name {
+		case "nas":
+			gotHTTP = tc.Ports
+		case "nas#https":
+			gotHTTPS = tc.Ports
+		}
+	}
+	if !reflect.DeepEqual(gotHTTP, wantHTTP) || !reflect.DeepEqual(gotHTTPS, wantHTTPS) {
+		t.Fatalf("apply ports = %v / %v, want the same values as GET (%v / %v)",
+			gotHTTP, gotHTTPS, wantHTTP, wantHTTPS)
 	}
 }

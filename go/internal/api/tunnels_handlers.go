@@ -4,109 +4,240 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"path"
 	"strings"
 	"time"
 
 	"pierce/pierced/internal/store"
 )
 
+// tunnelPathInput is one L7 path route of a site's plaintext block.
+type tunnelPathInput struct {
+	Prefix   string `json:"prefix"`
+	Upstream string `json:"upstream"`
+}
+
+// tunnelHTTPInput is a site's plaintext entry (spec-v3 §2.1).
+type tunnelHTTPInput struct {
+	Upstream string            `json:"upstream"`
+	Ports    []int             `json:"ports"`
+	Paths    []tunnelPathInput `json:"paths"`
+}
+
+// tunnelHTTPSInput is a site's TLS entry (spec-v3 §2.1).
+type tunnelHTTPSInput struct {
+	Upstream string `json:"upstream"`
+	Backend  string `json:"backend"`
+	Ports    []int  `json:"ports"`
+}
+
+// tunnelInput is the v3 POST/PUT body. The v2 fields (mode/local/path_prefix)
+// only exist so the handler can reject the old shape with a pointer to
+// docs/spec-v3.md.
 type tunnelInput struct {
-	Name       string   `json:"name"`
-	ClientID   string   `json:"client_id"`
-	Mode       string   `json:"mode"`
-	Proto      string   `json:"proto"`
-	BindPort   *int     `json:"bind_port"`
-	BindAddr   string   `json:"bind_addr"`
-	Domains    []string `json:"domains"`
-	PathPrefix string   `json:"path_prefix"`
-	Local      string   `json:"local"`
-	Enabled    *bool    `json:"enabled"`
+	Kind     string   `json:"kind"`
+	Name     string   `json:"name"`
+	ClientID string   `json:"client_id"`
+	Enabled  *bool    `json:"enabled"`
+	Domains  []string `json:"domains"`
+
+	HTTP  *tunnelHTTPInput  `json:"http"`
+	HTTPS *tunnelHTTPSInput `json:"https"`
+
+	BindPort *int   `json:"bind_port"`
+	BindAddr string `json:"bind_addr"`
+	Proto    string `json:"proto"`
+	Upstream string `json:"upstream"`
+
+	// v2-only fields (rejected).
+	Mode       string `json:"mode"`
+	PathPrefix string `json:"path_prefix"`
+	Local      string `json:"local"`
 }
 
-type tunnelFields struct {
-	name       string
-	clientID   string
-	mode       string
-	proto      string
-	bindPort   *int
-	bindAddr   string
-	domains    []string
-	pathPrefix string
-	local      string
-}
+const v2ShapeMessage = "v2 隧道格式（mode/local/path_prefix）已移除；POST/PUT /api/tunnels 只接受 docs/spec-v3.md 的 kind=site|port 结构"
 
-func (in *tunnelInput) normalize() (tunnelFields, error) {
-	var f tunnelFields
-	f.name = strings.TrimSpace(in.Name)
-	if f.name == "" {
-		return f, errors.New("name is required")
+// normalize converts the request body into the v3 storage model.
+func (in *tunnelInput) normalize() (store.Tunnel, error) {
+	var t store.Tunnel
+	t.Name = strings.TrimSpace(in.Name)
+	if t.Name == "" {
+		return t, errors.New("name is required")
 	}
-	f.clientID = strings.TrimSpace(in.ClientID)
-	if f.clientID == "" {
-		return f, errors.New("client_id is required")
+	t.ClientID = strings.TrimSpace(in.ClientID)
+	if t.ClientID == "" {
+		return t, errors.New("client_id is required")
 	}
-	f.mode = strings.ToLower(strings.TrimSpace(in.Mode))
-	// proto is only meaningful for mode=port; values are not validated here
-	// (the data plane decides), only trimmed/lower-cased and passed through.
-	f.proto = strings.ToLower(strings.TrimSpace(in.Proto))
-	switch f.mode {
-	case "", "http", "https", "tcp", "port":
+	if strings.TrimSpace(in.Mode) != "" || strings.TrimSpace(in.Local) != "" || strings.TrimSpace(in.PathPrefix) != "" {
+		return t, errors.New(v2ShapeMessage)
+	}
+	t.Kind = strings.ToLower(strings.TrimSpace(in.Kind))
+	switch t.Kind {
+	case store.TunnelKindSite:
+		if err := normalizeSiteInput(&t, in); err != nil {
+			return store.Tunnel{}, err
+		}
+	case store.TunnelKindPort:
+		if err := normalizePortInput(&t, in); err != nil {
+			return store.Tunnel{}, err
+		}
 	default:
-		return f, errors.New(`mode must be "http", "https", "tcp" or "port"`)
+		return store.Tunnel{}, fmt.Errorf(`kind must be "site" or "port" (see docs/spec-v3.md)`)
 	}
-	f.local = strings.TrimSpace(in.Local)
-	if f.local == "" {
-		return f, errors.New("local is required")
+	return t, nil
+}
+
+func normalizeSiteInput(t *store.Tunnel, in *tunnelInput) error {
+	if in.BindPort != nil || strings.TrimSpace(in.BindAddr) != "" ||
+		strings.TrimSpace(in.Proto) != "" || strings.TrimSpace(in.Upstream) != "" {
+		return errors.New("bind_port / bind_addr / proto / upstream 只用于 kind=port")
 	}
-	if in.BindPort != nil {
-		v := *in.BindPort
-		f.bindPort = &v
+	domains, err := normalizeDomains(in.Domains)
+	if err != nil {
+		return err
 	}
-	f.bindAddr = strings.TrimSpace(in.BindAddr)
-	seen := make(map[string]bool, len(in.Domains))
-	f.domains = make([]string, 0, len(in.Domains))
-	for _, d := range in.Domains {
+	t.Domains = domains
+	if in.HTTP == nil && in.HTTPS == nil {
+		return errors.New("kind=site 至少需要 http 或 https 其中一个入口块")
+	}
+	if in.HTTP != nil {
+		block, err := normalizeHTTPBlock(in.HTTP)
+		if err != nil {
+			return err
+		}
+		t.HTTP = block
+	}
+	if in.HTTPS != nil {
+		block, err := normalizeHTTPSBlock(in.HTTPS)
+		if err != nil {
+			return err
+		}
+		t.HTTPS = block
+	}
+	t.BindPort = nil
+	t.BindAddr = ""
+	t.Proto = ""
+	t.Upstream = ""
+	return nil
+}
+
+func normalizePortInput(t *store.Tunnel, in *tunnelInput) error {
+	if len(in.Domains) > 0 || in.HTTP != nil || in.HTTPS != nil {
+		return errors.New("kind=port 不接受 domains / http / https")
+	}
+	if in.BindPort == nil {
+		return errors.New("bind_port is required for kind=port")
+	}
+	if *in.BindPort < 1 || *in.BindPort > 65535 {
+		return errors.New("bind_port must be between 1 and 65535")
+	}
+	v := *in.BindPort
+	t.BindPort = &v
+	t.BindAddr = strings.TrimSpace(in.BindAddr)
+	t.Upstream = strings.TrimSpace(in.Upstream)
+	if t.Upstream == "" {
+		return errors.New("upstream is required for kind=port")
+	}
+	t.Proto = strings.ToLower(strings.TrimSpace(in.Proto))
+	switch t.Proto {
+	case "":
+		t.Proto = "tcp"
+	case "tcp", "udp":
+	default:
+		return errors.New(`proto must be "tcp" or "udp"`)
+	}
+	t.Domains = []string{}
+	t.HTTP = nil
+	t.HTTPS = nil
+	return nil
+}
+
+func normalizeDomains(in []string) ([]string, error) {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, d := range in {
 		d = strings.TrimSpace(d)
-		if d == "" || seen[strings.ToLower(d)] {
+		if d == "" {
 			continue
 		}
-		seen[strings.ToLower(d)] = true
-		f.domains = append(f.domains, d)
+		norm := store.NormalizeTunnelDomain(d)
+		if norm == "" {
+			continue
+		}
+		if _, ok := seen[norm]; ok {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, d)
 	}
-	if len(f.domains) == 0 && f.mode != "port" {
-		return f, errors.New("at least one domain is required")
+	if len(out) == 0 {
+		return nil, errors.New("domains is required for kind=site")
 	}
-	f.pathPrefix = strings.TrimSpace(in.PathPrefix)
-	return f, nil
+	return out, nil
 }
 
-// applyDefaults fills the mode default (https), the http root path prefix and
-// validates mode=port's bind_port. Non-port modes ignore bind_port/bind_addr.
-func (f *tunnelFields) applyDefaults(defaultMode string) error {
-	if f.mode == "" {
-		f.mode = defaultMode
+func normalizeHTTPBlock(in *tunnelHTTPInput) (*store.SiteHTTP, error) {
+	upstream := strings.TrimSpace(in.Upstream)
+	if upstream == "" {
+		return nil, errors.New("http.upstream is required")
 	}
-	if f.mode == "http" && f.pathPrefix == "" {
-		f.pathPrefix = "/"
+	ports, err := normalizePorts(in.Ports)
+	if err != nil {
+		return nil, fmt.Errorf("http.ports: %w", err)
 	}
-	if f.mode == "port" {
-		if f.bindPort == nil {
-			return errors.New("bind_port is required for mode=port")
+	block := &store.SiteHTTP{Upstream: upstream, Ports: ports}
+	seen := make(map[string]struct{}, len(in.Paths))
+	for _, p := range in.Paths {
+		prefix := store.NormalizeSitePathPrefix(p.Prefix)
+		pathUpstream := strings.TrimSpace(p.Upstream)
+		if pathUpstream == "" {
+			return nil, fmt.Errorf("http.paths[%s].upstream is required", prefix)
 		}
-		if *f.bindPort < 1 || *f.bindPort > 65535 {
-			return errors.New("bind_port must be between 1 and 65535")
+		if _, ok := seen[prefix]; ok {
+			return nil, fmt.Errorf("http.paths 中 %s 重复", prefix)
 		}
-		if f.proto == "" {
-			f.proto = "tcp"
-		}
-		f.pathPrefix = ""
-	} else {
-		f.bindPort = nil
-		f.bindAddr = ""
-		f.proto = ""
+		seen[prefix] = struct{}{}
+		block.Paths = append(block.Paths, store.SitePath{Prefix: prefix, Upstream: pathUpstream})
 	}
-	return nil
+	return block, nil
+}
+
+func normalizeHTTPSBlock(in *tunnelHTTPSInput) (*store.SiteHTTPS, error) {
+	upstream := strings.TrimSpace(in.Upstream)
+	if upstream == "" {
+		return nil, errors.New("https.upstream is required")
+	}
+	backend := strings.ToLower(strings.TrimSpace(in.Backend))
+	switch backend {
+	case "":
+		backend = store.HTTPSBackendTLS
+	case store.HTTPSBackendTLS, store.HTTPSBackendPlain:
+	default:
+		return nil, errors.New(`https.backend must be "tls" or "plain"`)
+	}
+	ports, err := normalizePorts(in.Ports)
+	if err != nil {
+		return nil, fmt.Errorf("https.ports: %w", err)
+	}
+	return &store.SiteHTTPS{Upstream: upstream, Backend: backend, Ports: ports}, nil
+}
+
+func normalizePorts(in []int) ([]int, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make([]int, 0, len(in))
+	seen := make(map[int]struct{}, len(in))
+	for _, p := range in {
+		if p < 1 || p > 65535 {
+			return nil, fmt.Errorf("port %d must be between 1 and 65535", p)
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 func (s *Server) handleListTunnels(w http.ResponseWriter, _ *http.Request) {
@@ -119,7 +250,7 @@ func (s *Server) handleListTunnels(w http.ResponseWriter, _ *http.Request) {
 	state := s.supervisorState()
 	out := make([]TunnelDTO, 0, len(tunnels))
 	for _, t := range tunnels {
-		out = append(out, tunnelDTO(t, state.Stats.Tunnels))
+		out = append(out, s.tunnelDTO(t, state.Stats.Tunnels))
 	}
 	writeJSON(w, http.StatusOK, struct {
 		Tunnels []TunnelDTO `json:"tunnels"`
@@ -137,33 +268,26 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if err := f.applyDefaults("https"); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
-		return
+	f.Enabled = true
+	if in.Enabled != nil {
+		f.Enabled = *in.Enabled
 	}
-	if f.mode == "port" && s.rejectReservedPort(w, *f.bindPort) {
-		return
-	}
-	if f.mode == "port" && !s.portAllowed(*f.bindPort) {
-		writeError(w, http.StatusBadRequest, "port_not_allowed",
-			fmt.Sprintf("bind_port %d is not within port_range %q", *f.bindPort, s.effectivePortRange()))
-		return
-	}
-	status, msg := s.checkTunnelRefs(f.name, "")
-	if status != 0 {
-		code := "conflict"
-		if status == http.StatusInternalServerError {
-			code = "internal_error"
+	if f.IsPort() {
+		if s.rejectReservedPort(w, *f.BindPort) {
+			return
 		}
-		writeError(w, status, code, msg)
+		if !s.portAllowed(*f.BindPort) {
+			writeError(w, http.StatusBadRequest, "port_not_allowed",
+				fmt.Sprintf("bind_port %d is not within port_range %q", *f.BindPort, s.effectivePortRange()))
+			return
+		}
+	}
+	if status, msg := s.checkTunnelRefs(f.Name, ""); status != 0 {
+		writeRefCheckError(w, status, msg)
 		return
 	}
-	if status, msg := s.checkTunnelRouteConflict(f, ""); status != 0 {
-		code := "conflict"
-		if status == http.StatusInternalServerError {
-			code = "internal_error"
-		}
-		writeError(w, status, code, msg)
+	if status, msg := s.checkSiteDomains(f, ""); status != 0 {
+		writeRefCheckError(w, status, msg)
 		return
 	}
 
@@ -174,26 +298,10 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().Unix()
-	enabled := true
-	if in.Enabled != nil {
-		enabled = *in.Enabled
-	}
-	rec := store.Tunnel{
-		ID:         id,
-		Name:       f.name,
-		ClientID:   f.clientID,
-		Mode:       f.mode,
-		Proto:      f.proto,
-		BindPort:   f.bindPort,
-		BindAddr:   f.bindAddr,
-		Domains:    f.domains,
-		PathPrefix: f.pathPrefix,
-		Local:      f.local,
-		Enabled:    enabled,
-		CreatedAt:  now,
-		UpdatedAt:  now,
-	}
-	if err := s.store.CreateTunnel(rec); err != nil {
+	f.ID = id
+	f.CreatedAt = now
+	f.UpdatedAt = now
+	if err := s.store.CreateTunnel(f); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			writeError(w, http.StatusConflict, "conflict", "tunnel name already exists")
 			return
@@ -205,7 +313,7 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 	if !s.applyOrFail(w) {
 		return
 	}
-	s.writeTunnel(w, rec, http.StatusCreated)
+	s.writeTunnel(w, f, http.StatusCreated)
 }
 
 func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
@@ -230,52 +338,43 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	existingMode := existing.Mode
-	if existingMode == "" {
-		existingMode = "https"
+	f.Enabled = existing.Enabled
+	if in.Enabled != nil {
+		f.Enabled = *in.Enabled
 	}
-	if err := f.applyDefaults(existingMode); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
-		return
-	}
-	if f.mode == "port" && s.rejectReservedPort(w, *f.bindPort) {
-		return
-	}
-	if f.mode == "port" && !s.portAllowed(*f.bindPort) {
-		writeError(w, http.StatusBadRequest, "port_not_allowed",
-			fmt.Sprintf("bind_port %d is not within port_range %q", *f.bindPort, s.effectivePortRange()))
-		return
-	}
-	status, msg := s.checkTunnelRefs(f.name, id)
-	if status != 0 {
-		code := "conflict"
-		if status == http.StatusInternalServerError {
-			code = "internal_error"
+	if f.IsPort() {
+		if s.rejectReservedPort(w, *f.BindPort) {
+			return
 		}
-		writeError(w, status, code, msg)
+		if !s.portAllowed(*f.BindPort) {
+			writeError(w, http.StatusBadRequest, "port_not_allowed",
+				fmt.Sprintf("bind_port %d is not within port_range %q", *f.BindPort, s.effectivePortRange()))
+			return
+		}
+	}
+	if status, msg := s.checkTunnelRefs(f.Name, id); status != 0 {
+		writeRefCheckError(w, status, msg)
 		return
 	}
-	if status, msg := s.checkTunnelRouteConflict(f, id); status != 0 {
-		code := "conflict"
-		if status == http.StatusInternalServerError {
-			code = "internal_error"
-		}
-		writeError(w, status, code, msg)
+	if status, msg := s.checkSiteDomains(f, id); status != 0 {
+		writeRefCheckError(w, status, msg)
 		return
 	}
 	updated := existing
-	updated.Name = f.name
-	updated.ClientID = f.clientID
-	updated.Mode = f.mode
-	updated.Proto = f.proto
-	updated.BindPort = f.bindPort
-	updated.BindAddr = f.bindAddr
-	updated.Domains = f.domains
-	updated.PathPrefix = f.pathPrefix
-	updated.Local = f.local
-	if in.Enabled != nil {
-		updated.Enabled = *in.Enabled
-	}
+	updated.Name = f.Name
+	updated.ClientID = f.ClientID
+	updated.Kind = f.Kind
+	updated.Enabled = f.Enabled
+	updated.Domains = f.Domains
+	updated.HTTP = f.HTTP
+	updated.HTTPS = f.HTTPS
+	updated.BindPort = f.BindPort
+	updated.BindAddr = f.BindAddr
+	updated.Proto = f.Proto
+	updated.Upstream = f.Upstream
+	updated.Mode = ""
+	updated.Local = ""
+	updated.PathPrefix = ""
 	updated.UpdatedAt = time.Now().Unix()
 	if err := s.store.UpdateTunnel(updated); err != nil {
 		switch {
@@ -323,16 +422,21 @@ func (s *Server) rejectReservedPort(w http.ResponseWriter, port int) bool {
 
 func (s *Server) writeTunnel(w http.ResponseWriter, t store.Tunnel, status int) {
 	state := s.supervisorState()
-	dto := tunnelDTO(t, state.Stats.Tunnels)
+	dto := s.tunnelDTO(t, state.Stats.Tunnels)
 	// A bind failure is not a failed write: report it alongside the saved
 	// tunnel so the console can say "端口绑定失败，已保留旧监听".
 	if len(state.Apply.PortErrors) > 0 {
-		dto.PortErrors = make(map[string]string, len(state.Apply.PortErrors))
-		for name, msg := range state.Apply.PortErrors {
-			dto.PortErrors[name] = msg
-		}
+		dto.PortErrors = mergePortErrorNames(state.Apply.PortErrors)
 	}
 	writeJSON(w, status, dto)
+}
+
+func writeRefCheckError(w http.ResponseWriter, status int, msg string) {
+	code := "conflict"
+	if status == http.StatusInternalServerError {
+		code = "internal_error"
+	}
+	writeError(w, status, code, msg)
 }
 
 // checkTunnelRefs returns a non-zero HTTP status when the tunnel name is
@@ -350,97 +454,43 @@ func (s *Server) checkTunnelRefs(name, excludeID string) (int, string) {
 	return 0, ""
 }
 
-// normalizeTunnelDomain lowercases a domain and strips any :port suffix (and
-// IPv6 brackets) so conflict checks match the data plane's host normalization.
-// Wildcards are compared literally: *.example.com only equals *.example.com.
-func normalizeTunnelDomain(domain string) string {
-	d := strings.ToLower(strings.TrimSpace(domain))
-	if strings.HasPrefix(d, "[") {
-		if i := strings.Index(d, "]"); i > 0 {
-			d = d[1:i]
-		}
-	} else if i := strings.LastIndex(d, ":"); i >= 0 && !strings.Contains(d[i+1:], ":") {
-		d = d[:i]
-	}
-	return strings.TrimRight(d, ".")
-}
-
-// normalizeTunnelPathPrefix folds an empty prefix to "/" and removes trailing
-// slashes so "", "/", "/api" and "/api/" compare equal.
-func normalizeTunnelPathPrefix(prefix string) string {
-	p := strings.TrimSpace(prefix)
-	if p == "" {
-		return "/"
-	}
-	if !strings.HasPrefix(p, "/") {
-		p = "/" + p
-	}
-	p = path.Clean(p)
-	if p == "." {
-		return "/"
-	}
-	return p
-}
-
-// tunnelRouteClass groups modes that share a routing decision: tcp entries are
-// picked by SNI/TLS, non-tcp entries (https/http) by Host (+ path_prefix).
-func tunnelRouteClass(mode string) string {
-	if strings.EqualFold(strings.TrimSpace(mode), "tcp") {
-		return "tcp"
-	}
-	return "plain"
-}
-
-// checkTunnelRouteConflict rejects a tunnel that would make routing
-// non-deterministic: same domain + same class (tcp vs non-tcp) + same
-// path_prefix for non-tcp entries. tcp + https/http on the same domain is
-// allowed (TLS goes to tcp, plaintext to the non-tcp entry), as are multiple
-// non-tcp entries with different path prefixes.
-func (s *Server) checkTunnelRouteConflict(f tunnelFields, excludeID string) (int, string) {
-	if f.mode == "port" || len(f.domains) == 0 {
+// checkSiteDomains enforces the v3 invariant "one domain belongs to exactly one
+// site" (spec-v3 §2.1): a domain may not appear in two site rows, because a
+// domain is one exposed unit with both entry sides on the same record.
+func (s *Server) checkSiteDomains(t store.Tunnel, excludeID string) (int, string) {
+	if !t.IsSite() || len(t.Domains) == 0 {
 		return 0, ""
 	}
 	existing, err := s.store.ListTunnels()
 	if err != nil {
-		s.log.Error("list tunnels for route conflict check failed", "err", err)
-		return http.StatusInternalServerError, "failed to validate tunnel routes"
+		s.log.Error("list tunnels for domain conflict check failed", "err", err)
+		return http.StatusInternalServerError, "failed to validate site domains"
 	}
-	class := tunnelRouteClass(f.mode)
-	pathPrefix := normalizeTunnelPathPrefix(f.pathPrefix)
-	for _, t := range existing {
-		if t.ID == excludeID || t.Mode == "port" {
+	seen := make(map[string]struct{}, len(t.Domains))
+	for _, d := range t.Domains {
+		if norm := store.NormalizeTunnelDomain(d); norm != "" {
+			seen[norm] = struct{}{}
+		}
+	}
+	for _, other := range existing {
+		if other.ID == excludeID {
 			continue
 		}
-		if tunnelRouteClass(t.Mode) != class {
+		if other.IsPort() || other.Mode == "port" {
 			continue
 		}
-		if class != "tcp" && normalizeTunnelPathPrefix(t.PathPrefix) != pathPrefix {
-			continue
-		}
-		for _, domain := range f.domains {
-			norm := normalizeTunnelDomain(domain)
+		for _, od := range other.Domains {
+			norm := store.NormalizeTunnelDomain(od)
 			if norm == "" {
 				continue
 			}
-			for _, other := range t.Domains {
-				if normalizeTunnelDomain(other) != norm {
-					continue
-				}
-				return http.StatusConflict, routeConflictMessage(norm, class, t)
+			if _, ok := seen[norm]; !ok {
+				continue
 			}
+			return http.StatusConflict, fmt.Sprintf(
+				"域名 %s 已被站点 %s 占用；同一域名只能属于一个 site，同域的多条路径请写进该站点的 http.paths",
+				norm, other.Name)
 		}
 	}
 	return 0, ""
-}
-
-func routeConflictMessage(domain, class string, other store.Tunnel) string {
-	if class == "tcp" {
-		return fmt.Sprintf("域名 %s 已被隧道 %s（tcp）占用；同一域名只能有一条 tcp 透传隧道，请换一个域名，或把该域名的明文入口建为 mode=https / mode=http（它们与 tcp 不冲突）", domain, other.Name)
-	}
-	otherMode := other.Mode
-	if otherMode == "" {
-		otherMode = "https"
-	}
-	otherPath := normalizeTunnelPathPrefix(other.PathPrefix)
-	return fmt.Sprintf("域名 %s 已被隧道 %s（%s %s）占用；同域非 tcp 隧道需使用不同的 path_prefix，若要让 443 走透传请建 mode=tcp，它不与明文条目冲突", domain, other.Name, otherMode, otherPath)
 }

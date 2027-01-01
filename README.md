@@ -9,11 +9,11 @@
 ## 特性
 
 - **两类入口，各管一件事**：`tunnel_listen`（默认只有 `0.0.0.0:5000`）只给 Pierce 客户端接入；`public_listen`（默认 `0.0.0.0:80` / `0.0.0.0:443`）只给浏览器/公网访问，按 Host/SNI 把请求转发到对应隧道。不想暴露公网就把 `public_listen` 留空 `[]`。
-- **四档隧道模式**：`port` 端口直达 / `tcp` SNI 透传 / `https` 终止后字节直通（默认）/ `http` L7 转发——按「要不要解析 HTTP」付费，默认不解析。
+- **两类隧道**：**域名站点**（`kind=site`，一条记录同时管 80 与 443）+ **端口映射**（`kind=port`）。不再让人选模式：边缘行为由「公网入口协议 × 内网协议（`backend`）」推导——明文原样转发（配了 `paths` 才做 L7）、TLS 用托管证书终止（`backend=plain`）或 SNI 直通（`backend=tls`）。
 - **连接池零握手**：客户端启动即建满 `pool_target`(32) 条 work 连接；单隧道客户端是**绑定直连**（预拨内网，网关零帧 `splice` 直通），多隧道是**乐观 ATTACH**（不等确认就转发首包）。新连接 0 额外 RTT。
-- **网页快**：直通路径双向 `splice(2)` 零拷贝、`TCP_NODELAY`/`TCP_QUICKACK`/`SO_REUSEPORT`/backlog ≥ 4096、TLS 1.3 会话复用、响应流式不整包缓冲、`mode=http` 有按隧道的 keep-alive 复用池（下个请求不重拨内网）。
+- **网页快**：直通路径双向 `splice(2)` 零拷贝、`TCP_NODELAY`/`TCP_QUICKACK`/`SO_REUSEPORT`/backlog ≥ 4096、TLS 1.3 会话复用、响应流式不整包缓冲；站点配了 `http.paths` 做 L7 时有按隧道的 keep-alive 复用池（下个请求不重拨内网）。
 - **管理面**：JWT 登录 + 改密码、客户端 / 隧道 / 证书 / **设置**（`GET/PUT /api/settings`）、SSE 2s 实时流量；**配置的唯一入口是控制台**，保存即写 SQLite 并 `apply` 热生效（不重启、不断在途连接）。
-- **`mode=port` 端口直达**：独占 `bind_port` 做 1:1 映射（SSH / 数据库 / RDP / 裸 80、443），不嗅探不解析，最快路径；端口冲突只影响本隧道（`port_errors`）。
+- **端口映射**：独占 `bind_port` 做 1:1 映射（`bind_port` / `proto=tcp|udp` / `upstream`，SSH / 数据库 / RDP / 裸 80、443），不嗅探不解析，最快路径；端口冲突只影响本隧道（`port_errors`）。
 
 ## 架构
 
@@ -21,7 +21,7 @@
 公网侧（一台机器 / pierce-server 镜像：控制台 + 控制面 + 数据面）
   浏览器 ──:80/:443（Host/SNI 路由）───┐
   client  ──:5000（tunnel_listen）─────┤
-  任意    ──:bind_port（mode=port）───┴──▶  pierce-server（Rust 数据面）
+  任意    ──:bind_port（端口映射）─────┴──▶  pierce-server（Rust 数据面）
                                       │         ▲
                                       │         │ TCP :5000 出站
   pierce-console ──REST/SSE──▶ pierced（Go，:8080）──unix NDJSON──▶ pierce-server
@@ -31,21 +31,33 @@
   pierce-client（Rust）──▶ 内网服务
 ```
 
-## 四档模式
+## 站点与端口映射
 
-| mode | 入口 | 边缘做什么 | 内网侧 | 适用 |
-|---|---|---|---|---|
-| `https`（默认） | `:443`（public_listen）+ SNI | 托管证书终止 TLS，随后**字节直通**（不解析 HTTP） | 明文 HTTP | 内网只有 HTTP、要对外 HTTPS |
-| `http` | `:80` / `:443`（public_listen）+ SNI/Host | 终止 TLS + **解析 HTTP**（h2/h1），补 `X-Forwarded-*`、按 `path_prefix` 路由 | HTTP/1.1（复用池） | 要 h2 / path 路由 / 转发头 |
-| `tcp` | `:443`（public_listen）+ SNI | **TLS 透传**（端到端加密，证书在内网） | 自带证书的 HTTPS / 任意 TLS | 内网自己能上 TLS |
-| `port` | 独占 `bind_port` | accept 即搬字节，**不嗅探、不解析、不路由**（`proto=udp` 则走 UDP 中继） | 任意 TCP/UDP 端口 | 端口 1:1 映射：SSH / DB / RDP / 裸 80、443 / DNS(UDP) |
+v3 只有两类隧道（`kind`），不再选「边缘模式」——边缘行为由「公网入口协议 × 内网协议」推导：
+
+- **域名站点 `kind=site`**：一条记录同时管 80 与 443，按域名（SNI / Host）路由。两个入口块都可选：
+  - `http` 块 = **公网明文入口**：`upstream` 指内网明文端口；配了 `paths[]` 才做 L7 解析（补 `X-Forwarded-*`），否则原样转发字节。
+  - `https` 块 = **公网 TLS 入口**：`backend=plain` 用该域名的托管证书在边缘终止后转明文；`backend=tls` 直接 SNI 直通，证书留在内网。两块的 `ports` 可把该侧限定在部分公网入口端口（空 = 该侧全部端口）。
+- **端口映射 `kind=port`**：独占 `bind_port`，accept 即搬字节（不嗅探、不解析、不路由）；`proto=tcp|udp`，`upstream` 是内网拨号目标（`host:port` 或 `unix:/path`）。
+
+例：`nas.example.com` 一条站点同时搞定 80 与 443：
+
+```json
+{"kind":"site","name":"nas","client_id":"home","domains":["nas.example.com"],
+ "http":{"upstream":"127.0.0.1:80"},
+ "https":{"upstream":"127.0.0.1:443","backend":"tls"}}
+```
+
+公网 80 的明文请求转发到内网 80；443 直接透传到内网 443（TLS 在内网终止）。v2 要建 `https` + `tcp` 两条记录才能表达同一件事，v3 不需要。
+
+> **v3.0 是破坏性变更**：v2 的 `mode` / `local` / `path_prefix` 平铺字段不再接受（`POST/PUT /api/tunnels` 返回 400 并指向 `docs/spec-v3.md`）。已有数据库**启动时自动迁移**：`mode=https`/`http` → 站点（http + https/plain）、`mode=tcp` → 站点（https/tls）、`mode=port` → 端口映射；同域 `https` + `tcp` 两条会合并成一条站点，每条迁移都写日志（按 `settings.schema_version` 只跑一次）。
 
 ### 域名分流入口开关（Ingress）
 
-- **`public_listen`** 就是公网入口列表：默认 `0.0.0.0:80`（按 Host）与 `0.0.0.0:443`（按 SNI），把请求按域名转发到对应客户端隧道。
-- 把某个地址从列表里删掉就停止监听（热生效）；整个列表留空 = 纯隧道服务器，80/443 可给 `mode=port` 隧道。
+- **`public_listen`** 就是公网入口列表：默认 `0.0.0.0:80`（按 Host）与 `0.0.0.0:443`（按 SNI），把请求按域名转发到对应的站点。
+- 把某个地址从列表里删掉就停止监听（热生效）；整个列表留空 = 纯隧道服务器，80/443 可给端口映射。
 - 绑定是尽力而为：若 80/443 被其他服务占用，不会阻断其它配置，控制台概览会显示绑定失败原因（`ingress.http/https.error`）。
-- 入口端口（网关端口 + 开启时的 ingress 端口）保留，`mode=port` 申请会返回 `400 port_reserved`。
+- 入口端口（控制台 `listen` + `tunnel_listen` / `public_listen` 的全部地址）保留，端口映射申请会返回 `400 port_reserved`。
 
 ### 自动更新（v1.4 / v1.5）
 
@@ -151,7 +163,7 @@ docker build -f Dockerfile.client -t pierce-client:local .
 > Portainer 里没有 shell 的 `$PWD`，请把 `-v` 左边写成宿主机绝对路径（如 `/opt/pierce-server/data:/data`、`/opt/pierce-client:/etc/pierce`），或改用命名卷。
 
 服务端镜像里：`/usr/local/bin/pierce-server-init`（ENTRYPOINT，拉起并守护 `pierced`）、`/usr/local/bin/pierced`、`/usr/local/bin/pierce-server`、`/app/web`（控制台产物），配置 `/etc/pierce/pierced.toml`，数据卷 `/data`。
-端口：`80` + `443` 公网入口（public_listen）/ `5000` 客户端接入（tunnel_listen）/ `8080` 控制台 / 客户端 `8081` 本地配置 WebUI；`mode=port` 的独占端口按需再映射（如 `-p 2222:2222`）。
+端口：`80` + `443` 公网入口（public_listen）/ `5000` 客户端接入（tunnel_listen）/ `8080` 控制台 / 客户端 `8081` 本地配置 WebUI；端口映射的独占端口按需再映射（如 `-p 2222:2222`）。
 
 ### 二进制发布版（两个包）
 
@@ -218,11 +230,10 @@ tls       = false               # true：TLS 连服务端并声明 ALPN pierce/1
 pool      = 32
 pool_max  = 128
 [[tunnels]]
-name  = "web1"
-mode  = "https"                 # http | https | tcp | port
-local = "127.0.0.1:8080"        # host:port；也支持 unix:/path（如 unix:/var/run/docker.sock）
-# port 模式可选 proto（tcp|udp，默认 tcp）：
-# name = "dns-udp"; mode = "port"; proto = "udp"; local = "127.0.0.1:53"
+name  = "nas"
+local = "127.0.0.1:80"          # 客户端只认「名字 + 待拨地址」；host:port 或 unix:/path
+# 线路由条目由服务端下发：站点会展开成 nas（http 侧）与 nas#https（TLS 侧）；
+# UDP 端口映射会额外带 proto = "udp"。
 ```
 
 隧道（控制台表单等价；REST 如下，全部都要 `Authorization: Bearer <jwt>`）：
@@ -237,18 +248,20 @@ TOKEN=$(curl -s -X POST http://127.0.0.1:8080/api/auth/login \
 curl -s -X POST http://127.0.0.1:8080/api/clients -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{"name":"home"}'
 
-# 2) 建隧道（mode 缺省 https；port 模式必须带 bind_port）
+# 2) 建隧道：域名站点（一条记录管 80 与 443）
 curl -s -X POST http://127.0.0.1:8080/api/tunnels -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{
-    "name":"web1","client_id":"home","mode":"https",
-    "domains":["app.example.com"],"path_prefix":"/",
-    "local":"127.0.0.1:8080","enabled":true}'
+    "kind":"site","name":"nas","client_id":"home",
+    "domains":["app.example.com"],
+    "http":{"upstream":"127.0.0.1:8080"},
+    "https":{"upstream":"127.0.0.1:8443","backend":"plain"},
+    "enabled":true}'
 
+# 端口映射：bind_port 必填；proto 可选（tcp|udp，默认 tcp）；upstream 也可写 unix:/path
 curl -s -X POST http://127.0.0.1:8080/api/tunnels -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{
-    "name":"nas-ssh","client_id":"home","mode":"port","bind_port":2222,
-    "local":"127.0.0.1:22","enabled":true}'   # proto 可选（tcp|udp，默认 tcp）；local 也可写 unix:/path'
-```
+    "kind":"port","name":"nas-ssh","client_id":"home","bind_port":2222,
+    "upstream":"127.0.0.1:22","enabled":true}'
 
 # 3) 改运行参数（等价于控制台「设置」页；保存即写 SQLite 并 apply 热生效）
 curl -s -X PUT http://127.0.0.1:8080/api/settings -H "Authorization: Bearer $TOKEN" \
@@ -257,13 +270,14 @@ curl -s -X PUT http://127.0.0.1:8080/api/settings -H "Authorization: Bearer $TOK
 # 4) 改管理员密码
 curl -s -X POST http://127.0.0.1:8080/api/auth/password -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{"old_password":"admin123","new_password":"…"}'
+```
 
-证书：`POST /api/certs {domain, cert_pem, key_pem}`（`mode=https`/`http` 用托管证书；`mode=tcp` 证书留在内网）。没配 `default_cert` 时服务端启动自动生成自签证书，可直接支撑同端口 `pierce/1` 入口。
+证书：`POST /api/certs {domain, cert_pem, key_pem}`（站点的 `https` 块 `backend=plain` 用该域名的托管证书在边缘终止 TLS；`backend=tls` 不需要证书，TLS 留在内网）。没配 `default_cert` 时服务端启动自动生成自签证书，可直接支撑同端口 `pierce/1` 入口。
 
 ## 目录与文档
 
 ```
-rust/      pierce-server / pierce-client：数据面两个独立二进制（pool 连接池、四档模式、控制口）
+rust/      pierce-server / pierce-client：数据面两个独立二进制（pool 连接池、站点/端口映射两模型、控制口）
 go/        pierced：控制面（REST+JWT、SQLite、监督 pierce-server、托管 web/dist）
 web/       pierce-console：React + Vite + TS 控制台
 scripts/   e2e.sh（端到端验收）· bench.sh（数据面基线/优化测量，基线见 docs/spec.md §12）
@@ -288,8 +302,8 @@ reference/ frp 上游源码（只读参考，不入库）
 
 - **不做 mux**：v1.1 删掉了「一条 TCP 多路复用」（队头阻塞、饿死小请求、无法 `splice`）；并发靠多条连接 + 预热池。要多流就换传输层，见下。
 - **传输层**：目前只有 TCP。**QUIC（quinn）** 在路线图——原生多流、0-RTT、连接迁移，但国内 UDP 常被限速，需先做可达性探测。
-- **加密性能**：TLS 1.3 + session tickets 已有；**kTLS** 未做，所以 `mode=https`/`http` 的加密连接还不能 `splice` 零拷贝（`mode=port`/`tcp` 直通已 `splice`）。
+- **加密性能**：TLS 1.3 + session tickets 已有；**kTLS** 未做，所以站点 `https` 块 `backend=plain`（边缘终止）与 L7 转发的加密连接还不能 `splice` 零拷贝（`backend=tls` 直通与端口映射已 `splice`）。
 - **证书**：手动上传 + 自签兜底；**ACME 自动签发/续期**（TLS-ALPN-01 与 `pierce/1` 的 ALPN 优先级要定）在路线图。
 - **P2P 打洞**（类 frp xtcp）不在 v1 范围；`ConnFactory` 抽象已留插槽。
-- 其他待办：`io_uring`（先量后改）、池大小自适应、`mode=http` 的 gzip/brotli。
-- 内存/CPU 指标（P5/P6）与 `mode=port` 吞吐（P11）实测见 `docs/e2e.md`，未达项都在那里标了。
+- 其他待办：`io_uring`（先量后改）、池大小自适应、站点 `http.paths` L7 的 gzip/brotli。
+- 内存/CPU 指标（P5/P6）与端口映射吞吐（P11）实测见 `docs/e2e.md`，未达项都在那里标了。

@@ -164,6 +164,9 @@ pub async fn handle_public_entry_conn(
 /// ports are browser-only); otherwise route by SNI across the four cases.
 async fn handle_public_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
     let active = state.active();
+    // The public entry port this connection was accepted on; `ports` filters
+    // site lines by it (spec v3 §8.1).
+    let local_port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
     let (buf, info) = match sniff::read_client_hello(&mut stream).await {
         Some(v) => v,
         None => return,
@@ -174,28 +177,41 @@ async fn handle_public_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<S
     }
     let sni = info.sni.clone().unwrap_or_default();
 
-    let entries = active.routes.entries_for_host(&sni);
-    let tcp_entry = entries.iter().find(|e| e.is_tcp()).map(|e| (*e).clone());
-    let https_entry = entries
-        .iter()
-        .find(|e| !e.is_tcp() && !e.is_http())
-        .map(|e| (*e).clone());
-    let http_entry = entries.iter().find(|e| e.is_http()).map(|e| (*e).clone());
     let public = PrefixedStream::new(buf.freeze(), Box::new(stream));
 
-    // 1. mode=tcp: never terminate, pass the ClientHello through untouched.
-    if let Some(entry) = tcp_entry {
-        passthrough(public, entry, state, false).await;
-        return;
-    }
-
-    // 2. mode=https: terminate (ALPN http/1.1 only) then relay bytes.
-    if let Some(entry) = https_entry {
-        let Some(pair) = active.certs.for_domain(&sni) else {
-            tracing::debug!(sni = %sni, "no certificate for https tunnel, dropping");
+    // TLS side of this host (spec v3 §3): backend=tls passes the ClientHello
+    // through; backend=plain terminates with that domain's managed certificate
+    // (L7 only when the line splits by path).
+    if let Some(entry) = active.routes.lookup_tls(&sni, local_port) {
+        if entry.tls_unavailable {
+            // The site declares an https side but it cannot be served (e.g.
+            // cert_missing). Fail closed: never fall back to `default_cert` +
+            // Host plaintext routing, which would serve the wrong content.
+            tracing::debug!(sni = %sni, tunnel = %entry.tunnel, "declared https side unavailable, dropping");
+            return;
+        }
+        if entry.backend_tls() {
+            passthrough(public, entry, state, false).await;
+            return;
+        }
+        let pair = active.certs.managed_for(&sni).or_else(|| {
+            // Legacy v2 lines tolerated the default certificate; v3 native
+            // lines require a managed one.
+            if entry.legacy {
+                active.certs.default_config()
+            } else {
+                None
+            }
+        });
+        let Some(pair) = pair else {
+            tracing::debug!(sni = %sni, "no managed certificate for site TLS side, dropping");
             return;
         };
-        if let Some(tls_stream) = tls::accept(public, pair.h1).await {
+        if entry.has_paths() {
+            if let Some(tls_stream) = tls::accept(public, pair.l7).await {
+                forward::serve_l7(tls_stream, state, entry, Some(sni), "https", peer.ip()).await;
+            }
+        } else if let Some(tls_stream) = tls::accept(public, pair.h1).await {
             passthrough(
                 PrefixedStream::boxed(Box::new(tls_stream)),
                 entry,
@@ -207,32 +223,35 @@ async fn handle_public_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<S
         return;
     }
 
-    // 3. mode=http: terminate with h2/h1 and forward at L7.
-    if let Some(_entry) = http_entry {
-        let Some(pair) = active.certs.for_domain(&sni) else {
-            tracing::debug!(sni = %sni, "no certificate for http tunnel, dropping");
-            return;
-        };
-        if let Some(tls_stream) = tls::accept(public, pair.l7).await {
-            forward::serve_l7(tls_stream, state, Some(sni), "https", peer.ip()).await;
-        }
-        return;
-    }
-
-    // 4. Unknown SNI: default cert (h1 only), then route by the Host header.
-    let Some(pair) = active.certs.default_config() else {
-        tracing::debug!(sni = %sni, "unknown SNI and no default_cert, dropping");
+    // No TLS side for this SNI: terminate with the domain's managed certificate
+    // (or the default one) and route the decrypted request by `Host`, which is
+    // how an http-only site is reached over TLS (spec v3 §3).
+    let Some(pair) = active
+        .certs
+        .managed_for(&sni)
+        .or_else(|| active.certs.default_config())
+    else {
+        tracing::debug!(sni = %sni, "no certificate for TLS entry, dropping");
         return;
     };
     let Some(tls_stream) = tls::accept(public, pair.h1).await else {
         return;
     };
     let sni_opt = if sni.is_empty() { None } else { Some(sni) };
-    dispatch(Box::new(tls_stream), sni_opt, "https", peer.ip(), state).await;
+    dispatch(
+        Box::new(tls_stream),
+        sni_opt,
+        "https",
+        local_port,
+        peer.ip(),
+        state,
+    )
+    .await;
 }
 
 async fn handle_plain(stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
-    dispatch(Box::new(stream), None, "http", peer.ip(), state).await;
+    let local_port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
+    dispatch(Box::new(stream), None, "http", local_port, peer.ip(), state).await;
 }
 
 /// Route one HTTP request by its `Host` header: sniff the head, look up the
@@ -246,6 +265,7 @@ async fn dispatch(
     mut io: Box<dyn Stream>,
     sni: Option<String>,
     tls_scheme: &'static str,
+    local_port: u16,
     peer_ip: IpAddr,
     state: Arc<ServerState>,
 ) {
@@ -259,13 +279,19 @@ async fn dispatch(
     }
     let host = sniff::parse_host_header(&buf).unwrap_or_default();
     let path = sniff::parse_request_path(&buf).unwrap_or_else(|| "/".to_string());
-    // Plaintext HTTP: prefer a non-`tcp` tunnel for this host (the same domain
-    // may also have a tcp tunnel for TLS passthrough on 443).
-    let entry = active.routes.lookup_plain(&host, &path).cloned();
+    // Plaintext HTTP only serves the `side=http` line; an https-only host (or
+    // an unmatched path) is a 404 — never a fallback to a TLS-passthrough line.
+    let route = active.routes.lookup_plain(&host, &path, local_port);
     let public = PrefixedStream::new(buf.freeze(), io);
-    match entry {
-        Some(e) if e.is_http() => forward::serve_l7(public, state, sni, tls_scheme, peer_ip).await,
-        Some(e) => passthrough(public, e, state, true).await,
+    match route {
+        Some(r) if r.entry.has_paths() => {
+            let entry = RouteEntry {
+                local: r.upstream,
+                ..r.entry
+            };
+            forward::serve_l7(public, state, entry, sni, tls_scheme, peer_ip).await
+        }
+        Some(r) => passthrough(public, r.entry, state, true).await,
         None => {
             let mut public = public;
             sniff::write_404(&mut public).await;
@@ -319,7 +345,7 @@ async fn passthrough(
     http_fallback: bool,
 ) {
     if let Some(mut leftover) =
-        serve_raw(&state, &entry.client_id, &entry.tunnel, &entry.mode, public).await
+        serve_raw(&state, &entry.client_id, &entry.tunnel, "site", public).await
     {
         if http_fallback {
             // §10 ruling 8: a failed attach maps to HTTP 502.

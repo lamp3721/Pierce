@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, Globe, Lock, Plug, ShieldCheck, X } from 'lucide-react';
+import { Check, ChevronDown, Globe, Plug, Plus, X } from 'lucide-react';
 import { Modal } from './Modal';
 import { StatusDot } from './StatusDot';
 import { Switch } from './Switch';
@@ -7,7 +7,7 @@ import { TunnelPreview } from './TunnelPreview';
 import { useToast } from './Toast';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
-import type { Client, Tunnel, TunnelInput, TunnelMode, TunnelProto } from '../lib/types';
+import type { Client, SiteBackend, SitePath, Tunnel, TunnelInput, TunnelKind, TunnelProto } from '../lib/types';
 
 interface TunnelDrawerProps {
   open: boolean;
@@ -18,59 +18,11 @@ interface TunnelDrawerProps {
   onSaved: (tunnel: Tunnel, created: boolean) => void;
 }
 
-const MODES: {
-  value: TunnelMode;
-  title: string;
-  desc: string;
-  use: string;
-  cert: string;
-  crypt: string;
-  icon: typeof Globe;
-}[] = [
-  {
-    value: 'port',
-    title: 'port 端口直达',
-    desc: 'Server 端独占一个公开端口，不看也不改内容，原样转给内网',
-    use: 'SSH / 数据库 / RDP / 裸 80·443',
-    cert: '内网自持（SSH 密钥 / 数据库凭据）',
-    crypt: '端到端由两端协议决定，Server 端不参与',
-    icon: Plug,
-  },
-  {
-    value: 'tcp',
-    title: 'tcp 透传（只看域名）',
-    desc: 'Server 端只看域名（SNI）决定转给谁，内容不解密，证书在内网',
-    use: '内网自带 TLS 的 HTTPS / 任意 TLS 协议',
-    cert: '内网',
-    crypt: '浏览器 ↔ Server 端 TLS，隧道段仍是密文',
-    icon: Lock,
-  },
-  {
-    value: 'https',
-    title: 'https 解开转发（默认）',
-    desc: 'Server 端用托管证书解开 HTTPS，再以明文转给内网 HTTP 服务（默认）',
-    use: '内网只有 HTTP、要对外 HTTPS：省 CPU',
-    cert: 'Server 端托管（控制台上传）',
-    crypt: '浏览器 ↔ Server 端 TLS；隧道段默认明文，可开 tls=true',
-    icon: ShieldCheck,
-  },
-  {
-    value: 'http',
-    title: 'http 读懂再转发',
-    desc: 'Server 端解开 HTTPS 并读懂 HTTP：可按路径分流、给内网带真实客户端 IP（X-Forwarded-For）、支持 HTTP/2',
-    use: '需要 path 路由、请求头透传、h2',
-    cert: 'Server 端托管（控制台上传）',
-    crypt: '浏览器 ↔ Server 端 TLS；隧道段默认明文，可开 tls=true',
-    icon: Globe,
-  },
-];
-
 const DOMAIN_RE = /^(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
 const LOCAL_RE = /^[^\s:]+:\d{1,5}$/;
 const UNIX_RE = /^unix:/i;
 const SOCK_PATH_RE = /\.sock$/i;
 
-/** 本地目标是否 unix socket：unix:/path 或裸 .sock 路径 */
 function isUnixLocal(raw: string): boolean {
   const v = raw.trim();
   if (!v || /\s/.test(v)) return false;
@@ -78,12 +30,21 @@ function isUnixLocal(raw: string): boolean {
   return SOCK_PATH_RE.test(v);
 }
 
-const DEFAULT_LOCAL: Record<TunnelMode, string> = {
-  https: '127.0.0.1:8080',
-  http: '127.0.0.1:8080',
-  tcp: '127.0.0.1:22',
-  port: '127.0.0.1:22',
-};
+function checkUpstream(raw: string, label: string): string {
+  const t = raw.trim();
+  if (!t) return `请填写${label}的上游，例如 127.0.0.1:80`;
+  if (UNIX_RE.test(t)) {
+    if (!isUnixLocal(t)) return 'unix: 后面要跟 socket 路径，例如 unix:/run/app.sock';
+    return '';
+  }
+  if (isUnixLocal(t)) return '';
+  if (LOCAL_RE.test(t)) {
+    const port = Number(t.split(':').pop());
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return '端口必须是 1–65535';
+    return '';
+  }
+  return '格式应为 host:port（如 127.0.0.1:80）或 unix:/run/app.sock';
+}
 
 function suggestName(domain: string): string {
   const base = domain.replace(/^\*\./, '').split('.')[0] ?? '';
@@ -91,36 +52,7 @@ function suggestName(domain: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, '-')
     .replace(/^-+|-+$/g, '');
-  return clean || 'tunnel';
-}
-
-function buildPreview(
-  mode: TunnelMode,
-  proto: TunnelProto,
-  domains: string[],
-  pathPrefix: string,
-  local: string,
-  bindPort: string,
-  bindAddr: string,
-): string {
-  const target = local.trim() || '<本地目标>';
-  const domain = domains[0] ?? '<域名>';
-  const more = domains.length > 1 ? ` +${domains.length - 1}` : '';
-
-  if (mode === 'port') {
-    const port = bindPort.trim() || '<端口>';
-    const pub = bindAddr.trim() ? `${bindAddr.trim()}:${port}` : `:${port}`;
-    const udp = proto === 'udp';
-    const targetText = isUnixLocal(local) ? `unix socket ${local.trim()}` : target;
-    return `公网 ${pub} ${udp ? 'UDP' : 'TCP'} → 内网 ${targetText}：${
-      udp ? 'UDP 中继，按报文原样转发' : '端口直达，不看也不改内容'
-    }`;
-  }
-  if (mode === 'tcp') {
-    return `tls://${domain}${more} → ${target} · Server 端只看域名（SNI）决定转给谁，内容不解密，证书在内网`;
-  }
-  if (mode === 'https') return `https://${domain}${more} → ${target} · Server 端用托管证书解开 HTTPS，再以明文转给内网 HTTP 服务`;
-  return `https://${domain}${more}${pathPrefix.trim() || '/'} → ${target} · Server 端解开 HTTPS 并读懂 HTTP：按路径分流、带真实客户端 IP（X-Forwarded-For）`;
+  return clean || 'site';
 }
 
 interface ClientPickerProps {
@@ -194,61 +126,76 @@ function ClientPicker({ clients, value, onChange, error }: ClientPickerProps) {
 export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved }: TunnelDrawerProps) {
   const toast = useToast();
 
-  const [mode, setMode] = useState<TunnelMode>('https');
-  const [proto, setProto] = useState<TunnelProto>('tcp');
+  const [kind, setKind] = useState<TunnelKind>('site');
   const [name, setName] = useState('');
   const [nameTouched, setNameTouched] = useState(false);
   const [clientId, setClientId] = useState('');
+
+  // site
   const [domains, setDomains] = useState<string[]>([]);
   const [domainInput, setDomainInput] = useState('');
-  const [pathPrefix, setPathPrefix] = useState('/');
+  const [httpUpstream, setHttpUpstream] = useState('127.0.0.1:80');
+  const [httpPaths, setHttpPaths] = useState<SitePath[]>([]);
+  const [httpsUpstream, setHttpsUpstream] = useState('127.0.0.1:443');
+  const [httpsBackend, setHttpsBackend] = useState<SiteBackend>('plain');
+
+  // port
   const [bindPort, setBindPort] = useState('');
   const [bindAddr, setBindAddr] = useState('');
-  const [local, setLocal] = useState('');
+  const [proto, setProto] = useState<TunnelProto>('tcp');
+  const [upstream, setUpstream] = useState('127.0.0.1:22');
+
   const [enabled, setEnabled] = useState(true);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [generalError, setGeneralError] = useState('');
   const [saving, setSaving] = useState(false);
 
-  // 打开时按编辑对象或默认值初始化
   useEffect(() => {
     if (!open) return;
     setErrors({});
     setGeneralError('');
     setDomainInput('');
     if (editing) {
-      setMode(editing.mode);
-      setProto(editing.proto === 'udp' ? 'udp' : 'tcp');
+      setKind(editing.kind);
       setName(editing.name);
       setNameTouched(true);
       setClientId(editing.client_id);
-      setDomains([...(editing.domains ?? [])]);
-      setPathPrefix(editing.path_prefix || '/');
-      setBindPort(editing.bind_port != null ? String(editing.bind_port) : '');
-      setBindAddr(editing.bind_addr ?? '');
-      setLocal(editing.local ?? '');
       setEnabled(editing.enabled);
+      if (editing.kind === 'site') {
+        setDomains([...(editing.domains ?? [])]);
+        setHttpUpstream(editing.http?.upstream ?? '');
+        setHttpPaths([...(editing.http?.paths ?? [])]);
+        setHttpsUpstream(editing.https?.upstream ?? '');
+        setHttpsBackend(editing.https?.backend ?? 'plain');
+      } else {
+        setBindPort(String(editing.bind_port));
+        setBindAddr(editing.bind_addr ?? '');
+        setProto(editing.proto ?? 'tcp');
+        setUpstream(editing.upstream);
+      }
     } else {
-      setMode('https');
-      setProto('tcp');
+      setKind('site');
       setName('');
       setNameTouched(false);
       setClientId(clients[0]?.id ?? '');
       setDomains([]);
-      setPathPrefix('/');
+      setHttpUpstream('127.0.0.1:80');
+      setHttpPaths([]);
+      setHttpsUpstream('127.0.0.1:443');
+      setHttpsBackend('plain');
       setBindPort('');
       setBindAddr('');
-      setLocal('');
+      setProto('tcp');
+      setUpstream('127.0.0.1:22');
       setEnabled(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, editing]);
 
-  // 名称跟随第一个域名自动建议（用户手动改过就不再覆盖）
   useEffect(() => {
-    if (nameTouched || domains.length === 0) return;
+    if (kind !== 'site' || nameTouched || domains.length === 0) return;
     setName(suggestName(domains[0]));
-  }, [domains, nameTouched]);
+  }, [domains, kind, nameTouched]);
 
   const clearError = (key: string) =>
     setErrors((prev) => {
@@ -265,62 +212,30 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
       setErrors((prev) => ({ ...prev, domains: `域名格式无效：${value}（示例 app.example.com 或 *.example.com）` }));
       return;
     }
+    const owner = tunnels.find((t) => t.id !== editing?.id && t.kind === 'site' && t.domains.includes(value));
+    if (owner) {
+      setErrors((prev) => ({ ...prev, domains: `域名 ${value} 已被站点 ${owner.name} 使用` }));
+      return;
+    }
     clearError('domains');
     setDomains((list) => (list.includes(value) ? list : [...list, value]));
     setDomainInput('');
   };
 
-  const preview = buildPreview(mode, proto, domains, pathPrefix, local, bindPort, bindAddr);
   const selectedClient = clients.find((c) => c.id === clientId);
 
-  // 就地校验：提交时全量校验，出错后边改边复验
   const checkName = (v: string) => {
     if (!v.trim()) return '请输入隧道名称';
     if (tunnels.some((t) => t.name === v.trim() && t.id !== editing?.id)) return '隧道名称已存在';
     return '';
   };
-  const checkLocal = (v: string) => {
-    const t = v.trim();
-    if (!t) return '请填写本地目标，例如 127.0.0.1:8080 或 unix:/run/app.sock';
-    if (UNIX_RE.test(t)) {
-      if (!isUnixLocal(t)) return 'unix: 后面要跟 socket 路径，例如 unix:/run/app.sock';
-      return '';
-    }
-    if (isUnixLocal(t)) return '';
-    if (LOCAL_RE.test(t)) {
-      const port = Number(t.split(':').pop());
-      if (!Number.isInteger(port) || port < 1 || port > 65535) return '端口必须是 1–65535';
-      return '';
-    }
-    return '格式应为 host:port（如 127.0.0.1:8080）或 unix:/run/app.sock';
-  };
-  const checkBindPort = (raw: string) => {
-    if (!raw.trim()) return 'port 模式必须填写公开端口（1–65535）';
-    const n = Number(raw);
-    if (!Number.isInteger(n) || n < 1 || n > 65535) return 'bind_port 必须是 1–65535 的整数';
-    const clash = tunnels.find((t) => t.mode === 'port' && t.bind_port === n && t.id !== editing?.id);
-    return clash ? `端口 ${n} 已被隧道 ${clash.name} 占用` : '';
-  };
-  const checkPath = (v: string) => (v.trim() && !v.trim().startsWith('/') ? 'path_prefix 必须以 / 开头' : '');
 
-  const revalidate = (key: string, value: string) => {
-    setErrors((prev) => {
-      if (!prev[key]) return prev;
-      const next = { ...prev };
-      const msg =
-        key === 'name'
-          ? checkName(value)
-          : key === 'local'
-            ? checkLocal(value)
-            : key === 'bindPort'
-              ? checkBindPort(value)
-              : key === 'path'
-                ? checkPath(value)
-                : '';
-      if (msg) next[key] = msg;
-      else delete next[key];
-      return next;
-    });
+  const setPath = (index: number, patch: Partial<SitePath>) => {
+    setHttpPaths((list) => list.map((p, i) => (i === index ? { ...p, ...patch } : p)));
+  };
+
+  const removePath = (index: number) => {
+    setHttpPaths((list) => list.filter((_, i) => i !== index));
   };
 
   const submit = async () => {
@@ -328,52 +243,104 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
     const allDomains = [...domains];
     const pending = domainInput.trim().toLowerCase();
     if (pending) {
-      if (DOMAIN_RE.test(pending)) {
-        if (!allDomains.includes(pending)) allDomains.push(pending);
-      } else {
-        nextErrors.domains = `域名格式无效：${pending}`;
-      }
+      if (!DOMAIN_RE.test(pending)) nextErrors.domains = `域名格式无效：${pending}`;
+      else if (!allDomains.includes(pending)) allDomains.push(pending);
     }
 
     const nameErr = checkName(name);
     if (nameErr) nextErrors.name = nameErr;
-
     if (!clientId) nextErrors.client = '请选择所属客户端';
 
-    if (mode !== 'port' && allDomains.length === 0) {
-      nextErrors.domains = mode === 'tcp' ? 'tcp 按 SNI 路由，至少填一个域名' : '至少填一个域名，例如 app.example.com';
-    }
-    if (mode === 'http') {
-      const pathErr = checkPath(pathPrefix);
-      if (pathErr) nextErrors.path = pathErr;
-    }
+    if (kind === 'site') {
+      if (allDomains.length === 0) nextErrors.domains = '至少填一个域名，例如 app.example.com';
+      const owner = tunnels.find(
+        (t) => t.id !== editing?.id && t.kind === 'site' && t.domains.some((d) => allDomains.includes(d)),
+      );
+      if (owner && owner.kind === 'site' && !nextErrors.domains) {
+        nextErrors.domains = `域名 ${allDomains.find((d) => owner.domains.includes(d))} 已被站点 ${owner.name} 使用`;
+      }
 
-    const localErr = checkLocal(local);
-    if (localErr) nextErrors.local = localErr;
-
-    if (mode === 'port') {
-      const portErr = checkBindPort(bindPort);
+      const http = httpUpstream.trim();
+      const https = httpsUpstream.trim();
+      if (!http && !https) nextErrors.httpUpstream = '至少填写 80 或 443 任意一侧的上游';
+      if (http) {
+        const e = checkUpstream(http, ' 80 明文入口');
+        if (e) nextErrors.httpUpstream = e;
+      }
+      if (https) {
+        const e = checkUpstream(https, ' 443 TLS 入口');
+        if (e) nextErrors.httpsUpstream = e;
+      }
+      const seen = new Set<string>();
+      httpPaths.forEach((p, i) => {
+        const prefix = p.prefix.trim();
+        if (!prefix) nextErrors[`pathPrefix-${i}`] = '请填写路径前缀';
+        else if (!prefix.startsWith('/')) nextErrors[`pathPrefix-${i}`] = '路径必须以 / 开头';
+        else if (seen.has(prefix)) nextErrors[`pathPrefix-${i}`] = '路径重复';
+        else seen.add(prefix);
+        const e = checkUpstream(p.upstream, ' 路径');
+        if (e) nextErrors[`pathUpstream-${i}`] = e;
+      });
+    } else {
+      const portErr = (() => {
+        if (!bindPort.trim()) return '必须填写独占端口';
+        const n = Number(bindPort);
+        if (!Number.isInteger(n) || n < 1 || n > 65535) return 'bind_port 必须是 1–65535 的整数';
+        const clash = tunnels.find((t) => t.kind === 'port' && t.bind_port === n && t.id !== editing?.id);
+        return clash ? `端口 ${n} 已被端口映射 ${clash.name} 占用` : '';
+      })();
       if (portErr) nextErrors.bindPort = portErr;
       if (bindAddr.trim() && !/^[0-9a-fA-F:.]+$/.test(bindAddr.trim())) {
         nextErrors.bindAddr = 'bind_addr 应为 IP 地址，留空表示 0.0.0.0';
       }
+      const upErr = checkUpstream(upstream, ' 端口映射');
+      if (upErr) nextErrors.upstream = upErr;
     }
 
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length > 0) return;
 
-    const payload: TunnelInput = {
-      name: name.trim(),
-      client_id: clientId,
-      mode,
-      proto: mode === 'port' ? proto : 'tcp',
-      bind_port: mode === 'port' ? Number(bindPort.trim()) : null,
-      bind_addr: mode === 'port' ? bindAddr.trim() : '',
-      domains: mode === 'port' ? [] : allDomains,
-      path_prefix: mode === 'http' ? pathPrefix.trim() || '/' : '',
-      local: local.trim(),
-      enabled,
-    };
+    const cleanPaths = httpPaths
+      .map((p) => ({ prefix: p.prefix.trim(), upstream: p.upstream.trim() }))
+      .filter((p) => p.prefix || p.upstream);
+
+    const payload: TunnelInput =
+      kind === 'site'
+        ? {
+            kind: 'site',
+            name: name.trim(),
+            client_id: clientId,
+            enabled,
+            domains: allDomains,
+            ...(httpUpstream.trim()
+              ? {
+                  http: {
+                    upstream: httpUpstream.trim(),
+                    ...(cleanPaths.length ? { paths: cleanPaths } : {}),
+                    ...(editing?.kind === 'site' && editing.http?.ports?.length ? { ports: editing.http.ports } : {}),
+                  },
+                }
+              : {}),
+            ...(httpsUpstream.trim()
+              ? {
+                  https: {
+                    upstream: httpsUpstream.trim(),
+                    backend: httpsBackend,
+                    ...(editing?.kind === 'site' && editing.https?.ports?.length ? { ports: editing.https.ports } : {}),
+                  },
+                }
+              : {}),
+          }
+        : {
+            kind: 'port',
+            name: name.trim(),
+            client_id: clientId,
+            enabled,
+            bind_port: Number(bindPort),
+            bind_addr: bindAddr.trim(),
+            proto,
+            upstream: upstream.trim(),
+          };
 
     setSaving(true);
     setGeneralError('');
@@ -401,7 +368,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
     <Modal
       open={open}
       title={editing ? `编辑隧道 · ${editing.name}` : '新建隧道'}
-      subtitle="选模式 → 看链路 → 填参数，保存后立即热生效"
+      subtitle="先选形态，再填上游；保存后立即热生效"
       onClose={onClose}
       width={860}
       panelClassName="modal-tunnel"
@@ -424,74 +391,56 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
       <section className="td-sec">
         <header className="td-sec-head">
           <span className="td-sec-num">1</span>
-          <span className="td-sec-title">选择模式</span>
-          <span className="td-sec-hint">决定流量怎么走，下面的参数会跟着变</span>
+          <span className="td-sec-title">选择形态</span>
+          <span className="td-sec-hint">站点管域名与 80/443，端口映射独占一个端口</span>
         </header>
-        <div className="mode-grid">
-          {MODES.map((m) => (
-            <button
-              key={m.value}
-              type="button"
-              className={`mode-option${mode === m.value ? ' active' : ''}`}
-              onClick={() => setMode(m.value)}
-              aria-pressed={mode === m.value}
-            >
-              <span className="mode-option-top">
-                <span className="mode-option-icon">
-                  <m.icon size={16} />
-                </span>
-                <span className="mode-option-title">{m.title}</span>
-                <span className="mode-option-check" aria-hidden>
-                  <Check size={11} strokeWidth={3} />
-                </span>
-              </span>
-              <span className="mode-option-desc">{m.desc}</span>
-              <span className="mode-option-use">
-                <b>适用</b>
-                {m.use}
-              </span>
-              <span className="mode-option-facts">
-                <span>
-                  <b>证书</b>
-                  {m.cert}
-                </span>
-                <span>
-                  <b>加密</b>
-                  {m.crypt}
-                </span>
-              </span>
-            </button>
-          ))}
+        <div className="kind-grid" role="radiogroup" aria-label="隧道形态">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={kind === 'site'}
+            className={`kind-option${kind === 'site' ? ' active' : ''}`}
+            onClick={() => setKind('site')}
+          >
+            <span className="kind-icon">
+              <Globe size={16} />
+            </span>
+            <span className="kind-text">
+              <b>站点（域名）</b>
+              <small>一个域名同时管 80 与 443，一条记录就够</small>
+            </span>
+            <span className="kind-check" aria-hidden>
+              <Check size={11} strokeWidth={3} />
+            </span>
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={kind === 'port'}
+            className={`kind-option${kind === 'port' ? ' active' : ''}`}
+            onClick={() => setKind('port')}
+          >
+            <span className="kind-icon">
+              <Plug size={16} />
+            </span>
+            <span className="kind-text">
+              <b>端口映射</b>
+              <small>独占端口，适合 SSH / 数据库 / 任意 TCP·UDP</small>
+            </span>
+            <span className="kind-check" aria-hidden>
+              <Check size={11} strokeWidth={3} />
+            </span>
+          </button>
         </div>
       </section>
 
       <section className="td-sec">
         <header className="td-sec-head">
           <span className="td-sec-num">2</span>
-          <span className="td-sec-title">链路预览</span>
-          <span className="td-sec-hint">跟着下面的参数实时变化</span>
-        </header>
-        <TunnelPreview
-          key={mode}
-          mode={mode}
-          proto={proto}
-          domains={domains}
-          pathPrefix={pathPrefix}
-          local={local}
-          bindPort={bindPort}
-          bindAddr={bindAddr}
-          clientName={selectedClient?.name}
-          clientOnline={selectedClient?.online ?? false}
-          summary={preview}
-        />
-      </section>
-
-      <section className="td-sec">
-        <header className="td-sec-head">
-          <span className="td-sec-num">3</span>
           <span className="td-sec-title">填写参数</span>
-          <span className="td-sec-hint">只列出当前模式需要的字段</span>
+          <span className="td-sec-hint">只列出当前形态需要的字段</span>
         </header>
+
         <div className="form-stack">
           <div className="field-row">
             <div className="field">
@@ -503,15 +452,11 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
                 onChange={(e) => {
                   setName(e.target.value);
                   setNameTouched(true);
-                  revalidate('name', e.target.value);
+                  clearError('name');
                 }}
-                placeholder="web1"
+                placeholder={kind === 'site' ? 'nas' : 'ssh'}
               />
-              {errors.name ? (
-                <div className="field-error">{errors.name}</div>
-              ) : (
-                <span className="hint">不填时按第一个域名自动建议</span>
-              )}
+              {errors.name ? <div className="field-error">{errors.name}</div> : <span className="hint">用于列表与日志识别</span>}
             </div>
             <ClientPicker
               clients={clients}
@@ -524,68 +469,189 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
             />
           </div>
 
-          {mode !== 'port' && (
-            <div className="field">
-              <span className="field-label">域名（回车添加，支持 *.example.com）</span>
-              <div className={`chip-input${errors.domains ? ' invalid' : ''}`}>
-                {domains.map((d) => (
-                  <span className="chip" key={d}>
-                    {d}
+          {kind === 'site' ? (
+            <>
+              <div className="field">
+                <span className="field-label">域名（回车添加，支持 *.example.com）</span>
+                <div className={`chip-input${errors.domains ? ' invalid' : ''}`}>
+                  {domains.map((d) => (
+                    <span className="chip" key={d}>
+                      {d}
+                      <button type="button" aria-label={`移除 ${d}`} onClick={() => setDomains((list) => list.filter((x) => x !== d))}>
+                        <X size={12} />
+                      </button>
+                    </span>
+                  ))}
+                  <input
+                    value={domainInput}
+                    onChange={(e) => setDomainInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ',' || e.key === ' ') {
+                        e.preventDefault();
+                        addDomain(domainInput);
+                      } else if (e.key === 'Backspace' && !domainInput && domains.length) {
+                        setDomains((list) => list.slice(0, -1));
+                      }
+                    }}
+                    onBlur={() => addDomain(domainInput)}
+                    placeholder="app.example.com"
+                  />
+                </div>
+                {errors.domains ? (
+                  <div className="field-error">{errors.domains}</div>
+                ) : (
+                  <span className="hint">同一域名一条站点；80 与 443 可以分别指向内网不同上游</span>
+                )}
+              </div>
+
+              <div className="v3-block">
+                <div className="v3-block-head">
+                  <span className="v3-block-title">80 明文入口</span>
+                  <span className="v3-block-hint">留空 = 不开公网明文入口</span>
+                </div>
+                <div className="field">
+                  <label htmlFor="td-http-upstream">上游（内网明文）</label>
+                  <input
+                    id="td-http-upstream"
+                    className={`input mono${errors.httpUpstream ? ' invalid' : ''}`}
+                    value={httpUpstream}
+                    onChange={(e) => {
+                      setHttpUpstream(e.target.value);
+                      clearError('httpUpstream');
+                    }}
+                    placeholder="127.0.0.1:80"
+                  />
+                  {errors.httpUpstream ? <div className="field-error">{errors.httpUpstream}</div> : <span className="hint">80 侧只走明文；有路径分流时按最长前缀命中</span>}
+                </div>
+
+                <div className="field">
+                  <div className="inline" style={{ justifyContent: 'space-between' }}>
+                    <span className="field-label">路径分流（可选）</span>
                     <button
                       type="button"
-                      aria-label={`移除 ${d}`}
-                      onClick={() => setDomains((list) => list.filter((x) => x !== d))}
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setHttpPaths((list) => [...list, { prefix: '/', upstream: httpUpstream.trim() }])}
                     >
-                      <X size={12} />
+                      <Plus size={13} />
+                      添加路径
                     </button>
-                  </span>
-                ))}
-                <input
-                  value={domainInput}
-                  onChange={(e) => setDomainInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ',' || e.key === ' ') {
-                      e.preventDefault();
-                      addDomain(domainInput);
-                    } else if (e.key === 'Backspace' && !domainInput && domains.length) {
-                      setDomains((list) => list.slice(0, -1));
-                    }
-                  }}
-                  onBlur={() => addDomain(domainInput)}
-                  placeholder="app.example.com"
-                />
+                  </div>
+                  {httpPaths.map((p, i) => (
+                    <div className="path-row" key={i}>
+                      <input
+                        className={`input mono${errors[`pathPrefix-${i}`] ? ' invalid' : ''}`}
+                        value={p.prefix}
+                        placeholder="/api"
+                        aria-label={`路径 ${i + 1}`}
+                        onChange={(e) => {
+                          setPath(i, { prefix: e.target.value });
+                          clearError(`pathPrefix-${i}`);
+                        }}
+                      />
+                      <span className="path-arrow" aria-hidden>
+                        →
+                      </span>
+                      <input
+                        className={`input mono${errors[`pathUpstream-${i}`] ? ' invalid' : ''}`}
+                        value={p.upstream}
+                        placeholder="127.0.0.1:8080"
+                        aria-label={`路径 ${i + 1} 上游`}
+                        onChange={(e) => {
+                          setPath(i, { upstream: e.target.value });
+                          clearError(`pathUpstream-${i}`);
+                        }}
+                      />
+                      <button type="button" className="btn btn-icon danger" title="移除路径" onClick={() => removePath(i)}>
+                        <X size={14} />
+                      </button>
+                    </div>
+                  ))}
+                  {(errors[Object.keys(errors).find((k) => k.startsWith('path')) ?? ''] ||
+                    httpPaths.some((_, i) => errors[`pathPrefix-${i}`] || errors[`pathUpstream-${i}`])) && (
+                    <div className="field-error">路径前缀需以 / 开头且不重复，上游格式要正确</div>
+                  )}
+                  {httpPaths.length === 0 && <span className="hint">不加路径时，80 侧全部请求走上游</span>}
+                </div>
               </div>
-              {errors.domains ? (
-                <div className="field-error">{errors.domains}</div>
-              ) : (
-                <span className="hint">
-                  匹配忽略大小写与端口；同一域名多条隧道时按最长 path_prefix 命中；同一域名可再建一条隧道，用不同模式把 HTTP 与 HTTPS 分到内网不同端口（如 https→:80、tcp→:443）
-                </span>
-              )}
-            </div>
-          )}
 
-          {mode === 'http' && (
-            <div className="field">
-              <label htmlFor="td-path">path_prefix</label>
-              <input
-                id="td-path"
-                className={`input mono${errors.path ? ' invalid' : ''}`}
-                value={pathPrefix}
-                onChange={(e) => {
-                  setPathPrefix(e.target.value);
-                  revalidate('path', e.target.value);
-                }}
-                placeholder="/"
-              />
-              {errors.path ? <div className="field-error">{errors.path}</div> : <span className="hint">默认 / 表示该域名下全部路径；仅 http 模式生效</span>}
-            </div>
-          )}
-
-          {mode === 'port' && (
-            <div className="field">
-              <span className="field-label">传输协议 proto</span>
-              <div className="seg-row">
+              <div className="v3-block">
+                <div className="v3-block-head">
+                  <span className="v3-block-title">443 TLS 入口</span>
+                  <span className="v3-block-hint">留空 = 不开公网 TLS 入口</span>
+                </div>
+                <div className="field">
+                  <label htmlFor="td-https-upstream">上游（内网目标）</label>
+                  <input
+                    id="td-https-upstream"
+                    className={`input mono${errors.httpsUpstream ? ' invalid' : ''}`}
+                    value={httpsUpstream}
+                    onChange={(e) => {
+                      setHttpsUpstream(e.target.value);
+                      clearError('httpsUpstream');
+                    }}
+                    placeholder="127.0.0.1:443"
+                  />
+                  {errors.httpsUpstream ? <div className="field-error">{errors.httpsUpstream}</div> : <span className="hint">TLS 入口会按下面的内网协议处理</span>}
+                </div>
+                <div className="field">
+                  <span className="field-label">内网这侧是明文还是 TLS</span>
+                  <div className="seg" role="radiogroup" aria-label="443 内网协议">
+                    {(['plain', 'tls'] as const).map((b) => (
+                      <button
+                        key={b}
+                        type="button"
+                        role="radio"
+                        aria-checked={httpsBackend === b}
+                        className={`seg-btn${httpsBackend === b ? ' active' : ''}`}
+                        onClick={() => setHttpsBackend(b)}
+                      >
+                        {b === 'plain' ? '明文（边缘终止）' : 'TLS（SNI 透传）'}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="hint">
+                    {httpsBackend === 'plain'
+                      ? '用该域名的托管证书终止 TLS，再以明文转给内网；需要先在证书页上传证书'
+                      : '不解密，按 SNI 直接转给内网，证书留在内网'}
+                  </span>
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="field-row">
+                <div className="field">
+                  <label htmlFor="td-bind-port">独占端口 bind_port</label>
+                  <input
+                    id="td-bind-port"
+                    className={`input mono${errors.bindPort ? ' invalid' : ''}`}
+                    inputMode="numeric"
+                    value={bindPort}
+                    onChange={(e) => {
+                      setBindPort(e.target.value.replace(/[^\d]/g, '').slice(0, 5));
+                      clearError('bindPort');
+                    }}
+                    placeholder="2222"
+                  />
+                  {errors.bindPort ? <div className="field-error">{errors.bindPort}</div> : <span className="hint">1–65535，独占监听；冲突只影响本条</span>}
+                </div>
+                <div className="field">
+                  <label htmlFor="td-bind-addr">bind_addr（可选）</label>
+                  <input
+                    id="td-bind-addr"
+                    className={`input mono${errors.bindAddr ? ' invalid' : ''}`}
+                    value={bindAddr}
+                    onChange={(e) => {
+                      setBindAddr(e.target.value);
+                      clearError('bindAddr');
+                    }}
+                    placeholder="0.0.0.0"
+                  />
+                  {errors.bindAddr ? <div className="field-error">{errors.bindAddr}</div> : <span className="hint">留空 = 监听 0.0.0.0</span>}
+                </div>
+              </div>
+              <div className="field">
+                <span className="field-label">传输协议</span>
                 <div className="seg" role="radiogroup" aria-label="传输协议">
                   {(['tcp', 'udp'] as const).map((p) => (
                     <button
@@ -600,89 +666,60 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
                     </button>
                   ))}
                 </div>
-                <span className="seg-hint">
-                  {proto === 'udp' ? 'UDP 中继：适合 DNS / QUIC / 游戏等 UDP 服务' : 'TCP：SSH / 数据库 / RDP 等长连接'}
-                </span>
               </div>
-            </div>
-          )}
-
-          {mode === 'port' && (
-            <div className="field-row">
               <div className="field">
-                <label htmlFor="td-bind-port">公开端口 bind_port</label>
+                <label htmlFor="td-upstream">上游 upstream</label>
                 <input
-                  id="td-bind-port"
-                  className={`input mono${errors.bindPort ? ' invalid' : ''}`}
-                  inputMode="numeric"
-                  value={bindPort}
+                  id="td-upstream"
+                  className={`input mono${errors.upstream ? ' invalid' : ''}`}
+                  value={upstream}
                   onChange={(e) => {
-                    const v = e.target.value.replace(/[^\d]/g, '').slice(0, 5);
-                    setBindPort(v);
-                    revalidate('bindPort', v);
+                    setUpstream(e.target.value);
+                    clearError('upstream');
                   }}
-                  placeholder="2222"
+                  placeholder={proto === 'udp' ? '127.0.0.1:53' : '127.0.0.1:22'}
                 />
-                {errors.bindPort ? (
-                  <div className="field-error">{errors.bindPort}</div>
+                {errors.upstream ? (
+                  <div className="field-error">{errors.upstream}</div>
                 ) : (
-                  <span className="hint">1–65535，服务端独占监听；冲突会 bind_failed，不影响其它隧道</span>
+                  <span className="hint">host:port，或 unix:/run/app.sock（相对路径按客户端配置目录解析）</span>
                 )}
               </div>
-              <div className="field">
-                <label htmlFor="td-bind-addr">bind_addr（可选）</label>
-                <input
-                  id="td-bind-addr"
-                  className={`input mono${errors.bindAddr ? ' invalid' : ''}`}
-                  value={bindAddr}
-                  onChange={(e) => {
-                    setBindAddr(e.target.value);
-                    clearError('bindAddr');
-                  }}
-                  placeholder="0.0.0.0"
-                />
-                {errors.bindAddr ? <div className="field-error">{errors.bindAddr}</div> : <span className="hint">留空 = 监听 0.0.0.0</span>}
-              </div>
-            </div>
+            </>
           )}
-
-          <div className="field">
-            <label htmlFor="td-local">本地目标 local</label>
-            <input
-              id="td-local"
-              className={`input mono${errors.local ? ' invalid' : ''}`}
-              value={local}
-              onChange={(e) => {
-                setLocal(e.target.value);
-                revalidate('local', e.target.value);
-              }}
-              placeholder={mode === 'port' && proto === 'udp' ? '127.0.0.1:53' : DEFAULT_LOCAL[mode]}
-            />
-            {errors.local ? (
-              <div className="field-error">{errors.local}</div>
-            ) : (
-              <span className="hint">
-                {mode === 'port'
-                  ? `host:port，或 unix:/run/app.sock 这类 socket 路径（相对路径按客户端配置目录解析）；内网侧 ${proto === 'udp' ? 'UDP' : 'TCP'} 服务`
-                  : mode === 'tcp'
-                    ? 'host:port，内网侧带 TLS 的服务'
-                    : 'host:port，内网侧明文 HTTP 服务'}
-              </span>
-            )}
-          </div>
 
           <div className="field">
             <span className="field-label">启用状态</span>
             <div className="inline" style={{ height: 38 }}>
               <Switch checked={enabled} label="启用隧道" onChange={setEnabled} />
-              <span style={{ fontSize: 12.5, color: 'var(--text-dim)' }}>
-                {enabled ? '保存后立即下发到数据面' : '保存但不参与路由'}
-              </span>
+              <span style={{ fontSize: 12.5, color: 'var(--text-dim)' }}>{enabled ? '保存后立即下发到数据面' : '保存但不参与路由'}</span>
             </div>
           </div>
 
           {generalError && <div className="error-text">{generalError}</div>}
         </div>
+      </section>
+
+      <section className="td-sec">
+        <header className="td-sec-head">
+          <span className="td-sec-num">3</span>
+          <span className="td-sec-title">链路预览</span>
+          <span className="td-sec-hint">跟着上面的参数实时变化</span>
+        </header>
+        <TunnelPreview
+          kind={kind}
+          domains={domains}
+          httpUpstream={httpUpstream}
+          httpPaths={httpPaths}
+          httpsUpstream={httpsUpstream}
+          httpsBackend={httpsBackend}
+          bindPort={bindPort}
+          bindAddr={bindAddr}
+          proto={proto}
+          upstream={upstream}
+          clientName={selectedClient?.name}
+          clientOnline={selectedClient?.online ?? false}
+        />
       </section>
     </Modal>
   );

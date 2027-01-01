@@ -395,6 +395,10 @@ pub struct AttachPayload {
     /// (omitted on the wire) means the TCP stream path.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub proto: String,
+    /// v3 §8.3: L7 path split target. The client dials this instead of the
+    /// tunnel's configured `local`; empty means "use the configured local".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream: String,
 }
 
 /// Payload of a `UDP_DATAGRAM` frame in the server → client direction: one
@@ -914,6 +918,7 @@ mod tests {
                         tunnel: "web1".into(),
                         mode: "https".into(),
                         proto: String::new(),
+                        upstream: String::new(),
                     },
                 )
                 .unwrap(),
@@ -1142,6 +1147,7 @@ mod tests {
                 tunnel: "web1".into(),
                 mode: "port".into(),
                 proto: String::new(),
+                upstream: String::new(),
             },
         )
         .unwrap();

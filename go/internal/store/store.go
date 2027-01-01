@@ -52,16 +52,21 @@ CREATE TABLE IF NOT EXISTS tunnels (
 	id          TEXT PRIMARY KEY,
 	name        TEXT NOT NULL UNIQUE,
 	client_id   TEXT NOT NULL,
-	mode        TEXT NOT NULL,
+	kind        TEXT NOT NULL DEFAULT '',
+	domains     TEXT NOT NULL DEFAULT '[]',
+	http_cfg    TEXT NOT NULL DEFAULT '',
+	https_cfg   TEXT NOT NULL DEFAULT '',
 	bind_port   INTEGER,
 	bind_addr   TEXT,
 	proto       TEXT NOT NULL DEFAULT '',
-	domains     TEXT NOT NULL,
-	path_prefix TEXT NOT NULL DEFAULT '',
-	local       TEXT NOT NULL,
+	upstream    TEXT NOT NULL DEFAULT '',
 	enabled     INTEGER NOT NULL DEFAULT 1,
 	created_at  INTEGER NOT NULL,
-	updated_at  INTEGER NOT NULL
+	updated_at  INTEGER NOT NULL,
+	-- v2 layout, read only by the one-off v2 -> v3 migration.
+	mode        TEXT NOT NULL DEFAULT '',
+	path_prefix TEXT NOT NULL DEFAULT '',
+	local       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_tunnels_client ON tunnels(client_id);
 
@@ -132,6 +137,22 @@ func Open(dataDir string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := s.ensureColumn("tunnels", "kind", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.ensureColumn("tunnels", "http_cfg", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.ensureColumn("tunnels", "https_cfg", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.ensureColumn("tunnels", "upstream", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := s.ensureColumn("clients", "pool_target", "INTEGER"); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -144,10 +165,9 @@ func Open(dataDir string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	if err := s.SetSetting("schema_version", "3"); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
+	// schema_version is owned by the tunnel model migration
+	// (store.MigrateTunnelsToV3): it records the v3 tunnel model so the v2
+	// conversion runs exactly once. Do not bump it here.
 	return s, nil
 }
 

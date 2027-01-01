@@ -121,32 +121,73 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 		return ServerConfig{}, fmt.Errorf("list tunnels: %w", err)
 	}
 	for _, t := range tunnels {
-		domains := make([]string, len(t.Domains))
-		copy(domains, t.Domains)
-		tc := TunnelCfg{
-			Name:       t.Name,
-			ClientID:   t.ClientID,
-			Mode:       t.Mode,
-			Domains:    domains,
-			PathPrefix: t.PathPrefix,
-			Local:      t.Local,
-			Enabled:    t.Enabled,
-		}
-		if t.Mode == "port" {
+		if t.IsPort() {
+			tc := TunnelCfg{
+				Kind:     store.TunnelKindPort,
+				Name:     t.Name,
+				ClientID: t.ClientID,
+				Enabled:  t.Enabled,
+				Local:    t.Upstream,
+			}
 			if t.BindPort != nil {
 				v := *t.BindPort
 				tc.BindPort = &v
 			}
 			tc.BindAddr = t.BindAddr
-			// Only mode=port is protocol-aware; empty means tcp.
 			tc.Proto = strings.TrimSpace(t.Proto)
 			if tc.Proto == "" {
 				tc.Proto = "tcp"
 			}
+			sc.Tunnels = append(sc.Tunnels, tc)
+			continue
 		}
-		sc.Tunnels = append(sc.Tunnels, tc)
+		domains := make([]string, len(t.Domains))
+		copy(domains, t.Domains)
+		if t.HTTP != nil {
+			paths := make([]TunnelPathCfg, 0, len(t.HTTP.Paths))
+			for _, p := range t.HTTP.Paths {
+				paths = append(paths, TunnelPathCfg{Prefix: p.Prefix, Local: p.Upstream})
+			}
+			sc.Tunnels = append(sc.Tunnels, TunnelCfg{
+				Kind:     store.TunnelKindSite,
+				Name:     t.Name,
+				ClientID: t.ClientID,
+				Enabled:  t.Enabled,
+				Domains:  domains,
+				Side:     "http",
+				Backend:  store.HTTPSBackendPlain,
+				Ports:    copyPorts(t.HTTP.Ports),
+				Local:    t.HTTP.Upstream,
+				Paths:    paths,
+			})
+		}
+		if t.HTTPS != nil {
+			sc.Tunnels = append(sc.Tunnels, TunnelCfg{
+				Kind:     store.TunnelKindSite,
+				Name:     t.Name + store.TunnelHTTPSSuffix,
+				ClientID: t.ClientID,
+				Enabled:  t.Enabled,
+				Domains:  domains,
+				Side:     "https",
+				Backend:  t.HTTPS.Backend,
+				Ports:    copyPorts(t.HTTPS.Ports),
+				Local:    t.HTTPS.Upstream,
+			})
+		}
 	}
 	return sc, nil
+}
+
+// copyPorts passes the site's public port filter through verbatim: the same
+// values are exposed by GET /api/tunnels, so the console and the data plane
+// must never disagree. nil means "all entry ports of this side".
+func copyPorts(in []int) []int {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]int, len(in))
+	copy(out, in)
+	return out
 }
 
 func ensureFile(path string, content []byte, perm os.FileMode) error {

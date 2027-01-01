@@ -29,18 +29,18 @@ const columns: Column<Tunnel>[] = [
       <div className="cell-stack">
         <span style={{ color: 'var(--text)', fontWeight: 550 }}>{t.name}</span>
         <span className="cell-sub mono">
-          {t.mode === 'port'
-            ? `${t.proto === 'udp' ? 'UDP ' : ''}端口 ${t.bind_port ?? '—'} · ${t.client_id}`
-            : t.client_id}
+          {t.kind === 'port'
+            ? `:${t.bind_port}/${t.proto} → ${t.upstream} · ${t.client_id}`
+            : `${t.domains[0] ?? '—'}${t.domains.length > 1 ? ` +${t.domains.length - 1}` : ''} · ${t.client_id}`}
         </span>
       </div>
     ),
   },
   {
-    key: 'mode',
-    title: '模式',
-    width: 82,
-    render: (t) => <span className={`badge-mode ${t.mode}`}>{t.mode}</span>,
+    key: 'kind',
+    title: '形态',
+    width: 76,
+    render: (t) => <span className={`badge-mode ${t.kind}`}>{t.kind}</span>,
   },
   {
     key: 'status',

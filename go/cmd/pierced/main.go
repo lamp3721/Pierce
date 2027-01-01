@@ -91,6 +91,21 @@ func run() error {
 		}
 	}()
 
+	// v3 model migration (docs/spec-v3.md §4): convert v2 mode/local/path_prefix
+	// rows to kind=site|port once. Each converted row leaves one log line; a
+	// second start is a no-op (settings.schema_version).
+	migrations, err := st.MigrateTunnelsToV3()
+	if err != nil {
+		return fmt.Errorf("migrate tunnels to v3: %w", err)
+	}
+	for _, m := range migrations {
+		if m.Warning {
+			logger.Warn(m.Message)
+			continue
+		}
+		logger.Info(m.Message)
+	}
+
 	created, err := st.EnsureAdmin(cfg.AdminUser, cfg.AdminPassword)
 	if err != nil {
 		return err

@@ -27,22 +27,45 @@ type TunnelStatsDTO struct {
 	CopyConns     int64  `json:"copy_conns"`
 }
 
-// TunnelDTO matches the contract Tunnel type.
+// TunnelPathDTO is one L7 path route of a site (spec-v3 §2.1).
+type TunnelPathDTO struct {
+	Prefix   string `json:"prefix"`
+	Upstream string `json:"upstream"`
+}
+
+// SiteHTTPDTO is a site's plaintext entry.
+type SiteHTTPDTO struct {
+	Upstream string          `json:"upstream"`
+	Ports    []int           `json:"ports,omitempty"`
+	Paths    []TunnelPathDTO `json:"paths,omitempty"`
+}
+
+// SiteHTTPSDTO is a site's TLS entry.
+type SiteHTTPSDTO struct {
+	Upstream string `json:"upstream"`
+	Backend  string `json:"backend"`
+	Ports    []int  `json:"ports,omitempty"`
+}
+
+// TunnelDTO matches the contract Tunnel type: one exposed unit per row, either
+// a site (domains + http/https blocks) or a port mapping. Line entries such as
+// "<name>#https" are merged back into the site before rendering.
 type TunnelDTO struct {
-	ID         string          `json:"id"`
-	Name       string          `json:"name"`
-	ClientID   string          `json:"client_id"`
-	Mode       string          `json:"mode"`
-	Proto      string          `json:"proto,omitempty"`
-	BindPort   *int            `json:"bind_port"`
-	BindAddr   string          `json:"bind_addr,omitempty"`
-	Domains    []string        `json:"domains"`
-	PathPrefix string          `json:"path_prefix"`
-	Local      string          `json:"local"`
-	Enabled    bool            `json:"enabled"`
-	CreatedAt  int64           `json:"created_at"`
-	UpdatedAt  int64           `json:"updated_at"`
-	Stats      *TunnelStatsDTO `json:"stats,omitempty"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	ClientID  string          `json:"client_id"`
+	Kind      string          `json:"kind"`
+	Enabled   bool            `json:"enabled"`
+	Domains   []string        `json:"domains"`
+	HTTP      *SiteHTTPDTO    `json:"http,omitempty"`
+	HTTPS     *SiteHTTPSDTO   `json:"https,omitempty"`
+	BindPort  *int            `json:"bind_port,omitempty"`
+	BindAddr  string          `json:"bind_addr,omitempty"`
+	Proto     string          `json:"proto,omitempty"`
+	Upstream  string          `json:"upstream,omitempty"`
+	CreatedAt int64           `json:"created_at"`
+	UpdatedAt int64           `json:"updated_at"`
+	Stats     *TunnelStatsDTO `json:"stats,omitempty"`
 	// PortErrors is set on tunnel write responses only when the data plane
 	// reported bind failures in the apply ack (tunnel name -> reason).
 	PortErrors map[string]string `json:"port_errors,omitempty"`
@@ -141,32 +164,24 @@ type Overview struct {
 	Tunnels []TunnelDTO              `json:"tunnels"`
 }
 
-func tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelStats) TunnelDTO {
+func (s *Server) tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelStats) TunnelDTO {
 	domains := make([]string, len(t.Domains))
 	copy(domains, t.Domains)
-	st, ok := stats[t.Name]
-	if !ok {
-		st = supervisor.TunnelStats{}
+	st := mergedTunnelStats(t, stats)
+	if t.IsSite() && t.HTTPS != nil && t.HTTPS.Backend == store.HTTPSBackendPlain && st.Error == "" {
+		if missing := s.missingCertDomain(t); missing != "" {
+			st.Error = "缺少 " + missing + " 的托管证书（https.backend=plain），TLS 入口未生效"
+		}
 	}
-	var bindPort *int
-	if t.BindPort != nil {
-		v := *t.BindPort
-		bindPort = &v
-	}
-	return TunnelDTO{
-		ID:         t.ID,
-		Name:       t.Name,
-		ClientID:   t.ClientID,
-		Mode:       t.Mode,
-		Proto:      effectiveProto(t),
-		BindPort:   bindPort,
-		BindAddr:   t.BindAddr,
-		Domains:    domains,
-		PathPrefix: t.PathPrefix,
-		Local:      t.Local,
-		Enabled:    t.Enabled,
-		CreatedAt:  t.CreatedAt,
-		UpdatedAt:  t.UpdatedAt,
+	dto := TunnelDTO{
+		ID:        t.ID,
+		Name:      t.Name,
+		ClientID:  t.ClientID,
+		Kind:      t.Kind,
+		Enabled:   t.Enabled,
+		Domains:   domains,
+		CreatedAt: t.CreatedAt,
+		UpdatedAt: t.UpdatedAt,
 		Stats: &TunnelStatsDTO{
 			RxBytes:       st.RxBytes,
 			TxBytes:       st.TxBytes,
@@ -181,18 +196,135 @@ func tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelStats) TunnelDT
 			CopyConns:     st.CopyConns,
 		},
 	}
+	if t.IsPort() {
+		if t.BindPort != nil {
+			v := *t.BindPort
+			dto.BindPort = &v
+		}
+		dto.BindAddr = t.BindAddr
+		dto.Proto = effectiveProto(t)
+		dto.Upstream = t.Upstream
+		return dto
+	}
+	if t.HTTP != nil {
+		h := &SiteHTTPDTO{Upstream: t.HTTP.Upstream, Ports: copyInts(t.HTTP.Ports)}
+		for _, p := range t.HTTP.Paths {
+			h.Paths = append(h.Paths, TunnelPathDTO{Prefix: p.Prefix, Upstream: p.Upstream})
+		}
+		dto.HTTP = h
+	}
+	if t.HTTPS != nil {
+		dto.HTTPS = &SiteHTTPSDTO{
+			Upstream: t.HTTPS.Upstream,
+			Backend:  t.HTTPS.Backend,
+			Ports:    copyInts(t.HTTPS.Ports),
+		}
+	}
+	return dto
 }
 
-// effectiveProto reports the tunnel's transport protocol. Only mode=port is
-// protocol-aware; an unset proto means tcp (backward compatible).
+// mergedTunnelStats folds the site's line-route stats back into one site row.
+// The data plane reports "<name>" (plaintext side) and "<name>#https" (TLS
+// side); the console must never see the suffix.
+func mergedTunnelStats(t store.Tunnel, stats map[string]supervisor.TunnelStats) supervisor.TunnelStats {
+	out := stats[t.Name]
+	if !t.IsSite() {
+		return out
+	}
+	https := stats[t.Name+store.TunnelHTTPSSuffix]
+	out.RxBytes += https.RxBytes
+	out.TxBytes += https.TxBytes
+	out.Requests += https.Requests
+	out.Errors += https.Errors
+	out.ActiveStreams += https.ActiveStreams
+	out.ReuseHits += https.ReuseHits
+	out.ReuseMisses += https.ReuseMisses
+	out.SpliceConns += https.SpliceConns
+	out.CopyConns += https.CopyConns
+	out.Online = out.Online || https.Online
+	switch {
+	case out.Error == "":
+		out.Error = https.Error
+	case https.Error != "" && https.Error != out.Error:
+		out.Error += "; " + https.Error
+	}
+	return out
+}
+
+// missingCertDomain returns the first site domain (or wildcard form) that has
+// no managed certificate, when https.backend=plain needs one. Empty means every
+// domain is covered (or a "*" default certificate exists).
+func (s *Server) missingCertDomain(t store.Tunnel) string {
+	if s.store == nil {
+		return ""
+	}
+	certs, err := s.store.ListCerts()
+	if err != nil {
+		return ""
+	}
+	covered := make(map[string]struct{}, len(certs))
+	for _, c := range certs {
+		if norm := store.NormalizeTunnelDomain(c.Domain); norm != "" {
+			covered[norm] = struct{}{}
+		}
+	}
+	if _, ok := covered["*"]; ok {
+		return ""
+	}
+	for _, d := range t.Domains {
+		host := store.NormalizeTunnelDomain(d)
+		if host == "" {
+			continue
+		}
+		if _, ok := covered[host]; ok {
+			continue
+		}
+		if i := strings.Index(host, "."); i > 0 {
+			if _, ok := covered["*"+host[i:]]; ok {
+				continue
+			}
+		}
+		return host
+	}
+	return ""
+}
+
+func copyInts(in []int) []int {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]int, len(in))
+	copy(out, in)
+	return out
+}
+
+// effectiveProto reports the tunnel's transport protocol. Only kind=port is
+// protocol-aware; an unset proto means tcp.
 func effectiveProto(t store.Tunnel) string {
-	if t.Mode != "port" {
+	if !t.IsPort() {
 		return ""
 	}
 	if strings.TrimSpace(t.Proto) == "" {
 		return "tcp"
 	}
 	return t.Proto
+}
+
+// mergePortErrorNames folds "<name>#https" port errors into the site name so
+// apply status never leaks the line-entry suffix.
+func mergePortErrorNames(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return map[string]string{}
+	}
+	out := make(map[string]string, len(in))
+	for name, msg := range in {
+		base := strings.TrimSuffix(name, store.TunnelHTTPSSuffix)
+		if prev, ok := out[base]; ok && prev != "" {
+			continue
+		}
+		out[base] = msg
+	}
+	return out
 }
 
 func clientDTO(c store.Client, stats map[string]supervisor.ClientStats, update *supervisor.ClientUpdateStatus) ClientDTO {

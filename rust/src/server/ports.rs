@@ -261,7 +261,7 @@ async fn udp_session_inner(
     first: Vec<u8>,
     cancel: CancellationToken,
 ) {
-    let borrowed = match state.acquire(client_id, tunnel, "port", "udp").await {
+    let borrowed = match state.acquire(client_id, tunnel, "port", "udp", None).await {
         Ok(b) => b,
         Err(e) => {
             tracing::debug!(tunnel = %tunnel, peer = %peer, error = %e,

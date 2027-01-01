@@ -7,24 +7,78 @@ import (
 	"fmt"
 )
 
-// Tunnel is a routing rule persisted in SQLite.
-type Tunnel struct {
-	ID         string
-	Name       string
-	ClientID   string
-	Mode       string
-	Proto      string
-	BindPort   *int
-	BindAddr   string
-	Domains    []string
-	PathPrefix string
-	Local      string
-	Enabled    bool
-	CreatedAt  int64
-	UpdatedAt  int64
+// Tunnel kinds (docs/spec-v3.md §2).
+const (
+	TunnelKindSite = "site"
+	TunnelKindPort = "port"
+)
+
+// HTTPS backends (docs/spec-v3.md §2.1).
+const (
+	HTTPSBackendTLS   = "tls"   // SNI passthrough, certificate stays in the intranet
+	HTTPSBackendPlain = "plain" // terminate TLS at the edge with the managed cert
+)
+
+// TunnelHTTPSSuffix is appended to a site name for the TLS side line entry
+// (spec-v3 §8.1). It is a wire/stat detail, never shown in the console.
+const TunnelHTTPSSuffix = "#https"
+
+// SitePath is one L7 path route of a site's plaintext (http) block.
+type SitePath struct {
+	Prefix   string `json:"prefix"`
+	Upstream string `json:"upstream"`
 }
 
-const tunnelColumns = `id, name, client_id, mode, proto, bind_port, bind_addr, domains, path_prefix, local, enabled, created_at, updated_at`
+// SiteHTTP is the plaintext entry of a site.
+type SiteHTTP struct {
+	Upstream string     `json:"upstream"`
+	Ports    []int      `json:"ports,omitempty"`
+	Paths    []SitePath `json:"paths,omitempty"`
+}
+
+// SiteHTTPS is the TLS entry of a site.
+type SiteHTTPS struct {
+	Upstream string `json:"upstream"`
+	Backend  string `json:"backend"`
+	Ports    []int  `json:"ports,omitempty"`
+}
+
+// Tunnel is a routing rule persisted in SQLite. v3 models one exposed unit:
+// kind=site (domains + http/https entry blocks) or kind=port (exclusive port).
+//
+// Mode/Local/PathPrefix are the v2 layout and only exist so the one-off v2→v3
+// migration (store.MigrateTunnelsToV3) can read old rows; v3 rows keep them
+// empty.
+type Tunnel struct {
+	ID        string
+	Name      string
+	ClientID  string
+	Kind      string
+	Domains   []string
+	HTTP      *SiteHTTP
+	HTTPS     *SiteHTTPS
+	BindPort  *int
+	BindAddr  string
+	Proto     string
+	Upstream  string
+	Enabled   bool
+	CreatedAt int64
+	UpdatedAt int64
+
+	// v2 legacy columns (migration source only).
+	Mode       string
+	Local      string
+	PathPrefix string
+}
+
+// IsPort reports whether the tunnel is a port mapping.
+func (t Tunnel) IsPort() bool { return t.Kind == TunnelKindPort }
+
+// IsSite reports whether the tunnel is a domain site.
+func (t Tunnel) IsSite() bool { return t.Kind == TunnelKindSite }
+
+const tunnelColumns = `id, name, client_id, kind, domains, http_cfg, https_cfg, bind_port, bind_addr,
+	proto, upstream, enabled, created_at, updated_at, mode, path_prefix, local`
 
 // CreateTunnel inserts a tunnel.
 func (s *Store) CreateTunnel(t Tunnel) error {
@@ -34,15 +88,24 @@ func (s *Store) CreateTunnel(t Tunnel) error {
 	if t.UpdatedAt == 0 {
 		t.UpdatedAt = t.CreatedAt
 	}
-	domains, err := json.Marshal(t.Domains)
+	domains, err := json.Marshal(nonNilStrings(t.Domains))
 	if err != nil {
 		return fmt.Errorf("encode domains: %w", err)
 	}
+	httpCfg, err := encodeSiteHTTP(t.HTTP)
+	if err != nil {
+		return err
+	}
+	httpsCfg, err := encodeSiteHTTPS(t.HTTPS)
+	if err != nil {
+		return err
+	}
 	_, err = s.db.Exec(
-		`INSERT INTO tunnels (id, name, client_id, mode, proto, bind_port, bind_addr, domains, path_prefix, local, enabled, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.Name, t.ClientID, t.Mode, t.Proto, nullablePort(t.BindPort), nullableText(t.BindAddr),
-		string(domains), t.PathPrefix, t.Local, boolInt(t.Enabled), t.CreatedAt, t.UpdatedAt,
+		`INSERT INTO tunnels (`+tunnelColumns+`)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.Name, t.ClientID, t.Kind, string(domains), httpCfg, httpsCfg,
+		nullablePort(t.BindPort), nullableText(t.BindAddr), t.Proto, t.Upstream,
+		boolInt(t.Enabled), t.CreatedAt, t.UpdatedAt, "", "", "",
 	)
 	if isUniqueErr(err) {
 		return ErrConflict
@@ -53,17 +116,29 @@ func (s *Store) CreateTunnel(t Tunnel) error {
 	return nil
 }
 
-// UpdateTunnel replaces mutable fields of a tunnel.
+// UpdateTunnel replaces mutable fields of a tunnel. Legacy v2 columns are
+// always cleared: an updated row is v3 by definition.
 func (s *Store) UpdateTunnel(t Tunnel) error {
-	domains, err := json.Marshal(t.Domains)
+	domains, err := json.Marshal(nonNilStrings(t.Domains))
 	if err != nil {
 		return fmt.Errorf("encode domains: %w", err)
 	}
+	httpCfg, err := encodeSiteHTTP(t.HTTP)
+	if err != nil {
+		return err
+	}
+	httpsCfg, err := encodeSiteHTTPS(t.HTTPS)
+	if err != nil {
+		return err
+	}
 	res, err := s.db.Exec(
-		`UPDATE tunnels SET name = ?, client_id = ?, mode = ?, proto = ?, bind_port = ?, bind_addr = ?, domains = ?,
-		 path_prefix = ?, local = ?, enabled = ?, updated_at = ? WHERE id = ?`,
-		t.Name, t.ClientID, t.Mode, t.Proto, nullablePort(t.BindPort), nullableText(t.BindAddr),
-		string(domains), t.PathPrefix, t.Local, boolInt(t.Enabled), t.UpdatedAt, t.ID,
+		`UPDATE tunnels SET name = ?, client_id = ?, kind = ?, domains = ?, http_cfg = ?, https_cfg = ?,
+		 bind_port = ?, bind_addr = ?, proto = ?, upstream = ?, enabled = ?, updated_at = ?,
+		 mode = '', path_prefix = '', local = ''
+		 WHERE id = ?`,
+		t.Name, t.ClientID, t.Kind, string(domains), httpCfg, httpsCfg,
+		nullablePort(t.BindPort), nullableText(t.BindAddr), t.Proto, t.Upstream,
+		boolInt(t.Enabled), t.UpdatedAt, t.ID,
 	)
 	if isUniqueErr(err) {
 		return ErrConflict
@@ -150,22 +225,28 @@ func scanTunnel(sc scanner) (Tunnel, error) {
 		t        Tunnel
 		bindPort sql.NullInt64
 		bindAddr sql.NullString
+		proto    sql.NullString
 		domains  string
+		httpCfg  string
+		httpsCfg string
 		enabled  int
 	)
 	if err := sc.Scan(
-		&t.ID, &t.Name, &t.ClientID, &t.Mode, &t.Proto, &bindPort, &bindAddr, &domains,
-		&t.PathPrefix, &t.Local, &enabled, &t.CreatedAt, &t.UpdatedAt,
+		&t.ID, &t.Name, &t.ClientID, &t.Kind, &domains, &httpCfg, &httpsCfg,
+		&bindPort, &bindAddr, &proto, &t.Upstream, &enabled, &t.CreatedAt, &t.UpdatedAt,
+		&t.Mode, &t.PathPrefix, &t.Local,
 	); err != nil {
 		return t, err
 	}
+	t.Proto = proto.String
 	t.Enabled = enabled != 0
 	if bindPort.Valid {
 		v := int(bindPort.Int64)
 		t.BindPort = &v
 	}
 	t.BindAddr = bindAddr.String
-	if domains != "" {
+	t.Domains = []string{}
+	if domains != "" && domains != "null" {
 		if err := json.Unmarshal([]byte(domains), &t.Domains); err != nil {
 			return t, fmt.Errorf("decode domains: %w", err)
 		}
@@ -173,7 +254,50 @@ func scanTunnel(sc scanner) (Tunnel, error) {
 	if t.Domains == nil {
 		t.Domains = []string{}
 	}
+	if httpCfg != "" {
+		var h SiteHTTP
+		if err := json.Unmarshal([]byte(httpCfg), &h); err != nil {
+			return t, fmt.Errorf("decode tunnel http block: %w", err)
+		}
+		t.HTTP = &h
+	}
+	if httpsCfg != "" {
+		var h SiteHTTPS
+		if err := json.Unmarshal([]byte(httpsCfg), &h); err != nil {
+			return t, fmt.Errorf("decode tunnel https block: %w", err)
+		}
+		t.HTTPS = &h
+	}
 	return t, nil
+}
+
+func encodeSiteHTTP(h *SiteHTTP) (string, error) {
+	if h == nil {
+		return "", nil
+	}
+	data, err := json.Marshal(h)
+	if err != nil {
+		return "", fmt.Errorf("encode tunnel http block: %w", err)
+	}
+	return string(data), nil
+}
+
+func encodeSiteHTTPS(h *SiteHTTPS) (string, error) {
+	if h == nil {
+		return "", nil
+	}
+	data, err := json.Marshal(h)
+	if err != nil {
+		return "", fmt.Errorf("encode tunnel https block: %w", err)
+	}
+	return string(data), nil
+}
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
 }
 
 func boolInt(b bool) int {

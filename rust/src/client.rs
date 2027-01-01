@@ -426,6 +426,17 @@ impl State {
         crate::client_webui::exe_dir()
     }
 
+    /// Target for an `ATTACH`: the optional v3 `upstream` (L7 path split), else
+    /// the tunnel's configured `local`, resolved like any other local target.
+    fn attach_local(&self, tunnel: &str, upstream: &str) -> Option<String> {
+        let local = if upstream.trim().is_empty() {
+            self.tunnel_local(tunnel)?
+        } else {
+            upstream.trim().to_string()
+        };
+        Some(self.resolve_local(&local))
+    }
+
     /// Resolve a relative unix-socket `local` against [`Self::local_base_dir`].
     /// `host:port` targets and absolute paths are returned unchanged.
     fn resolve_local(&self, local: &str) -> String {
@@ -1220,11 +1231,10 @@ async fn work_conn_once(state: Arc<State>, slot: WorkerSlot) -> Result<()> {
                 }
                 // Optimistic attach (§1.2.B): dial now; bytes that arrived
                 // meanwhile stay in the socket buffer / our leftover prefix.
-                let Some(local) = state.tunnel_local(&p.tunnel) else {
+                let Some(local) = state.attach_local(&p.tunnel, &p.upstream) else {
                     tracing::debug!(tunnel = %p.tunnel, "ATTACH for unknown tunnel, closing");
                     return Ok(());
                 };
-                let local = state.resolve_local(&local);
                 let stats = state.tunnel_stats(&p.tunnel);
                 let conn = match dial_local(&local).await {
                     Some(c) => c,
@@ -1504,6 +1514,20 @@ local = "127.0.0.1:8080"
     }
 
     #[test]
+    fn legacy_client_toml_tunnels_with_mode_still_parse() {
+        // The only real reason the data plane still understands v2 `mode`:
+        // hand-written / old `client.toml` files must keep loading.
+        let cfg = parse_client_config(
+            "server = \"127.0.0.1:5000\"\nclient_id = \"home\"\n\n[[tunnels]]\nname = \"web1\"\nmode = \"https\"\nlocal = \"127.0.0.1:80\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.tunnels.len(), 1);
+        assert_eq!(cfg.tunnels[0].name, "web1");
+        assert_eq!(cfg.tunnels[0].mode, "https");
+        assert_eq!(cfg.tunnels[0].local, "127.0.0.1:80");
+    }
+
+    #[test]
     fn tunnel_table_follows_config_frames() {
         let cfg =
             parse_client_config("server = \"127.0.0.1:7000\"\nclient_id = \"home\"\n").unwrap();
@@ -1557,6 +1581,24 @@ local = "127.0.0.1:8080"
         assert!(!is_unix_local("example.com:443"));
         assert_eq!(unix_target("unix:/run/app.sock"), "/run/app.sock");
         assert_eq!(unix_target("/run/app.sock"), "/run/app.sock");
+    }
+
+    #[test]
+    fn attach_uses_the_optional_upstream_else_the_configured_local() {
+        let cfg = parse_client_config(
+            "server = \"127.0.0.1:5000\"\nclient_id = \"home\"\n\n[[tunnels]]\nname = \"nas\"\nmode = \"site\"\nlocal = \"127.0.0.1:80\"\n",
+        )
+        .unwrap();
+        let st = State::new(cfg);
+        // No upstream: dial the line's configured local (v2 behaviour).
+        assert_eq!(st.attach_local("nas", "").as_deref(), Some("127.0.0.1:80"));
+        // L7 path split: dial the ATTACH upstream instead.
+        assert_eq!(
+            st.attach_local("nas", "127.0.0.1:8080").as_deref(),
+            Some("127.0.0.1:8080")
+        );
+        // Unknown tunnel without an upstream cannot be dialed.
+        assert!(st.attach_local("missing", "").is_none());
     }
 
     #[test]

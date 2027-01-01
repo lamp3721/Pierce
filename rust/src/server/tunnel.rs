@@ -368,6 +368,7 @@ async fn run_attach_work(
                 tunnel,
                 mode,
                 proto,
+                upstream,
                 reply,
             })) => {
                 let frame = Frame::json(
@@ -377,6 +378,7 @@ async fn run_attach_work(
                         tunnel: tunnel.clone(),
                         mode,
                         proto: proto.clone(),
+                        upstream: upstream.clone().unwrap_or_default(),
                     },
                 );
                 let frame = match frame {

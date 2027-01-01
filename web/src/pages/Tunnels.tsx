@@ -12,32 +12,62 @@ import { useToast } from '../components/Toast';
 import { TunnelDrawer } from '../components/TunnelDrawer';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
-import type { Tunnel, TunnelInput, TunnelMode } from '../lib/types';
+import type { PortTunnel, SiteTunnel, Tunnel, TunnelInput } from '../lib/types';
 import { formatBytes, formatNumber } from '../lib/format';
 import { useLoader } from '../lib/useLoader';
 import { useEvents } from '../lib/events';
 
-const MODE_HINT: Record<TunnelMode, string> = {
-  port: '端口直达：Server 端不看也不改内容，原样转发',
-  tcp: 'Server 端只看域名（SNI）决定转给谁，内容不解密，证书在内网',
-  https: 'Server 端用托管证书解开 HTTPS，再以明文转给内网 HTTP 服务（默认）',
-  http: 'Server 端解开 HTTPS 并读懂 HTTP：可按路径分流、给内网带真实客户端 IP（X-Forwarded-For）、支持 HTTP/2',
+const KIND_HINT = {
+  site: '站点：同一域名管 80 / 443 两个入口，一条记录就够',
+  port: '端口映射：独占一个端口，原样转发',
 };
 
-function toInput(t: Tunnel, patch: Partial<TunnelInput> = {}): TunnelInput {
+function toInput(t: Tunnel): TunnelInput {
+  if (t.kind === 'site') {
+    return {
+      kind: 'site',
+      name: t.name,
+      client_id: t.client_id,
+      domains: [...t.domains],
+      ...(t.http ? { http: { ...t.http, paths: t.http.paths?.map((p) => ({ ...p })) } } : {}),
+      ...(t.https ? { https: { ...t.https } } : {}),
+      enabled: t.enabled,
+    };
+  }
   return {
+    kind: 'port',
     name: t.name,
     client_id: t.client_id,
-    mode: t.mode,
-    proto: t.proto ?? 'tcp',
-    bind_port: t.bind_port ?? null,
+    bind_port: t.bind_port,
     bind_addr: t.bind_addr ?? '',
-    domains: t.domains ?? [],
-    path_prefix: t.path_prefix ?? '',
-    local: t.local,
+    proto: t.proto,
+    upstream: t.upstream,
     enabled: t.enabled,
-    ...patch,
   };
+}
+
+function portLine(t: PortTunnel) {
+  const pub = t.bind_addr ? `${t.bind_addr}:${t.bind_port}` : `:${t.bind_port}`;
+  return `${pub}/${t.proto} → ${t.upstream}`;
+}
+
+function siteLines(t: SiteTunnel) {
+  const lines: { key: string; text: string; title?: string }[] = [];
+  if (t.http) {
+    const paths = t.http.paths ?? [];
+    lines.push({
+      key: 'http',
+      text: `:80 → ${t.http.upstream}${paths.length ? ` · ${paths.length} 条路径` : ''}`,
+      title: paths.length ? paths.map((p) => `${p.prefix} → ${p.upstream}`).join('\n') : undefined,
+    });
+  }
+  if (t.https) {
+    lines.push({
+      key: 'https',
+      text: `:443 ${t.https.backend === 'tls' ? '透传' : '终止'} → ${t.https.upstream}`,
+    });
+  }
+  return lines;
 }
 
 const POLL_MS = 4500;
@@ -59,7 +89,6 @@ export function Tunnels() {
     const merged = t.tunnels.map((remote) => {
       const localRow = local.find((x) => x.id === remote.id);
       const savedAt = recentRef.current.get(remote.id) ?? 0;
-      // 本地刚保存的行（updated_at 不旧于远端）保留配置字段，统计用远端补齐
       if (localRow && nowMs - savedAt < RECENT_MS && localRow.updated_at >= remote.updated_at) {
         return { ...localRow, stats: remote.stats ?? localRow.stats };
       }
@@ -123,7 +152,7 @@ export function Tunnels() {
     recentRef.current.set(t.id, Date.now());
     patchTunnels((list) => list.map((x) => (x.id === t.id ? { ...x, enabled: next } : x)));
     try {
-      const updated = await api.updateTunnel(t.id, toInput(t, { enabled: next }));
+      const updated = await api.updateTunnel(t.id, toInput({ ...t, enabled: next } as Tunnel));
       recentRef.current.set(t.id, Date.now());
       patchTunnels((list) => list.map((x) => (x.id === t.id ? updated : x)));
       toast.success(`隧道 ${t.name} 已${next ? '启用' : '停用'}`);
@@ -158,12 +187,7 @@ export function Tunnels() {
       title: '启用',
       width: 62,
       render: (t) => (
-        <Switch
-          checked={t.enabled}
-          disabled={busyId === t.id}
-          label={`切换 ${t.name} 启用状态`}
-          onChange={(next) => void toggleEnabled(t, next)}
-        />
+        <Switch checked={t.enabled} disabled={busyId === t.id} label={`切换 ${t.name} 启用状态`} onChange={(next) => void toggleEnabled(t, next)} />
       ),
     },
     {
@@ -172,54 +196,44 @@ export function Tunnels() {
       render: (t) => <span style={{ color: 'var(--text)', fontWeight: 550 }}>{t.name}</span>,
     },
     {
-      key: 'mode',
-      title: '模式',
-      width: 82,
+      key: 'kind',
+      title: '形态',
+      width: 76,
       render: (t) => (
-        <span
-          className={`badge-mode ${t.mode}`}
-          title={t.mode === 'port' && t.proto === 'udp' ? `${MODE_HINT[t.mode]} · UDP 中继` : MODE_HINT[t.mode]}
-        >
-          {t.mode === 'port' && t.proto === 'udp' ? 'port·udp' : t.mode}
+        <span className={`badge-mode ${t.kind}`} title={KIND_HINT[t.kind]}>
+          {t.kind}
         </span>
       ),
     },
     {
-      key: 'domains',
-      title: '域名 / 端口',
+      key: 'entry',
+      title: '入口',
       render: (t) => {
-        if (t.mode === 'port') {
-          const pub = t.bind_addr ? `${t.bind_addr}:${t.bind_port}` : `${t.bind_port ?? '—'}`;
+        if (t.kind === 'port') {
           return (
             <span className="mono" style={{ color: 'var(--text-dim)' }}>
-              端口 {t.proto === 'udp' ? 'UDP ' : ''}
-              {pub} → {t.local}
+              {portLine(t)}
             </span>
           );
         }
-        return t.domains?.length ? (
-          <div className="chips-inline">
-            {t.domains.map((d) => (
-              <span className="chip" key={d}>
-                {d}
+        const lines = siteLines(t);
+        return (
+          <div className="cell-stack site-entry-cell">
+            <div className="chips-inline">
+              {t.domains.map((d) => (
+                <span className="chip" key={d}>
+                  {d}
+                </span>
+              ))}
+            </div>
+            {lines.map((line) => (
+              <span className="cell-sub mono site-side-line" key={line.key} title={line.title}>
+                {line.text}
               </span>
             ))}
           </div>
-        ) : (
-          <span style={{ color: 'var(--text-faint)' }}>—</span>
         );
       },
-    },
-    {
-      key: 'path_prefix',
-      title: 'path',
-      width: 88,
-      render: (t) => <span className="mono">{t.mode === 'http' ? t.path_prefix || '/' : '—'}</span>,
-    },
-    {
-      key: 'local',
-      title: '本地目标',
-      render: (t) => <span className="mono">{t.local}</span>,
     },
     {
       key: 'client',
@@ -237,14 +251,15 @@ export function Tunnels() {
       width: 188,
       render: (t) => {
         const err = t.stats?.error?.trim();
-        const portErr = t.mode === 'port' ? (portErrors[t.name] ?? '').trim() : '';
+        const portErr =
+          (t.kind === 'port' ? portErrors[t.name] : portErrors[t.name] || portErrors[`${t.name}#https`])?.trim() ?? '';
         const online = !!t.stats?.online && t.enabled;
         const hasErr = !!(err || portErr);
         const dotState = hasErr ? 'err' : online ? 'on' : t.enabled ? 'warn' : 'off';
         const label = portErr
           ? online
-            ? '在线 · 端口异常'
-            : '端口绑定失败'
+            ? '在线 · 入口异常'
+            : '入口绑定失败'
           : err
             ? err.split(':')[0].trim()
             : online
@@ -311,7 +326,7 @@ export function Tunnels() {
     <>
       <PageHeader
         title="隧道"
-        desc={`共 ${tunnels.length} 条 · 启用 ${tunnels.filter((t) => t.enabled).length} 条 · 在线 ${onlineCount} 条，状态每 4.5 秒自动刷新`}
+        desc={`一条站点管 80 / 443，一条端口映射管一个独占端口 · 共 ${tunnels.length} 条 · 启用 ${tunnels.filter((t) => t.enabled).length} 条 · 在线 ${onlineCount} 条，状态每 4.5 秒自动刷新`}
         actions={
           <>
             <RefreshButton onClick={() => void reload()} loading={loading} />
@@ -353,9 +368,9 @@ export function Tunnels() {
         message={
           <>
             确认删除隧道 <b className="mono">{pendingDelete?.name}</b>？
-            {pendingDelete?.mode === 'port'
-              ? `公网端口 ${pendingDelete.bind_port ?? '—'} 的独占监听将立即释放。`
-              : '对应域名将立即停止转发。'}
+            {pendingDelete?.kind === 'port'
+              ? `公网端口 ${pendingDelete.bind_port} 的独占监听将立即释放。`
+              : '对应域名的 80 / 443 入口将立即停止转发。'}
           </>
         }
         busy={deleting}

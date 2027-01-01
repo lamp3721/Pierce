@@ -341,15 +341,15 @@ func TestTunnelCRUD(t *testing.T) {
 	}
 	clientID := createdClient.Client.ID
 
-	createBody := map[string]any{
-		"name":        "web1",
-		"client_id":   clientID,
-		"mode":        "http",
-		"domains":     []string{"app.example.com"},
-		"path_prefix": "/",
-		"local":       "127.0.0.1:8080",
-		"enabled":     true,
-	}
+	createBody := siteBodyFull("web1", clientID, []string{"app.example.com"},
+		map[string]any{
+			"upstream": "127.0.0.1:8080",
+			"paths": []map[string]any{
+				{"prefix": "/api", "upstream": "127.0.0.1:9090"},
+				{"prefix": "/", "upstream": "127.0.0.1:8080"},
+			},
+		},
+		map[string]any{"upstream": "127.0.0.1:8443", "backend": "plain"})
 	resp, body := e.do(http.MethodPost, "/api/tunnels", createBody, token)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create tunnel: status %d body %s", resp.StatusCode, body)
@@ -358,9 +358,14 @@ func TestTunnelCRUD(t *testing.T) {
 	if err := json.Unmarshal(body, &raw); err != nil {
 		t.Fatalf("decode tunnel: %v", err)
 	}
-	for _, key := range []string{"id", "name", "client_id", "mode", "domains", "path_prefix", "local", "enabled", "created_at", "updated_at", "stats"} {
+	for _, key := range []string{"id", "name", "client_id", "kind", "domains", "http", "https", "enabled", "created_at", "updated_at", "stats"} {
 		if _, ok := raw[key]; !ok {
 			t.Fatalf("tunnel response missing %q: %s", key, body)
+		}
+	}
+	for _, legacy := range []string{"mode", "local", "path_prefix"} {
+		if _, ok := raw[legacy]; ok {
+			t.Fatalf("v3 tunnel response must not contain v2 field %q: %s", legacy, body)
 		}
 	}
 	statsObj, ok := raw["stats"].(map[string]any)
@@ -382,7 +387,7 @@ func TestTunnelCRUD(t *testing.T) {
 	if id == "" {
 		t.Fatalf("tunnel id missing")
 	}
-	if raw["name"] != "web1" || raw["mode"] != "http" || raw["path_prefix"] != "/" {
+	if raw["name"] != "web1" || raw["kind"] != "site" {
 		t.Fatalf("unexpected tunnel fields: %s", body)
 	}
 	if raw["enabled"] != true {
@@ -392,11 +397,32 @@ func TestTunnelCRUD(t *testing.T) {
 	if len(domains) != 1 || domains[0] != "app.example.com" {
 		t.Fatalf("domains: %v", raw["domains"])
 	}
+	httpBlock, _ := raw["http"].(map[string]any)
+	if httpBlock == nil || httpBlock["upstream"] != "127.0.0.1:8080" {
+		t.Fatalf("http block: %v", raw["http"])
+	}
+	paths, _ := httpBlock["paths"].([]any)
+	if len(paths) != 2 {
+		t.Fatalf("http paths: %v", httpBlock["paths"])
+	}
+	httpsBlock, _ := raw["https"].(map[string]any)
+	if httpsBlock == nil || httpsBlock["upstream"] != "127.0.0.1:8443" || httpsBlock["backend"] != "plain" {
+		t.Fatalf("https block: %v", raw["https"])
+	}
 
 	// Duplicate name -> 409.
 	resp, body = e.do(http.MethodPost, "/api/tunnels", createBody, token)
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("duplicate tunnel: status %d body %s", resp.StatusCode, body)
+	}
+
+	// v2 shape -> 400 pointing at the v3 spec.
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"name": "legacy", "client_id": clientID, "mode": "https",
+		"domains": []string{"legacy.example.com"}, "local": "127.0.0.1:8080",
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "docs/spec-v3.md") {
+		t.Fatalf("v2 tunnel shape: status %d body %s", resp.StatusCode, body)
 	}
 
 	// List.
@@ -414,29 +440,27 @@ func TestTunnelCRUD(t *testing.T) {
 		t.Fatalf("list tunnels body: %s", body)
 	}
 
-	// Update to tcp.
-	updateBody := map[string]any{
-		"name":        "web1",
-		"client_id":   clientID,
-		"mode":        "tcp",
-		"domains":     []string{"ssh.example.com"},
-		"path_prefix": "",
-		"local":       "127.0.0.1:22",
-		"enabled":     false,
-	}
+	// Update to a port mapping.
+	updateBody := portBody("web1", clientID, 2222, "127.0.0.1:22")
+	updateBody["enabled"] = false
 	resp, body = e.do(http.MethodPut, "/api/tunnels/"+id, updateBody, token)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("update tunnel: status %d body %s", resp.StatusCode, body)
 	}
+	raw = nil
 	if err := json.Unmarshal(body, &raw); err != nil {
 		t.Fatalf("decode updated tunnel: %v", err)
 	}
-	if raw["mode"] != "tcp" || raw["local"] != "127.0.0.1:22" || raw["enabled"] != false || raw["path_prefix"] != "" {
+	if raw["kind"] != "port" || raw["bind_port"] != float64(2222) ||
+		raw["upstream"] != "127.0.0.1:22" || raw["enabled"] != false {
 		t.Fatalf("updated tunnel fields: %s", body)
 	}
+	if _, ok := raw["http"]; ok {
+		t.Fatalf("port tunnel must not carry http block: %s", body)
+	}
 	updatedDomains, _ := raw["domains"].([]any)
-	if len(updatedDomains) != 1 || updatedDomains[0] != "ssh.example.com" {
-		t.Fatalf("updated domains: %v", raw["domains"])
+	if len(updatedDomains) != 0 {
+		t.Fatalf("port tunnel domains should be []: %v", raw["domains"])
 	}
 
 	// Update unknown -> 404.
@@ -480,15 +504,8 @@ func TestOverviewWithoutRustProcess(t *testing.T) {
 	if err := json.Unmarshal(body, &createdClient); err != nil {
 		t.Fatalf("decode client: %v", err)
 	}
-	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name":        "web1",
-		"client_id":   createdClient.Client.ID,
-		"mode":        "http",
-		"domains":     []string{"app.example.com"},
-		"path_prefix": "/",
-		"local":       "127.0.0.1:8080",
-		"enabled":     true,
-	}, token)
+	resp, body := e.do(http.MethodPost, "/api/tunnels", siteBody("web1", createdClient.Client.ID,
+		[]string{"app.example.com"}, "127.0.0.1:8080", "", ""), token)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create tunnel: status %d body %s", resp.StatusCode, body)
 	}
@@ -568,15 +585,8 @@ func TestDeleteClientCascadesTunnels(t *testing.T) {
 	if err := json.Unmarshal(body, &created); err != nil {
 		t.Fatalf("decode client: %v", err)
 	}
-	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name":        "web1",
-		"client_id":   created.Client.ID,
-		"mode":        "http",
-		"domains":     []string{"app.example.com"},
-		"path_prefix": "/",
-		"local":       "127.0.0.1:8080",
-		"enabled":     true,
-	}, token)
+	resp, body := e.do(http.MethodPost, "/api/tunnels", siteBody("web1", created.Client.ID,
+		[]string{"app.example.com"}, "127.0.0.1:8080", "", ""), token)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create tunnel: status %d body %s", resp.StatusCode, body)
 	}
@@ -600,128 +610,128 @@ func TestDeleteClientCascadesTunnels(t *testing.T) {
 	}
 }
 
-func TestTunnelModeValidationAndDefault(t *testing.T) {
+func TestTunnelKindValidation(t *testing.T) {
 	e := newTestEnv(t)
 	token := e.login("admin", "admin123")
 
-	// mode omitted on create -> defaults to https.
+	// kind is required and must be site|port.
 	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name":      "default-https",
-		"client_id": "home",
-		"domains":   []string{"app.example.com"},
-		"local":     "127.0.0.1:8080",
-		"enabled":   true,
+		"name": "no-kind", "client_id": "home",
+		"domains": []string{"app.example.com"}, "local": "127.0.0.1:8080",
 	}, token)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "docs/spec-v3.md") {
+		t.Fatalf("missing kind: status %d body %s", resp.StatusCode, body)
+	}
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"kind": "bogus", "name": "bad-kind", "client_id": "home",
+		"domains": []string{"app.example.com"},
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "invalid_request") {
+		t.Fatalf("invalid kind: status %d body %s", resp.StatusCode, body)
+	}
+
+	// site: domains and at least one entry block are required.
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"kind": "site", "name": "no-domains", "client_id": "home",
+		"http": map[string]any{"upstream": "127.0.0.1:8080"},
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("site without domains: status %d body %s", resp.StatusCode, body)
+	}
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"kind": "site", "name": "no-blocks", "client_id": "home",
+		"domains": []string{"app.example.com"},
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("site without entry blocks: status %d body %s", resp.StatusCode, body)
+	}
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"kind": "site", "name": "bad-https", "client_id": "home",
+		"domains": []string{"b.example.com"},
+		"https":   map[string]any{"upstream": "127.0.0.1:443", "backend": "quic"},
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid https.backend: status %d body %s", resp.StatusCode, body)
+	}
+
+	// http-only site: the https side is simply absent.
+	resp, body = e.do(http.MethodPost, "/api/tunnels", siteBody("web-http", "home",
+		[]string{"app.example.com"}, "127.0.0.1:8080", "", ""), token)
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create tunnel without mode: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("http-only site: status %d body %s", resp.StatusCode, body)
 	}
 	var created map[string]any
 	if err := json.Unmarshal(body, &created); err != nil {
-		t.Fatalf("decode tunnel: %v", err)
+		t.Fatalf("decode site: %v", err)
 	}
-	if created["mode"] != "https" {
-		t.Fatalf("default mode = %v, want https", created["mode"])
+	if created["kind"] != "site" || created["http"] == nil {
+		t.Fatalf("http-only site fields: %s", body)
+	}
+	if _, ok := created["https"]; ok {
+		t.Fatalf("http-only site must not carry an https block: %s", body)
 	}
 	id, _ := created["id"].(string)
 
-	// Explicit https is accepted.
-	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name":      "explicit-https",
-		"client_id": "home",
-		"mode":      "https",
-		"domains":   []string{"b.example.com"},
-		"local":     "127.0.0.1:8081",
-		"enabled":   true,
-	}, token)
-	if resp.StatusCode != http.StatusCreated || !strings.Contains(string(body), `"mode":"https"`) {
-		t.Fatalf("create https tunnel: status %d body %s", resp.StatusCode, body)
+	// https-only site with backend defaulting to tls.
+	resp, body = e.do(http.MethodPost, "/api/tunnels", siteBodyFull("tls-only", "home",
+		[]string{"tls.example.com"}, nil, map[string]any{"upstream": "127.0.0.1:443"}), token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("https-only site: status %d body %s", resp.StatusCode, body)
+	}
+	raw := map[string]any{}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("decode tls site: %v", err)
+	}
+	httpsBlock, _ := raw["https"].(map[string]any)
+	if httpsBlock == nil || httpsBlock["backend"] != "tls" {
+		t.Fatalf("https backend default = %v, want tls", raw["https"])
 	}
 
-	// tcp remains valid.
-	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name":      "tcp-tunnel",
-		"client_id": "home",
-		"mode":      "tcp",
-		"domains":   []string{"ssh.example.com"},
-		"local":     "127.0.0.1:22",
-		"enabled":   true,
-	}, token)
-	if resp.StatusCode != http.StatusCreated || !strings.Contains(string(body), `"mode":"tcp"`) {
-		t.Fatalf("create tcp tunnel: status %d body %s", resp.StatusCode, body)
-	}
-
-	// Invalid mode -> 400.
-	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name":      "bad-mode",
-		"client_id": "home",
-		"mode":      "udp",
-		"domains":   []string{"bad.example.com"},
-		"local":     "127.0.0.1:9000",
-		"enabled":   true,
-	}, token)
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"invalid_request"`) {
-		t.Fatalf("invalid mode: status %d body %s", resp.StatusCode, body)
-	}
-
-	// Update to http: path_prefix defaults to "/" and mode is persisted.
-	resp, body = e.do(http.MethodPut, "/api/tunnels/"+id, map[string]any{
-		"name":      "default-https",
-		"client_id": "home",
-		"mode":      "http",
-		"domains":   []string{"app.example.com"},
-		"local":     "127.0.0.1:8080",
-		"enabled":   true,
-	}, token)
+	// Update site -> site adds the TLS side; the response stays one row.
+	resp, body = e.do(http.MethodPut, "/api/tunnels/"+id, siteBody("web-http", "home",
+		[]string{"app.example.com"}, "127.0.0.1:8080", "127.0.0.1:8443", "plain"), token)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("update to http: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("update site: status %d body %s", resp.StatusCode, body)
 	}
 	if err := json.Unmarshal(body, &created); err != nil {
-		t.Fatalf("decode updated tunnel: %v", err)
+		t.Fatalf("decode updated site: %v", err)
 	}
-	if created["mode"] != "http" || created["path_prefix"] != "/" {
-		t.Fatalf("updated mode/path_prefix = %v/%v", created["mode"], created["path_prefix"])
+	if created["https"] == nil {
+		t.Fatalf("updated site missing https block: %s", body)
 	}
 }
 
-func TestPortModeTunnel(t *testing.T) {
+func TestPortKindTunnel(t *testing.T) {
 	e := newTestEnv(t)
 	token := e.login("admin", "admin123")
 
-	// bind_port is required for mode=port.
+	// bind_port and upstream are required for kind=port.
 	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name":      "nas-ssh",
-		"client_id": "home",
-		"mode":      "port",
-		"local":     "127.0.0.1:22",
-		"enabled":   true,
+		"kind": "port", "name": "nas-ssh", "client_id": "home",
+		"upstream": "127.0.0.1:22",
 	}, token)
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"invalid_request"`) {
-		t.Fatalf("port tunnel without bind_port: status %d body %s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "invalid_request") {
+		t.Fatalf("port without bind_port: status %d body %s", resp.StatusCode, body)
 	}
-
-	// bind_port must be within 1-65535.
 	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name":      "nas-ssh",
-		"client_id": "home",
-		"mode":      "port",
-		"bind_port": 70000,
-		"local":     "127.0.0.1:22",
-		"enabled":   true,
+		"kind": "port", "name": "nas-ssh", "client_id": "home",
+		"bind_port": 2222,
 	}, token)
 	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("port tunnel with invalid bind_port: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("port without upstream: status %d body %s", resp.StatusCode, body)
+	}
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"kind": "port", "name": "nas-ssh", "client_id": "home",
+		"bind_port": 70000, "upstream": "127.0.0.1:22",
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("port with invalid bind_port: status %d body %s", resp.StatusCode, body)
 	}
 
-	// Valid port tunnel; domains are optional for mode=port.
-	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name":      "nas-ssh",
-		"client_id": "home",
-		"mode":      "port",
-		"bind_port": 2222,
-		"bind_addr": "127.0.0.1",
-		"local":     "127.0.0.1:22",
-		"enabled":   true,
-	}, token)
+	// Valid tcp port mapping.
+	bodyIn := portBody("nas-ssh", "home", 2222, "127.0.0.1:22")
+	bodyIn["bind_addr"] = "127.0.0.1"
+	resp, body = e.do(http.MethodPost, "/api/tunnels", bodyIn, token)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create port tunnel: status %d body %s", resp.StatusCode, body)
 	}
@@ -729,7 +739,9 @@ func TestPortModeTunnel(t *testing.T) {
 	if err := json.Unmarshal(body, &raw); err != nil {
 		t.Fatalf("decode port tunnel: %v", err)
 	}
-	if raw["mode"] != "port" || raw["bind_port"] != float64(2222) || raw["bind_addr"] != "127.0.0.1" {
+	if raw["kind"] != "port" || raw["bind_port"] != float64(2222) ||
+		raw["bind_addr"] != "127.0.0.1" || raw["proto"] != "tcp" ||
+		raw["upstream"] != "127.0.0.1:22" {
 		t.Fatalf("port tunnel fields: %s", body)
 	}
 	if domains, ok := raw["domains"].([]any); !ok || len(domains) != 0 {
@@ -744,16 +756,11 @@ func TestPortModeTunnel(t *testing.T) {
 	}
 	id, _ := raw["id"].(string)
 
-	// Update bind_port/bind_addr.
-	resp, body = e.do(http.MethodPut, "/api/tunnels/"+id, map[string]any{
-		"name":      "nas-ssh",
-		"client_id": "home",
-		"mode":      "port",
-		"bind_port": 2223,
-		"bind_addr": "0.0.0.0",
-		"local":     "127.0.0.1:22",
-		"enabled":   true,
-	}, token)
+	// Update bind_port/bind_addr/proto.
+	upd := portBody("nas-ssh", "home", 2223, "127.0.0.1:22")
+	upd["bind_addr"] = "0.0.0.0"
+	upd["proto"] = "udp"
+	resp, body = e.do(http.MethodPut, "/api/tunnels/"+id, upd, token)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("update port tunnel: status %d body %s", resp.StatusCode, body)
 	}
@@ -761,36 +768,22 @@ func TestPortModeTunnel(t *testing.T) {
 	if err := json.Unmarshal(body, &raw); err != nil {
 		t.Fatalf("decode updated port tunnel: %v", err)
 	}
-	if raw["bind_port"] != float64(2223) || raw["bind_addr"] != "0.0.0.0" {
+	if raw["bind_port"] != float64(2223) || raw["bind_addr"] != "0.0.0.0" || raw["proto"] != "udp" {
 		t.Fatalf("updated port tunnel fields: %s", body)
 	}
 
-	// Non-port modes ignore bind_port (response bind_port is null).
+	// A site must not carry port fields.
 	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name":      "web-ignore",
-		"client_id": "home",
-		"mode":      "https",
-		"bind_port": 2223,
-		"bind_addr": "127.0.0.1",
-		"domains":   []string{"app.example.com"},
-		"local":     "127.0.0.1:8080",
-		"enabled":   true,
+		"kind": "site", "name": "web-ignore", "client_id": "home",
+		"bind_port": 2223, "bind_addr": "127.0.0.1",
+		"domains": []string{"app.example.com"},
+		"http":    map[string]any{"upstream": "127.0.0.1:8080"},
 	}, token)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create https tunnel: status %d body %s", resp.StatusCode, body)
-	}
-	raw = nil
-	if err := json.Unmarshal(body, &raw); err != nil {
-		t.Fatalf("decode https tunnel: %v", err)
-	}
-	if v, ok := raw["bind_port"]; !ok || v != nil {
-		t.Fatalf("non-port tunnel bind_port must be null: %s", body)
-	}
-	if _, ok := raw["bind_addr"]; ok {
-		t.Fatalf("non-port tunnel bind_addr should be ignored: %s", body)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("site with bind_port: status %d body %s", resp.StatusCode, body)
 	}
 
-	// ServerConfig carries bind_port/bind_addr for the port tunnel.
+	// ServerConfig carries the port mapping as one kind=port entry.
 	sc, err := supervisor.BuildConfig(e.st, e.cfg)
 	if err != nil {
 		t.Fatalf("build config: %v", err)
@@ -802,12 +795,10 @@ func TestPortModeTunnel(t *testing.T) {
 	for _, tc := range sc.Tunnels {
 		if tc.Name == "nas-ssh" {
 			found = true
-			if tc.Mode != "port" || tc.BindPort == nil || *tc.BindPort != 2223 || tc.BindAddr != "0.0.0.0" {
+			if tc.Kind != "port" || tc.BindPort == nil || *tc.BindPort != 2223 ||
+				tc.BindAddr != "0.0.0.0" || tc.Proto != "udp" || tc.Local != "127.0.0.1:22" {
 				t.Fatalf("server config port tunnel: %+v", tc)
 			}
-		}
-		if tc.Name == "web-ignore" && (tc.BindPort != nil || tc.BindAddr != "") {
-			t.Fatalf("server config non-port tunnel must not carry bind fields: %+v", tc)
 		}
 	}
 	if !found {
@@ -819,26 +810,12 @@ func TestPortRangeRestriction(t *testing.T) {
 	e := newTestEnvWith(t, func(c *config.Config) { c.PortRange = "10000-20000" })
 	token := e.login("admin", "admin123")
 
-	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name":      "nas-ssh",
-		"client_id": "home",
-		"mode":      "port",
-		"bind_port": 2222,
-		"local":     "127.0.0.1:22",
-		"enabled":   true,
-	}, token)
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"port_not_allowed"`) {
+	resp, body := e.do(http.MethodPost, "/api/tunnels", portBody("nas-ssh", "home", 2222, "127.0.0.1:22"), token)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "port_not_allowed") {
 		t.Fatalf("bind_port outside port_range: status %d body %s", resp.StatusCode, body)
 	}
 
-	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name":      "nas-ssh",
-		"client_id": "home",
-		"mode":      "port",
-		"bind_port": 15000,
-		"local":     "127.0.0.1:22",
-		"enabled":   true,
-	}, token)
+	resp, body = e.do(http.MethodPost, "/api/tunnels", portBody("nas-ssh", "home", 15000, "127.0.0.1:22"), token)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("bind_port inside port_range: status %d body %s", resp.StatusCode, body)
 	}
@@ -856,25 +833,11 @@ func TestPortRangeRestriction(t *testing.T) {
 	if err := e2.st.SetSetting("port_range", "30000-30010"); err != nil {
 		t.Fatalf("set port_range setting: %v", err)
 	}
-	resp, body = e2.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name":      "db",
-		"client_id": "home",
-		"mode":      "port",
-		"bind_port": 15000,
-		"local":     "127.0.0.1:3306",
-		"enabled":   true,
-	}, token2)
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"port_not_allowed"`) {
+	resp, body = e2.do(http.MethodPost, "/api/tunnels", portBody("db", "home", 15000, "127.0.0.1:3306"), token2)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "port_not_allowed") {
 		t.Fatalf("settings port_range rejection: status %d body %s", resp.StatusCode, body)
 	}
-	resp, body = e2.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name":      "db",
-		"client_id": "home",
-		"mode":      "port",
-		"bind_port": 30005,
-		"local":     "127.0.0.1:3306",
-		"enabled":   true,
-	}, token2)
+	resp, body = e2.do(http.MethodPost, "/api/tunnels", portBody("db", "home", 30005, "127.0.0.1:3306"), token2)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("settings port_range allow: status %d body %s", resp.StatusCode, body)
 	}
@@ -1060,10 +1023,7 @@ func TestEntryListsAndReservedPorts(t *testing.T) {
 
 	// Both lists are reserved for port mode.
 	for _, port := range []int{15000, 18091, 18444} {
-		resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
-			"name": "p-reserved", "client_id": "home", "mode": "port",
-			"bind_port": port, "local": "127.0.0.1:8080", "enabled": true,
-		}, token)
+		resp, body := e.do(http.MethodPost, "/api/tunnels", portBody("p-reserved", "home", port, "127.0.0.1:8080"), token)
 		if resp.StatusCode != http.StatusBadRequest ||
 			!strings.Contains(string(body), "port_reserved") {
 			t.Fatalf("entry port %d should be reserved: status %d body %s", port, resp.StatusCode, body)
@@ -1098,10 +1058,7 @@ func TestEntryListsAndReservedPorts(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT public_listen: status %d body %s", resp.StatusCode, body)
 	}
-	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name": "p-freed", "client_id": "home", "mode": "port",
-		"bind_port": 18091, "local": "127.0.0.1:8080", "enabled": true,
-	}, token)
+	resp, body = e.do(http.MethodPost, "/api/tunnels", portBody("p-freed", "home", 18091, "127.0.0.1:8080"), token)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("freed public port should be usable: status %d body %s", resp.StatusCode, body)
 	}
@@ -1117,10 +1074,7 @@ func TestEntryListsAndReservedPorts(t *testing.T) {
 	}
 
 	// A tunnel_listen address is still reserved.
-	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name": "p-tunnel", "client_id": "home", "mode": "port",
-		"bind_port": 15000, "local": "127.0.0.1:8080", "enabled": true,
-	}, token)
+	resp, body = e.do(http.MethodPost, "/api/tunnels", portBody("p-tunnel", "home", 15000, "127.0.0.1:8080"), token)
 	if resp.StatusCode != http.StatusBadRequest ||
 		!strings.Contains(string(body), "port_reserved") {
 		t.Fatalf("tunnel port must stay reserved: status %d body %s", resp.StatusCode, body)

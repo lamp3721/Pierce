@@ -67,18 +67,36 @@ type ClientCred struct {
 	Update     *ClientUpdateDirective `json:"update,omitempty"`
 }
 
-// TunnelCfg describes a tunnel forwarded to the data plane.
+// TunnelCfg is one line route entry pushed to the data plane (spec-v3 §8.1).
+// A site is expanded into one entry for the plaintext side (side=http, name =
+// site name) and one for the TLS side (side=https, name = "<site>#https"). A
+// port mapping stays a single entry. The data plane never has to guess the
+// edge action: side + backend are explicit.
 type TunnelCfg struct {
-	Name       string   `json:"name"`
-	ClientID   string   `json:"client_id"`
-	Mode       string   `json:"mode"`
-	Proto      string   `json:"proto,omitempty"`
-	BindPort   *int     `json:"bind_port,omitempty"`
-	BindAddr   string   `json:"bind_addr,omitempty"`
-	Domains    []string `json:"domains"`
-	PathPrefix string   `json:"path_prefix"`
-	Local      string   `json:"local"`
-	Enabled    bool     `json:"enabled"`
+	Kind     string `json:"kind"`
+	Name     string `json:"name"`
+	ClientID string `json:"client_id"`
+	Enabled  bool   `json:"enabled"`
+
+	Domains []string `json:"domains,omitempty"`
+	Side    string   `json:"side,omitempty"`
+	Backend string   `json:"backend,omitempty"`
+	// Ports restricts the line to these public entry ports; empty = every entry
+	// port of that side (spec-v3 §8.1). Copied verbatim from the site block, so
+	// GET /api/tunnels returns exactly the same values.
+	Ports []int           `json:"ports,omitempty"`
+	Local string          `json:"local"`
+	Paths []TunnelPathCfg `json:"paths,omitempty"`
+
+	BindPort *int   `json:"bind_port,omitempty"`
+	BindAddr string `json:"bind_addr,omitempty"`
+	Proto    string `json:"proto,omitempty"`
+}
+
+// TunnelPathCfg is one L7 path route: a prefix and its own upstream.
+type TunnelPathCfg struct {
+	Prefix string `json:"prefix"`
+	Local  string `json:"local"`
 }
 
 // EntryStatus is one entry listener's runtime state. Role is "tunnel" or

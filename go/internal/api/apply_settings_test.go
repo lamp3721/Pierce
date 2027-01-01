@@ -69,11 +69,8 @@ func TestWriteEndpointsReturnApplyFailed(t *testing.T) {
 		t.Fatalf("list clients body: %s (%v)", body, err)
 	}
 
-	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name": "web1", "client_id": clients.Clients[0].ID, "mode": "http",
-		"domains": []string{"app.example.com"}, "path_prefix": "/",
-		"local": "127.0.0.1:8080", "enabled": true,
-	}, token)
+	resp, body = e.do(http.MethodPost, "/api/tunnels", siteBody("web1", clients.Clients[0].ID,
+		[]string{"app.example.com"}, "127.0.0.1:8080", "", ""), token)
 	assertApplyFailed("create tunnel", resp, body)
 
 	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{"heartbeat_sec": 20}, token)
@@ -139,11 +136,8 @@ func TestTunnelWriteResponseCarriesPortErrors(t *testing.T) {
 	e := newTestEnvWith(t, nil, withSupervisor(sup))
 	token := e.login("admin", "admin123")
 
-	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name": "web1", "client_id": "home", "mode": "http",
-		"domains": []string{"app.example.com"}, "path_prefix": "/",
-		"local": "127.0.0.1:8080", "enabled": true,
-	}, token)
+	resp, body := e.do(http.MethodPost, "/api/tunnels", siteBody("web1", "home",
+		[]string{"app.example.com"}, "127.0.0.1:8080", "", ""), token)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create tunnel: status %d body %s", resp.StatusCode, body)
 	}
@@ -155,6 +149,35 @@ func TestTunnelWriteResponseCarriesPortErrors(t *testing.T) {
 	}
 	if out.PortErrors["web1"] != "bind_failed: address in use" {
 		t.Fatalf("tunnel port_errors = %v body %s", out.PortErrors, body)
+	}
+}
+
+func TestTunnelWriteResponseMergesHTTPSSidePortErrors(t *testing.T) {
+	sup := &fakeSupervisor{state: supervisor.State{
+		Series: []supervisor.SeriesPoint{},
+		Apply: supervisor.ApplyStatus{
+			Ok: true, PortErrors: map[string]string{"nas#https": "缺少证书"},
+		},
+	}}
+	e := newTestEnvWith(t, nil, withSupervisor(sup))
+	token := e.login("admin", "admin123")
+
+	resp, body := e.do(http.MethodPost, "/api/tunnels", siteBody("nas", "home",
+		[]string{"nas.example.com"}, "127.0.0.1:8080", "127.0.0.1:8443", "plain"), token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create tunnel: status %d body %s", resp.StatusCode, body)
+	}
+	var out struct {
+		PortErrors map[string]string `json:"port_errors"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("decode tunnel: %v body %s", err, body)
+	}
+	if out.PortErrors["nas"] != "缺少证书" {
+		t.Fatalf("port_errors were not merged back onto the site: %v body %s", out.PortErrors, body)
+	}
+	if _, leaked := out.PortErrors["nas#https"]; leaked {
+		t.Fatalf("port_errors leaks the #https suffix: %v", out.PortErrors)
 	}
 }
 

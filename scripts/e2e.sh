@@ -36,11 +36,14 @@ trap cleanup EXIT
 
 rm -rf "$WORK"; mkdir -p "$BIN" "$WORK/data" "$WORK/www1" "$WORK/www2" "$WORK/certs"
 echo '<h1>WEB1-OK</h1>' > "$WORK/www1/index.html"
+mkdir -p "$WORK/www1/api"
+echo '<h1>WEB1-API-OK</h1>' > "$WORK/www1/api/index.html"
 echo '<h1>WEB2-OK</h1>' > "$WORK/www2/index.html"
 
 say "0. 构建"
 ( cd "$ROOT/go" && go build -o "$BIN/pierced" ./cmd/pierced && go build -o "$BIN/pierce-server-init" ./cmd/pierce-server-init ) || { echo "go build failed"; exit 1; }
-[ -x "$ROOT/rust/target/release/pierce-server" ] && [ -x "$ROOT/rust/target/release/pierce-client" ] && [ -x "$ROOT/rust/target/release/pierce-client-init" ] || ( cd "$ROOT/rust" && cargo build --release ) || exit 1
+# 总是增量构建：只检查「二进制存在」会拿旧产物跑出新结论（v3 重构时踩过）。
+( cd "$ROOT/rust" && cargo build --release ) || exit 1
 [ -f "$ROOT/web/dist/index.html" ] || ( cd "$ROOT/web" && npm run build ) || exit 1
 cp "$ROOT/rust/target/release/pierce-server" "$BIN/pierce-server"
 # 客户端跑在包内副本上：自更新会替换这个文件，不能动 target/release 里的构建产物。
@@ -342,22 +345,34 @@ curl -s -o "$WORK/cert.out" -w '%{http_code}' -X POST "$API/api/certs" -H "$AUTH
   && ok "上传证书 app.example.com" || bad "上传证书失败: $(cat "$WORK/cert.out")"
 
 mk() { curl -s -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' -d "$1"; }
-mk "{\"name\":\"web1\",\"client_id\":\"$CID\",\"mode\":\"https\",\"domains\":[\"app.example.com\"],\"path_prefix\":\"/\",\"local\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
-mk "{\"name\":\"api\",\"client_id\":\"$CID\",\"mode\":\"http\",\"domains\":[\"api.example.com\"],\"path_prefix\":\"/\",\"local\":\"127.0.0.1:19002\",\"enabled\":true}" >/dev/null
-mk "{\"name\":\"ssh\",\"client_id\":\"$CID\",\"mode\":\"tcp\",\"domains\":[\"ssh.example.com\"],\"local\":\"127.0.0.1:19003\",\"enabled\":true}" >/dev/null
-# 同一域名两条隧道：明文 HTTP 走 https 模式条目（内网 19001），TLS 走 tcp 透传（内网 19003）。
-mk "{\"name\":\"dual-web\",\"client_id\":\"$CID\",\"mode\":\"https\",\"domains\":[\"dual.example.com\"],\"path_prefix\":\"/\",\"local\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
-mk "{\"name\":\"dual-tls\",\"client_id\":\"$CID\",\"mode\":\"tcp\",\"domains\":[\"dual.example.com\"],\"local\":\"127.0.0.1:19003\",\"enabled\":true}" >/dev/null
-mk "{\"name\":\"nas-http\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":$PORT_TUNNEL,\"local\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
-# 路由唯一性：同域同 path 的重复 https 隧道必须 409，并点名占用者 web1（dual.example.com 的 tcp+https 是允许的活例）
+# v3 站点（spec-v3 §2）：一条记录同时管 80 与 443。app.example.com 已上传证书 → 443 由边缘终止后转明文到 19002。
+mk "{\"kind\":\"site\",\"name\":\"web1\",\"client_id\":\"$CID\",\"domains\":[\"app.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19001\",\"ports\":[18091]},\"https\":{\"upstream\":\"127.0.0.1:19002\",\"backend\":\"plain\",\"ports\":[18444]},\"enabled\":true}" >/dev/null
+# paths 分流：/ → 19002(WEB2)，/api → 19001(WEB1-API)
+mk "{\"kind\":\"site\",\"name\":\"api\",\"client_id\":\"$CID\",\"domains\":[\"api.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19002\",\"paths\":[{\"prefix\":\"/\",\"upstream\":\"127.0.0.1:19002\"},{\"prefix\":\"/api\",\"upstream\":\"127.0.0.1:19001\"}]},\"enabled\":true}" >/dev/null
+# 纯 TLS 直通站点：只有 https 块、backend=tls，证书留在内网；同域明文 404。
+mk "{\"kind\":\"site\",\"name\":\"ssh\",\"client_id\":\"$CID\",\"domains\":[\"ssh.example.com\"],\"https\":{\"upstream\":\"127.0.0.1:19003\",\"backend\":\"tls\"},\"enabled\":true}" >/dev/null
+# 同域 80 明文 + 443 直通：v3 就是一条站点（v2 需要 https+tcp 两条）。
+mk "{\"kind\":\"site\",\"name\":\"dual\",\"client_id\":\"$CID\",\"domains\":[\"dual.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19001\"},\"https\":{\"upstream\":\"127.0.0.1:19003\",\"backend\":\"tls\"},\"enabled\":true}" >/dev/null
+# 缺证书站点：https(backend=plain) 没有托管证书 → TLS 不可用、明文正常、error 说明原因（spec §7.6）。
+mk "{\"kind\":\"site\",\"name\":\"nocert\",\"client_id\":\"$CID\",\"domains\":[\"nocert.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19001\"},\"https\":{\"upstream\":\"127.0.0.1:19002\",\"backend\":\"plain\"},\"enabled\":true}" >/dev/null
+mk "{\"kind\":\"port\",\"name\":\"nas-http\",\"client_id\":\"$CID\",\"bind_port\":$PORT_TUNNEL,\"upstream\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
+# 同一域名只能属于一个 site：再建一次 app.example.com → 409，并点名占用者 web1
 R=$(curl -s -o "$WORK/route-conflict.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"name\":\"web-dup\",\"client_id\":\"$CID\",\"mode\":\"https\",\"domains\":[\"app.example.com\"],\"path_prefix\":\"/\",\"local\":\"127.0.0.1:19001\",\"enabled\":true}")
+  -d "{\"kind\":\"site\",\"name\":\"web-dup\",\"client_id\":\"$CID\",\"domains\":[\"APP.example.com:443\"],\"http\":{\"upstream\":\"127.0.0.1:19002\"},\"enabled\":true}")
 if [ "$R" = "409" ] && grep -q '"conflict"' "$WORK/route-conflict.out" && grep -q 'app.example.com' "$WORK/route-conflict.out" && grep -q 'web1' "$WORK/route-conflict.out"; then
-  ok "同域同 path 的重复 https 隧道被拒（409 conflict，点名 web1）"
+  ok "同一域名只能属于一个 site（409 conflict，点名 web1）"
 else
-  bad "同域同 path 重复隧道应返回 409 conflict，实际 $R $(cat "$WORK/route-conflict.out")"
+  bad "同域第二个 site 应返回 409 conflict，实际 $R $(cat "$WORK/route-conflict.out")"
 fi
-curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c 'import sys,json;[print("  tunnel:",t["name"],t["mode"],t["bind_port"] or "",t["domains"]) for t in json.load(sys.stdin)["tunnels"]]'
+# v2 形状必须被拒（400 且指向 spec-v3）
+R=$(curl -s -o "$WORK/v2-shape.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"name\":\"legacy\",\"client_id\":\"$CID\",\"mode\":\"https\",\"domains\":[\"legacy.example.com\"],\"local\":\"127.0.0.1:19001\",\"enabled\":true}")
+if [ "$R" = "400" ] && grep -q 'docs/spec-v3.md' "$WORK/v2-shape.out"; then
+  ok "v2 隧道形状被拒（400，指向 docs/spec-v3.md）"
+else
+  bad "v2 形状应返回 400 并指向 docs/spec-v3.md，实际 $R $(cat "$WORK/v2-shape.out")"
+fi
+curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c 'import sys,json;[print("  site:",t["name"],t["kind"],"http=",(t.get("http") or {}).get("upstream","-"),"https=",(t.get("https") or {}).get("backend","-"),(t.get("https") or {}).get("upstream","-"),"port=",t.get("bind_port","-")) for t in json.load(sys.stdin)["tunnels"]]'
 
 say "5. 启动 pierce-client"
 cat > "$WORK/client.toml" <<EOF
@@ -492,27 +507,86 @@ else
   bad "schema 1 双字段解析失败（HTTP $R）: ${S1D:-}"
 fi
 
-say "6. 公网入口（public_listen）：四档模式 + 明文 Host"
-R=$(curl -sk --max-time 5 --resolve "app.example.com:18444:127.0.0.1" "https://app.example.com:18444/")
-check "https 模式（18444）：TLS 终止 + 直通 → WEB1" "WEB1-OK" "$R"
+say "6. 公网入口（站点模型）：一条 site 管两个端口 + paths 分流 + TLS 直通"
+# ① 一条 site 同时管 80/443：明文 → http 上游 19001；TLS(plain) 边缘终止 → 19002
+R=$(curl -s --max-time 5 -H 'Host: app.example.com' "http://127.0.0.1:18091/")
+check "站点明文侧（18091）：app.example.com → 19001 → WEB1" "WEB1-OK" "$R"
 
+R=$(curl -sk --max-time 5 --resolve "app.example.com:18444:127.0.0.1" "https://app.example.com:18444/")
+check "同一站点 TLS 侧（18444，backend=plain）：边缘终止 → 19002 → WEB2" "WEB2-OK" "$R"
+
+ONEROW=0
+for i in $(seq 1 20); do
+  if curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c '
+import sys,json
+rows=[t for t in json.load(sys.stdin)["tunnels"] if "app.example.com" in (t.get("domains") or [])]
+sys.exit(0 if len(rows)==1 and rows[0].get("kind")=="site" and rows[0].get("http") and rows[0].get("https")
+         and (rows[0]["http"].get("ports") or [])==[18091]
+         and (rows[0]["https"].get("ports") or [])==[18444] else 1)
+'; then ONEROW=1; break; fi
+  sleep 0.2
+done
+if [ "$ONEROW" = "1" ]; then
+  ok "一条 site 同时管 80/443：列表 app.example.com 只有一行，且带 http+https"
+else
+  bad "站点列表不是一行 http+https: $(curl -s "$API/api/tunnels" -H "$AUTH" | head -c 300)"
+fi
+
+# ② paths 分流：/ → 19002(WEB2)，/api → 19001(WEB1-API)
 R=$(curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18091/")
-check "http 模式（明文 Host，18091）：L7 转发 → WEB2" "WEB2-OK" "$R"
+check "paths 分流：/ → 19002 → WEB2" "WEB2-OK" "$R"
+R=$(curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18091/api/")
+check "paths 分流：/api → 19001 → WEB1-API-OK" "WEB1-API-OK" "$R"
 
 R=$(curl -sk --max-time 5 --resolve "api.example.com:18444:127.0.0.1" "https://api.example.com:18444/")
-check "http 模式（TLS，18444）：→ WEB2" "WEB2-OK" "$R"
+check "只有 http 块的站点：TLS 用 default_cert 终止后按 Host 走明文 → WEB2" "WEB2-OK" "$R"
 
+# ③ TLS 直通：ssh.example.com backend=tls → 内网 19003；同域明文 404
 R=$(curl -sk --max-time 5 --resolve "ssh.example.com:18444:127.0.0.1" "https://ssh.example.com:18444/" | head -c 200)
-check "tcp 模式：SNI 透传（TLS 由内网 s_server 终止）" "s_server" "$R"
+check "TLS 直通（backend=tls）：SNI → 内网 s_server" "s_server" "$R"
 
+R=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H 'Host: ssh.example.com' "http://127.0.0.1:18091/")
+if [ "$R" = "404" ]; then
+  ok "只有 https 块的站点：同域明文回 404（不回落 tcp）"
+else
+  bad "只有 https 块时明文应回 404，实际 $R"
+fi
+
+# ④ 同站点双入口：明文 19001 + TLS 直通 19003
 R=$(curl -s --max-time 5 -H 'Host: dual.example.com' "http://127.0.0.1:18091/")
-check "同域名双隧道：明文 HTTP → https 模式条目（内网 19001）" "WEB1-OK" "$R"
-
+check "同站点双入口：明文 → 19001 → WEB1" "WEB1-OK" "$R"
 R=$(curl -sk --max-time 5 --resolve "dual.example.com:18444:127.0.0.1" "https://dual.example.com:18444/" | head -c 200)
-check "同域名双隧道：TLS 走 tcp 透传（内网 19003）" "s_server" "$R"
+check "同站点双入口：TLS(backend=tls) → 19003 → s_server" "s_server" "$R"
 
+# ⑤ 缺证书：明文正常，TLS 不可用，隧道 error 说明原因
+R=$(curl -s --max-time 5 -H 'Host: nocert.example.com' "http://127.0.0.1:18091/")
+check "缺证书站点：明文入口正常 → WEB1" "WEB1-OK" "$R"
+if curl -sk --max-time 3 --resolve "nocert.example.com:18444:127.0.0.1" "https://nocert.example.com:18444/" >/dev/null 2>&1; then
+  bad "缺证书站点：TLS 入口不应可用"
+else
+  ok "缺证书站点：TLS(backend=plain) 入口不可用"
+fi
+CERT_ERR=0
+for i in $(seq 1 20); do
+  if curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c '
+import sys,json
+for t in json.load(sys.stdin)["tunnels"]:
+    if t.get("name")=="nocert":
+        e=((t.get("stats") or {}).get("error") or "")
+        sys.exit(0 if e and ("证书" in e or "cert" in e.lower()) else 1)
+sys.exit(1)
+'; then CERT_ERR=1; break; fi
+  sleep 0.3
+done
+if [ "$CERT_ERR" = "1" ]; then
+  ok "缺证书站点：隧道 error 说明原因"
+else
+  bad "缺证书站点没有证书相关 error: $(curl -s "$API/api/tunnels" -H "$AUTH" | head -c 300)"
+fi
+
+# ⑥ port 映射 + 未知域名
 R=$(curl -s --max-time 5 "http://127.0.0.1:$PORT_TUNNEL/")
-check "port 模式：独占端口直达 → WEB1" "WEB1-OK" "$R"
+check "port 映射：独占端口直达 → WEB1" "WEB1-OK" "$R"
 
 R=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H 'Host: unknown.example.com' "http://127.0.0.1:18091/")
 [ "$R" = "404" ] && ok "未知域名明文 HTTP 回 404" || bad "未知域名应回 404，实际 $R"
@@ -538,7 +612,7 @@ fi
 # 保留端口：两个列表的地址都不能被 port 模式占用
 for P in 15000 18091 18444; do
   R=$(curl -s -o "$WORK/reserved.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-    -d "{\"name\":\"p-entry\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":$P,\"local\":\"127.0.0.1:19001\",\"enabled\":true}")
+    -d "{\"kind\":\"port\",\"name\":\"p-entry\",\"client_id\":\"$CID\",\"bind_port\":$P,\"upstream\":\"127.0.0.1:19001\",\"enabled\":true}")
   if [ "$R" = "400" ] && grep -q "port_reserved" "$WORK/reserved.out"; then
     ok "port 模式不能占用入口端口 $P（port_reserved）"
   else
@@ -612,11 +686,11 @@ fi
 say "6c. UDP 隧道（proto=udp）与 local=unix:/path"
 # proto=udp 的 port 隧道：创建 + proto 回传
 R=$(curl -s -o "$WORK/udp-create.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"name\":\"dns-udp\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":18083,\"local\":\"127.0.0.1:19004\",\"proto\":\"udp\",\"enabled\":true}")
+  -d "{\"kind\":\"port\",\"name\":\"dns-udp\",\"client_id\":\"$CID\",\"bind_port\":18083,\"upstream\":\"127.0.0.1:19004\",\"proto\":\"udp\",\"enabled\":true}")
 if [ "$R" = "201" ] && python3 -c '
 import json,sys
 t=json.load(open(sys.argv[1]))
-sys.exit(0 if t.get("proto")=="udp" and t.get("mode")=="port" and t.get("bind_port")==18083 else 1)
+sys.exit(0 if t.get("proto")=="udp" and t.get("kind")=="port" and t.get("bind_port")==18083 else 1)
 ' "$WORK/udp-create.out"; then
   ok "创建 proto=udp 的 port 隧道（201，proto 回传）"
 else
@@ -662,11 +736,11 @@ fi
 
 # local=unix:/path：创建被接受，且经 CONFIG 下发写回客户端配置
 R=$(curl -s -o "$WORK/unix-create.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"name\":\"unix-web\",\"client_id\":\"$CID\",\"mode\":\"https\",\"domains\":[\"unix.example.com\"],\"local\":\"unix:/tmp/pierce-e2e.sock\",\"enabled\":true}")
+  -d "{\"kind\":\"site\",\"name\":\"unix-web\",\"client_id\":\"$CID\",\"domains\":[\"unix.example.com\"],\"http\":{\"upstream\":\"unix:/tmp/pierce-e2e.sock\"},\"enabled\":true}")
 if [ "$R" = "201" ] && python3 -c '
 import json,sys
 t=json.load(open(sys.argv[1]))
-sys.exit(0 if t.get("local")=="unix:/tmp/pierce-e2e.sock" and t.get("mode")=="https" else 1)
+sys.exit(0 if ((t.get("http") or {}).get("upstream"))=="unix:/tmp/pierce-e2e.sock" and t.get("kind")=="site" else 1)
 ' "$WORK/unix-create.out"; then
   ok "创建 local=unix:/path 隧道（201，local 原样回传）"
 else
@@ -695,7 +769,7 @@ print("  server: clients_online=%s tunnels=%s active=%s rx_bps=%s tx_bps=%s"%(
 print("  totals: rx=%s tx=%s requests=%s errors=%s"%(o["totals"]["rx_bytes"],o["totals"]["tx_bytes"],o["totals"]["requests"],o["totals"]["errors"]))
 for t in o["tunnels"]:
   s=t.get("stats") or {}
-  print("   %-10s %-6s online=%s rx=%s req=%s err=%s"%(t["name"],t["mode"],s.get("online"),s.get("rx_bytes"),s.get("requests"),s.get("error","")))
+  print("   %-10s %-6s online=%s rx=%s req=%s err=%s"%(t["name"],t["kind"],s.get("online"),s.get("rx_bytes"),s.get("requests"),s.get("error","")))
 '
 RX=$(curl -s "$API/api/overview" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["totals"]["rx_bytes"])')
 [ "${RX:-0}" -gt 0 ] && ok "统计有字节数（rx=$RX）" || bad "统计 rx_bytes 仍为 0"
@@ -813,7 +887,7 @@ for p in $(seq 18082 18090); do
   if ! (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then HOT_PORT=$p; break; fi
 done
 [ -n "$HOT_PORT" ] || { echo "  no free port for hot-reload test"; HOT_PORT=18082; }
-mk "{\"name\":\"nas-http2\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":$HOT_PORT,\"local\":\"127.0.0.1:19002\",\"enabled\":true}" >/dev/null
+mk "{\"kind\":\"port\",\"name\":\"nas-http2\",\"client_id\":\"$CID\",\"bind_port\":$HOT_PORT,\"upstream\":\"127.0.0.1:19002\",\"enabled\":true}" >/dev/null
 sleep 1
 R=$(curl -s --max-time 5 "http://127.0.0.1:$HOT_PORT/")
 check "热生效：新端口 $HOT_PORT 立刻可用 → WEB2" "WEB2-OK" "$R"
@@ -836,13 +910,40 @@ say "9c. 入口热生效：改 public_listen 增删地址"
 R=$(curl -s -o "$WORK/entry-add.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"public_listen":["127.0.0.1:18091","127.0.0.1:18444","127.0.0.1:18445"]}')
 if [ "$R" = "200" ]; then ok "PUT /api/settings 新增 public 地址 18445"; else bad "新增 public 地址失败：$R $(cat "$WORK/entry-add.out")"; fi
-R2=""
+WEB1_ID=$(curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c '
+import sys,json
+for t in json.load(sys.stdin)["tunnels"]:
+    if t.get("name")=="web1":
+        print(t["id"]); break
+else:
+    sys.exit(1)
+')
+# ports 语义：18445 不在 web1 的 https.ports([18444]) 里 → 新监听起来了，但该站点不应答（404）
+FILTER_OK=0; CODE=""
 for i in $(seq 1 20); do
   sleep 0.3
-  R2=$(curl -sk --max-time 3 --resolve "app.example.com:18445:127.0.0.1" "https://app.example.com:18445/" 2>/dev/null)
-  printf '%s' "$R2" | grep -q "WEB1-OK" && break
+  CODE=$(curl -sk --max-time 3 -o "$WORK/p18445.out" -w '%{http_code}' --resolve "app.example.com:18445:127.0.0.1" "https://app.example.com:18445/" 2>/dev/null)
+  [ "$CODE" = "404" ] && { FILTER_OK=1; break; }
 done
-check "新 public 地址 18445 生效（https → WEB1）" "WEB1-OK" "$R2"
+if [ "$FILTER_OK" = "1" ]; then
+  ok "ports 语义：18445 不在 web1 https.ports 中 → 该站点不回应该端口（404）"
+else
+  bad "18445 不在 ports 中应回 404，实际 $CODE $(head -c 120 "$WORK/p18445.out" 2>/dev/null)"
+fi
+# 把 18445 加进 web1 的 https.ports → 同一地址立刻通（web1 的 443 上游是 19002 → WEB2）
+R=$(curl -s -o "$WORK/ports-add.out" -w '%{http_code}' -X PUT "$API/api/tunnels/$WEB1_ID" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"kind\":\"site\",\"name\":\"web1\",\"client_id\":\"$CID\",\"domains\":[\"app.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19001\",\"ports\":[18091]},\"https\":{\"upstream\":\"127.0.0.1:19002\",\"backend\":\"plain\",\"ports\":[18444,18445]},\"enabled\":true}")
+if [ "$R" = "200" ]; then ok "把 18445 加入 web1 的 https.ports"; else bad "更新 web1 https.ports 失败：$R $(cat "$WORK/ports-add.out")"; fi
+R3=""
+for i in $(seq 1 20); do
+  sleep 0.3
+  R3=$(curl -sk --max-time 3 --resolve "app.example.com:18445:127.0.0.1" "https://app.example.com:18445/" 2>/dev/null)
+  printf '%s' "$R3" | grep -q "WEB2-OK" && break
+done
+check "加入 ports 后 18445 立刻生效（https → WEB2，web1 的 443 上游）" "WEB2-OK" "$R3"
+# 复原 web1 的 https.ports，后续断言继续用 18444
+curl -s -o /dev/null -X PUT "$API/api/tunnels/$WEB1_ID" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"kind\":\"site\",\"name\":\"web1\",\"client_id\":\"$CID\",\"domains\":[\"app.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19001\",\"ports\":[18091]},\"https\":{\"upstream\":\"127.0.0.1:19002\",\"backend\":\"plain\",\"ports\":[18444]},\"enabled\":true}"
 GROW_OK=0
 for i in $(seq 1 20); do
   if curl -s "$API/api/overview" -H "$AUTH" | python3 -c '
@@ -888,7 +989,7 @@ fi
 
 say "10. 端口占用 → port_errors 只影响该隧道"
 curl -s -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"name\":\"clash\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":18081,\"local\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
+  -d "{\"kind\":\"port\",\"name\":\"clash\",\"client_id\":\"$CID\",\"bind_port\":18081,\"upstream\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
 sleep 1
 curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c '
 import sys,json
@@ -941,9 +1042,92 @@ CLIENT_PID=$!
 sleep 3
 curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;c=json.load(sys.stdin)["clients"][0];print("  client(ALPN 15000) online=%s work_conns=%s idle=%s"%(c["online"],c["work_conns"],c["idle_conns"]))'
 R=$(curl -sk --max-time 5 --resolve "app.example.com:18444:127.0.0.1" "https://app.example.com:18444/")
-check "ALPN 隧道入口：客户端连 15000 上线后 https 模式仍通 → WEB1" "WEB1-OK" "$R"
+check "ALPN 隧道入口：客户端连 15000 上线后 https 侧仍通 → WEB2（web1 的 443 上游）" "WEB2-OK" "$R"
 R=$(curl -s --max-time 5 "http://127.0.0.1:$PORT_TUNNEL/")
 check "ALPN 隧道入口：port 模式仍通 → WEB1" "WEB1-OK" "$R"
+
+say "12b. v2 → v3 迁移（同域 https+tcp 两条合并成一条 site，只跑一次）"
+MIG="$WORK/migrate"
+rm -rf "$MIG"; mkdir -p "$MIG/data"
+python3 - "$MIG/data/pierced.db" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.executescript("""
+CREATE TABLE tunnels (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL,
+  mode TEXT NOT NULL, bind_port INTEGER, domains TEXT NOT NULL,
+  path_prefix TEXT NOT NULL DEFAULT '', local TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO settings (key, value) VALUES ('schema_version', '3');
+""")
+rows = [
+    ("m-web", "web1", "https", '["mig.example.com"]', "", "127.0.0.1:19001", 1),
+    ("m-tls", "tls1", "tcp", '["mig.example.com"]', "", "127.0.0.1:19003", 2),
+]
+for tid, name, mode, domains, pp, local, ts in rows:
+    db.execute("INSERT INTO tunnels (id,name,client_id,mode,domains,path_prefix,local,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,1,?,?)",
+               (tid, name, "home", mode, domains, pp, local, ts, ts))
+db.commit(); db.close()
+PY
+cat > "$MIG/pierced.toml" <<EOF
+listen = "127.0.0.1:18280"
+data_dir = "$MIG/data"
+rust_bin = "$BIN/pierce-server"
+tunnel_listen = ["127.0.0.1:15100"]
+public_listen = ["127.0.0.1:15092"]
+admin_user = "admin"
+admin_password = "admin123"
+web_dir = "$ROOT/web/dist"
+update_url = ""
+update_dir = ""
+EOF
+"$BIN/pierced" --config "$MIG/pierced.toml" > "$MIG/run1.log" 2>&1 &
+MIG_PID=$!
+for i in $(seq 1 80); do curl -sf "http://127.0.0.1:18280/api/health" >/dev/null 2>&1 && break; sleep 0.1; done
+MIG_TOKEN=$(curl -s -X POST "http://127.0.0.1:18280/api/auth/login" -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"admin123"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+MIG_LIST=$(curl -s "http://127.0.0.1:18280/api/tunnels" -H "Authorization: Bearer $MIG_TOKEN")
+if python3 - "$MIG_LIST" <<'PY'
+import json,sys
+rows=json.loads(sys.argv[1])["tunnels"]
+sys.exit(0 if len(rows)==1 and rows[0].get("name")=="web1" and rows[0].get("kind")=="site"
+         and (rows[0].get("http") or {}).get("upstream")=="127.0.0.1:19001"
+         and (rows[0].get("https") or {}).get("backend")=="tls"
+         and (rows[0].get("https") or {}).get("upstream")=="127.0.0.1:19003" else 1)
+PY
+then
+  ok "迁移：同域 https+tcp 合并成一条 site（http 19001 + https/tls 19003）"
+else
+  bad "迁移后隧道列表不对: $MIG_LIST"
+fi
+if grep -q 'tunnel web1 migrated: mode=https -> site(http+https/plain)' "$MIG/run1.log" \
+  && grep -q 'tunnel tls1 merged into site web1' "$MIG/run1.log"; then
+  ok "迁移日志有逐条记录（web1 migrated / tls1 merged）"
+else
+  bad "迁移日志缺少记录: $(grep -i 'migrat\|merged' "$MIG/run1.log" | head -5)"
+fi
+kill -TERM "$MIG_PID" 2>/dev/null; wait "$MIG_PID" 2>/dev/null || true
+"$BIN/pierced" --config "$MIG/pierced.toml" > "$MIG/run2.log" 2>&1 &
+MIG_PID=$!
+for i in $(seq 1 80); do curl -sf "http://127.0.0.1:18280/api/health" >/dev/null 2>&1 && break; sleep 0.1; done
+if grep -q 'tunnel web1 migrated' "$MIG/run2.log"; then
+  bad "第二次启动又执行了迁移"
+else
+  ok "第二次启动不重复迁移"
+fi
+MIG_LIST2=$(curl -s "http://127.0.0.1:18280/api/tunnels" -H "Authorization: Bearer $MIG_TOKEN")
+if python3 - "$MIG_LIST2" <<'PY'
+import json,sys
+rows=json.loads(sys.argv[1])["tunnels"]
+sys.exit(0 if len(rows)==1 and rows[0].get("name")=="web1" and rows[0].get("kind")=="site" else 1)
+PY
+then
+  ok "二次启动后仍是同一条 site（迁移幂等）"
+else
+  bad "二次启动后隧道被改动: $MIG_LIST2"
+fi
+kill -TERM "$MIG_PID" 2>/dev/null; wait "$MIG_PID" 2>/dev/null || true
 
 say "13. 回滚演练（假包内 pierced 立即 panic → launcher 自动还原 .bak）"
 PRE_PID=$(pgrep -P "$LAUNCHER_PID" | head -n1 || true)

@@ -61,6 +61,8 @@ pub enum WorkCmd {
         mode: String,
         /// `"udp"` selects the datagram relay; empty = TCP stream path.
         proto: String,
+        /// L7 path split: the client dials this address when present.
+        upstream: Option<String>,
         reply: oneshot::Sender<RawWorkConn>,
     },
     Close,
@@ -391,6 +393,7 @@ impl Pool {
         tunnel: &str,
         mode: &str,
         proto: &str,
+        upstream: Option<&str>,
     ) -> Result<Borrowed, PierceError> {
         // UDP sessions are connectionless: they never use the bound-direct
         // ready pool (a ready socket is a pre-dialed TCP stream), only generic
@@ -420,6 +423,7 @@ impl Pool {
                 tunnel: tunnel.to_string(),
                 mode: mode.to_string(),
                 proto: proto.to_string(),
+                upstream: upstream.map(|u| u.to_string()),
                 reply: rtx,
             })
             .is_err()

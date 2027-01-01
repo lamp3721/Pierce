@@ -23,15 +23,11 @@ func (s *Server) overviewEntries(state supervisor.State) []EntryDTO {
 // applyDTO renders the last apply outcome. port_errors is always an object so
 // clients never have to null-check it.
 func applyDTO(st supervisor.ApplyStatus) ApplyDTO {
-	portErrors := make(map[string]string, len(st.PortErrors))
-	for name, msg := range st.PortErrors {
-		portErrors[name] = msg
-	}
 	return ApplyDTO{
 		Ok:         st.Ok,
 		Pending:    st.Pending,
 		Error:      st.Error,
-		PortErrors: portErrors,
+		PortErrors: mergePortErrorNames(st.PortErrors),
 		At:         st.At,
 	}
 }
@@ -70,7 +66,7 @@ func (s *Server) buildOverview() (Overview, error) {
 		if t.Enabled {
 			tunnelsEnabled++
 		}
-		tunnelDTOs = append(tunnelDTOs, tunnelDTO(t, stats.Tunnels))
+		tunnelDTOs = append(tunnelDTOs, s.tunnelDTO(t, stats.Tunnels))
 	}
 
 	series := state.Series

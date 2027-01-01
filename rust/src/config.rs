@@ -98,76 +98,127 @@ where
     }
 }
 
-/// One tunnel in `ServerConfig.tunnels`.
+/// One line-level route entry in `ServerConfig.tunnels` (spec v3 §8.1).
+///
+/// The control plane expands one console "site" into its 80-side line
+/// (`side=http`) and/or 443-side line (`side=https`, named `<site>#https`), so
+/// the data plane never has to guess a mode. `kind=port` keeps the v2 exclusive
+/// port mapping.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TunnelCfg {
     pub name: String,
     #[serde(default)]
     pub client_id: String,
-    #[serde(default = "default_https")]
-    pub mode: String,
-    /// `mode=port` transport: `tcp` (default) or `udp`.
-    #[serde(default, deserialize_with = "deserialize_port_proto")]
-    pub proto: Option<PortProto>,
+    /// `site` | `port`. Absent only for legacy (v2 `mode`) input, which
+    /// [`ServerConfig::expand_legacy_tunnels`] converts before routing.
+    #[serde(default)]
+    pub kind: Option<TunnelKind>,
     #[serde(default)]
     pub domains: Vec<String>,
+    /// Site only: which public side this line serves.
     #[serde(default)]
-    pub path_prefix: String,
-    /// Local target the client dials: `host:port` for TCP/UDP, or a unix
-    /// socket path (`unix:/abs/or/rel/path.sock`, or a bare socket path).
+    pub side: Option<Side>,
+    /// Site `side=https`: `plain` = terminate at the edge, `tls` = passthrough.
+    #[serde(default)]
+    pub backend: Option<Backend>,
+    /// Local target: `host:port` or `unix:/path` (relative paths resolve
+    /// against the client's config directory).
     #[serde(default)]
     pub local: String,
+    /// Site `side=http`: longest-prefix L7 split; empty = raw passthrough.
+    #[serde(default)]
+    pub paths: Vec<PathCfg>,
+    /// Public entry ports this line serves; empty = every entry port of the
+    /// side (spec v3 §8.1). Filtered by the accepted connection's local port.
+    #[serde(default)]
+    pub ports: Vec<u16>,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// `mode=port`: the exclusive public port to bind.
+    /// `kind=port`: the exclusive public port to bind.
     #[serde(default)]
     pub bind_port: Option<u16>,
-    /// `mode=port`: listen address (defaults to 0.0.0.0).
+    /// `kind=port`: listen address (defaults to 0.0.0.0).
     #[serde(default)]
     pub bind_addr: Option<String>,
+    /// `kind=port` transport: `tcp` (default) or `udp`.
+    #[serde(default, deserialize_with = "deserialize_port_proto")]
+    pub proto: Option<PortProto>,
+
+    // --- legacy v2 input (expanded before routing; never sent by v3). ---
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
+    /// Set on lines produced from a legacy v2 `mode`: such a TLS side may use
+    /// the default certificate, like v2 did (v3 native requires a managed cert).
+    #[serde(skip)]
+    pub legacy: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path_prefix: String,
 }
 
-/// `https` is the default tunnel mode: terminate TLS at the edge (ALPN
-/// `http/1.1` only) and pass the decrypted bytes straight through.
-fn default_https() -> String {
-    "https".to_string()
+/// `site` = domain route (80/443 sides), `port` = exclusive port mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelKind {
+    Site,
+    Port,
+}
+
+/// Which public entry side a site line serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Http,
+    Https,
+}
+
+/// How the edge reaches the internal service on the TLS side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// Terminate TLS at the edge with the managed certificate, then plaintext.
+    Plain,
+    /// Pass the TLS stream through untouched (certificate lives inside).
+    Tls,
+}
+
+/// One `paths[]` entry: longest matching `prefix` routes to `local`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PathCfg {
+    #[serde(default)]
+    pub prefix: String,
+    pub local: String,
 }
 
 impl TunnelCfg {
-    pub fn is_http(&self) -> bool {
-        self.mode.eq_ignore_ascii_case("http")
-    }
-
-    /// Terminate TLS at the edge, then raw byte passthrough (no HTTP parsing).
-    pub fn is_https(&self) -> bool {
-        self.mode.eq_ignore_ascii_case("https")
-    }
-
-    /// SNI passthrough, end-to-end TLS.
-    pub fn is_tcp(&self) -> bool {
-        self.mode.eq_ignore_ascii_case("tcp")
-    }
-
-    /// Exclusive public port, 1:1 raw forwarding (`bind_port`).
     pub fn is_port(&self) -> bool {
-        self.mode.eq_ignore_ascii_case("port")
+        matches!(self.kind, Some(TunnelKind::Port))
     }
 
-    pub fn is_valid_mode(&self) -> bool {
-        self.is_http() || self.is_https() || self.is_tcp() || self.is_port()
+    pub fn is_site(&self) -> bool {
+        matches!(self.kind, Some(TunnelKind::Site))
     }
 
-    /// Effective `mode=port` transport protocol (`tcp` when unset).
+    pub fn side(&self) -> Option<Side> {
+        self.side
+    }
+
+    /// TLS-side passthrough (backend=tls). Plaintext side is never passthrough
+    /// of TLS: it is raw HTTP bytes by definition.
+    pub fn backend_tls(&self) -> bool {
+        matches!(self.backend, Some(Backend::Tls))
+    }
+
+    /// Effective `kind=port` transport protocol (`tcp` when unset).
     pub fn port_proto(&self) -> PortProto {
         self.proto.unwrap_or_default()
     }
 
-    /// `mode=port` on UDP (connectionless datagram relay).
+    /// `kind=port` on UDP (connectionless datagram relay).
     pub fn is_udp_port(&self) -> bool {
         self.is_port() && self.port_proto() == PortProto::Udp
     }
 
-    /// `bind_addr:bind_port` for `mode=port` tunnels.
+    /// `bind_addr:bind_port` for `kind=port` tunnels.
     pub fn port_addr(&self) -> Option<String> {
         let port = self.bind_port?;
         let addr = self
@@ -176,6 +227,132 @@ impl TunnelCfg {
             .filter(|a| !a.is_empty())
             .unwrap_or_else(|| "0.0.0.0".to_string());
         Some(format!("{addr}:{port}"))
+    }
+
+    /// Target for one request: the longest matching `paths[].local`, else the
+    /// entry's own `local`.
+    pub fn upstream_for(&self, path: &str) -> String {
+        let mut best: Option<&PathCfg> = None;
+        for p in &self.paths {
+            if !path_matches_prefix(&p.prefix, path) {
+                continue;
+            }
+            if best
+                .map(|b| p.prefix.len() > b.prefix.len())
+                .unwrap_or(true)
+            {
+                best = Some(p);
+            }
+        }
+        best.map(|p| p.local.clone())
+            .unwrap_or_else(|| self.local.clone())
+    }
+}
+
+/// `prefix` match on segment boundaries: `/api` matches `/api` and `/api/x`,
+/// not `/apifoo`. Empty or `/` matches everything.
+fn path_matches_prefix(prefix: &str, path: &str) -> bool {
+    if prefix.is_empty() || prefix == "/" {
+        return true;
+    }
+    let p = prefix.trim_end_matches('/');
+    path == p || (path.starts_with(p) && path.as_bytes().get(p.len()) == Some(&b'/'))
+}
+
+impl ServerConfig {
+    /// Convert legacy v2 `mode` tunnels into v3 line entries.
+    ///
+    /// This is a **transitional input-compatibility shim**, not part of the v3
+    /// model:
+    /// 1. only old `client.toml`-style configs and the old integration drills
+    ///    reach it;
+    /// 2. the v3 production path (the control plane expands a site into
+    ///    `kind/side/backend` line entries before `apply`) never goes through
+    ///    it — for native v3 input this function is a no-op;
+    /// 3. it is scheduled for removal in v3.1.
+    ///
+    /// Idempotent: configs that already carry `kind` are returned unchanged.
+    pub fn expand_legacy_tunnels(&mut self) {
+        if !self.tunnels.iter().any(|t| t.kind.is_none()) {
+            return;
+        }
+        let mut out: Vec<TunnelCfg> = Vec::with_capacity(self.tunnels.len() * 2);
+        for t in std::mem::take(&mut self.tunnels) {
+            if t.kind.is_some() {
+                out.push(t);
+                continue;
+            }
+            let mode = t.mode.to_ascii_lowercase();
+            match mode.as_str() {
+                "port" => {
+                    let mut n = t;
+                    n.kind = Some(TunnelKind::Port);
+                    out.push(n);
+                }
+                // SNI passthrough: one TLS line, no plaintext side.
+                "tcp" => {
+                    let mut n = t;
+                    n.kind = Some(TunnelKind::Site);
+                    n.side = Some(Side::Https);
+                    n.backend = Some(Backend::Tls);
+                    n.paths.clear();
+                    out.push(n);
+                }
+                // v2 `https`/`http` served both plaintext and TLS on the same
+                // local: emit both sides. `http` was L7, so it carries a
+                // catch-all path (or its path_prefix).
+                _ => {
+                    let l7 = mode == "http";
+                    let prefix = if t.path_prefix.is_empty() {
+                        "/".to_string()
+                    } else {
+                        t.path_prefix.clone()
+                    };
+                    let paths = if l7 {
+                        vec![PathCfg {
+                            prefix,
+                            local: t.local.clone(),
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut http = t.clone();
+                    http.kind = Some(TunnelKind::Site);
+                    http.side = Some(Side::Http);
+                    http.backend = Some(Backend::Plain);
+                    http.paths = paths.clone();
+                    http.legacy = true;
+                    let mut https = t;
+                    https.kind = Some(TunnelKind::Site);
+                    https.side = Some(Side::Https);
+                    https.backend = Some(Backend::Plain);
+                    https.paths = paths;
+                    https.legacy = true;
+                    out.push(http);
+                    out.push(https);
+                }
+            }
+        }
+        // Same domain with a tcp (passthrough) line and an https/plain line:
+        // passthrough wins for the TLS side (spec §4 merge rule).
+        let tls_domains: std::collections::HashSet<String> = out
+            .iter()
+            .filter(|t| t.is_site() && t.backend_tls())
+            .flat_map(|t| t.domains.iter().map(|d| d.to_ascii_lowercase()))
+            .collect();
+        out.retain(|t| {
+            !(t.is_site()
+                && t.side() == Some(Side::Https)
+                && !t.backend_tls()
+                && t.domains
+                    .iter()
+                    .any(|d| tls_domains.contains(&d.to_ascii_lowercase())))
+        });
+        for t in &mut out {
+            t.mode.clear();
+            t.path_prefix.clear();
+        }
+        self.tunnels = out;
     }
 }
 
@@ -413,45 +590,48 @@ mod tests {
           "certs": [{"domain":"app.example.com","cert_file":"/abs/a.crt","key_file":"/abs/a.key"}],
           "clients": [{"id":"home","token":"ab12"}],
           "tunnels": [
-            {"name":"web1","client_id":"home","mode":"http","domains":["app.example.com"],
-             "path_prefix":"/","local":"127.0.0.1:8080","enabled":true},
-            {"name":"ssh","client_id":"home","mode":"tcp","domains":["ssh.example.com"],
-             "path_prefix":"","local":"127.0.0.1:22","enabled":true}
+            {"kind":"site","name":"web1","client_id":"home","side":"http","backend":"plain",
+             "domains":["app.example.com"],"local":"127.0.0.1:8080",
+             "paths":[{"prefix":"/","local":"127.0.0.1:8080"}],"enabled":true},
+            {"kind":"port","name":"ssh","client_id":"home","bind_port":2222,
+             "bind_addr":"127.0.0.1","local":"127.0.0.1:22","enabled":true}
           ]
         }"#;
         let cfg: ServerConfig = serde_json::from_str(raw).unwrap();
         assert_eq!(cfg.tunnel_listen, vec!["0.0.0.0:5000"]);
         assert_eq!(cfg.public_listen, vec!["0.0.0.0:80", "0.0.0.0:443"]);
         assert_eq!(cfg.tunnels.len(), 2);
-        assert!(cfg.tunnels[0].is_http());
-        assert!(cfg.tunnels[1].is_tcp());
+        assert!(cfg.tunnels[0].is_site());
+        assert_eq!(cfg.tunnels[0].side(), Some(Side::Http));
+        assert_eq!(cfg.tunnels[0].upstream_for("/x"), "127.0.0.1:8080");
+        assert!(cfg.tunnels[1].is_port());
         assert!(cfg.default_cert.is_some());
         assert_eq!(cfg.certs[0].domain, "app.example.com");
     }
 
     #[test]
-    fn mode_defaults_to_https() {
+    fn site_lines_require_side_and_default_enabled() {
         let t: TunnelCfg = serde_json::from_str(
-            r#"{"name":"web","client_id":"home","domains":["a.example.com"],"local":"127.0.0.1:80"}"#,
+            r#"{"kind":"site","name":"web","client_id":"home","side":"https","backend":"tls","domains":["a.example.com"],"local":"127.0.0.1:443"}"#,
         )
         .unwrap();
-        assert_eq!(t.mode, "https");
-        assert!(t.is_https());
+        assert!(t.is_site());
+        assert_eq!(t.side(), Some(Side::Https));
+        assert!(t.backend_tls());
         assert!(t.enabled);
-        assert!(t.path_prefix.is_empty());
-        assert!(t.is_valid_mode());
+        assert!(t.paths.is_empty());
     }
 
     #[test]
-    fn port_mode_tunnels() {
+    fn port_entries_parse_and_resolve_bind_addr() {
         let t: TunnelCfg = serde_json::from_str(
-            r#"{"name":"nas-ssh","client_id":"home","mode":"port","bind_port":2222,"local":"127.0.0.1:22"}"#,
+            r#"{"kind":"port","name":"nas-ssh","client_id":"home","bind_port":2222,"local":"127.0.0.1:22"}"#,
         )
         .unwrap();
         assert!(t.is_port());
         assert_eq!(t.port_addr().as_deref(), Some("0.0.0.0:2222"));
         let t2: TunnelCfg = serde_json::from_str(
-            r#"{"name":"x","mode":"port","bind_port":8443,"bind_addr":"127.0.0.1","local":"127.0.0.1:22"}"#,
+            r#"{"kind":"port","name":"x","bind_port":8443,"bind_addr":"127.0.0.1","local":"127.0.0.1:22"}"#,
         )
         .unwrap();
         assert_eq!(t2.port_addr().as_deref(), Some("127.0.0.1:8443"));
@@ -460,9 +640,48 @@ mod tests {
     }
 
     #[test]
+    fn legacy_v2_modes_expand_into_v3_lines() {
+        // `https` becomes both sides (plaintext passthrough + terminate), a
+        // `tcp` line for the same domain takes the TLS side over.
+        let mut cfg: ServerConfig = serde_json::from_str(
+            r#"{"tunnels":[
+                {"name":"web","client_id":"home","mode":"https","domains":["app.example.com"],"local":"127.0.0.1:80"},
+                {"name":"raw","client_id":"home","mode":"tcp","domains":["app.example.com"],"local":"127.0.0.1:443"},
+                {"name":"api","client_id":"home","mode":"http","domains":["api.example.com"],"path_prefix":"/api","local":"127.0.0.1:8080"},
+                {"name":"ssh","client_id":"home","mode":"port","bind_port":2222,"local":"127.0.0.1:22"}
+            ]}"#,
+        )
+        .unwrap();
+        cfg.expand_legacy_tunnels();
+        let site = |name: &str, side: Side| {
+            cfg.tunnels
+                .iter()
+                .find(|t| t.name == name && t.side() == Some(side))
+                .cloned()
+        };
+        // web's plaintext side survives; its terminate TLS side loses to `raw`.
+        assert!(site("web", Side::Http).is_some());
+        assert!(
+            site("web", Side::Https).is_none(),
+            "tcp passthrough wins TLS"
+        );
+        let raw = site("raw", Side::Https).unwrap();
+        assert!(raw.backend_tls());
+        // v2 `http` became an L7 line with its path prefix.
+        let api = site("api", Side::Http).unwrap();
+        assert_eq!(api.upstream_for("/api/x"), "127.0.0.1:8080");
+        // port line survives as kind=port.
+        assert!(cfg.tunnels.iter().any(|t| t.name == "ssh" && t.is_port()));
+        // Idempotent.
+        let before = cfg.tunnels.clone();
+        cfg.expand_legacy_tunnels();
+        assert_eq!(cfg.tunnels, before);
+    }
+
+    #[test]
     fn proto_defaults_to_tcp_and_udp_parses_normalized() {
         let t: TunnelCfg = serde_json::from_str(
-            r#"{"name":"p","mode":"port","bind_port":5353,"local":"127.0.0.1:53"}"#,
+            r#"{"kind":"port","name":"p","bind_port":5353,"local":"127.0.0.1:53"}"#,
         )
         .unwrap();
         assert_eq!(t.proto, None, "absent proto means tcp");
@@ -470,7 +689,7 @@ mod tests {
         assert!(!t.is_udp_port());
 
         let u: TunnelCfg = serde_json::from_str(
-            r#"{"name":"p","mode":"port","proto":" UDP ","bind_port":5353,"local":"127.0.0.1:53"}"#,
+            r#"{"kind":"port","name":"p","proto":" UDP ","bind_port":5353,"local":"127.0.0.1:53"}"#,
         )
         .unwrap();
         assert_eq!(u.proto, Some(PortProto::Udp), "proto is normalized to udp");
@@ -478,7 +697,7 @@ mod tests {
         assert_eq!(u.port_proto().as_str(), "udp");
 
         let bad = serde_json::from_str::<TunnelCfg>(
-            r#"{"name":"p","mode":"port","proto":"icmp","bind_port":53}"#,
+            r#"{"kind":"port","name":"p","proto":"icmp","bind_port":53}"#,
         );
         let msg = bad.expect_err("invalid proto must fail").to_string();
         assert!(
@@ -490,14 +709,41 @@ mod tests {
     #[test]
     fn unix_local_path_is_preserved_verbatim() {
         let t: TunnelCfg =
-            serde_json::from_str(r#"{"name":"s","mode":"https","local":"unix:/run/app.sock"}"#)
+            serde_json::from_str(r#"{"kind":"site","name":"s","side":"https","backend":"plain","local":"unix:/run/app.sock"}"#)
                 .unwrap();
         assert_eq!(t.local, "unix:/run/app.sock");
         let cfg: ServerConfig = serde_json::from_str(
-            r#"{"tunnels":[{"name":"s","mode":"https","local":"unix:relative/app.sock"}]}"#,
+            r#"{"tunnels":[{"kind":"site","name":"s","side":"https","backend":"plain","local":"unix:relative/app.sock"}]}"#,
         )
         .unwrap();
         assert_eq!(cfg.tunnels[0].local, "unix:relative/app.sock");
+    }
+
+    #[test]
+    fn v3_native_input_is_never_rewritten_by_legacy_expansion() {
+        // The control plane already expanded this into line entries; the
+        // legacy shim must be a strict no-op (no name/side/backend/paths
+        // changes, no legacy flag leakage).
+        let mut cfg: ServerConfig = serde_json::from_str(
+            r#"{"tunnels":[
+                {"kind":"site","name":"nas","client_id":"home","side":"http","backend":"plain",
+                 "domains":["nas.example.com"],"local":"127.0.0.1:80","ports":[80],
+                 "paths":[{"prefix":"/api","local":"127.0.0.1:8080"}]},
+                {"kind":"site","name":"nas#https","client_id":"home","side":"https","backend":"tls",
+                 "domains":["nas.example.com"],"local":"127.0.0.1:443","ports":[443]},
+                {"kind":"port","name":"ssh","client_id":"home","bind_port":2222,"local":"127.0.0.1:22"}
+            ]}"#,
+        )
+        .unwrap();
+        let before = cfg.tunnels.clone();
+        cfg.expand_legacy_tunnels();
+        assert_eq!(cfg.tunnels, before, "v3 input must pass through untouched");
+        assert!(cfg.tunnels.iter().all(|t| !t.legacy));
+        assert_eq!(cfg.tunnels[0].upstream_for("/api/x"), "127.0.0.1:8080");
+        // `ports` is an integer array named `ports` (spec §8.1).
+        assert_eq!(cfg.tunnels[0].ports, vec![80]);
+        assert_eq!(cfg.tunnels[1].ports, vec![443]);
+        assert!(cfg.tunnels[2].ports.is_empty());
     }
 
     #[test]

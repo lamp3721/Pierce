@@ -9,15 +9,14 @@ import (
 	"pierce/pierced/internal/supervisor"
 )
 
-func TestTunnelProtoAndUnixLocal(t *testing.T) {
+func TestTunnelProtoAndUnixUpstream(t *testing.T) {
 	e := newTestEnv(t)
 	token := e.login("admin", "admin123")
 
-	// proto=udp on a port tunnel: accepted, round-trips, and reaches apply.
-	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name": "dns-udp", "client_id": "home", "mode": "port",
-		"bind_port": 18081, "local": "127.0.0.1:53", "proto": "udp", "enabled": true,
-	}, token)
+	// proto=udp on a port mapping: accepted, round-trips, and reaches apply.
+	udpBody := portBody("dns-udp", "home", 18081, "127.0.0.1:53")
+	udpBody["proto"] = "udp"
+	resp, body := e.do(http.MethodPost, "/api/tunnels", udpBody, token)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create udp port tunnel: status %d body %s", resp.StatusCode, body)
 	}
@@ -39,15 +38,12 @@ func TestTunnelProtoAndUnixLocal(t *testing.T) {
 			udpCfg = &sc.Tunnels[i]
 		}
 	}
-	if udpCfg == nil || udpCfg.Proto != "udp" {
-		t.Fatalf("apply config missing proto=udp: %+v", udpCfg)
+	if udpCfg == nil || udpCfg.Proto != "udp" || udpCfg.Kind != "port" {
+		t.Fatalf("apply config missing udp port entry: %+v", udpCfg)
 	}
 
-	// A port tunnel without proto defaults to tcp (backward compatible).
-	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name": "web-tcp", "client_id": "home", "mode": "port",
-		"bind_port": 18082, "local": "127.0.0.1:80", "enabled": true,
-	}, token)
+	// A port mapping without proto defaults to tcp.
+	resp, body = e.do(http.MethodPost, "/api/tunnels", portBody("web-tcp", "home", 18082, "127.0.0.1:80"), token)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create tcp port tunnel: status %d body %s", resp.StatusCode, body)
 	}
@@ -59,38 +55,30 @@ func TestTunnelProtoAndUnixLocal(t *testing.T) {
 		t.Fatalf("default proto = %v, want tcp: %s", tcpTunnel["proto"], body)
 	}
 
-	// proto is ignored for non-port modes and not persisted there.
+	// A site does not carry proto; sending one is rejected as a port-only field.
 	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name": "web-https", "client_id": "home", "mode": "https",
-		"domains": []string{"app.example.com"}, "local": "127.0.0.1:8080",
-		"proto": "udp", "enabled": true,
+		"kind": "site", "name": "web-https", "client_id": "home",
+		"domains": []string{"app.example.com"},
+		"https":   map[string]any{"upstream": "127.0.0.1:8080", "backend": "plain"},
+		"proto":   "udp", "enabled": true,
 	}, token)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create https tunnel: status %d body %s", resp.StatusCode, body)
-	}
-	var httpsTunnel map[string]any
-	if err := json.Unmarshal(body, &httpsTunnel); err != nil {
-		t.Fatalf("decode tunnel: %v", err)
-	}
-	if _, ok := httpsTunnel["proto"]; ok {
-		t.Fatalf("non-port tunnel must not carry proto: %s", body)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("site with proto: status %d body %s", resp.StatusCode, body)
 	}
 
-	// local=unix:/path is accepted verbatim and reaches apply unchanged.
-	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name": "unix-web", "client_id": "home", "mode": "https",
-		"domains": []string{"unix.example.com"}, "local": "unix:/tmp/pierce-test.sock",
-		"enabled": true,
-	}, token)
+	// upstream=unix:/path is accepted verbatim and reaches apply unchanged.
+	resp, body = e.do(http.MethodPost, "/api/tunnels", siteBody("unix-web", "home",
+		[]string{"unix.example.com"}, "unix:/tmp/pierce-test.sock", "", ""), token)
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create unix local tunnel: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("create unix upstream site: status %d body %s", resp.StatusCode, body)
 	}
 	var unixTunnel map[string]any
 	if err := json.Unmarshal(body, &unixTunnel); err != nil {
 		t.Fatalf("decode tunnel: %v", err)
 	}
-	if unixTunnel["local"] != "unix:/tmp/pierce-test.sock" {
-		t.Fatalf("unix local not preserved: %v", unixTunnel["local"])
+	httpBlock, _ := unixTunnel["http"].(map[string]any)
+	if httpBlock == nil || httpBlock["upstream"] != "unix:/tmp/pierce-test.sock" {
+		t.Fatalf("unix upstream not preserved: %v", unixTunnel["http"])
 	}
 	sc, err = supervisor.BuildConfig(e.st, e.cfg)
 	if err != nil {
@@ -102,21 +90,15 @@ func TestTunnelProtoAndUnixLocal(t *testing.T) {
 			unixCfg = &sc.Tunnels[i]
 		}
 	}
-	if unixCfg == nil || unixCfg.Local != "unix:/tmp/pierce-test.sock" {
-		t.Fatalf("apply config lost unix local: %+v", unixCfg)
+	if unixCfg == nil || unixCfg.Local != "unix:/tmp/pierce-test.sock" || unixCfg.Side != "http" {
+		t.Fatalf("apply config lost unix upstream: %+v", unixCfg)
 	}
 
-	// Updating a port tunnel to proto=udp persists it, and GET /api/tunnels
-	// reflects it.
-	resp, body = e.do(http.MethodPost, "/api/clients", map[string]string{"name": "proto-upd"}, token)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create client: status %d body %s", resp.StatusCode, body)
-	}
+	// Updating a port mapping keeps proto=udp, and GET /api/tunnels reflects it.
 	udpID := created["id"].(string)
-	resp, body = e.do(http.MethodPut, "/api/tunnels/"+udpID, map[string]any{
-		"name": "dns-udp", "client_id": "home", "mode": "port",
-		"bind_port": 18081, "local": "127.0.0.1:53", "proto": "udp", "enabled": true,
-	}, token)
+	upd := portBody("dns-udp", "home", 18081, "127.0.0.1:53")
+	upd["proto"] = "udp"
+	resp, body = e.do(http.MethodPut, "/api/tunnels/"+udpID, upd, token)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("update udp tunnel: status %d body %s", resp.StatusCode, body)
 	}

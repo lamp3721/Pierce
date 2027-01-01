@@ -176,6 +176,40 @@ impl CertStore {
         self.default.clone()
     }
 
+    /// Is there a managed certificate for this domain (exact or wildcard)?
+    /// Unlike [`Self::for_domain`] this never falls back to `default_cert`.
+    pub fn has_managed(&self, domain: &str) -> bool {
+        let d = normalize_host(domain);
+        if self.by_domain.contains_key(&d) {
+            return true;
+        }
+        let parts: Vec<&str> = d.split('.').collect();
+        for i in 1..parts.len() {
+            if self
+                .by_domain
+                .contains_key(&format!("*.{}", parts[i..].join(".")))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Managed certificate only (no `default_cert` fallback).
+    pub fn managed_for(&self, domain: &str) -> Option<CertPair> {
+        let d = normalize_host(domain);
+        if let Some(c) = self.by_domain.get(&d) {
+            return Some(c.clone());
+        }
+        let parts: Vec<&str> = d.split('.').collect();
+        for i in 1..parts.len() {
+            if let Some(c) = self.by_domain.get(&format!("*.{}", parts[i..].join("."))) {
+                return Some(c.clone());
+            }
+        }
+        None
+    }
+
     pub fn default_config(&self) -> Option<CertPair> {
         self.default.clone()
     }

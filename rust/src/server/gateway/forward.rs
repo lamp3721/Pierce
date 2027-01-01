@@ -25,6 +25,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
 use crate::io::PrefixedStream;
+use crate::server::routing::RouteEntry;
 use crate::server::stats::{StreamGuard, TunnelStats};
 use crate::server::ServerState;
 
@@ -104,7 +105,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
 struct PooledBody {
     inner: Incoming,
     state: Arc<ServerState>,
-    tunnel: String,
+    /// Reuse-pool key: tunnel + upstream (keep-alive is per upstream).
+    reuse_key: String,
     sender: Option<HttpSender>,
     finished: bool,
     errored: bool,
@@ -149,7 +151,7 @@ impl Drop for PooledBody {
             if clean && !sender.is_closed() {
                 let active = self.state.active();
                 self.state.pool.put_reuse(
-                    &self.tunnel,
+                    &self.reuse_key,
                     sender,
                     active.http_idle_per_tunnel as usize,
                 );
@@ -258,9 +260,17 @@ fn make_upstream_request(
 
 /// Borrow an upstream HTTP/1.1 connection: reuse a parked one when possible,
 /// otherwise take a work connection from the pool and handshake on it.
-async fn checkout(state: &Arc<ServerState>, client_id: &str, tunnel: &str) -> Option<HttpSender> {
+async fn checkout(
+    state: &Arc<ServerState>,
+    client_id: &str,
+    tunnel: &str,
+    upstream: &str,
+) -> Option<HttpSender> {
     let stats = state.stats.get_or_create(tunnel);
-    if let Some(sender) = state.pool.take_reuse(tunnel) {
+    // Keep-alive connections are tied to one upstream: `/api` and `/` must
+    // never share a parked connection.
+    let reuse_key = format!("{tunnel}\u{0}{upstream}");
+    if let Some(sender) = state.pool.take_reuse(&reuse_key) {
         stats.reuse_hits.fetch_add(1, Ordering::Relaxed);
         return Some(sender);
     }
@@ -269,7 +279,11 @@ async fn checkout(state: &Arc<ServerState>, client_id: &str, tunnel: &str) -> Op
     let deadline = tokio::time::Instant::now() + ATTACH_WAIT;
     let wait_started = tokio::time::Instant::now();
     let borrowed = loop {
-        match state.pool.borrow(client_id, tunnel, "http", "").await {
+        match state
+            .pool
+            .borrow(client_id, tunnel, "http", "", Some(upstream))
+            .await
+        {
             Ok(b) => {
                 if wait_started.elapsed() > Duration::from_millis(1) {
                     state
@@ -366,6 +380,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CancellableIo<S> {
 pub async fn serve_l7<S>(
     io: S,
     state: Arc<ServerState>,
+    entry: RouteEntry,
     sni: Option<String>,
     scheme: &'static str,
     peer_ip: IpAddr,
@@ -373,11 +388,13 @@ pub async fn serve_l7<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let st = state.clone();
+    let entry = Arc::new(entry);
     let svc = service_fn(move |req| {
         let st = st.clone();
         let sni = sni.clone();
+        let entry = entry.clone();
         async move {
-            let resp = handle_http(req, st, sni, scheme, peer_ip).await;
+            let resp = handle_http(req, st, entry, sni, scheme, peer_ip).await;
             Ok::<Response<HttpBody>, Infallible>(resp)
         }
     });
@@ -393,11 +410,11 @@ pub async fn serve_l7<S>(
 async fn handle_http(
     mut req: Request<Incoming>,
     state: Arc<ServerState>,
+    entry: Arc<RouteEntry>,
     sni: Option<String>,
     scheme: &'static str,
     peer_ip: IpAddr,
 ) -> Response<HttpBody> {
-    let active = state.active();
     let host_header = req
         .headers()
         .get(HOST)
@@ -408,9 +425,9 @@ async fn handle_http(
         .or_else(|| sni.clone())
         .unwrap_or_default();
     let path = req.uri().path().to_string();
-    let entry = match active.routes.lookup(&route_host, &path) {
-        Some(e) if e.is_http() => (*e).clone(),
-        _ => return plain_response(StatusCode::NOT_FOUND, "not found"),
+    // v3 §2.1: this L7 line splits by `paths`; a path with no match is a 404.
+    let Some(upstream) = entry.upstream_for(&path) else {
+        return plain_response(StatusCode::NOT_FOUND, "not found");
     };
 
     let stats = state.stats.get_or_create(&entry.tunnel);
@@ -425,7 +442,7 @@ async fn handle_http(
     let mut body_opt = Some(body);
     let mut attempt = 0u32;
     let (sender, resp) = loop {
-        let mut s = match checkout(&state, &entry.client_id, &entry.tunnel).await {
+        let mut s = match checkout(&state, &entry.client_id, &entry.tunnel, &upstream).await {
             Some(s) => s,
             None => {
                 stats.errors.fetch_add(1, Ordering::Relaxed);
@@ -507,7 +524,7 @@ async fn handle_http(
     let pooled = PooledBody {
         inner: resp_body,
         state: state.clone(),
-        tunnel: entry.tunnel.clone(),
+        reuse_key: format!("{}\u{0}{}", entry.tunnel, upstream),
         sender: Some(sender),
         finished: false,
         errored: false,

@@ -21,7 +21,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    reserved_ports, EntryRole, EntrySnapshot, RelaySnapshot, ServerConfig, StatsSnapshot, TunnelCfg,
+    reserved_ports, EntryRole, EntrySnapshot, RelaySnapshot, ServerConfig, Side, StatsSnapshot,
+    TunnelCfg,
 };
 use crate::error::PierceError;
 use crate::proto::{ConfigPayload, ConfigTunnel, Frame, FrameType, NeedWorkPayload};
@@ -102,7 +103,13 @@ impl ActiveConfig {
             .filter(|t| t.client_id == client_id && t.enabled)
             .map(|t| ConfigTunnel {
                 name: t.name.clone(),
-                mode: t.mode.clone(),
+                // The client only distinguishes the UDP port relay; every
+                // other line dials `local` / the ATTACH `upstream`.
+                mode: if t.is_port() {
+                    "port".to_string()
+                } else {
+                    "site".to_string()
+                },
                 local: t.local.clone(),
                 proto: if t.is_udp_port() {
                     "udp".to_string()
@@ -167,6 +174,47 @@ fn normalize_addrs(list: &[String]) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// Lines that may enter routing, plus per-line errors.
+///
+/// `side=https backend=plain` requires a managed certificate for every domain
+/// (spec v3 §2.1); without one the TLS side stays out of the routing table and
+/// the line reports an error. Legacy v2 lines keep the old default-certificate
+/// tolerance.
+fn routable_tunnels(cfg: &ServerConfig, certs: &CertStore) -> RoutableLines {
+    let mut out = RoutableLines {
+        routable: Vec::new(),
+        unavailable_https: Vec::new(),
+        errors: BTreeMap::new(),
+    };
+    for t in &cfg.tunnels {
+        if t.is_site() && t.side() == Some(Side::Https) && !t.backend_tls() && !t.legacy {
+            if let Some(d) = t.domains.iter().find(|d| !certs.has_managed(d)) {
+                out.errors.insert(
+                    t.name.clone(),
+                    format!("cert_missing: no certificate for {d}"),
+                );
+                // Keep the line as a routing marker: TLS for this host must
+                // fail closed instead of falling back to `default_cert` +
+                // plaintext Host routing.
+                out.unavailable_https.push(t.clone());
+                continue;
+            }
+        }
+        out.routable.push(t.clone());
+    }
+    out
+}
+
+/// Output of [`routable_tunnels`].
+struct RoutableLines {
+    /// Lines that may serve traffic.
+    routable: Vec<TunnelCfg>,
+    /// Declared `https` sides that cannot be served (kept as TLS fail markers).
+    unavailable_https: Vec<TunnelCfg>,
+    /// Per-line error reported in `port_errors`.
+    errors: BTreeMap<String, String>,
 }
 
 /// Number of accept loops (SO_REUSEPORT fans connections out across them).
@@ -268,23 +316,50 @@ impl ServerState {
     /// errors (`mode=port`); everything else still applies.
     pub async fn apply(
         self: &Arc<Self>,
-        cfg: ServerConfig,
+        mut cfg: ServerConfig,
     ) -> Result<BTreeMap<String, String>, ApplyError> {
+        // Legacy v2 `mode` input is expanded into v3 line entries first; the
+        // routing engine below only ever sees `kind/side/backend`.
+        cfg.expand_legacy_tunnels();
         // --- validate + derive -------------------------------------------
         for t in &cfg.tunnels {
-            if !t.is_valid_mode() {
-                return Err(ApplyError::new(
-                    "invalid_config",
-                    format!("tunnel {}: unknown mode {:?}", t.name, t.mode),
-                ));
-            }
             if t.name.is_empty() {
                 return Err(ApplyError::new("invalid_config", "tunnel with empty name"));
             }
+            if t.is_site() {
+                if t.domains.is_empty() {
+                    return Err(ApplyError::new(
+                        "invalid_config",
+                        format!("site {}: no domains", t.name),
+                    ));
+                }
+                let Some(side) = t.side() else {
+                    return Err(ApplyError::new(
+                        "invalid_config",
+                        format!("site {}: missing side", t.name),
+                    ));
+                };
+                if side == Side::Https && t.backend.is_none() {
+                    return Err(ApplyError::new(
+                        "invalid_config",
+                        format!("site {}: https side needs backend", t.name),
+                    ));
+                }
+            } else if !t.is_port() {
+                return Err(ApplyError::new(
+                    "invalid_config",
+                    format!("tunnel {}: unknown kind", t.name),
+                ));
+            }
         }
-        let routes = RouteTable::build(&cfg.tunnels);
         let certs =
             CertStore::build(&cfg).map_err(|e| ApplyError::new("cert_error", format!("{e:#}")))?;
+        let RoutableLines {
+            routable,
+            unavailable_https,
+            errors: mut port_errors,
+        } = routable_tunnels(&cfg, &certs);
+        let routes = RouteTable::build_full(&routable, &unavailable_https);
         let tokens: HashMap<String, String> = cfg
             .clients
             .iter()
@@ -322,10 +397,9 @@ impl ServerState {
             self.stats.get_or_create(&t.name).set_proto(proto);
         }
 
-        // --- mode=port exclusive listeners ---------------------------------
+        // --- kind=port exclusive listeners ---------------------------------
         // name, addr, client_id, udp
         let mut desired_ports: Vec<(String, String, String, bool)> = Vec::new();
-        let mut port_errors: BTreeMap<String, String> = BTreeMap::new();
         for t in &cfg.tunnels {
             if !t.is_port() {
                 continue;
@@ -660,12 +734,17 @@ impl ServerState {
         tunnel: &str,
         mode: &str,
         proto: &str,
+        upstream: Option<&str>,
     ) -> Result<Borrowed, PierceError> {
         let deadline = Instant::now() + BORROW_WAIT;
         let session_cancel = self.pool.session_token(client_id);
         let mut wait_started: Option<Instant> = None;
         loop {
-            match self.pool.borrow(client_id, tunnel, mode, proto).await {
+            match self
+                .pool
+                .borrow(client_id, tunnel, mode, proto, upstream)
+                .await
+            {
                 Ok(b) => {
                     if let Some(t0) = wait_started {
                         let us = t0.elapsed().as_micros() as u64;
@@ -728,7 +807,7 @@ impl ServerState {
     ) -> Result<Borrowed, PierceError> {
         for attempt in 0..2 {
             let Borrowed { io, lease, cancel } =
-                self.acquire(client_id, tunnel, mode, proto).await?;
+                self.acquire(client_id, tunnel, mode, proto, None).await?;
             let (early, dead, raw) = crate::relay::probe_now(io).await;
             if dead {
                 drop(lease);
@@ -947,6 +1026,72 @@ mod tests {
         });
     }
 
+    #[test]
+    fn https_plain_without_managed_cert_stays_out_of_routing() {
+        use crate::config::{Backend, Side, TunnelKind};
+        let line = TunnelCfg {
+            name: "nas#https".into(),
+            client_id: "home".into(),
+            kind: Some(TunnelKind::Site),
+            domains: vec!["nas.example.com".into()],
+            side: Some(Side::Https),
+            backend: Some(Backend::Plain),
+            local: "127.0.0.1:80".into(),
+            paths: Vec::new(),
+            ports: Vec::new(),
+            enabled: true,
+            bind_port: None,
+            bind_addr: None,
+            proto: None,
+            mode: String::new(),
+            path_prefix: String::new(),
+            legacy: false,
+        };
+        let cfg = ServerConfig {
+            tunnels: vec![line.clone()],
+            ..ServerConfig::default()
+        };
+        // No managed certificate is configured for the domain (only the
+        // process self-signed default), so the TLS side is not routable.
+        let certs = CertStore::build(&cfg).expect("certs");
+        assert!(!certs.has_managed("nas.example.com"));
+        let lines = routable_tunnels(&cfg, &certs);
+        assert!(
+            lines.routable.is_empty(),
+            "TLS side must stay out of routing"
+        );
+        assert!(
+            lines.errors["nas#https"].starts_with("cert_missing"),
+            "{:?}",
+            lines.errors
+        );
+        assert_eq!(lines.unavailable_https.len(), 1);
+        // The declared-but-unusable https side is a marker: TLS must fail
+        // closed rather than fall back to `default_cert` + Host plaintext.
+        let routes = crate::server::routing::RouteTable::build_full(
+            &lines.routable,
+            &lines.unavailable_https,
+        );
+        let marker = routes
+            .lookup_tls("nas.example.com", 443)
+            .expect("declared https side must be a marker");
+        assert!(marker.tls_unavailable);
+        assert_eq!(marker.tunnel, "nas#https");
+
+        // A legacy v2 line keeps the old default-certificate tolerance.
+        let mut legacy = line;
+        legacy.legacy = true;
+        let cfg = ServerConfig {
+            tunnels: vec![legacy],
+            ..ServerConfig::default()
+        };
+        let certs = CertStore::build(&cfg).expect("certs");
+        let lines = routable_tunnels(&cfg, &certs);
+        assert_eq!(lines.routable.len(), 1);
+        assert!(lines.unavailable_https.is_empty());
+        assert!(lines.errors.is_empty());
+    }
+
     #[tokio::test]
     async fn dead_ready_connection_is_retried_once() {
         let state = ServerState::new();
@@ -976,7 +1121,7 @@ mod tests {
         let state = ServerState::new();
         online_client(&state, "home");
 
-        let res = state.acquire("home", "web1", "port", "").await;
+        let res = state.acquire("home", "web1", "port", "", None).await;
         assert!(res.is_err(), "an empty pool must eventually time out");
 
         let snap = state.pool.snapshot(&[]);
@@ -998,7 +1143,7 @@ mod tests {
         });
 
         let borrowed = state
-            .acquire("home", "web1", "port", "")
+            .acquire("home", "web1", "port", "", None)
             .await
             .expect("a refill during the wait must satisfy the borrow");
         drop(borrowed);

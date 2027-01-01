@@ -28,14 +28,14 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 			Clients:           []ClientCred{{ID: "home", Token: "tok"}},
 			Tunnels: []TunnelCfg{
 				{
-					Name: "web1", ClientID: "home", Mode: "https",
-					Domains: []string{"app.example.com"}, PathPrefix: "/",
-					Local: "127.0.0.1:8080", Enabled: true,
+					Kind: "site", Name: "web1", ClientID: "home", Side: "http", Backend: "plain",
+					Domains: []string{"app.example.com"},
+					Local:   "127.0.0.1:8080", Enabled: true,
 				},
 				{
-					Name: "nas-ssh", ClientID: "home", Mode: "port",
-					BindPort: &bindPort, BindAddr: "127.0.0.1",
-					Domains: []string{}, Local: "127.0.0.1:22", Enabled: true,
+					Kind: "port", Name: "nas-ssh", ClientID: "home",
+					BindPort: &bindPort, BindAddr: "127.0.0.1", Proto: "tcp",
+					Local: "127.0.0.1:22", Enabled: true,
 				},
 			},
 		}, nil
@@ -127,11 +127,13 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 	if len(tunnels) != 2 {
 		t.Fatalf("apply config tunnels: %v", cfg["tunnels"])
 	}
-	if t0, ok := tunnels[0].(map[string]any); !ok || t0["mode"] != "https" {
-		t.Fatalf("apply config tunnel mode: %v", tunnels[0])
+	if t0, ok := tunnels[0].(map[string]any); !ok || t0["kind"] != "site" ||
+		t0["side"] != "http" || t0["backend"] != "plain" || t0["local"] != "127.0.0.1:8080" {
+		t.Fatalf("apply config site tunnel: %v", tunnels[0])
 	}
-	if t1, ok := tunnels[1].(map[string]any); !ok || t1["mode"] != "port" ||
-		t1["bind_port"] != float64(15000) || t1["bind_addr"] != "127.0.0.1" {
+	if t1, ok := tunnels[1].(map[string]any); !ok || t1["kind"] != "port" ||
+		t1["bind_port"] != float64(15000) || t1["bind_addr"] != "127.0.0.1" ||
+		t1["local"] != "127.0.0.1:22" {
 		t.Fatalf("apply config port tunnel: %v", tunnels[1])
 	}
 	statsOp := nextLine()

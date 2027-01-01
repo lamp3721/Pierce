@@ -26,43 +26,83 @@ export interface TunnelStats {
   copy_conns: number;
 }
 
-export type TunnelMode = 'http' | 'https' | 'tcp' | 'port';
-
-/** 端口直达的传输协议：仅 mode=port 有效，默认 tcp */
+/** v3：隧道只有两种形态：域名站点 / 端口映射 */
+export type TunnelKind = 'site' | 'port';
+export type SiteBackend = 'plain' | 'tls';
 export type TunnelProto = 'tcp' | 'udp';
 
-export interface Tunnel {
+/** 站点 HTTP 侧的路径分流：prefix 命中后转给自己的 upstream */
+export interface SitePath {
+  prefix: string;
+  upstream: string;
+}
+
+/** 站点 80 侧（明文 HTTP 入口）；upstream 为空表示该侧不开启 */
+export interface SiteHttp {
+  upstream: string;
+  /** 只在这些公网明文端口生效；空/缺省 = 全部明文入口端口 */
+  ports?: number[];
+  /** 有 paths 才做 L7；paths 只对明文/终止后的明文生效 */
+  paths?: SitePath[];
+}
+
+/** 站点 443 侧（TLS 入口）；backend=plain 边缘终止，tls = SNI 直通 */
+export interface SiteHttps {
+  upstream: string;
+  backend: SiteBackend;
+  /** 只在这些公网 TLS 端口生效；空/缺省 = 全部 TLS 入口端口 */
+  ports?: number[];
+}
+
+interface TunnelBase {
   id: string;
   name: string;
   client_id: string;
-  mode: TunnelMode;
-  /** mode=port 时的传输协议；缺省按 tcp 处理 */
-  proto?: TunnelProto;
-  /** mode=port 时独占绑定的公开端口，其它模式为 null */
-  bind_port: number | null;
-  /** mode=port 时可选绑定地址，缺省监听 0.0.0.0 */
-  bind_addr?: string;
-  domains: string[];
-  path_prefix: string;
-  local: string;
   enabled: boolean;
   created_at: number;
   updated_at: number;
   stats?: TunnelStats;
 }
 
-export interface TunnelInput {
+export interface SiteTunnel extends TunnelBase {
+  kind: 'site';
+  domains: string[];
+  http?: SiteHttp;
+  https?: SiteHttps;
+}
+
+export interface PortTunnel extends TunnelBase {
+  kind: 'port';
+  bind_port: number;
+  bind_addr?: string;
+  proto: TunnelProto;
+  upstream: string;
+}
+
+export type Tunnel = SiteTunnel | PortTunnel;
+
+export interface SiteTunnelInput {
+  kind: 'site';
   name: string;
   client_id: string;
-  mode: TunnelMode;
-  proto?: TunnelProto;
-  bind_port?: number | null;
-  bind_addr?: string;
   domains: string[];
-  path_prefix: string;
-  local: string;
+  http?: SiteHttp;
+  https?: SiteHttps;
   enabled: boolean;
 }
+
+export interface PortTunnelInput {
+  kind: 'port';
+  name: string;
+  client_id: string;
+  bind_port: number;
+  bind_addr?: string;
+  proto: TunnelProto;
+  upstream: string;
+  enabled: boolean;
+}
+
+export type TunnelInput = SiteTunnelInput | PortTunnelInput;
 
 /** 服务端下发的客户端更新状态（Client.update.state） */
 export type ClientUpdateState = 'idle' | 'requested' | 'updating' | 'updated' | 'failed';
