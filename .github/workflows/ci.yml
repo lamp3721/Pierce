@@ -12,8 +12,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # make check 用它作为 Go/Rust 的 TMPDIR（make 会继承环境变量）。
-  GO_TMPDIR: ${{ runner.temp }}/go-tmp
+  # 注意：`runner` 上下文只在 step 级可用，workflow 级 env 引用它会让 GitHub
+  # 在解析阶段直接拒掉整个工作流（表现为「运行失败、0 个作业」）。
+  # GO_TMPDIR 因此在下面 make check 那一步的 env 里设置。
 
 jobs:
   check:
@@ -42,4 +43,7 @@ jobs:
       # 串行跑 Go → Rust → Web：gofmt/build/vet/test、rustfmt/clippy/test、tsc/vite build。
       # node_modules 在 CI 里不存在，check-web 会自动先 npm ci。
       - name: make check
+        # GO_TMPDIR 必须在 step 级设置：workflow 级 env 不能用 runner 上下文。
+        env:
+          GO_TMPDIR: ${{ runner.temp }}/go-tmp
         run: make check
