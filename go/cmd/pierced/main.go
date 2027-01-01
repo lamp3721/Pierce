@@ -146,18 +146,19 @@ func run() error {
 	sup.Start(rootCtx)
 
 	up := updater.New(updater.Options{
-		URL:            cfg.UpdateURL,
-		Interval:       time.Duration(cfg.UpdateIntervalSec) * time.Second,
-		Timeout:        time.Duration(cfg.UpdateTimeoutSec) * time.Second,
-		KeepBackups:    cfg.UpdateKeepBackups,
-		Insecure:       cfg.UpdateCheckInsecure,
-		CurrentVersion: version.Version,
-		BinaryPath:     sup.BinPath(),
-		Supervisor:     sup,
-		HealthTimeout:  30 * time.Second,
-		Logger:         logger,
-		UpdateDir:      cfg.UpdateDir,
-		DataDir:        cfg.DataDir,
+		URL:                  cfg.UpdateURL,
+		Interval:             time.Duration(cfg.UpdateIntervalSec) * time.Second,
+		Timeout:              time.Duration(cfg.UpdateTimeoutSec) * time.Second,
+		DownloadStallTimeout: time.Duration(cfg.UpdateStallTimeoutSec) * time.Second,
+		KeepBackups:          cfg.UpdateKeepBackups,
+		Insecure:             cfg.UpdateCheckInsecure,
+		CurrentVersion:       version.Version,
+		BinaryPath:           sup.BinPath(),
+		Supervisor:           sup,
+		HealthTimeout:        30 * time.Second,
+		Logger:               logger,
+		UpdateDir:            cfg.UpdateDir,
+		DataDir:              cfg.DataDir,
 	})
 	up.WatchUpdateMarker(rootCtx)
 	up.Start(rootCtx)

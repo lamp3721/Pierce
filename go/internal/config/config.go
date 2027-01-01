@@ -51,25 +51,26 @@ var legacyEntryKeys = []string{
 
 // Config is the pierced control-plane configuration (go/pierced.toml).
 type Config struct {
-	Listen              string   `toml:"listen"`
-	DataDir             string   `toml:"data_dir"`
-	RustBin             string   `toml:"rust_bin"`
-	TunnelListen        []string `toml:"tunnel_listen"`
-	PublicListen        []string `toml:"public_listen"`
-	AdminUser           string   `toml:"admin_user"`
-	AdminPassword       string   `toml:"admin_password"`
-	PoolTarget          int      `toml:"pool_target"`
-	PoolLow             int      `toml:"pool_low"`
-	PoolMax             int      `toml:"pool_max"`
-	HTTPIdlePerTunnel   int      `toml:"http_idle_per_tunnel"`
-	PortRange           string   `toml:"port_range"`
-	HeartbeatSec        int      `toml:"heartbeat_sec"`
-	WebDir              string   `toml:"web_dir"`
-	UpdateURL           string   `toml:"update_url"`
-	UpdateIntervalSec   int      `toml:"update_interval_sec"`
-	UpdateTimeoutSec    int      `toml:"update_timeout_sec"`
-	UpdateKeepBackups   int      `toml:"update_keep_backups"`
-	UpdateCheckInsecure bool     `toml:"update_check_insecure"`
+	Listen                string   `toml:"listen"`
+	DataDir               string   `toml:"data_dir"`
+	RustBin               string   `toml:"rust_bin"`
+	TunnelListen          []string `toml:"tunnel_listen"`
+	PublicListen          []string `toml:"public_listen"`
+	AdminUser             string   `toml:"admin_user"`
+	AdminPassword         string   `toml:"admin_password"`
+	PoolTarget            int      `toml:"pool_target"`
+	PoolLow               int      `toml:"pool_low"`
+	PoolMax               int      `toml:"pool_max"`
+	HTTPIdlePerTunnel     int      `toml:"http_idle_per_tunnel"`
+	PortRange             string   `toml:"port_range"`
+	HeartbeatSec          int      `toml:"heartbeat_sec"`
+	WebDir                string   `toml:"web_dir"`
+	UpdateURL             string   `toml:"update_url"`
+	UpdateIntervalSec     int      `toml:"update_interval_sec"`
+	UpdateTimeoutSec      int      `toml:"update_timeout_sec"`
+	UpdateStallTimeoutSec int      `toml:"update_stall_timeout_sec"`
+	UpdateKeepBackups     int      `toml:"update_keep_backups"`
+	UpdateCheckInsecure   bool     `toml:"update_check_insecure"`
 	// UpdateDir holds release archives served by pierced itself (self-hosted
 	// updates); empty disables self-hosting. Relative paths are anchored to the
 	// config file's directory.
@@ -171,27 +172,28 @@ func isRegularFile(path string) bool {
 // Default returns the contract defaults.
 func Default() *Config {
 	return &Config{
-		Listen:              "0.0.0.0:8080",
-		DataDir:             "./data",
-		RustBin:             "./pierce-server",
-		TunnelListen:        append([]string(nil), DefaultTunnelListen...),
-		PublicListen:        append([]string(nil), DefaultPublicListen...),
-		AdminUser:           "admin",
-		AdminPassword:       "admin123",
-		PoolTarget:          32,
-		PoolLow:             8,
-		PoolMax:             128,
-		HTTPIdlePerTunnel:   32,
-		PortRange:           "",
-		HeartbeatSec:        15,
-		WebDir:              "./web",
-		UpdateURL:           DefaultUpdateURL,
-		UpdateIntervalSec:   3600,
-		UpdateTimeoutSec:    300,
-		UpdateKeepBackups:   1,
-		UpdateCheckInsecure: false,
-		UpdateDir:           "./update",
-		UpdateBaseURL:       "",
+		Listen:                "0.0.0.0:8080",
+		DataDir:               "./data",
+		RustBin:               "./pierce-server",
+		TunnelListen:          append([]string(nil), DefaultTunnelListen...),
+		PublicListen:          append([]string(nil), DefaultPublicListen...),
+		AdminUser:             "admin",
+		AdminPassword:         "admin123",
+		PoolTarget:            32,
+		PoolLow:               8,
+		PoolMax:               128,
+		HTTPIdlePerTunnel:     32,
+		PortRange:             "",
+		HeartbeatSec:          15,
+		WebDir:                "./web",
+		UpdateURL:             DefaultUpdateURL,
+		UpdateIntervalSec:     3600,
+		UpdateTimeoutSec:      300,
+		UpdateStallTimeoutSec: 60,
+		UpdateKeepBackups:     1,
+		UpdateCheckInsecure:   false,
+		UpdateDir:             "./update",
+		UpdateBaseURL:         "",
 	}
 }
 
@@ -463,6 +465,9 @@ func applyEnv(cfg *Config) error {
 	if err := intVal("PIERCE_UPDATE_TIMEOUT_SEC", &cfg.UpdateTimeoutSec); err != nil {
 		return err
 	}
+	if err := intVal("PIERCE_UPDATE_STALL_TIMEOUT_SEC", &cfg.UpdateStallTimeoutSec); err != nil {
+		return err
+	}
 	if err := intVal("PIERCE_UPDATE_KEEP_BACKUPS", &cfg.UpdateKeepBackups); err != nil {
 		return err
 	}
@@ -626,6 +631,9 @@ func (c *Config) Validate() error {
 	}
 	if c.UpdateTimeoutSec <= 0 {
 		return fmt.Errorf("update_timeout_sec must be > 0")
+	}
+	if c.UpdateStallTimeoutSec <= 0 {
+		return fmt.Errorf("update_stall_timeout_sec must be > 0")
 	}
 	if c.UpdateKeepBackups < 0 {
 		return fmt.Errorf("update_keep_backups must be >= 0")

@@ -33,6 +33,7 @@ public_listen = ["127.0.0.1:18091"]
 	t.Setenv("PIERCE_UPDATE_URL", "https://example.com/manifest.json")
 	t.Setenv("PIERCE_UPDATE_INTERVAL_SEC", "120")
 	t.Setenv("PIERCE_UPDATE_TIMEOUT_SEC", "90")
+	t.Setenv("PIERCE_UPDATE_STALL_TIMEOUT_SEC", "45")
 	t.Setenv("PIERCE_UPDATE_KEEP_BACKUPS", "2")
 	t.Setenv("PIERCE_UPDATE_CHECK_INSECURE", "true")
 	t.Setenv("PIERCE_UPDATE_DIR", "releases")
@@ -80,7 +81,8 @@ public_listen = ["127.0.0.1:18091"]
 		t.Fatalf("update_base_url = %q, want trailing slash trimmed", cfg.UpdateBaseURL)
 	}
 	if cfg.UpdateURL != "https://example.com/manifest.json" || cfg.UpdateIntervalSec != 120 ||
-		cfg.UpdateTimeoutSec != 90 || cfg.UpdateKeepBackups != 2 || !cfg.UpdateCheckInsecure {
+		cfg.UpdateTimeoutSec != 90 || cfg.UpdateStallTimeoutSec != 45 ||
+		cfg.UpdateKeepBackups != 2 || !cfg.UpdateCheckInsecure {
 		t.Fatalf("env update overrides = %q/%d/%d/%d/%v",
 			cfg.UpdateURL, cfg.UpdateIntervalSec, cfg.UpdateTimeoutSec, cfg.UpdateKeepBackups, cfg.UpdateCheckInsecure)
 	}
@@ -112,7 +114,8 @@ func TestLoadMissingFileUsesDefaults(t *testing.T) {
 		t.Fatalf("default port_range = %q", cfg.PortRange)
 	}
 	if cfg.UpdateURL != config.DefaultUpdateURL || cfg.UpdateIntervalSec != 3600 ||
-		cfg.UpdateTimeoutSec != 300 || cfg.UpdateKeepBackups != 1 || cfg.UpdateCheckInsecure {
+		cfg.UpdateTimeoutSec != 300 || cfg.UpdateStallTimeoutSec != 60 ||
+		cfg.UpdateKeepBackups != 1 || cfg.UpdateCheckInsecure {
 		t.Fatalf("unexpected update defaults: %+v", cfg)
 	}
 	if !strings.HasSuffix(cfg.UpdateDir, "update") {
@@ -140,6 +143,9 @@ func TestUpdateConfigValidation(t *testing.T) {
 	}
 	if _, err := config.Load(write("timeout.toml", `update_timeout_sec = 0`)); err == nil {
 		t.Fatalf("update_timeout_sec <= 0 must be rejected")
+	}
+	if _, err := config.Load(write("stall.toml", `update_stall_timeout_sec = 0`)); err == nil {
+		t.Fatalf("update_stall_timeout_sec <= 0 must be rejected")
 	}
 	cfg, err := config.Load(write("disabled.toml", `update_url = ""`))
 	if err != nil {

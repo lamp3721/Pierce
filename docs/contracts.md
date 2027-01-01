@@ -595,13 +595,14 @@ https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json
 |---|---|---|
 | `update_url` | `https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json` | 清单 URL；**留空 `""` 关闭自动更新**；非空必须是合法 HTTPS URL |
 | `update_interval_sec` | `3600` | 检查周期（秒），最小 `60` |
-| `update_timeout_sec` | `300` | 清单拉取 / 下载 / 校验超时（秒） |
+| `update_timeout_sec` | `300` | 清单拉取 / 校验 / 健康检查的总超时（秒）；单次下载尝试的兜底上限为其 ×6 |
+| `update_stall_timeout_sec` | `60` | 下载**静默**超时（秒，必须 > 0）：连续这么久没读到任何字节才取消本次下载尝试，每读到字节即重置；有进展的尝试不消耗重试额度，零进展才计（6 次零进展放弃） |
 | `update_keep_backups` | `1` | 保留 `rust_bin + ".bak"` 等历史备份个数（控制面 `pierced.bak-<旧版本>` 同样按此轮转）；默认保留上一版 `.bak` 用于回滚 |
 | `update_check_insecure` | `false` | 默认校验证书；仅自签内网测试可设 `true` 跳过 TLS 校验 |
 | `update_dir` | `./update` | 自托管更新包目录（相对路径按**配置文件所在目录**解析，不存在不报错）。把 `pierce-server-<版本>-<target>.tar.gz` 放进来即**服务端自更新本地优先**（见 §7.3）；把 `pierce-client-<版本>-<target>.tar.gz` 放进来即由 pierced 自己对外提供客户端包；留空 = 关闭自托管 |
 | `update_base_url` | `""` | pierced 对外可达的基础 URL（如 `https://pierce.example.com`），用于拼自托管下载地址；留空按当前请求的 scheme + Host 推导 |
 
-对应环境变量：`PIERCE_UPDATE_URL`（可设为空以关闭）、`PIERCE_UPDATE_INTERVAL_SEC`、`PIERCE_UPDATE_TIMEOUT_SEC`、`PIERCE_UPDATE_KEEP_BACKUPS`、`PIERCE_UPDATE_CHECK_INSECURE`、`PIERCE_UPDATE_DIR`、`PIERCE_UPDATE_BASE_URL`。
+对应环境变量：`PIERCE_UPDATE_URL`（可设为空以关闭）、`PIERCE_UPDATE_INTERVAL_SEC`、`PIERCE_UPDATE_TIMEOUT_SEC`、`PIERCE_UPDATE_STALL_TIMEOUT_SEC`、`PIERCE_UPDATE_KEEP_BACKUPS`、`PIERCE_UPDATE_CHECK_INSECURE`、`PIERCE_UPDATE_DIR`、`PIERCE_UPDATE_BASE_URL`。
 
 ### 7.3 版本比对与更新流程
 
@@ -609,7 +610,7 @@ https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json
 - `pierced` 启动时立刻检查一次，之后每 `update_interval_sec` 检查；远程拉取失败不致命，保留上次状态并记录 `last_error`（`/api/version` 可见 + 日志），下个周期重试。
 - 版本比较只看**服务端版本**（清单的 `server_version`，本地包则为该包文件名里的版本）：相同 → `idle`；低于当前 → 只告警「清单版本落后」并保持 `idle`，不动作；有新版 → 进入 `updating`。客户端版本 `client_version` 不参与服务端是否更新的判断。本地包同样走这套比较：本地版本不高于当前版本时不重启（`note` 说明是本地包落后/已是最新）。
 - **更新 `rust_bin` 指向的 `pierce-server` 与同目录的 `pierced`**（不碰配置目录、SQLite、证书、`web/dist`）；服务端进程链是 `pierce-server-init → pierced → pierce-server`，控制面自更新由常驻启动器 `pierce-server-init` 负责重启/健康检查/回滚：
-  1. 取 `server` tar.gz 到二进制同目录临时目录：来源是本地包时直接从 `update_dir` 拷贝（离线也能更新），否则 HTTP 下载（`Range` 断点续传 + 最多 3 次重试，每次重试从已下载字节继续）；
+  1. 取 `server` tar.gz 到二进制同目录临时目录：来源是本地包时直接从 `update_dir` 拷贝（离线也能更新），否则 HTTP 下载（`Range` 断点续传；超时按**静默**计——连续 `update_stall_timeout_sec` 没读到字节才取消该次尝试，单次尝试另有 `update_timeout_sec × 6` 兜底上限；重试额度按**零进展**计——有进展的尝试不消耗额度并继续从已下载字节续传，零进展 6 次才放弃）；
   2. 校验 `sha256`（可选校验 `size`），不匹配直接失败，绝不替换；
   3. 按文件名解包其中的 `pierce-server`（写临时文件、`fsync`、设为可执行）；若包内同时带 `pierced` 也一并暂存；
   4. 旧 `pierce-server` 改名为 `rust_bin + ".bak"`（按 `update_keep_backups` 轮转 `.bak.1`…），原子 `rename` 新二进制覆盖；

@@ -34,24 +34,25 @@ type Supervisor interface {
 	Stop(ctx context.Context) error
 }
 
-// downloadAttempts bounds how many times one archive download is retried
-// before the update cycle fails; each retry resumes from the bytes already
-// fetched, so a slow but flaky link still makes progress.
-const downloadAttempts = 3
-
 // Options configures an Updater.
 type Options struct {
-	URL            string
-	Interval       time.Duration
-	Timeout        time.Duration
-	KeepBackups    int
-	Insecure       bool
-	CurrentVersion string
-	BinaryPath     string
-	TargetID       string
-	HealthTimeout  time.Duration
-	Supervisor     Supervisor
-	Logger         *slog.Logger
+	URL      string
+	Interval time.Duration
+	Timeout  time.Duration
+	// DownloadStallTimeout is the "no progress" budget for one archive
+	// download attempt: if not a single byte arrives for this long, the
+	// attempt is cancelled. It resets on every read and is independent of
+	// Timeout (which stays the total limit for manifests/health checks and is
+	// only a loose ×6 safety cap for one download attempt).
+	DownloadStallTimeout time.Duration
+	KeepBackups          int
+	Insecure             bool
+	CurrentVersion       string
+	BinaryPath           string
+	TargetID             string
+	HealthTimeout        time.Duration
+	Supervisor           Supervisor
+	Logger               *slog.Logger
 	// UpdateDir holds self-hosted release archives; empty disables the local
 	// update source (the updater then only uses URL).
 	UpdateDir string
@@ -139,6 +140,9 @@ func New(opts Options) *Updater {
 	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = 5 * time.Minute
+	}
+	if opts.DownloadStallTimeout <= 0 {
+		opts.DownloadStallTimeout = 60 * time.Second
 	}
 	if opts.HealthTimeout <= 0 {
 		opts.HealthTimeout = 30 * time.Second

@@ -17,11 +17,21 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 const (
 	maxManifestBytes = int64(4 << 20)
 	maxDownloadBytes = int64(1 << 30)
+
+	// downloadZeroProgressLimit is the retry budget for one archive: only
+	// attempts that moved zero bytes consume it. Attempts that made progress
+	// are retried (resuming from the bytes on disk) without spending budget.
+	downloadZeroProgressLimit = 6
+	// downloadTotalAttemptLimit is a hard ceiling against a URL that dribbles
+	// one byte per attempt forever.
+	downloadTotalAttemptLimit = 64
 )
 
 func newHTTPClient(insecure bool) *http.Client {
@@ -75,7 +85,13 @@ func assetDownloadURL(manifest *Manifest, asset *Asset) (string, error) {
 // downloadAsset writes the release archive for asset into dest. When localDir
 // is set the manifest came from update_dir, so the archive is copied straight
 // off the disk and no HTTP request is performed at all. Otherwise it is
-// streamed with range resume and up to downloadAttempts retries.
+// streamed with range resume; retries are budgeted by progress:
+//   - an attempt that moved bytes does not consume the retry budget, and the
+//     next attempt resumes from those bytes;
+//   - an attempt with zero progress (or an error before any byte) consumes one
+//     of downloadZeroProgressLimit;
+//   - downloadTotalAttemptLimit is a hard ceiling for a link that dribbles one
+//     byte per attempt forever.
 func (u *Updater) downloadAsset(ctx context.Context, manifest *Manifest, asset *Asset, dest, localDir string) error {
 	if localDir != "" {
 		return u.copyLocalAsset(localDir, asset, dest)
@@ -85,70 +101,147 @@ func (u *Updater) downloadAsset(ctx context.Context, manifest *Manifest, asset *
 		return err
 	}
 	var lastErr error
-	for attempt := 1; attempt <= downloadAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
+	zeroProgress := 0
+	for attempt := 1; attempt <= downloadTotalAttemptLimit; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		lastErr = u.downloadAttempt(ctx, downloadURL, asset, dest)
-		if lastErr == nil {
+		res, attemptErr := u.downloadAttempt(ctx, downloadURL, asset, dest)
+		if attemptErr == nil {
+			u.logAttempt(asset.Name, attempt, res, zeroProgress, nil)
 			return nil
 		}
-		u.log.Warn("download attempt failed", "asset", asset.Name, "attempt", attempt, "err", lastErr)
+		lastErr = attemptErr
+		if res.Got > 0 {
+			// Slow but alive: this attempt made real progress and does not
+			// consume the zero-progress budget. Resume from where it stopped.
+			u.logAttempt(asset.Name, attempt, res, zeroProgress, attemptErr)
+			continue
+		}
+		zeroProgress++
+		u.logAttempt(asset.Name, attempt, res, zeroProgress, attemptErr)
+		if zeroProgress >= downloadZeroProgressLimit {
+			return fmt.Errorf("download %s: gave up after %d attempts without progress: %w",
+				asset.Name, attempt, lastErr)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 	}
-	return lastErr
+	if lastErr == nil {
+		lastErr = errors.New("download attempt limit reached")
+	}
+	return fmt.Errorf("download %s: gave up after %d attempts: %w", asset.Name, downloadTotalAttemptLimit, lastErr)
+}
+
+func (u *Updater) logAttempt(asset string, attempt int, res downloadAttemptResult, zeroProgress int, err error) {
+	args := []any{
+		"asset", asset,
+		"attempt", attempt,
+		"have", res.Have,
+		"got_bytes", res.Got,
+		"elapsed", res.Elapsed.Round(time.Millisecond),
+		"stalled", res.Stalled,
+		"zero_progress", zeroProgress,
+	}
+	if err == nil {
+		args = append(args, "ok", true)
+	} else {
+		args = append(args, "ok", false, "err", err.Error())
+	}
+	u.log.Info("download attempt finished", args...)
+}
+
+type downloadAttemptResult struct {
+	// Have is the number of bytes already on disk when the attempt started.
+	Have int64
+	// Got is the number of bytes appended during this attempt.
+	Got int64
+	// Elapsed is the wall time of the attempt.
+	Elapsed time.Duration
+	// Stalled reports that the attempt was cancelled because no byte arrived
+	// for DownloadStallTimeout.
+	Stalled bool
 }
 
 // downloadAttempt performs one streaming attempt. A file left behind by a
 // previous attempt is resumed with a Range request; a server that answers 200
 // (ignoring Range) is rewritten from the start. A short transfer keeps its
 // partial bytes for the next attempt, a corrupt or oversized one is discarded.
-func (u *Updater) downloadAttempt(ctx context.Context, downloadURL string, asset *Asset, dest string) error {
+//
+// The request is NOT bounded by the total u.opts.Timeout: a slow but steady
+// link may run as long as it keeps making progress. It is cancelled only when
+// the body delivers no byte for DownloadStallTimeout (the timer resets on
+// every read); Timeout×6 is a loose per-attempt safety cap.
+func (u *Updater) downloadAttempt(ctx context.Context, downloadURL string, asset *Asset, dest string) (res downloadAttemptResult, err error) {
+	started := time.Now()
+	defer func() { res.Elapsed = time.Since(started) }()
+
 	var have int64
-	if fi, err := os.Stat(dest); err == nil {
+	if fi, statErr := os.Stat(dest); statErr == nil {
 		have = fi.Size()
 	}
+	res.Have = have
 	if asset.Size > 0 && have > asset.Size {
 		_ = os.Remove(dest)
 		have = 0
+		res.Have = 0
 	}
 	resume := have > 0
 	if resume {
 		u.log.Info("resuming download", "asset", asset.Name, "have", have, "total", asset.Size)
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, u.opts.Timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, downloadURL, nil)
-	if err != nil {
-		return fmt.Errorf("build download request: %w", err)
+	attemptCtx, attemptCancel := context.WithTimeout(ctx, u.downloadOverallLimit())
+	defer attemptCancel()
+	stallCtx, stallCancel := context.WithCancel(attemptCtx)
+	defer stallCancel()
+	watchdog := newStallWatchdog(u.downloadStallTimeout(), stallCancel)
+	defer func() {
+		fired := watchdog.stop()
+		res.Stalled = fired
+		if err == nil {
+			return
+		}
+		switch {
+		case fired:
+			err = fmt.Errorf("stalled: no bytes for %s: %w", u.downloadStallTimeout(), err)
+		case ctx.Err() == nil && errors.Is(attemptCtx.Err(), context.DeadlineExceeded):
+			err = fmt.Errorf("attempt exceeded overall limit %s: %w", u.downloadOverallLimit(), err)
+		}
+	}()
+
+	req, reqErr := http.NewRequestWithContext(stallCtx, http.MethodGet, downloadURL, nil)
+	if reqErr != nil {
+		return res, fmt.Errorf("build download request: %w", reqErr)
 	}
 	if resume {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", have))
 	}
-	resp, err := u.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("download %s: %w", asset.Name, err)
+	resp, doErr := u.client.Do(req)
+	if doErr != nil {
+		return res, fmt.Errorf("download %s: %w", asset.Name, doErr)
 	}
 	defer resp.Body.Close()
 
 	switch {
 	case resp.StatusCode == http.StatusPartialContent:
 		if !resume {
-			return fmt.Errorf("download %s: unexpected partial response", asset.Name)
+			return res, fmt.Errorf("download %s: unexpected partial response", asset.Name)
 		}
 		// The server must continue exactly where we left off.
 		if cr := resp.Header.Get("Content-Range"); cr != "" {
 			if start, ok := contentRangeStart(cr); ok && start != have {
 				_ = os.Remove(dest)
-				return fmt.Errorf("download %s: server resumed at %d, want %d", asset.Name, start, have)
+				return res, fmt.Errorf("download %s: server resumed at %d, want %d", asset.Name, start, have)
 			}
 		}
 	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
 		// Either the archive is already complete locally or the server refuses
 		// ranges; verify first, then fall back to a full transfer.
 		if resume && asset.Size > 0 && have == asset.Size {
-			if err := u.verifyAsset(dest, asset); err == nil {
-				return nil
+			if verifyErr := u.verifyAsset(dest, asset); verifyErr == nil {
+				return res, nil
 			}
 		}
 		_ = os.Remove(dest)
@@ -160,7 +253,7 @@ func (u *Updater) downloadAttempt(ctx context.Context, downloadURL string, asset
 			resume, have = false, 0
 		}
 	default:
-		return fmt.Errorf("download %s: HTTP %s", asset.Name, resp.Status)
+		return res, fmt.Errorf("download %s: HTTP %s", asset.Name, resp.Status)
 	}
 
 	flags := os.O_CREATE | os.O_WRONLY
@@ -169,42 +262,125 @@ func (u *Updater) downloadAttempt(ctx context.Context, downloadURL string, asset
 	} else {
 		flags |= os.O_TRUNC
 	}
-	f, err := os.OpenFile(dest, flags, 0o600)
-	if err != nil {
-		return fmt.Errorf("create download file: %w", err)
+	f, openErr := os.OpenFile(dest, flags, 0o600)
+	if openErr != nil {
+		return res, fmt.Errorf("create download file: %w", openErr)
 	}
 	remaining := maxDownloadBytes + 1 - have
 	if remaining < 1 {
 		_ = f.Close()
 		_ = os.Remove(dest)
-		return fmt.Errorf("download %s: archive too large", asset.Name)
+		return res, fmt.Errorf("download %s: archive too large", asset.Name)
 	}
-	n, err := io.Copy(f, io.LimitReader(resp.Body, remaining))
+	body := &progressReader{r: resp.Body, onRead: watchdog.progress}
+	n, copyErr := io.Copy(f, io.LimitReader(body, remaining))
+	res.Got = n
 	syncErr := f.Sync()
 	closeErr := f.Close()
-	if err != nil {
+	if copyErr != nil {
 		// Keep the partial bytes: the next attempt resumes from them.
-		return fmt.Errorf("download %s: %w", asset.Name, err)
+		return res, fmt.Errorf("download %s: %w", asset.Name, copyErr)
 	}
 	if syncErr != nil {
-		return fmt.Errorf("sync download: %w", syncErr)
+		return res, fmt.Errorf("sync download: %w", syncErr)
 	}
 	if closeErr != nil {
-		return fmt.Errorf("close download: %w", closeErr)
+		return res, fmt.Errorf("close download: %w", closeErr)
 	}
 	total := have + n
 	if total > maxDownloadBytes {
 		_ = os.Remove(dest)
-		return fmt.Errorf("download %s: archive too large", asset.Name)
+		return res, fmt.Errorf("download %s: archive too large", asset.Name)
 	}
 	if asset.Size > 0 && total != asset.Size {
 		if total < asset.Size {
-			return fmt.Errorf("download %s: incomplete %d/%d bytes", asset.Name, total, asset.Size)
+			return res, fmt.Errorf("download %s: incomplete %d/%d bytes", asset.Name, total, asset.Size)
 		}
 		_ = os.Remove(dest)
-		return fmt.Errorf("size mismatch for %s: got %d want %d", asset.Name, total, asset.Size)
+		return res, fmt.Errorf("size mismatch for %s: got %d want %d", asset.Name, total, asset.Size)
 	}
-	return u.verifyAsset(dest, asset)
+	if verifyErr := u.verifyAsset(dest, asset); verifyErr != nil {
+		return res, verifyErr
+	}
+	return res, nil
+}
+
+// downloadStallTimeout is the "no bytes for this long" budget of one attempt.
+func (u *Updater) downloadStallTimeout() time.Duration {
+	if u.opts.DownloadStallTimeout > 0 {
+		return u.opts.DownloadStallTimeout
+	}
+	return 60 * time.Second
+}
+
+// downloadOverallLimit is only a loose safety cap for one attempt (Timeout×6);
+// the real timeout semantics for downloads is the stall watchdog.
+func (u *Updater) downloadOverallLimit() time.Duration {
+	base := u.opts.Timeout
+	if base <= 0 {
+		base = 5 * time.Minute
+	}
+	return base * 6
+}
+
+// progressReader reports every read that delivered bytes, so the stall
+// watchdog can be pushed forward on real progress.
+type progressReader struct {
+	r      io.Reader
+	onRead func()
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 && p.onRead != nil {
+		p.onRead()
+	}
+	return n, err
+}
+
+// stallWatchdog cancels a download attempt when no progress was reported for
+// timeout. progress() resets the timer; fire() cancels the attempt context.
+type stallWatchdog struct {
+	mu      sync.Mutex
+	timer   *time.Timer
+	timeout time.Duration
+	stopped bool
+	fired   bool
+	cancel  context.CancelFunc
+}
+
+func newStallWatchdog(timeout time.Duration, cancel context.CancelFunc) *stallWatchdog {
+	w := &stallWatchdog{timeout: timeout, cancel: cancel}
+	w.timer = time.AfterFunc(timeout, w.fire)
+	return w
+}
+
+func (w *stallWatchdog) fire() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped || w.fired {
+		return
+	}
+	w.fired = true
+	w.cancel()
+}
+
+func (w *stallWatchdog) progress() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped || w.fired {
+		return
+	}
+	w.timer.Reset(w.timeout)
+}
+
+// stop disarms the timer and reports whether it had fired.
+func (w *stallWatchdog) stop() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.stopped = true
+	w.timer.Stop()
+	return w.fired
 }
 
 // verifyAsset checks the downloaded archive's size and digest.
