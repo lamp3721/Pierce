@@ -1,6 +1,5 @@
 //! `mode=port`: exclusive public port with 1:1 raw byte forwarding.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +8,6 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::io::PrefixedStream;
-use crate::relay::relay;
 use crate::server::ServerState;
 
 pub struct PortListener {
@@ -97,21 +95,8 @@ async fn handle_conn(
 ) {
     let _ = stream.set_nodelay(true);
     crate::util::set_quickack(&stream);
-    let stats = state.stats.get_or_create(&tunnel);
-    let _guard = stats.stream_guard();
-    // Exclusive port: no sniffing, no routing — borrow and splice.
-    let borrowed = match state.acquire_live(&client_id, &tunnel, "port").await {
-        Ok(b) => b,
-        Err(e) => {
-            stats.errors.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(error = %e, tunnel = %tunnel, "port attach failed");
-            return;
-        }
-    };
-    state.maybe_replenish(&client_id, false);
-    let crate::server::pool::Borrowed { io, lease, cancel } = borrowed;
+    // Exclusive port: no sniffing, no routing — borrow and relay. A failed
+    // attach has nowhere to write an error, so the connection just closes.
     let public = PrefixedStream::boxed(Box::new(stream));
-    let _ = relay(public, io, cancel, stats.clone()).await;
-    drop(lease);
-    state.maybe_replenish(&client_id, false);
+    let _ = crate::server::gateway::serve_raw(&state, &client_id, &tunnel, "port", public).await;
 }

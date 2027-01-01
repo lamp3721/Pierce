@@ -1976,3 +1976,128 @@ async fn bad_apply_returns_error_and_keeps_running() {
     let resp = control_call(&server.control, json!({"op":"frobnicate"})).await;
     assert_eq!(resp["ok"], false);
 }
+
+// ---------------------------------------------------------------------------
+// mode=port: a failed bind_port change must keep the old listener serving (C1)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn port_bind_failure_keeps_the_previous_listener_serving() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("portkeep");
+    let server = start_server(&dir.path).await;
+    let (echo_port, _h) = spawn_tcp_echo_backend().await;
+    let local = format!("127.0.0.1:{echo_port}");
+    let bind1 = free_port();
+
+    let (gw_port, tun_port, _) = apply_with_ports(&server.control, |gw_port, tun_port| {
+        json!({
+            "gateway_listen": format!("127.0.0.1:{gw_port}"),
+            "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "clients": [{"id":"home","token":"tok-keep"}],
+            "tunnels": [{
+                "name":"nas","client_id":"home","mode":"port",
+                "bind_port": bind1, "bind_addr":"127.0.0.1",
+                "local": local, "enabled":true
+            }]
+        })
+    })
+    .await;
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-keep",
+        2,
+        &[("nas", "port", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    async fn echo(port: u16, msg: &[u8]) {
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        sock.write_all(msg).await.unwrap();
+        let mut got = vec![0u8; msg.len()];
+        timeout(T, sock.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got[..], msg);
+    }
+    echo(bind1, b"before").await;
+
+    // Occupy a port, then order the tunnel onto it: the bind must fail.
+    let occupied = loop {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        if l.local_addr().unwrap().port() != bind1 {
+            break l;
+        }
+    };
+    let occupied_port = occupied.local_addr().unwrap().port();
+
+    let cfg_to = |port: u16| {
+        json!({
+            "gateway_listen": format!("127.0.0.1:{gw_port}"),
+            "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "clients": [{"id":"home","token":"tok-keep"}],
+            "tunnels": [{
+                "name":"nas","client_id":"home","mode":"port",
+                "bind_port": port, "bind_addr":"127.0.0.1",
+                "local": local, "enabled":true
+            }]
+        })
+    };
+    let resp = apply(&server.control, cfg_to(occupied_port)).await;
+    assert!(
+        resp["port_errors"]["nas"]
+            .as_str()
+            .map(|e| e.starts_with("bind_failed"))
+            .unwrap_or(false),
+        "expected bind_failed for nas: {resp}"
+    );
+    let s = stats(&server.control).await;
+    assert_eq!(s["tunnels"]["nas"]["online"], false, "{s}");
+    assert!(
+        s["tunnels"]["nas"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("bind_failed"),
+        "{s}"
+    );
+    // The old listener was never stopped: the previous port still serves.
+    echo(bind1, b"still-alive").await;
+
+    // Moving to a free port works again and stops the old listener.
+    drop(occupied);
+    let bind2 = free_port();
+    let resp = apply(&server.control, cfg_to(bind2)).await;
+    assert!(resp.get("port_errors").is_none(), "{resp}");
+    let mut proven = false;
+    let deadline = tokio::time::Instant::now() + T;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(mut sock) = TcpStream::connect(("127.0.0.1", bind2)).await {
+            sock.write_all(b"after").await.unwrap();
+            let mut got = vec![0u8; 5];
+            timeout(T, sock.read_exact(&mut got))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&got, b"after");
+            proven = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(proven, "new port never accepted");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        TcpStream::connect(("127.0.0.1", bind1)).await.is_err(),
+        "old port listener should be closed after a successful move"
+    );
+    let s = stats(&server.control).await;
+    assert_eq!(s["tunnels"]["nas"]["error"], "", "{s}");
+    assert_eq!(s["tunnels"]["nas"]["online"], true, "{s}");
+}

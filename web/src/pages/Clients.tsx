@@ -13,11 +13,18 @@ import { ApiError } from '../lib/errors';
 import type { Client } from '../lib/types';
 import { formatDate, formatDuration, formatNumber } from '../lib/format';
 import { useLoader } from '../lib/useLoader';
+import { useEvents } from '../lib/events';
+import { isVersionUpToDate, normVersion } from '../lib/version';
 
 export function Clients() {
   const toast = useToast();
+  const { version } = useEvents();
+  const latest = version?.latest_version?.trim() ?? '';
   const { data, loading, error, reload, setData } = useLoader(api.clients, '加载客户端失败', 5000);
   const clients = data?.clients ?? [];
+  const onlineClients = clients.filter((c) => c.online);
+  const allOnlineLatest =
+    !!latest && onlineClients.length > 0 && onlineClients.every((c) => isVersionUpToDate(c.version, latest));
 
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState('');
@@ -274,24 +281,23 @@ export function Clients() {
       render: (c) => {
         const u = c.update;
         const active = u?.state === 'requested' || u?.state === 'updating';
-        const pill =
-          !u || u.state === 'idle'
+        const upToDate = !active && isVersionUpToDate(c.version, latest);
+        const pill = upToDate
+          ? { tone: '', label: '已是最新', title: `v${normVersion(latest)}` }
+          : !u || u.state === 'idle'
             ? null
             : u.state === 'requested'
-              ? { tone: 'pill--accent', label: `已请求${u.target_version ? ` → ${u.target_version}` : ''}` }
+              ? { tone: 'pill--accent', label: `已请求${u.target_version ? ` → ${u.target_version}` : ''}`, title: undefined }
               : u.state === 'updating'
-                ? { tone: 'pill--warn', label: `更新中${u.target_version ? ` → ${u.target_version}` : ''}` }
+                ? { tone: 'pill--warn', label: `更新中${u.target_version ? ` → ${u.target_version}` : ''}`, title: undefined }
                 : u.state === 'updated'
-                  ? { tone: 'pill--ok', label: `已更新${u.target_version ? ` ${u.target_version}` : ''}` }
-                  : { tone: 'pill--err', label: '更新失败' };
+                  ? { tone: 'pill--ok', label: `已更新${u.target_version ? ` ${u.target_version}` : ''}`, title: undefined }
+                  : { tone: 'pill--err', label: '更新失败', title: u.error || undefined };
         return (
           <div className="cell-stack client-version-cell">
             <span className="mono">{c.version || '—'}</span>
             {pill && (
-              <span
-                className={`pill client-update-pill ${pill.tone}`}
-                title={u?.state === 'failed' && u.error ? u.error : undefined}
-              >
+              <span className={`pill client-update-pill ${pill.tone}`.trim()} title={pill.title}>
                 {active && <span className="spinner" style={{ width: 9, height: 9, borderWidth: 1.5 }} />}
                 {pill.label}
               </span>
@@ -323,18 +329,21 @@ export function Clients() {
         const active = u?.state === 'requested' || u?.state === 'updating';
         const failed = u?.state === 'failed';
         const busy = active || rowBusy === c.id;
+        const showUpdate = !active && !isVersionUpToDate(c.version, latest);
         return (
           <div className="row-actions client-row-actions">
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm client-update-btn"
-              disabled={busy}
-              title={failed ? u?.error || '上次更新失败，点击重试' : '向该客户端下发更新'}
-              onClick={() => void runClientUpdate(c)}
-            >
-              <RefreshCw size={12} className={busy ? 'ver-spin' : undefined} />
-              更新
-            </button>
+            {showUpdate && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm client-update-btn"
+                disabled={busy}
+                title={failed ? u?.error || '上次更新失败，点击重试' : '向该客户端下发更新'}
+                onClick={() => void runClientUpdate(c)}
+              >
+                <RefreshCw size={12} className={busy ? 'ver-spin' : undefined} />
+                更新
+              </button>
+            )}
             <button type="button" className="btn btn-icon" title="客户端配置（服务端下发）" onClick={() => openConfig(c)}>
               <Settings2 size={15} />
             </button>
@@ -360,8 +369,8 @@ export function Clients() {
               type="button"
               className="btn btn-ghost btn-sm client-update-all"
               onClick={() => void runUpdateAll()}
-              disabled={allUpdating || clients.length === 0}
-              title="向所有在线客户端下发更新"
+              disabled={allUpdating || clients.length === 0 || allOnlineLatest}
+              title={allOnlineLatest ? `所有在线客户端都已是最新（v${normVersion(latest)}）` : '向所有在线客户端下发更新'}
             >
               {allUpdating ? <span className="spinner" style={{ width: 12, height: 12, borderWidth: 1.5 }} /> : <RefreshCw size={14} />}
               全部更新

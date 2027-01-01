@@ -383,7 +383,7 @@ impl State {
     fn tunnel_local(&self, name: &str) -> Option<String> {
         self.tunnels
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(name)
             .map(|t| t.local.clone())
     }

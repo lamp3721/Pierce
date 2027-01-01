@@ -140,37 +140,24 @@ async fn handle_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<ServerSt
         return;
     };
     let sni_opt = if sni.is_empty() { None } else { Some(sni) };
-    dispatch_by_host(Box::new(tls_stream), sni_opt, peer.ip(), state).await;
+    dispatch(Box::new(tls_stream), sni_opt, "https", peer.ip(), state).await;
 }
 
-async fn handle_plain(mut stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
-    let active = state.active();
-    let mut buf = BytesMut::with_capacity(4096);
-    if sniff::read_http_head(&mut stream, &mut buf, sniff::SNIFF_TIMEOUT)
-        .await
-        .is_none()
-    {
-        return;
-    }
-    let host = sniff::parse_host_header(&buf).unwrap_or_default();
-    let path = sniff::parse_request_path(&buf).unwrap_or_else(|| "/".to_string());
-    let entry = active.routes.lookup(&host, &path).cloned();
-    let public = PrefixedStream::new(buf.freeze(), Box::new(stream));
-    match entry {
-        Some(e) if e.is_http() => forward::serve_l7(public, state, None, "http", peer.ip()).await,
-        Some(e) => passthrough(public, e, state, true).await,
-        None => {
-            let mut public = public;
-            sniff::write_404(&mut public).await;
-        }
-    }
+async fn handle_plain(stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
+    dispatch(Box::new(stream), None, "http", peer.ip(), state).await;
 }
 
-/// After TLS termination with the default cert: sniff the Host header and
-/// either forward at L7 (`mode=http`) or pass bytes through.
-async fn dispatch_by_host(
+/// Route one HTTP request by its `Host` header: sniff the head, look up the
+/// route and forward at L7 (`mode=http`), relay raw bytes (`mode=https`/`tcp`)
+/// or answer 404.
+///
+/// Both ways of arriving at an HTTP request use this: a plaintext one on the
+/// gateway port (`handle_plain`) and one decrypted with the default cert after
+/// TLS termination (`handle_tls` unknown-SNI branch).
+async fn dispatch(
     mut io: Box<dyn Stream>,
     sni: Option<String>,
+    tls_scheme: &'static str,
     peer_ip: IpAddr,
     state: Arc<ServerState>,
 ) {
@@ -187,7 +174,7 @@ async fn dispatch_by_host(
     let entry = active.routes.lookup(&host, &path).cloned();
     let public = PrefixedStream::new(buf.freeze(), io);
     match entry {
-        Some(e) if e.is_http() => forward::serve_l7(public, state, sni, "https", peer_ip).await,
+        Some(e) if e.is_http() => forward::serve_l7(public, state, sni, tls_scheme, peer_ip).await,
         Some(e) => passthrough(public, e, state, true).await,
         None => {
             let mut public = public;
@@ -196,38 +183,55 @@ async fn dispatch_by_host(
     }
 }
 
+/// Borrow a work connection for `tunnel` and move bytes until either side
+/// closes or `cancel` fires. No HTTP parsing, no rewriting, no idle timeout.
+///
+/// Shared by `mode=https` / `mode=tcp` passthrough and the exclusive
+/// `mode=port` listener, which differ only in how they fail: when the attach
+/// fails the error counter is bumped and the untouched `public` stream is
+/// handed back so the caller can answer in its own dialect (HTTP 502 on the
+/// gateway, plain close on a port listener).
+pub(crate) async fn serve_raw(
+    state: &Arc<ServerState>,
+    client_id: &str,
+    tunnel: &str,
+    mode: &str,
+    public: PrefixedStream,
+) -> Option<PrefixedStream> {
+    let stats = state.stats.get_or_create(tunnel);
+    let _guard = stats.stream_guard();
+    let borrowed = match state.acquire_live(client_id, tunnel, mode).await {
+        Ok(b) => b,
+        Err(e) => {
+            stats.errors.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(error = %e, tunnel, "attach failed");
+            return Some(public);
+        }
+    };
+    state.maybe_replenish(client_id, false);
+    let crate::server::pool::Borrowed { io, lease, cancel } = borrowed;
+    if let Err(e) = relay(public, io, cancel, stats.clone()).await {
+        tracing::debug!(error = %e, tunnel, "passthrough ended");
+    }
+    drop(lease);
+    state.maybe_replenish(client_id, false);
+    None
+}
+
 /// `mode=https` / `mode=tcp`: one browser connection borrows one work connection
-/// and the bytes flow untouched in both directions. No HTTP parsing, no
-/// rewriting, no idle timeout, `requests` stays 0.
+/// and the bytes flow untouched in both directions. `requests` stays 0.
 async fn passthrough(
     public: PrefixedStream,
     entry: RouteEntry,
     state: Arc<ServerState>,
     http_fallback: bool,
 ) {
-    let stats = state.stats.get_or_create(&entry.tunnel);
-    let _guard = stats.stream_guard();
-    let borrowed = match state
-        .acquire_live(&entry.client_id, &entry.tunnel, &entry.mode)
-        .await
+    if let Some(mut leftover) =
+        serve_raw(&state, &entry.client_id, &entry.tunnel, &entry.mode, public).await
     {
-        Ok(b) => b,
-        Err(e) => {
-            stats.errors.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(error = %e, tunnel = %entry.tunnel, "attach failed");
-            if http_fallback {
-                // §10 ruling 8: a failed attach maps to HTTP 502.
-                let mut public = public;
-                sniff::write_simple_response(&mut public, "502 Bad Gateway", "bad gateway\n").await;
-            }
-            return;
+        if http_fallback {
+            // §10 ruling 8: a failed attach maps to HTTP 502.
+            sniff::write_simple_response(&mut leftover, "502 Bad Gateway", "bad gateway\n").await;
         }
-    };
-    state.maybe_replenish(&entry.client_id, false);
-    let crate::server::pool::Borrowed { io, lease, cancel } = borrowed;
-    if let Err(e) = relay(public, io, cancel, stats.clone()).await {
-        tracing::debug!(error = %e, tunnel = %entry.tunnel, "passthrough ended");
     }
-    drop(lease);
-    state.maybe_replenish(&entry.client_id, false);
 }

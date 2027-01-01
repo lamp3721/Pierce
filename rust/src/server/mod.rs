@@ -390,9 +390,6 @@ impl ServerState {
             client_ids: client_ids.clone(),
         });
 
-        // --- swap config --------------------------------------------------
-        *self.active.write().unwrap_or_else(|e| e.into_inner()) = active.clone();
-
         // --- stats + pools ------------------------------------------------
         let names: Vec<String> = cfg.tunnels.iter().map(|t| t.name.clone()).collect();
         self.stats.sync(&names);
@@ -442,54 +439,85 @@ impl ServerState {
             desired_ports.push((t.name.clone(), addr, t.client_id.clone()));
         }
         {
-            let old = {
+            let mut old = {
                 let mut l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut l.ports)
             };
             let mut kept: HashMap<String, PortListener> = HashMap::new();
-            let mut stopping: Vec<PortListener> = Vec::new();
-            for (name, pl) in old {
-                let same = desired_ports
-                    .iter()
-                    .any(|(n, a, _)| *n == name && *a == pl.addr);
-                if same {
-                    kept.insert(name, pl);
-                } else {
-                    stopping.push(pl);
-                }
-            }
-            for pl in stopping {
-                pl.cancel.cancel();
-                let _ = pl.handle.await;
-            }
+            // (name, addr, client_id, listener this tunnel ran before)
+            let mut pending: Vec<(String, String, String, Option<PortListener>)> = Vec::new();
             for (name, addr, client_id) in desired_ports {
-                if kept.contains_key(&name) {
-                    continue;
+                match old.remove(&name) {
+                    // Same address: keep the running listener untouched.
+                    Some(pl) if pl.addr == addr => {
+                        kept.insert(name, pl);
+                    }
+                    old_pl => pending.push((name, addr, client_id, old_pl)),
                 }
+            }
+            // Bind the new address FIRST. Only once it is bound is the old
+            // listener of that tunnel stopped, so a failed bind leaves the
+            // previous listener (and its port) serving instead of leaving the
+            // tunnel with no listener at all.
+            let mut failed: Vec<(String, String, String, Option<PortListener>, std::io::Error)> =
+                Vec::new();
+            for (name, addr, client_id, old_pl) in pending {
                 match ports::bind_port_listener(&addr) {
                     Ok(listener) => {
-                        let cancel = CancellationToken::new();
-                        let handle = ports::spawn_port_listener(
-                            listener,
-                            self.clone(),
-                            name.clone(),
-                            client_id,
-                            cancel.clone(),
-                        );
-                        tracing::info!(tunnel = %name, %addr, "port tunnel listening");
-                        kept.insert(
-                            name,
-                            PortListener {
-                                addr,
-                                cancel,
-                                handle,
-                            },
-                        );
+                        let spawned = self.spawn_port(name.clone(), addr, client_id, listener);
+                        tracing::info!(tunnel = %name, addr = %spawned.addr, "port tunnel listening");
+                        if let Some(pl) = old_pl {
+                            // The replacement is up; retire the replaced one.
+                            pl.cancel.cancel();
+                            let _ = pl.handle.await;
+                        }
+                        kept.insert(name, spawned);
+                    }
+                    Err(e) => failed.push((name, addr, client_id, old_pl, e)),
+                }
+            }
+            // A bind can lose to one of *our own* listeners that is about to
+            // be stopped (two port tunnels swapping ports in one apply): stop
+            // that listener and retry once. Any other failure keeps the old
+            // listener of the tunnel serving and records `bind_failed`.
+            for (name, addr, client_id, old_pl, err) in failed {
+                let owner = old
+                    .iter()
+                    .find(|(_, pl)| pl.addr == addr)
+                    .map(|(n, _)| n.clone());
+                let attempt = match owner {
+                    Some(owner) => {
+                        if let Some(pl) = old.remove(&owner) {
+                            pl.cancel.cancel();
+                            let _ = pl.handle.await;
+                        }
+                        ports::bind_port_listener(&addr)
+                    }
+                    None => Err(err),
+                };
+                match attempt {
+                    Ok(listener) => {
+                        let spawned = self.spawn_port(name.clone(), addr, client_id, listener);
+                        tracing::info!(tunnel = %name, addr = %spawned.addr, "port tunnel listening");
+                        if let Some(pl) = old_pl {
+                            pl.cancel.cancel();
+                            let _ = pl.handle.await;
+                        }
+                        kept.insert(name, spawned);
                     }
                     Err(e) => {
-                        port_errors.insert(name, format!("bind_failed: {e}"));
+                        port_errors.insert(name.clone(), format!("bind_failed: {e}"));
+                        if let Some(pl) = old_pl {
+                            // Still serving its previous port.
+                            kept.insert(name, pl);
+                        }
                     }
                 }
+            }
+            // Tunnels that vanished (removed, disabled or no longer port mode).
+            for (_, pl) in old {
+                pl.cancel.cancel();
+                let _ = pl.handle.await;
             }
             let mut l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
             l.ports = kept;
@@ -501,6 +529,11 @@ impl ServerState {
                 pe.insert(k.clone(), v.clone());
             }
         }
+
+        // --- swap config --------------------------------------------------
+        // After the ports section: a failed apply must not swap a configuration
+        // that has no listener behind it into `active`.
+        *self.active.write().unwrap_or_else(|e| e.into_inner()) = active.clone();
 
         // --- listeners ----------------------------------------------------
         if let Some(l) = new_gw {
@@ -591,6 +624,24 @@ impl ServerState {
             }
         }
         Ok(port_errors)
+    }
+
+    /// Spawn the accept loop for one `mode=port` listener and wrap its handle.
+    fn spawn_port(
+        self: &Arc<Self>,
+        name: String,
+        addr: String,
+        client_id: String,
+        listener: TcpListener,
+    ) -> PortListener {
+        let cancel = CancellationToken::new();
+        let handle =
+            ports::spawn_port_listener(listener, self.clone(), name, client_id, cancel.clone());
+        PortListener {
+            addr,
+            cancel,
+            handle,
+        }
     }
 
     async fn replace_listener(
