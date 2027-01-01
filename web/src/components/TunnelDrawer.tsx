@@ -558,7 +558,9 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
               {errors.domains ? (
                 <div className="field-error">{errors.domains}</div>
               ) : (
-                <span className="hint">匹配忽略大小写与端口；同一域名多条隧道时按最长 path_prefix 命中</span>
+                <span className="hint">
+                  匹配忽略大小写与端口；同一域名多条隧道时按最长 path_prefix 命中；同一域名可再建一条隧道，用不同模式把 HTTP 与 HTTPS 分到内网不同端口（如 https→:80、tcp→:443）
+                </span>
               )}
             </div>
           )}

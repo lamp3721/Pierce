@@ -264,6 +264,7 @@ host: 小写、去端口、去尾点 → 精确域名 → 通配 *.example.com�
 - 通配只匹配左侧**单标签**：`*.example.com` 命中 `a.example.com`，不命中 `a.b.example.com`（protocol §13 裁定 10）。
 - `path_prefix` 按**路径段边界**匹配（`/api` 命中 `/api`、`/api/x`，不命中 `/apifoo`）；仅 `mode=http` 生效。
 - 命中 `mode=https`/`http` 但无证书且无 `default_cert` → TLS 无法握手 → 断开；有 `default_cert` → 终止后按 Host 再路由，仍不匹配 → 404。
+- **同一域名可同时挂 `mode=tcp`（443 TLS 透传）与 `mode=https`/`http`（80 终止后直通/L7）**：TLS 连接优先取 tcp 条目（SNI 透传）；明文 HTTP 连接优先取非 tcp 条目（http/https 内再按 `path_prefix`）。该域名下存在任何非 tcp 条目时，明文路径不匹配直接回 404、不回落 tcp（避免把明文请求写进内网 443 的 TLS 端口）；只有该域名下全部条目都是 tcp 时才回落到 tcp 裸字节直通。
 - 路由表是 `apply` 时重建的**不可变快照**（`ArcSwap`），热路径无锁。
 - 明文入口直通模式必须**把已读的字节原样吐回**（读请求行时已经消费了首包），不能重新序列化。
 

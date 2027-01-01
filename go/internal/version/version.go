@@ -11,7 +11,7 @@ package version
 
 // Version is the control-plane (server) release version, i.e. the release tag
 // with a leading "v". It drives self-updates of pierce-server.
-var Version = "v2.4.3"
+var Version = "v2.4.4"
 
 // ClientVersion is the pierce-client release version. It is the single source of
 // truth for the client package name and for the client update directive, and it

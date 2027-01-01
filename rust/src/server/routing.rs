@@ -117,33 +117,92 @@ impl RouteTable {
         RouteTable { exact, wildcard }
     }
 
-    fn best<'a>(list: &'a [RouteEntry], path: &str) -> Option<&'a RouteEntry> {
+    fn best_where<'a>(
+        list: &'a [RouteEntry],
+        path: &str,
+        accept: impl Fn(&RouteEntry) -> bool,
+    ) -> Option<&'a RouteEntry> {
         list.iter().find(|e| {
             // `path_prefix` only applies to mode=http (§10 ruling 10).
-            !e.is_http() || path_matches(&e.path_prefix, path)
+            accept(e) && (!e.is_http() || path_matches(&e.path_prefix, path))
         })
     }
 
-    /// Route `(host, path)` → best tunnel. Exact domain wins over wildcards;
-    /// within a domain the longest matching `path_prefix` wins.
-    pub fn lookup(&self, host: &str, path: &str) -> Option<&RouteEntry> {
+    fn lookup_where<'a>(
+        &'a self,
+        host: &str,
+        path: &str,
+        accept: impl Fn(&RouteEntry) -> bool + Copy,
+    ) -> Option<&'a RouteEntry> {
         let host = normalize_host(host);
         if host.is_empty() {
             return None;
         }
         if let Some(list) = self.exact.get(&host) {
-            if let Some(e) = Self::best(list, path) {
+            if let Some(e) = Self::best_where(list, path, accept) {
                 return Some(e);
             }
         }
         for cand in wildcard_candidates(&host) {
             if let Some(list) = self.wildcard.get(&cand) {
-                if let Some(e) = Self::best(list, path) {
+                if let Some(e) = Self::best_where(list, path, accept) {
                     return Some(e);
                 }
             }
         }
         None
+    }
+
+    /// Route `(host, path)` → best tunnel. Exact domain wins over wildcards;
+    /// within a domain the longest matching `path_prefix` wins.
+    ///
+    /// TLS routing (`mode=tcp` first) lives in the gateway; this table order is
+    /// only the prefix/domain preference.
+    pub fn lookup(&self, host: &str, path: &str) -> Option<&RouteEntry> {
+        self.lookup_where(host, path, |_| true)
+    }
+
+    /// Does this host (exact or any wildcard candidate) declare any tunnel
+    /// that is not `mode=tcp`?
+    fn has_non_tcp(&self, host: &str) -> bool {
+        let host = normalize_host(host);
+        if host.is_empty() {
+            return false;
+        }
+        if let Some(list) = self.exact.get(&host) {
+            if list.iter().any(|e| !e.is_tcp()) {
+                return true;
+            }
+        }
+        for cand in wildcard_candidates(&host) {
+            if let Some(list) = self.wildcard.get(&cand) {
+                if list.iter().any(|e| !e.is_tcp()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Plaintext (non-TLS) routing: prefer entries that are **not** `mode=tcp`.
+    ///
+    /// The same host may carry `mode=tcp` (TLS passthrough to the internal 443)
+    /// next to `mode=https`/`http` (terminated/plaintext to the internal 80).
+    /// A plaintext HTTP request must go to the non-tcp entry, otherwise it
+    /// would be written into an internal TLS port.
+    ///
+    /// If the host declares **any** non-tcp tunnel but the request path matches
+    /// none of them, the result is `None` (404) — never a fallback to tcp. Only
+    /// a host whose tunnels are all `tcp` falls back to the full table, keeping
+    /// the existing "plain bytes straight to a tcp tunnel" contract.
+    pub fn lookup_plain(&self, host: &str, path: &str) -> Option<&RouteEntry> {
+        if let Some(e) = self.lookup_where(host, path, |e| !e.is_tcp()) {
+            return Some(e);
+        }
+        if self.has_non_tcp(host) {
+            return None;
+        }
+        self.lookup(host, path)
     }
 
     /// All entries registered for a host (exact first, then wildcards).
@@ -274,6 +333,91 @@ mod tests {
             "web"
         );
         assert_eq!(table.lookup("raw.example.com", "/").unwrap().tunnel, "raw");
+    }
+
+    #[test]
+    fn plaintext_prefers_https_over_tcp_for_the_same_host() {
+        let table = RouteTable::build(&[
+            tunnel("tls", "tcp", &["app.example.com"], ""),
+            tunnel("web", "https", &["app.example.com"], "/"),
+        ]);
+        // A plaintext request must never be written into the internal TLS port.
+        let e = table.lookup_plain("app.example.com", "/").unwrap();
+        assert_eq!(e.tunnel, "web");
+        assert!(!e.is_tcp());
+        // TLS path (gateway picks the tcp entry from entries_for_host) unchanged.
+        let entries = table.entries_for_host("app.example.com");
+        assert_eq!(entries.iter().find(|e| e.is_tcp()).unwrap().tunnel, "tls");
+    }
+
+    #[test]
+    fn plaintext_prefers_http_over_tcp_and_keeps_prefix_routing() {
+        let table = RouteTable::build(&[
+            tunnel("tls", "tcp", &["app.example.com"], ""),
+            tunnel("root", "http", &["app.example.com"], "/"),
+            tunnel("api", "http", &["app.example.com"], "/api"),
+        ]);
+        assert_eq!(
+            table.lookup_plain("app.example.com", "/").unwrap().tunnel,
+            "root"
+        );
+        assert_eq!(
+            table
+                .lookup_plain("app.example.com", "/api/x")
+                .unwrap()
+                .tunnel,
+            "api"
+        );
+    }
+
+    #[test]
+    fn plaintext_returns_none_instead_of_tcp_when_a_non_tcp_entry_exists() {
+        let table = RouteTable::build(&[
+            tunnel("tls", "tcp", &["app.example.com"], ""),
+            tunnel("api", "http", &["app.example.com"], "/api"),
+        ]);
+        // Path matches the http entry → that entry.
+        assert_eq!(
+            table
+                .lookup_plain("app.example.com", "/api/x")
+                .unwrap()
+                .tunnel,
+            "api"
+        );
+        // Path matches no non-tcp entry: 404, never plaintext into the tcp tunnel.
+        assert!(
+            table.lookup_plain("app.example.com", "/other").is_none(),
+            "must not fall back to tcp when the host declares a non-tcp tunnel"
+        );
+        // Same rule through a wildcard candidate.
+        let wild = RouteTable::build(&[
+            tunnel("tls", "tcp", &["*.example.com"], ""),
+            tunnel("api", "http", &["*.example.com"], "/api"),
+        ]);
+        assert!(wild.lookup_plain("x.example.com", "/other").is_none());
+    }
+
+    #[test]
+    fn plaintext_falls_back_to_tcp_when_it_is_the_only_tunnel() {
+        let table = RouteTable::build(&[tunnel("ssh", "tcp", &["ssh.example.com"], "")]);
+        let e = table.lookup_plain("ssh.example.com", "/anything").unwrap();
+        assert_eq!(e.tunnel, "ssh");
+        assert!(
+            e.is_tcp(),
+            "plain bytes still pass through to the only tcp tunnel"
+        );
+    }
+
+    #[test]
+    fn plaintext_keeps_tls_preference_for_wildcards_too() {
+        let table = RouteTable::build(&[
+            tunnel("tls", "tcp", &["*.example.com"], ""),
+            tunnel("web", "https", &["*.example.com"], "/"),
+        ]);
+        assert_eq!(
+            table.lookup_plain("x.example.com", "/").unwrap().tunnel,
+            "web"
+        );
     }
 
     #[test]

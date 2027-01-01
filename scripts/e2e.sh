@@ -345,6 +345,9 @@ mk() { curl -s -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: applicati
 mk "{\"name\":\"web1\",\"client_id\":\"$CID\",\"mode\":\"https\",\"domains\":[\"app.example.com\"],\"path_prefix\":\"/\",\"local\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
 mk "{\"name\":\"api\",\"client_id\":\"$CID\",\"mode\":\"http\",\"domains\":[\"api.example.com\"],\"path_prefix\":\"/\",\"local\":\"127.0.0.1:19002\",\"enabled\":true}" >/dev/null
 mk "{\"name\":\"ssh\",\"client_id\":\"$CID\",\"mode\":\"tcp\",\"domains\":[\"ssh.example.com\"],\"local\":\"127.0.0.1:19003\",\"enabled\":true}" >/dev/null
+# 同一域名两条隧道：明文 HTTP 走 https 模式条目（内网 19001），TLS 走 tcp 透传（内网 19003）。
+mk "{\"name\":\"dual-web\",\"client_id\":\"$CID\",\"mode\":\"https\",\"domains\":[\"dual.example.com\"],\"path_prefix\":\"/\",\"local\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
+mk "{\"name\":\"dual-tls\",\"client_id\":\"$CID\",\"mode\":\"tcp\",\"domains\":[\"dual.example.com\"],\"local\":\"127.0.0.1:19003\",\"enabled\":true}" >/dev/null
 mk "{\"name\":\"nas-http\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":$PORT_TUNNEL,\"local\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
 curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c 'import sys,json;[print("  tunnel:",t["name"],t["mode"],t["bind_port"] or "",t["domains"]) for t in json.load(sys.stdin)["tunnels"]]'
 
@@ -493,6 +496,12 @@ check "http 模式（TLS，18444）：→ WEB2" "WEB2-OK" "$R"
 
 R=$(curl -sk --max-time 5 --resolve "ssh.example.com:18444:127.0.0.1" "https://ssh.example.com:18444/" | head -c 200)
 check "tcp 模式：SNI 透传（TLS 由内网 s_server 终止）" "s_server" "$R"
+
+R=$(curl -s --max-time 5 -H 'Host: dual.example.com' "http://127.0.0.1:18091/")
+check "同域名双隧道：明文 HTTP → https 模式条目（内网 19001）" "WEB1-OK" "$R"
+
+R=$(curl -sk --max-time 5 --resolve "dual.example.com:18444:127.0.0.1" "https://dual.example.com:18444/" | head -c 200)
+check "同域名双隧道：TLS 走 tcp 透传（内网 19003）" "s_server" "$R"
 
 R=$(curl -s --max-time 5 "http://127.0.0.1:$PORT_TUNNEL/")
 check "port 模式：独占端口直达 → WEB1" "WEB1-OK" "$R"

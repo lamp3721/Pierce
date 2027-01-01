@@ -128,6 +128,8 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 
 路由匹配：域名忽略大小写、去端口、支持 `*.example.com`（最长后缀优先）；同一域名多条时取最长 `path_prefix`（仅 `mode=http` 生效）。
 
+同一域名可同时挂 `mode=tcp`（TLS 透传到内网 443）与 `mode=https` / `mode=http`（终止后到内网 80）：**TLS 连接走 tcp 条目，明文 HTTP 连接走非 tcp 条目**（http/https 间再按 `path_prefix` 选最长）。若该域名下**存在任何非 tcp 隧道**（http/https），路径不匹配时明文请求直接回 **404**，不回落 tcp（避免把明文写进内网 443 的 TLS 端口）；只有该域名下**全部隧道都是 tcp** 时，明文才回落到 tcp 裸字节直通。
+
 ### `mode=https` / `mode=tcp`（直通）规则
 - 每条浏览器连接借一条 work 连接（绑定直连：就绪池取 → 直接转发；多隧道：空闲池取 → 发 ATTACH 后**不等确认**立即转发），之后**双向裸字节转发**（Linux 优先 splice），不改写任何字节。
 - keep-alive 由浏览器 ↔ 内网端到端保持：浏览器连接开着，work 连接就跟着复用；任一侧关闭/出错 → 关闭 work 连接（客户端自动补池）。

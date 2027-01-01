@@ -259,7 +259,9 @@ async fn dispatch(
     }
     let host = sniff::parse_host_header(&buf).unwrap_or_default();
     let path = sniff::parse_request_path(&buf).unwrap_or_else(|| "/".to_string());
-    let entry = active.routes.lookup(&host, &path).cloned();
+    // Plaintext HTTP: prefer a non-`tcp` tunnel for this host (the same domain
+    // may also have a tcp tunnel for TLS passthrough on 443).
+    let entry = active.routes.lookup_plain(&host, &path).cloned();
     let public = PrefixedStream::new(buf.freeze(), io);
     match entry {
         Some(e) if e.is_http() => forward::serve_l7(public, state, sni, tls_scheme, peer_ip).await,
