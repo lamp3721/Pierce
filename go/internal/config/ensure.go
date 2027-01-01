@@ -65,7 +65,7 @@ func renderDefaultConfig(c *Config) string {
 	var b []byte
 	b = append(b, "# pierced configuration.\n"...)
 	b = append(b, "# 首次启动自动生成；已存在的文件永远不会被覆盖。\n"...)
-	b = append(b, "# 所有字段都可用同名 PIERCE_* 环境变量覆盖。\n\n"...)
+	b = append(b, "# 所有项都可用对应的 PIERCE_* 环境变量覆盖（更新项见 [update] 表注释）。\n\n"...)
 
 	lines := []struct {
 		key, value, comment string
@@ -84,17 +84,37 @@ func renderDefaultConfig(c *Config) string {
 		{"heartbeat_sec", intv(c.HeartbeatSec), "控制连接心跳间隔（秒）"},
 		{"web_dir", str(c.WebDir), "控制台静态产物目录（SPA 回退 index.html）；相对路径按本配置文件所在目录解析（默认 ./web）"},
 		{"port_range", str(c.PortRange), "可选：port 模式 bind_port 允许范围，留空 = 不限（如 10000-20000）；tunnel/public 入口与控制台端口始终保留"},
-		{"update_url", str(c.UpdateURL), "版本清单 URL；留空 = 关闭自动更新，非空必须是 https"},
-		{"update_interval_sec", intv(c.UpdateIntervalSec), "自动更新检查周期（秒），最小 60"},
-		{"update_timeout_sec", intv(c.UpdateTimeoutSec), "清单拉取/校验/健康检查的总超时（秒）；下载单次尝试的兜底上限为其 ×6"},
-		{"update_stall_timeout_sec", intv(c.UpdateStallTimeoutSec), "下载静默（无字节）超时（秒）：连续这么久没读到任何字节才取消本次尝试，有进展就重置"},
-		{"update_keep_backups", intv(c.UpdateKeepBackups), "保留上一版 .bak 的个数，默认 1 以便回滚"},
-		{"update_check_insecure", bool(c.UpdateCheckInsecure), "true 时跳过清单/下载的 TLS 校验（仅自签内网测试用）"},
-		{"update_dir", str(c.UpdateDir), "自托管更新包目录：放进 pierce-server-<版本>-<target>.tar.gz 可离线自更新服务端，放进 pierce-client-<版本>-<target>.tar.gz 则客户端直接从本服务下载；相对路径按本配置文件所在目录解析（默认 ./update，留空则关闭自托管）"},
-		{"update_base_url", str(c.UpdateBaseURL), "本服务对外基础 URL（如 https://pierce.example.com），用于拼自托管下载地址；留空则按请求的 scheme+Host 自动推导"},
 	}
 
 	for i, l := range lines {
+		if i > 0 {
+			b = append(b, '\n')
+		}
+		b = append(b, l.key...)
+		b = append(b, " = "...)
+		b = append(b, l.value...)
+		b = append(b, "   # "...)
+		b = append(b, l.comment...)
+		b = append(b, '\n')
+	}
+
+	// Update policy lives in its own [update] table (the flat update_* keys are
+	// still accepted for backward compatibility).
+	b = append(b, "\n\n# 更新配置（一份专门的块；旧的平铺 update_* 键仍向后兼容，同一项两处都写时本表优先）\n"...)
+	b = append(b, "[update]\n"...)
+	updateLines := []struct {
+		key, value, comment string
+	}{
+		{"url", str(c.UpdateURL), "版本清单 URL；留空 = 关闭自动更新，非空必须是 https"},
+		{"dir", str(c.UpdateDir), "自托管更新包目录：放进 pierce-server-<版本>-<target>.tar.gz 可离线自更新服务端，放进 pierce-client-<版本>-<target>.tar.gz 则客户端直接从本服务下载；相对路径按本配置文件所在目录解析（默认 ./update，留空则关闭自托管）"},
+		{"base_url", str(c.UpdateBaseURL), "本服务对外基础 URL（如 https://pierce.example.com），用于拼自托管下载地址；留空则按请求的 scheme+Host 自动推导"},
+		{"interval_sec", intv(c.UpdateIntervalSec), "自动更新检查周期（秒），范围 60-86400"},
+		{"timeout_sec", intv(c.UpdateTimeoutSec), "清单拉取/校验/健康检查的总超时（秒），范围 1-3600；下载单次尝试的兜底上限为其 ×6"},
+		{"stall_timeout_sec", intv(c.UpdateStallTimeoutSec), "下载静默（无字节）超时（秒），范围 1-600：连续这么久没读到任何字节才取消本次尝试，有进展就重置"},
+		{"keep_backups", intv(c.UpdateKeepBackups), "保留上一版 .bak 的个数，范围 0-10，默认 1 以便回滚"},
+		{"insecure", bool(c.UpdateCheckInsecure), "true 时跳过清单/下载的 TLS 校验（仅自签内网测试用）"},
+	}
+	for i, l := range updateLines {
 		if i > 0 {
 			b = append(b, '\n')
 		}

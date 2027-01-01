@@ -386,7 +386,12 @@ Settings = { tunnel_listen:string[], public_listen:string[],
              port_range:string, heartbeat_sec:number,
              update_dir:string,        // 自托管更新包目录（绝对路径；相对路径按配置文件目录解析后落库）
              update_base_url:string,   // 对外基础 URL，可空（空 = 按请求 scheme+Host 推导）
-             update_url:string }       // 清单 URL，可空（空 = 关闭）；非空必须 https
+             update_url:string,        // 清单 URL，可空（空 = 关闭）；非空必须 https
+             update_interval_sec:number,      // 检查周期，60–86400
+             update_timeout_sec:number,       // 总超时（清单/校验/健康检查），1–3600
+             update_stall_timeout_sec:number, // 下载静默超时，1–600
+             update_keep_backups:number,      // 备份个数，0–10
+             update_check_insecure:boolean }  // 跳过 TLS 校验；只影响更新下载/清单
 VersionStatus = { state:"idle"|"checking"|"updating"|"updated"|"failed"|"rolled_back",
                   current_version:string, latest_version:string,   // 服务端版本
                   latest_client_version:string,                     // 当前可下发的客户端版本（无则空串）
@@ -407,7 +412,7 @@ Overview = { server:{uptime_sec:number,
 静态资源：`GET /` 及非 `/api` 路径返回 `web/dist`（SPA 回退 index.html）。
 
 **配置的唯一入口是控制台**：`pierced.toml` 只放启动所需的最小项（`listen`、`data_dir`、`rust_bin`、`web_dir`、首次启动的 `admin_*`）；
-其余运行参数（`tunnel_listen`、`public_listen`、池参数、`port_range`、`heartbeat_sec`、`update_dir`、`update_base_url`、`update_url`）在控制台「设置」里改，写 SQLite 后立刻 `apply`（`update_*` 三项在下一个请求即生效：`/update` 清单与文件直接读生效值，updater 的本地包判定同步更新）。
+其余运行参数（`tunnel_listen`、`public_listen`、池参数、`port_range`、`heartbeat_sec`、以及整块更新设置 `update_dir`/`update_base_url`/`update_url`/`update_interval_sec`/`update_timeout_sec`/`update_stall_timeout_sec`/`update_keep_backups`/`update_check_insecure`）在控制台「设置」里改，写 SQLite 后立刻生效：前一组热 `apply` 到数据面，更新设置直接 `Configure` 到更新器（URL/目录/周期/超时/静默超时/备份数/TLS 校验全部即时生效，开关更新源会自动起停检查循环）。
 `pierced.toml` 里的同名字段只作为首次启动的默认值（settings 表为空时采用）。
 
 ---
@@ -466,13 +471,18 @@ http_idle_per_tunnel = 32
 port_range      = ""            # kind=port 允许的端口范围（如 "10000-20000"，留空 = 不限制）
 heartbeat_sec   = 15
 web_dir         = "../web/dist"
-update_url          = "https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json"
-update_interval_sec = 3600
-update_timeout_sec  = 300
-update_keep_backups = 1
-update_check_insecure = false
-update_dir          = "./update"   # 自托管更新包目录（相对本配置所在目录）；留空 = 关闭自托管
-update_base_url     = ""           # 对外基础 URL；留空按请求 scheme+Host 推导
+
+# 更新配置（专用 [update] 表；键名去掉 update_ 前缀。旧的平铺 update_* 键仍向后兼容，
+# 同一项两处都写时本表优先并打 warn）
+[update]
+url               = "https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json"
+dir               = "./update"   # 自托管更新包目录（相对本配置所在目录）；留空 = 关闭自托管
+base_url          = ""           # 对外基础 URL；留空按请求 scheme+Host 推导
+interval_sec      = 3600         # 检查周期，60-86400
+timeout_sec       = 300          # 清单/校验/健康检查总超时，1-3600
+stall_timeout_sec = 60           # 下载静默（无字节）超时，1-600
+keep_backups      = 1            # 保留多少版 .bak，0-10
+insecure          = false        # true = 跳过更新下载/清单的 TLS 校验（仅自签测试）
 ```
 
 ### 从 v2.0 旧入口配置迁移（v2.1 破坏性变更）
@@ -591,18 +601,20 @@ https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json
 
 ### 7.2 配置项（`pierced.toml` / `PIERCE_*`）
 
-| 字段 | 默认 | 说明 |
-|---|---|---|
-| `update_url` | `https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json` | 清单 URL；**留空 `""` 关闭自动更新**；非空必须是合法 HTTPS URL |
-| `update_interval_sec` | `3600` | 检查周期（秒），最小 `60` |
-| `update_timeout_sec` | `300` | 清单拉取 / 校验 / 健康检查的总超时（秒）；单次下载尝试的兜底上限为其 ×6 |
-| `update_stall_timeout_sec` | `60` | 下载**静默**超时（秒，必须 > 0）：连续这么久没读到任何字节才取消本次下载尝试，每读到字节即重置；有进展的尝试不消耗重试额度，零进展才计（6 次零进展放弃） |
-| `update_keep_backups` | `1` | 保留 `rust_bin + ".bak"` 等历史备份个数（控制面 `pierced.bak-<旧版本>` 同样按此轮转）；默认保留上一版 `.bak` 用于回滚 |
-| `update_check_insecure` | `false` | 默认校验证书；仅自签内网测试可设 `true` 跳过 TLS 校验 |
-| `update_dir` | `./update` | 自托管更新包目录（相对路径按**配置文件所在目录**解析，不存在不报错）。把 `pierce-server-<版本>-<target>.tar.gz` 放进来即**服务端自更新本地优先**（见 §7.3）；把 `pierce-client-<版本>-<target>.tar.gz` 放进来即由 pierced 自己对外提供客户端包；留空 = 关闭自托管 |
-| `update_base_url` | `""` | pierced 对外可达的基础 URL（如 `https://pierce.example.com`），用于拼自托管下载地址；留空按当前请求的 scheme + Host 推导 |
+更新参数写在专门的 `[update]` 表里，键名去掉 `update_` 前缀；**旧的平铺 `update_*` 键继续可用**（环境变量 `PIERCE_UPDATE_*` 不变），同一项两处都写时 `[update]` 表优先并打一条 warn 提示迁移。表里出现未知键会直接报错并列出合法键。
 
-对应环境变量：`PIERCE_UPDATE_URL`（可设为空以关闭）、`PIERCE_UPDATE_INTERVAL_SEC`、`PIERCE_UPDATE_TIMEOUT_SEC`、`PIERCE_UPDATE_STALL_TIMEOUT_SEC`、`PIERCE_UPDATE_KEEP_BACKUPS`、`PIERCE_UPDATE_CHECK_INSECURE`、`PIERCE_UPDATE_DIR`、`PIERCE_UPDATE_BASE_URL`。
+| `[update]` 键 | 默认 | 说明 |
+|---|---|---|
+| `url` | `https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json` | 清单 URL；**留空 `""` 关闭自动更新**；非空必须是合法 HTTPS URL |
+| `interval_sec` | `3600` | 检查周期（秒），范围 `60–86400` |
+| `timeout_sec` | `300` | 清单拉取 / 校验 / 健康检查的总超时（秒），范围 `1–3600`；单次下载尝试的兜底上限为其 ×6 |
+| `stall_timeout_sec` | `60` | 下载**静默**超时（秒），范围 `1–600`：连续这么久没读到任何字节才取消本次下载尝试，每读到字节即重置；有进展的尝试不消耗重试额度，零进展才计（6 次零进展放弃） |
+| `keep_backups` | `1` | 保留 `rust_bin + ".bak"` 等历史备份个数，范围 `0–10`（控制面 `pierced.bak-<旧版本>` 同样按此轮转）；默认保留上一版 `.bak` 用于回滚 |
+| `insecure` | `false` | 默认校验证书；仅自签内网测试可设 `true` 跳过更新下载/清单的 TLS 校验 |
+| `dir` | `./update` | 自托管更新包目录（相对路径按**配置文件所在目录**解析，不存在不报错）。把 `pierce-server-<版本>-<target>.tar.gz` 放进来即**服务端自更新本地优先**（见 §7.3）；把 `pierce-client-<版本>-<target>.tar.gz` 放进来即由 pierced 自己对外提供客户端包；留空 = 关闭自托管 |
+| `base_url` | `""` | pierced 对外可达的基础 URL（如 `https://pierce.example.com`），用于拼自托管下载地址；留空按当前请求的 scheme + Host 推导 |
+
+对应平铺键：`update_url` / `update_dir` / `update_base_url` / `update_interval_sec` / `update_timeout_sec` / `update_stall_timeout_sec` / `update_keep_backups` / `update_check_insecure`（向后兼容）。对应环境变量：`PIERCE_UPDATE_URL`（可设为空以关闭）、`PIERCE_UPDATE_INTERVAL_SEC`、`PIERCE_UPDATE_TIMEOUT_SEC`、`PIERCE_UPDATE_STALL_TIMEOUT_SEC`、`PIERCE_UPDATE_KEEP_BACKUPS`、`PIERCE_UPDATE_CHECK_INSECURE`、`PIERCE_UPDATE_DIR`、`PIERCE_UPDATE_BASE_URL`。
 
 ### 7.3 版本比对与更新流程
 

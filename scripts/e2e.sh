@@ -987,6 +987,52 @@ else
   bad "移除地址后快照不对: $(curl -s "$API/api/overview" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["server"]["entry"])' 2>/dev/null)"
 fi
 
+say "9d. 更新设置整块可改（保存即生效 → GET 回显 → 越界 400 → 恢复）"
+ORIG_SETTINGS=$(curl -s "$API/api/settings" -H "$AUTH")
+R=$(curl -s -o "$WORK/updset.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"update_interval_sec":120,"update_timeout_sec":90,"update_stall_timeout_sec":30,"update_keep_backups":3,"update_check_insecure":false}')
+if [ "$R" = "200" ]; then ok "PUT 更新设置（interval/timeout/stall/keep/insecure）"; else bad "PUT 更新设置失败：$R $(cat "$WORK/updset.out")"; fi
+if curl -s "$API/api/settings" -H "$AUTH" | python3 -c '
+import sys,json
+s=json.load(sys.stdin)["settings"]
+sys.exit(0 if s.get("update_interval_sec")==120 and s.get("update_timeout_sec")==90
+         and s.get("update_stall_timeout_sec")==30 and s.get("update_keep_backups")==3
+         and s.get("update_check_insecure") is False else 1)
+'; then
+  ok "GET /api/settings 回显新的更新设置"
+else
+  bad "GET /api/settings 未回显更新设置: $(curl -s "$API/api/settings" -H "$AUTH" | head -c 300)"
+fi
+UPD_RANGE_OK=0
+for CASE in '{"update_interval_sec":59}|update_interval_sec' '{"update_timeout_sec":3601}|update_timeout_sec' '{"update_stall_timeout_sec":601}|update_stall_timeout_sec' '{"update_keep_backups":11}|update_keep_backups'; do
+  BODY="${CASE%%|*}"; FIELD="${CASE##*|}"
+  R=$(curl -s -o "$WORK/updset-bad.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' -d "$BODY")
+  if [ "$R" = "400" ] && grep -q "$FIELD" "$WORK/updset-bad.out"; then UPD_RANGE_OK=$((UPD_RANGE_OK+1)); fi
+done
+if [ "$UPD_RANGE_OK" = "4" ]; then
+  ok "更新设置越界返回 400 且错误信息带字段名（4 项）"
+else
+  bad "更新设置越界校验不完整（$UPD_RANGE_OK/4）: $(cat "$WORK/updset-bad.out")"
+fi
+RESTORE=$(python3 - "$ORIG_SETTINGS" <<'PY'
+import json,sys
+s=json.loads(sys.argv[1])["settings"]
+keys=("update_interval_sec","update_timeout_sec","update_stall_timeout_sec","update_keep_backups","update_check_insecure")
+print(json.dumps({k:s.get(k) for k in keys}))
+PY
+)
+R=$(curl -s -o "$WORK/updset-restore.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' -d "$RESTORE")
+if [ "$R" = "200" ] && curl -s "$API/api/settings" -H "$AUTH" | python3 -c '
+import sys,json
+s=json.load(sys.stdin)["settings"]
+want=json.loads(sys.argv[1])
+sys.exit(0 if all(s.get(k)==want.get(k) for k in want) else 1)
+' "$RESTORE"; then
+  ok "更新设置已恢复原值"
+else
+  bad "更新设置恢复失败：$R $(cat "$WORK/updset-restore.out")"
+fi
+
 say "10. 端口占用 → port_errors 只影响该隧道"
 curl -s -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
   -d "{\"kind\":\"port\",\"name\":\"clash\",\"client_id\":\"$CID\",\"bind_port\":18081,\"upstream\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null

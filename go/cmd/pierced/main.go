@@ -161,12 +161,15 @@ func run() error {
 		DataDir:              cfg.DataDir,
 	})
 	up.WatchUpdateMarker(rootCtx)
-	up.Start(rootCtx)
 
 	apiSrv := api.New(cfg, st, authMgr, sup, logger)
 	apiSrv.SetUpdater(up)
 	apiSrv.SetClientUpdates(clientUpdates)
 	apiSrv.SetLogs(ring)
+	// Stored console settings override TOML/env, so push the full update policy
+	// before the loop starts (and before any interval is armed).
+	apiSrv.SyncUpdateSettings()
+	up.Start(rootCtx)
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           apiSrv.Handler(),

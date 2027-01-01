@@ -103,10 +103,16 @@ type Updater struct {
 	client *http.Client
 	log    *slog.Logger
 
-	// Runtime-updatable sources (settings override the TOML defaults).
-	srcMu       sync.RWMutex
-	updateDir   string
-	manifestURL string
+	// Runtime-updatable settings (console settings override the TOML defaults).
+	// Guarded by srcMu; download/check paths read copies via the *Now helpers.
+	srcMu        sync.RWMutex
+	updateDir    string
+	manifestURL  string
+	interval     time.Duration
+	timeout      time.Duration
+	stallTimeout time.Duration
+	keepBackups  int
+	insecure     bool
 
 	mu         sync.Mutex
 	status     Status
@@ -123,7 +129,13 @@ type Updater struct {
 
 	runMu  sync.Mutex
 	cancel context.CancelFunc
+	// parent is the context Start was called with, kept so Configure can
+	// restart the loop when update gets enabled at runtime.
+	parent context.Context
 	wg     sync.WaitGroup
+	// retimer asks the running loop to recreate its ticker with the current
+	// interval after Configure changed it (buffered, best effort).
+	retimer chan struct{}
 }
 
 // New creates an Updater. Call Start to begin the periodic check loop.
@@ -177,14 +189,20 @@ func New(opts Options) *Updater {
 		opts.ExitFunc = os.Exit
 	}
 	return &Updater{
-		opts:        opts,
-		client:      newHTTPClient(opts.Insecure),
-		log:         log,
-		updateDir:   opts.UpdateDir,
-		manifestURL: opts.URL,
-		status:      DefaultStatus(opts.CurrentVersion, opts.URL),
-		subs:        make(map[chan Status]struct{}),
-		trigger:     make(chan struct{}, 1),
+		opts:         opts,
+		client:       newHTTPClient(opts.Insecure),
+		log:          log,
+		updateDir:    opts.UpdateDir,
+		manifestURL:  opts.URL,
+		interval:     opts.Interval,
+		timeout:      opts.Timeout,
+		stallTimeout: opts.DownloadStallTimeout,
+		keepBackups:  opts.KeepBackups,
+		insecure:     opts.Insecure,
+		status:       DefaultStatus(opts.CurrentVersion, opts.URL),
+		subs:         make(map[chan Status]struct{}),
+		trigger:      make(chan struct{}, 1),
+		retimer:      make(chan struct{}, 1),
 	}
 }
 
@@ -255,6 +273,144 @@ func (u *Updater) UpdateDir() string {
 	return u.updateDir
 }
 
+// UpdateSettings is the complete, console-editable update policy. Time values
+// are durations (stored/edited in seconds); Configure applies them live.
+type UpdateSettings struct {
+	URL          string
+	Dir          string
+	Interval     time.Duration
+	Timeout      time.Duration
+	StallTimeout time.Duration
+	KeepBackups  int
+	Insecure     bool
+}
+
+// Configure replaces the runtime update settings and applies them immediately:
+// sources/policy govern the next check/download without a restart, an interval
+// change re-arms the periodic timer, and enabling/disabling any source
+// starts/stops the loop automatically.
+func (u *Updater) Configure(s UpdateSettings) {
+	if u == nil {
+		return
+	}
+	beforeEnabled := u.Enabled()
+
+	interval := s.Interval
+	if interval <= 0 {
+		interval = time.Hour
+	}
+	timeout := s.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	stall := s.StallTimeout
+	if stall <= 0 {
+		stall = 60 * time.Second
+	}
+	keep := s.KeepBackups
+	if keep < 0 {
+		keep = 0
+	}
+
+	// Source setters keep their status/trigger behaviour.
+	u.srcMu.Lock()
+	oldInterval := u.interval
+	oldInsecure := u.insecure
+	u.interval = interval
+	u.timeout = timeout
+	u.stallTimeout = stall
+	u.keepBackups = keep
+	if oldInsecure != s.Insecure {
+		u.insecure = s.Insecure
+		u.client = newHTTPClient(s.Insecure)
+	}
+	u.srcMu.Unlock()
+
+	// Apply sources after the policy so a triggered check already sees the new
+	// timeout/stall/backup settings.
+	u.SetUpdateURL(s.URL)
+	u.SetUpdateDir(s.Dir)
+
+	// Interval changes must not wait for the old ticker to fire.
+	if oldInterval != interval {
+		u.runMu.Lock()
+		running := u.cancel != nil
+		u.runMu.Unlock()
+		if running {
+			select {
+			case u.retimer <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	afterEnabled := u.Enabled()
+	switch {
+	case !beforeEnabled && afterEnabled:
+		// The loop may not have been started yet at process startup (main calls
+		// Start right after syncing stored settings); only auto-start when a
+		// parent context is already known.
+		if parent := u.parentContext(); parent != nil {
+			u.Start(parent)
+		}
+	case beforeEnabled && !afterEnabled:
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := u.Stop(stopCtx); err != nil {
+			u.log.Warn("stop updater after disabling all sources", "err", err)
+		}
+		cancel()
+	}
+}
+
+func (u *Updater) parentContext() context.Context {
+	u.runMu.Lock()
+	defer u.runMu.Unlock()
+	return u.parent
+}
+
+func (u *Updater) intervalNow() time.Duration {
+	u.srcMu.RLock()
+	defer u.srcMu.RUnlock()
+	if u.interval <= 0 {
+		return time.Hour
+	}
+	return u.interval
+}
+
+func (u *Updater) timeoutNow() time.Duration {
+	u.srcMu.RLock()
+	defer u.srcMu.RUnlock()
+	if u.timeout <= 0 {
+		return 5 * time.Minute
+	}
+	return u.timeout
+}
+
+func (u *Updater) stallTimeoutNow() time.Duration {
+	u.srcMu.RLock()
+	defer u.srcMu.RUnlock()
+	if u.stallTimeout <= 0 {
+		return 60 * time.Second
+	}
+	return u.stallTimeout
+}
+
+func (u *Updater) keepBackupsNow() int {
+	u.srcMu.RLock()
+	defer u.srcMu.RUnlock()
+	return u.keepBackups
+}
+
+// httpClient returns the client for the current insecure setting.
+func (u *Updater) httpClient() *http.Client {
+	u.srcMu.RLock()
+	defer u.srcMu.RUnlock()
+	if u.client == nil {
+		return newHTTPClient(false)
+	}
+	return u.client
+}
+
 // TriggerCheck requests an immediate manifest check. It never blocks: repeated
 // requests are coalesced by a buffer-1 channel, and it returns false while a
 // check/update is already in progress (state=checking|updating) or one request
@@ -321,6 +477,7 @@ func (u *Updater) updateStatus(fn func(*Status)) Status {
 // Start performs an initial check and then checks every Interval until ctx is cancelled.
 func (u *Updater) Start(parent context.Context) {
 	u.runMu.Lock()
+	u.parent = parent
 	if u.cancel != nil {
 		u.runMu.Unlock()
 		return
@@ -372,12 +529,14 @@ func (u *Updater) Stop(ctx context.Context) error {
 
 func (u *Updater) run(ctx context.Context) {
 	u.CheckOnce(ctx)
-	ticker := time.NewTicker(u.opts.Interval)
+	ticker := time.NewTicker(u.intervalNow())
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-u.retimer:
+			ticker.Reset(u.intervalNow())
 		case <-ticker.C:
 			u.CheckOnce(ctx)
 		case <-u.trigger:
@@ -660,7 +819,7 @@ func (u *Updater) updateServer(ctx context.Context, manifest *Manifest, target *
 	restartErr := u.opts.Supervisor.Restart(healthCtx, u.opts.HealthTimeout)
 	cancel()
 	if restartErr == nil {
-		pruneBackups(backupPath, u.opts.KeepBackups)
+		pruneBackups(backupPath, u.keepBackupsNow())
 		now := time.Now().Unix()
 		elapsed := time.Since(start).Round(time.Millisecond)
 		u.failStreak = 0
@@ -762,7 +921,7 @@ func (u *Updater) installAttempt(ctx context.Context, manifest *Manifest, asset 
 	if err != nil {
 		return "", "", err
 	}
-	backupPath, err := installNewBinary(extracted, u.opts.BinaryPath, u.opts.KeepBackups)
+	backupPath, err := installNewBinary(extracted, u.opts.BinaryPath, u.keepBackupsNow())
 	if err != nil {
 		return "", "", err
 	}
@@ -825,7 +984,7 @@ func (u *Updater) rollback(backupPath, latestVersion, oldVersion string, newErr 
 		err := u.opts.Supervisor.Restart(healthCtx, u.opts.HealthTimeout)
 		cancel()
 		if err == nil {
-			pruneBackups(backupPath, u.opts.KeepBackups)
+			pruneBackups(backupPath, u.keepBackupsNow())
 			return nil
 		}
 		lastErr = err

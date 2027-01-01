@@ -257,7 +257,7 @@ func (u *Updater) selfReplace(newBin, oldVersion, newVersion string) error {
 	if err := copyFileAtomic(selfPath, backupPath, 0o755); err != nil {
 		return fmt.Errorf("backup pierced: %w", err)
 	}
-	pruneKeep := u.opts.KeepBackups
+	pruneKeep := u.keepBackupsNow()
 	if pruneKeep < 1 {
 		// Keep the just-created backup until the launcher confirms health;
 		// finalizeHealthy prunes it later when keep=0.

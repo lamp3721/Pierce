@@ -871,7 +871,12 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 		HTTPIdlePerTunnel: 32, PortRange: "", HeartbeatSec: 15,
 		// update_url falls back to the TOML default; the self-hosted pair is
 		// empty in the test env.
-		UpdateURL: config.DefaultUpdateURL,
+		UpdateURL:             config.DefaultUpdateURL,
+		UpdateIntervalSec:     3600,
+		UpdateTimeoutSec:      300,
+		UpdateStallTimeoutSec: 60,
+		UpdateKeepBackups:     1,
+		UpdateCheckInsecure:   false,
 	}
 	if !reflect.DeepEqual(envelope.Settings, want) {
 		t.Fatalf("GET settings = %+v, want %+v", envelope.Settings, want)
@@ -879,10 +884,15 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 
 	// PUT a subset: unspecified fields stay unchanged.
 	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
-		"pool_target":   64,
-		"pool_low":      16,
-		"port_range":    "10000-20000",
-		"heartbeat_sec": 20,
+		"pool_target":              64,
+		"pool_low":                 16,
+		"port_range":               "10000-20000",
+		"heartbeat_sec":            20,
+		"update_interval_sec":      120,
+		"update_timeout_sec":       90,
+		"update_stall_timeout_sec": 30,
+		"update_keep_backups":      3,
+		"update_check_insecure":    true,
 	}, token)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT settings: status %d body %s", resp.StatusCode, body)
@@ -893,6 +903,11 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	if envelope.Settings.PoolTarget != 64 || envelope.Settings.PoolLow != 16 ||
 		envelope.Settings.PortRange != "10000-20000" || envelope.Settings.HeartbeatSec != 20 {
 		t.Fatalf("PUT response not updated: %+v", envelope.Settings)
+	}
+	if envelope.Settings.UpdateIntervalSec != 120 || envelope.Settings.UpdateTimeoutSec != 90 ||
+		envelope.Settings.UpdateStallTimeoutSec != 30 || envelope.Settings.UpdateKeepBackups != 3 ||
+		!envelope.Settings.UpdateCheckInsecure {
+		t.Fatalf("PUT response update policy not updated: %+v", envelope.Settings)
 	}
 	if !reflect.DeepEqual(envelope.Settings.TunnelListen, []string{"0.0.0.0:5000"}) ||
 		!reflect.DeepEqual(envelope.Settings.PublicListen, []string{"0.0.0.0:80", "0.0.0.0:443"}) ||
@@ -912,6 +927,11 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	if envelope.Settings.PoolTarget != 64 || envelope.Settings.PoolLow != 16 ||
 		envelope.Settings.PortRange != "10000-20000" || envelope.Settings.HeartbeatSec != 20 {
 		t.Fatalf("GET settings after PUT = %+v", envelope.Settings)
+	}
+	if envelope.Settings.UpdateIntervalSec != 120 || envelope.Settings.UpdateTimeoutSec != 90 ||
+		envelope.Settings.UpdateStallTimeoutSec != 30 || envelope.Settings.UpdateKeepBackups != 3 ||
+		!envelope.Settings.UpdateCheckInsecure {
+		t.Fatalf("GET settings update policy after PUT = %+v", envelope.Settings)
 	}
 	if v, ok, err := e.st.GetSetting("pool_target"); err != nil || !ok || v != "64" {
 		t.Fatalf("settings table pool_target = %q ok=%v err=%v", v, ok, err)
@@ -979,6 +999,14 @@ func TestSettingsValidationRejected(t *testing.T) {
 		{"heartbeat_sec": -1},
 		{"port_range": "bad"},
 		{"pool_target": 200}, // greater than default pool_max=128
+		{"update_interval_sec": 59},
+		{"update_interval_sec": 86401},
+		{"update_timeout_sec": 0},
+		{"update_timeout_sec": 3601},
+		{"update_stall_timeout_sec": 0},
+		{"update_stall_timeout_sec": 601},
+		{"update_keep_backups": -1},
+		{"update_keep_backups": 11},
 	}
 	for _, patch := range cases {
 		resp, body := e.do(http.MethodPut, "/api/settings", patch, token)

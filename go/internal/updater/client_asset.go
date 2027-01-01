@@ -169,7 +169,7 @@ func (u *Updater) TimeoutSec() int {
 	if u == nil {
 		return 300
 	}
-	secs := int(u.opts.Timeout / time.Second)
+	secs := int(u.timeoutNow() / time.Second)
 	if secs <= 0 {
 		return 300
 	}

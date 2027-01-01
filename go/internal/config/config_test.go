@@ -1,6 +1,8 @@
 package config_test
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -146,6 +148,16 @@ func TestUpdateConfigValidation(t *testing.T) {
 	}
 	if _, err := config.Load(write("stall.toml", `update_stall_timeout_sec = 0`)); err == nil {
 		t.Fatalf("update_stall_timeout_sec <= 0 must be rejected")
+	}
+	for _, body := range []string{
+		`update_interval_sec = 86401`,
+		`update_timeout_sec = 3601`,
+		`update_stall_timeout_sec = 601`,
+		`update_keep_backups = 11`,
+	} {
+		if _, err := config.Load(write("range.toml", body)); err == nil {
+			t.Fatalf("%s must be rejected", body)
+		}
 	}
 	cfg, err := config.Load(write("disabled.toml", `update_url = ""`))
 	if err != nil {
@@ -318,12 +330,12 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 		t.Fatalf("read generated config: %v", err)
 	}
 	text := string(data)
-	for _, want := range []string{"# pierced", "listen = ", "tunnel_listen = ", "public_listen = ", "update_url = ", "update_dir = ", "update_base_url = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
+	for _, want := range []string{"# pierced", "listen = ", "tunnel_listen = ", "public_listen = ", "[update]", "url = ", "dir = ", "base_url = ", "interval_sec = ", "timeout_sec = ", "stall_timeout_sec = ", "keep_backups = ", "insecure = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("generated config missing %q:\n%s", want, text)
 		}
 	}
-	for _, gone := range []string{"gateway_listen", "ingress_enabled", "ingress_http_listen", "ingress_https_listen", "entry_listen"} {
+	for _, gone := range []string{"gateway_listen", "ingress_enabled", "ingress_http_listen", "ingress_https_listen", "entry_listen", "update_url = ", "update_dir = ", "update_base_url = ", "update_timeout_sec = "} {
 		if strings.Contains(text, gone) {
 			t.Fatalf("generated config must not contain removed key %q:\n%s", gone, text)
 		}
@@ -348,7 +360,8 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 		cfg.HTTPIdlePerTunnel != want.HTTPIdlePerTunnel || cfg.PortRange != want.PortRange ||
 		cfg.HeartbeatSec != want.HeartbeatSec || cfg.WebDir != want.WebDir ||
 		cfg.UpdateURL != want.UpdateURL || cfg.UpdateIntervalSec != want.UpdateIntervalSec ||
-		cfg.UpdateTimeoutSec != want.UpdateTimeoutSec || cfg.UpdateKeepBackups != want.UpdateKeepBackups ||
+		cfg.UpdateTimeoutSec != want.UpdateTimeoutSec || cfg.UpdateStallTimeoutSec != want.UpdateStallTimeoutSec ||
+		cfg.UpdateKeepBackups != want.UpdateKeepBackups ||
 		cfg.UpdateCheckInsecure != want.UpdateCheckInsecure || cfg.UpdateDir != want.UpdateDir ||
 		cfg.UpdateBaseURL != want.UpdateBaseURL {
 		t.Fatalf("generated config does not match Default:\n got=%+v\nwant=%+v", cfg, want)
@@ -463,5 +476,114 @@ func TestPortRangeAllows(t *testing.T) {
 	}
 	if _, err := config.ParsePortRanges("bad"); err == nil {
 		t.Fatalf("invalid port_range must fail")
+	}
+}
+
+func writeConfigFile(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config %s: %v", name, err)
+	}
+	return path
+}
+
+func TestLoadUpdateTable(t *testing.T) {
+	dir := t.TempDir()
+	path := writeConfigFile(t, dir, "table.toml", `
+[update]
+url = "https://example.com/table.json"
+dir = "packages"
+base_url = "https://pierce.example.com/"
+interval_sec = 120
+timeout_sec = 30
+stall_timeout_sec = 15
+keep_backups = 2
+insecure = true
+`)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load [update] table: %v", err)
+	}
+	if cfg.UpdateURL != "https://example.com/table.json" ||
+		cfg.UpdateDir != filepath.Join(dir, "packages") ||
+		cfg.UpdateBaseURL != "https://pierce.example.com" ||
+		cfg.UpdateIntervalSec != 120 || cfg.UpdateTimeoutSec != 30 ||
+		cfg.UpdateStallTimeoutSec != 15 || cfg.UpdateKeepBackups != 2 ||
+		!cfg.UpdateCheckInsecure {
+		t.Fatalf("update table not applied: %+v", cfg)
+	}
+}
+
+func TestLoadUpdateFlatKeysStillWork(t *testing.T) {
+	dir := t.TempDir()
+	path := writeConfigFile(t, dir, "flat.toml", `
+update_url = "https://example.com/flat.json"
+update_dir = "pkgs"
+update_interval_sec = 90
+update_timeout_sec = 20
+update_stall_timeout_sec = 10
+update_keep_backups = 3
+update_check_insecure = true
+`)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load flat update keys: %v", err)
+	}
+	if cfg.UpdateURL != "https://example.com/flat.json" ||
+		cfg.UpdateDir != filepath.Join(dir, "pkgs") ||
+		cfg.UpdateIntervalSec != 90 || cfg.UpdateTimeoutSec != 20 ||
+		cfg.UpdateStallTimeoutSec != 10 || cfg.UpdateKeepBackups != 3 ||
+		!cfg.UpdateCheckInsecure {
+		t.Fatalf("flat update keys not applied: %+v", cfg)
+	}
+}
+
+func TestLoadUpdateTableWinsOverFlatKeysAndWarns(t *testing.T) {
+	dir := t.TempDir()
+	path := writeConfigFile(t, dir, "both.toml", `
+update_url = "https://example.com/flat.json"
+update_interval_sec = 3600
+
+[update]
+url = "https://example.com/table.json"
+interval_sec = 120
+timeout_sec = 45
+`)
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(old)
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load mixed update config: %v", err)
+	}
+	if cfg.UpdateURL != "https://example.com/table.json" || cfg.UpdateIntervalSec != 120 || cfg.UpdateTimeoutSec != 45 {
+		t.Fatalf("table must win over flat keys: %+v", cfg)
+	}
+	text := logs.String()
+	for _, want := range []string{"update.url", "update_url", "update.interval_sec"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("migration warning missing %q: %s", want, text)
+		}
+	}
+}
+
+func TestLoadUpdateTableUnknownKeyRejected(t *testing.T) {
+	dir := t.TempDir()
+	path := writeConfigFile(t, dir, "unknown.toml", `
+[update]
+url = "https://example.com/a.json"
+bogus = 1
+`)
+	_, err := config.Load(path)
+	if err == nil {
+		t.Fatal("[update] unknown key must be rejected")
+	}
+	for _, want := range []string{"unknown key", "bogus", "url", "dir", "stall_timeout_sec"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error missing %q: %v", want, err)
+		}
 	}
 }

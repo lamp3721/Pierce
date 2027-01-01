@@ -44,13 +44,13 @@ func newHTTPClient(insecure bool) *http.Client {
 }
 
 func (u *Updater) fetchManifest(ctx context.Context) (*Manifest, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, u.opts.Timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, u.timeoutNow())
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.ManifestURL(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("build manifest request: %w", err)
 	}
-	resp, err := u.client.Do(req)
+	resp, err := u.httpClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch manifest: %w", err)
 	}
@@ -218,7 +218,7 @@ func (u *Updater) downloadAttempt(ctx context.Context, downloadURL string, asset
 	if resume {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", have))
 	}
-	resp, doErr := u.client.Do(req)
+	resp, doErr := u.httpClient().Do(req)
 	if doErr != nil {
 		return res, fmt.Errorf("download %s: %w", asset.Name, doErr)
 	}
@@ -307,20 +307,13 @@ func (u *Updater) downloadAttempt(ctx context.Context, downloadURL string, asset
 
 // downloadStallTimeout is the "no bytes for this long" budget of one attempt.
 func (u *Updater) downloadStallTimeout() time.Duration {
-	if u.opts.DownloadStallTimeout > 0 {
-		return u.opts.DownloadStallTimeout
-	}
-	return 60 * time.Second
+	return u.stallTimeoutNow()
 }
 
 // downloadOverallLimit is only a loose safety cap for one attempt (Timeout×6);
 // the real timeout semantics for downloads is the stall watchdog.
 func (u *Updater) downloadOverallLimit() time.Duration {
-	base := u.opts.Timeout
-	if base <= 0 {
-		base = 5 * time.Minute
-	}
-	return base * 6
+	return u.timeoutNow() * 6
 }
 
 // progressReader reports every read that delivered bytes, so the stall

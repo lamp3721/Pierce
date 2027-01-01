@@ -292,6 +292,9 @@ func Load(path string) (*Config, error) {
 						"path", path)
 				}
 			}
+			if err := expandUpdateTable(raw, path); err != nil {
+				return nil, fmt.Errorf("parse config %s: %w", path, err)
+			}
 			if err := decodeMap(raw, cfg); err != nil {
 				return nil, fmt.Errorf("parse config %s: %w", path, err)
 			}
@@ -321,6 +324,64 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// updateTableKeys maps the keys of the dedicated [update] table to their
+// backward-compatible flat names. The table wins when both are present.
+var updateTableKeys = []struct{ table, flat string }{
+	{"url", "update_url"},
+	{"dir", "update_dir"},
+	{"base_url", "update_base_url"},
+	{"interval_sec", "update_interval_sec"},
+	{"timeout_sec", "update_timeout_sec"},
+	{"stall_timeout_sec", "update_stall_timeout_sec"},
+	{"keep_backups", "update_keep_backups"},
+	{"insecure", "update_check_insecure"},
+}
+
+// expandUpdateTable flattens raw["update"] into the legacy flat keys so the
+// rest of Load sees one shape. The [update] table wins over a flat key and a
+// warning points at the migration; unknown table keys are rejected instead of
+// being silently ignored.
+func expandUpdateTable(raw map[string]any, path string) error {
+	v, ok := raw["update"]
+	if !ok {
+		return nil
+	}
+	table, ok := v.(map[string]any)
+	if !ok {
+		return fmt.Errorf("[update] must be a table")
+	}
+	valid := make([]string, 0, len(updateTableKeys))
+	for _, k := range updateTableKeys {
+		valid = append(valid, k.table)
+	}
+	for key := range table {
+		found := false
+		for _, k := range updateTableKeys {
+			if key == k.table {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("[update] unknown key %q (valid: %s)",
+				key, strings.Join(valid, ", "))
+		}
+	}
+	for _, k := range updateTableKeys {
+		val, present := table[k.table]
+		if !present {
+			continue
+		}
+		if _, both := raw[k.flat]; both {
+			slog.Default().Warn("both [update] and flat update key are set; [update] wins, please migrate to the table",
+				"table_key", "update."+k.table, "flat_key", k.flat, "path", path)
+		}
+		raw[k.flat] = val
+	}
+	delete(raw, "update")
+	return nil
 }
 
 // decodeMap re-encodes the sanitized TOML map and decodes it into cfg. The
@@ -626,17 +687,17 @@ func (c *Config) Validate() error {
 	if c.AdminUser == "" {
 		return fmt.Errorf("admin_user must not be empty")
 	}
-	if c.UpdateIntervalSec < 60 {
-		return fmt.Errorf("update_interval_sec must be >= 60")
+	if c.UpdateIntervalSec < 60 || c.UpdateIntervalSec > 86400 {
+		return fmt.Errorf("update_interval_sec must be between 60 and 86400")
 	}
-	if c.UpdateTimeoutSec <= 0 {
-		return fmt.Errorf("update_timeout_sec must be > 0")
+	if c.UpdateTimeoutSec < 1 || c.UpdateTimeoutSec > 3600 {
+		return fmt.Errorf("update_timeout_sec must be between 1 and 3600")
 	}
-	if c.UpdateStallTimeoutSec <= 0 {
-		return fmt.Errorf("update_stall_timeout_sec must be > 0")
+	if c.UpdateStallTimeoutSec < 1 || c.UpdateStallTimeoutSec > 600 {
+		return fmt.Errorf("update_stall_timeout_sec must be between 1 and 600")
 	}
-	if c.UpdateKeepBackups < 0 {
-		return fmt.Errorf("update_keep_backups must be >= 0")
+	if c.UpdateKeepBackups < 0 || c.UpdateKeepBackups > 10 {
+		return fmt.Errorf("update_keep_backups must be between 0 and 10")
 	}
 	if strings.TrimSpace(c.UpdateURL) != "" {
 		u, err := url.Parse(strings.TrimSpace(c.UpdateURL))

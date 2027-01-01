@@ -212,6 +212,17 @@ rust_bin        = "./pierce-server"  # 相对路径按 pierced 所在目录解�
 web_dir         = "./web"
 admin_user      = "admin"           # 仅首次启动写入 SQLite（bcrypt）；改密码走 POST /api/auth/password
 admin_password  = "admin123"
+
+# 更新配置（专用 [update] 表；旧平铺 update_* 键仍向后兼容，[update] 优先）
+[update]
+url               = "https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json"
+dir               = "./update"
+base_url          = ""
+interval_sec      = 3600
+timeout_sec       = 300
+stall_timeout_sec = 60
+keep_backups      = 1
+insecure          = false
 ```
 
 > **发布包自包含，路径与 cwd 无关**：不传 `--config` 时配置写到 `<pierced 所在目录>/pierced.toml`；配置里的 `data_dir` / `web_dir` / `rust_bin` 相对路径都按**配置文件所在目录**解析（默认 `./data`、`./web`、`./pierce-server`），所以解压到任意目录、在里面或从任何 cwd 启动，配置/数据/web/数据面二进制都留在解压目录内。绝对路径原样使用；`rust_bin` 写了绝对路径但不存在时，只会去 `pierced` 同目录找同名文件（并 warn），找不到就启动失败并提示放同目录或改 `rust_bin`。

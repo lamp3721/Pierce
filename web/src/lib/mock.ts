@@ -43,6 +43,11 @@ const DEFAULT_SETTINGS: Settings = {
   update_dir: './update',
   update_base_url: '',
   update_url: 'https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json',
+  update_interval_sec: 3600,
+  update_timeout_sec: 300,
+  update_stall_timeout_sec: 60,
+  update_keep_backups: 1,
+  update_check_insecure: false,
 };
 
 interface MockState {

@@ -5,6 +5,7 @@ import { Card } from '../components/Card';
 import { PageHeader } from '../components/PageHeader';
 import { ErrorBanner, LoadingState } from '../components/State';
 import { StatusDot } from '../components/StatusDot';
+import { Switch } from '../components/Switch';
 import { useToast } from '../components/Toast';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
@@ -52,7 +53,10 @@ interface FieldDef {
   key: FieldKey;
   hint: string;
   example: string;
-  kind: 'text' | 'number';
+  kind: 'text' | 'number' | 'switch';
+  unit?: string;
+  /** 旧后端缺字段时用于展示与比较的默认值 */
+  fallback?: string;
   validate?: (v: string) => string;
 }
 
@@ -132,16 +136,18 @@ const optionalUrlErr = (v: string) => {
   return '';
 };
 
-const UPDATE_FIELDS: FieldDef[] = [
+const UPDATE_SOURCE_FIELDS: FieldDef[] = [
   {
     key: 'update_dir',
     kind: 'text',
+    fallback: './update',
     example: './update（留空 = 关闭本机更新包）',
     hint: '放更新包的本地目录：把发布包 tar.gz 放进去，客户端就从本机拉，不用走 GitHub；留空 = 关闭本机更新包',
   },
   {
     key: 'update_base_url',
     kind: 'text',
+    fallback: '',
     example: 'https://pierce.example.com/update（留空 = 按请求自动推导）',
     hint: '更新资源对外基础 URL；留空则按当前访问地址自动推导',
     validate: optionalUrlErr,
@@ -149,11 +155,70 @@ const UPDATE_FIELDS: FieldDef[] = [
   {
     key: 'update_url',
     kind: 'text',
+    fallback: '',
     example: 'https://…/manifest.json（留空 = 只用本机更新包）',
     hint: '版本清单地址；留空 = 只用本机更新包，不走 GitHub',
     validate: optionalUrlErr,
   },
 ];
+
+const UPDATE_CHECK_FIELDS: FieldDef[] = [
+  {
+    key: 'update_interval_sec',
+    kind: 'number',
+    unit: '秒',
+    fallback: '3600',
+    example: '3600（默认 1 小时）',
+    hint: '检查周期：多久查一次版本清单；默认 3600 秒（1 小时），范围 60–86400 秒',
+    validate: intRange(60, 86400),
+  },
+  {
+    key: 'update_timeout_sec',
+    kind: 'number',
+    unit: '秒',
+    fallback: '300',
+    example: '300（默认 5 分钟）',
+    hint: '清单拉取与健康检查的总超时；默认 300 秒，范围 1–3600 秒',
+    validate: intRange(1, 3600),
+  },
+  {
+    key: 'update_stall_timeout_sec',
+    kind: 'number',
+    unit: '秒',
+    fallback: '60',
+    example: '60（默认 1 分钟）',
+    hint: '下载静默超时：连续这么久没有新字节才放弃（有进展会重置）；默认 60 秒，范围 1–600 秒',
+    validate: intRange(1, 600),
+  },
+];
+
+const UPDATE_SAFETY_FIELDS: FieldDef[] = [
+  {
+    key: 'update_keep_backups',
+    kind: 'number',
+    unit: '个',
+    fallback: '1',
+    example: '1（默认保留 1 个）',
+    hint: '保留上一版 .bak 的个数；默认 1 个，范围 0–10 个（0 = 不保留）',
+    validate: intRange(0, 10),
+  },
+  {
+    key: 'update_check_insecure',
+    kind: 'switch',
+    fallback: 'false',
+    example: '关闭（默认）',
+    hint: '跳过 TLS 校验：开启后可能装到伪造包，只在自签证书的内网使用',
+  },
+];
+
+const UPDATE_GROUPS: { title: string; fields: FieldDef[] }[] = [
+  { title: '包来源', fields: UPDATE_SOURCE_FIELDS },
+  { title: '检查与下载', fields: UPDATE_CHECK_FIELDS },
+  { title: '留档与安全', fields: UPDATE_SAFETY_FIELDS },
+];
+
+const UPDATE_FIELDS: FieldDef[] = [...UPDATE_SOURCE_FIELDS, ...UPDATE_CHECK_FIELDS, ...UPDATE_SAFETY_FIELDS];
+const UPDATE_FIELD_KEYS = UPDATE_FIELDS.map((f) => f.key as string);
 
 const ALL_FIELDS: FieldDef[] = [...POOL_FIELDS, ...LIMIT_FIELDS, ...HEARTBEAT_FIELDS, ...UPDATE_FIELDS];
 
@@ -168,9 +233,14 @@ const toDraft = (s: Settings): Draft => ({
     http_idle_per_tunnel: String(s.http_idle_per_tunnel),
     port_range: s.port_range,
     heartbeat_sec: String(s.heartbeat_sec),
-    update_dir: s.update_dir ?? '',
+    update_dir: s.update_dir ?? './update',
     update_base_url: s.update_base_url ?? '',
     update_url: s.update_url ?? '',
+    update_interval_sec: String(s.update_interval_sec ?? 3600),
+    update_timeout_sec: String(s.update_timeout_sec ?? 300),
+    update_stall_timeout_sec: String(s.update_stall_timeout_sec ?? 60),
+    update_keep_backups: String(s.update_keep_backups ?? 1),
+    update_check_insecure: s.update_check_insecure ? '1' : '0',
   },
   tunnels: [...(s.tunnel_listen ?? [])],
   publics: [...(s.public_listen ?? [])],
@@ -192,23 +262,37 @@ function SettingRow({
   return (
     <div className={`setting-row${disabled ? ' is-disabled' : ''}`}>
       <div className="setting-meta">
-        <label className="setting-label" htmlFor={`set-${field.key}`}>
-          {field.key}
-        </label>
+        {field.kind === 'switch' ? (
+          <span className="setting-label">{field.key}</span>
+        ) : (
+          <label className="setting-label" htmlFor={`set-${field.key}`}>
+            {field.key}
+          </label>
+        )}
         <div className="setting-hint">{field.hint}</div>
         <div className="setting-default">
           默认/示例 <code>{field.example}</code>
         </div>
       </div>
       <div className="setting-control">
-        <input
-          id={`set-${field.key}`}
-          className={`input mono${error ? ' invalid' : ''}`}
-          inputMode={field.kind === 'number' ? 'numeric' : undefined}
-          value={value}
-          disabled={disabled}
-          onChange={(e) => onChange(field.kind === 'number' ? e.target.value.replace(/[^\d]/g, '').slice(0, 6) : e.target.value)}
-        />
+        {field.kind === 'switch' ? (
+          <div className="switch-field">
+            <Switch checked={value === '1'} label={field.key} disabled={disabled} onChange={(next) => onChange(next ? '1' : '0')} />
+            <span className="hint">{value === '1' ? '已开启：跳过 TLS 校验，可能装到伪造包' : '未开启：正常校验 TLS 证书'}</span>
+          </div>
+        ) : (
+          <div className={`input-unit-wrap${field.unit ? ' has-unit' : ''}`}>
+            <input
+              id={`set-${field.key}`}
+              className={`input mono${error ? ' invalid' : ''}`}
+              inputMode={field.kind === 'number' ? 'numeric' : undefined}
+              value={value}
+              disabled={disabled}
+              onChange={(e) => onChange(field.kind === 'number' ? e.target.value.replace(/[^\d]/g, '').slice(0, 6) : e.target.value)}
+            />
+            {field.unit && <span className="input-unit">{field.unit}</span>}
+          </div>
+        )}
         {error && <div className="field-error">{error}</div>}
       </div>
     </div>
@@ -378,12 +462,21 @@ export function SettingsPage() {
   }, [draft]);
   const entriesInvalid = entryErrors.tunnels.some(Boolean) || entryErrors.publics.some(Boolean) || draft?.tunnels.length === 0;
 
-  const patch = useMemo(() => {
+  const patchRaw = useMemo(() => {
     const out: Partial<Settings> = {};
     if (!saved || !draft) return out;
     for (const f of ALL_FIELDS) {
       const raw = draft.fields[f.key].trim();
-      if (raw === String(saved[f.key])) continue;
+      if (f.kind === 'switch') {
+        const savedBool = saved[f.key] === true;
+        const rawBool = raw === '1';
+        if (rawBool === savedBool) continue;
+        (out as Record<string, unknown>)[f.key] = rawBool;
+        continue;
+      }
+      const savedRaw = (saved as unknown as Record<string, unknown>)[f.key];
+      const savedStr = savedRaw === undefined || savedRaw === null ? (f.fallback ?? '') : String(savedRaw);
+      if (raw === savedStr) continue;
       (out as Record<string, unknown>)[f.key] = f.kind === 'number' ? Number(raw) : raw;
     }
     const prevTunnels = saved.tunnel_listen ?? [];
@@ -395,7 +488,19 @@ export function SettingsPage() {
     return out;
   }, [draft, saved]);
 
-  const dirtyKeys = Object.keys(patch);
+  const dirtyKeys = Object.keys(patchRaw);
+
+  // 保存更新配置时，把整组更新字段都带上（避免旧后端缺字段被默认值覆盖）
+  const patch = useMemo(() => {
+    const out: Partial<Settings> = { ...patchRaw };
+    if (!draft || !UPDATE_FIELD_KEYS.some((k) => dirtyKeys.includes(k))) return out;
+    for (const f of UPDATE_FIELDS) {
+      if (f.kind === 'switch') (out as Record<string, unknown>)[f.key] = draft.fields[f.key] === '1';
+      else if (f.kind === 'number') (out as Record<string, unknown>)[f.key] = Number(draft.fields[f.key].trim());
+      else (out as Record<string, unknown>)[f.key] = draft.fields[f.key].trim();
+    }
+    return out;
+  }, [patchRaw, draft, dirtyKeys]);
   const hasErrors = Object.keys(errors).length > 0 || entriesInvalid;
   const canSave = dirtyKeys.length > 0 && !hasErrors && !saving;
 
@@ -527,30 +632,37 @@ export function SettingsPage() {
           />
         </div>
 
-        <div className={cellClass('update')} data-group="update">
+        <div className={`${cellClass('update')} settings-cell--wide`} data-group="update">
           <Card
             title={
               <>
                 更新
-                {dirty(['update_dir', 'update_base_url', 'update_url']) && <span className="dirty-mark"> · 未保存</span>}
+                {dirty([...UPDATE_FIELD_KEYS]) && <span className="dirty-mark"> · 未保存</span>}
               </>
             }
-            subtitle="客户端更新包的来源：本机目录或版本清单"
+            subtitle="保存后立即生效，无需重启 · 客户端更新包的来源、检查下载与留档策略"
             actions={
               <span className="stat-icon" style={{ width: 30, height: 30 }}>
                 <Download size={16} />
               </span>
             }
           >
-            <div className="setting-list">
-              {UPDATE_FIELDS.map((f) => (
-                <SettingRow
-                  key={f.key}
-                  field={f}
-                  value={draft?.fields[f.key] ?? ''}
-                  error={fieldError(f.key)}
-                  onChange={(v) => onChange(f.key, v)}
-                />
+            <div className="update-groups">
+              {UPDATE_GROUPS.map((g) => (
+                <section className="update-group" key={g.title}>
+                  <h3 className="update-group-title">{g.title}</h3>
+                  <div className="update-grid">
+                    {g.fields.map((f) => (
+                      <SettingRow
+                        key={f.key}
+                        field={f}
+                        value={draft?.fields[f.key] ?? ''}
+                        error={fieldError(f.key)}
+                        onChange={(v) => onChange(f.key, v)}
+                      />
+                    ))}
+                  </div>
+                </section>
               ))}
             </div>
           </Card>

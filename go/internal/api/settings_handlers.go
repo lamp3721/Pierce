@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"pierce/pierced/internal/config"
 	"pierce/pierced/internal/store"
+	"pierce/pierced/internal/updater"
 )
 
 // SettingsDTO matches the contract Settings type. TunnelListen only accepts
@@ -29,20 +31,31 @@ type SettingsDTO struct {
 	UpdateDir         string   `json:"update_dir"`
 	UpdateBaseURL     string   `json:"update_base_url"`
 	UpdateURL         string   `json:"update_url"`
+	// Runtime update policy (console-editable; store overrides TOML).
+	UpdateIntervalSec     int  `json:"update_interval_sec"`
+	UpdateTimeoutSec      int  `json:"update_timeout_sec"`
+	UpdateStallTimeoutSec int  `json:"update_stall_timeout_sec"`
+	UpdateKeepBackups     int  `json:"update_keep_backups"`
+	UpdateCheckInsecure   bool `json:"update_check_insecure"`
 }
 
 type settingsPatch struct {
-	TunnelListen      *[]string `json:"tunnel_listen"`
-	PublicListen      *[]string `json:"public_listen"`
-	PoolTarget        *int      `json:"pool_target"`
-	PoolLow           *int      `json:"pool_low"`
-	PoolMax           *int      `json:"pool_max"`
-	HTTPIdlePerTunnel *int      `json:"http_idle_per_tunnel"`
-	PortRange         *string   `json:"port_range"`
-	HeartbeatSec      *int      `json:"heartbeat_sec"`
-	UpdateDir         *string   `json:"update_dir"`
-	UpdateBaseURL     *string   `json:"update_base_url"`
-	UpdateURL         *string   `json:"update_url"`
+	TunnelListen          *[]string `json:"tunnel_listen"`
+	PublicListen          *[]string `json:"public_listen"`
+	PoolTarget            *int      `json:"pool_target"`
+	PoolLow               *int      `json:"pool_low"`
+	PoolMax               *int      `json:"pool_max"`
+	HTTPIdlePerTunnel     *int      `json:"http_idle_per_tunnel"`
+	PortRange             *string   `json:"port_range"`
+	HeartbeatSec          *int      `json:"heartbeat_sec"`
+	UpdateDir             *string   `json:"update_dir"`
+	UpdateBaseURL         *string   `json:"update_base_url"`
+	UpdateURL             *string   `json:"update_url"`
+	UpdateIntervalSec     *int      `json:"update_interval_sec"`
+	UpdateTimeoutSec      *int      `json:"update_timeout_sec"`
+	UpdateStallTimeoutSec *int      `json:"update_stall_timeout_sec"`
+	UpdateKeepBackups     *int      `json:"update_keep_backups"`
+	UpdateCheckInsecure   *bool     `json:"update_check_insecure"`
 }
 
 func entryListOrEmpty(list []string) []string {
@@ -55,17 +68,22 @@ func entryListOrEmpty(list []string) []string {
 
 func settingsDTO(rs store.RuntimeSettings) SettingsDTO {
 	return SettingsDTO{
-		TunnelListen:      entryListOrEmpty(rs.TunnelListen),
-		PublicListen:      entryListOrEmpty(rs.PublicListen),
-		PoolTarget:        rs.PoolTarget,
-		PoolLow:           rs.PoolLow,
-		PoolMax:           rs.PoolMax,
-		HTTPIdlePerTunnel: rs.HTTPIdlePerTunnel,
-		PortRange:         rs.PortRange,
-		HeartbeatSec:      rs.HeartbeatSec,
-		UpdateDir:         rs.UpdateDir,
-		UpdateBaseURL:     rs.UpdateBaseURL,
-		UpdateURL:         rs.UpdateURL,
+		TunnelListen:          entryListOrEmpty(rs.TunnelListen),
+		PublicListen:          entryListOrEmpty(rs.PublicListen),
+		PoolTarget:            rs.PoolTarget,
+		PoolLow:               rs.PoolLow,
+		PoolMax:               rs.PoolMax,
+		HTTPIdlePerTunnel:     rs.HTTPIdlePerTunnel,
+		PortRange:             rs.PortRange,
+		HeartbeatSec:          rs.HeartbeatSec,
+		UpdateDir:             rs.UpdateDir,
+		UpdateBaseURL:         rs.UpdateBaseURL,
+		UpdateURL:             rs.UpdateURL,
+		UpdateIntervalSec:     rs.UpdateIntervalSec,
+		UpdateTimeoutSec:      rs.UpdateTimeoutSec,
+		UpdateStallTimeoutSec: rs.UpdateStallTimeoutSec,
+		UpdateKeepBackups:     rs.UpdateKeepBackups,
+		UpdateCheckInsecure:   rs.UpdateCheckInsecure,
 	}
 }
 
@@ -76,17 +94,34 @@ func (s *Server) settingsDefaults() store.RuntimeSettings {
 		cfg = s.cfg
 	}
 	rs := store.RuntimeSettings{
-		TunnelListen:      config.NormalizeEntryList(cfg.TunnelListen),
-		PublicListen:      config.NormalizeEntryList(cfg.PublicListen),
-		PoolTarget:        cfg.PoolTarget,
-		PoolLow:           cfg.PoolLow,
-		PoolMax:           cfg.PoolMax,
-		HTTPIdlePerTunnel: cfg.HTTPIdlePerTunnel,
-		PortRange:         cfg.PortRange,
-		HeartbeatSec:      cfg.HeartbeatSec,
-		UpdateDir:         strings.TrimSpace(cfg.UpdateDir),
-		UpdateBaseURL:     strings.TrimSpace(cfg.UpdateBaseURL),
-		UpdateURL:         strings.TrimSpace(cfg.UpdateURL),
+		TunnelListen:          config.NormalizeEntryList(cfg.TunnelListen),
+		PublicListen:          config.NormalizeEntryList(cfg.PublicListen),
+		PoolTarget:            cfg.PoolTarget,
+		PoolLow:               cfg.PoolLow,
+		PoolMax:               cfg.PoolMax,
+		HTTPIdlePerTunnel:     cfg.HTTPIdlePerTunnel,
+		PortRange:             cfg.PortRange,
+		HeartbeatSec:          cfg.HeartbeatSec,
+		UpdateDir:             strings.TrimSpace(cfg.UpdateDir),
+		UpdateBaseURL:         strings.TrimSpace(cfg.UpdateBaseURL),
+		UpdateURL:             strings.TrimSpace(cfg.UpdateURL),
+		UpdateIntervalSec:     cfg.UpdateIntervalSec,
+		UpdateTimeoutSec:      cfg.UpdateTimeoutSec,
+		UpdateStallTimeoutSec: cfg.UpdateStallTimeoutSec,
+		UpdateKeepBackups:     cfg.UpdateKeepBackups,
+		UpdateCheckInsecure:   cfg.UpdateCheckInsecure,
+	}
+	if rs.UpdateIntervalSec <= 0 {
+		rs.UpdateIntervalSec = def.UpdateIntervalSec
+	}
+	if rs.UpdateTimeoutSec <= 0 {
+		rs.UpdateTimeoutSec = def.UpdateTimeoutSec
+	}
+	if rs.UpdateStallTimeoutSec <= 0 {
+		rs.UpdateStallTimeoutSec = def.UpdateStallTimeoutSec
+	}
+	if rs.UpdateKeepBackups < 0 {
+		rs.UpdateKeepBackups = def.UpdateKeepBackups
 	}
 	if len(rs.TunnelListen) == 0 {
 		rs.TunnelListen = append([]string(nil), config.DefaultTunnelListen...)
@@ -256,6 +291,26 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		cur.UpdateURL = v
 		updates[store.SettingUpdateURL] = v
 	}
+	if patch.UpdateIntervalSec != nil {
+		cur.UpdateIntervalSec = *patch.UpdateIntervalSec
+		updates[store.SettingUpdateIntervalSec] = strconv.Itoa(cur.UpdateIntervalSec)
+	}
+	if patch.UpdateTimeoutSec != nil {
+		cur.UpdateTimeoutSec = *patch.UpdateTimeoutSec
+		updates[store.SettingUpdateTimeoutSec] = strconv.Itoa(cur.UpdateTimeoutSec)
+	}
+	if patch.UpdateStallTimeoutSec != nil {
+		cur.UpdateStallTimeoutSec = *patch.UpdateStallTimeoutSec
+		updates[store.SettingUpdateStallTimeoutSec] = strconv.Itoa(cur.UpdateStallTimeoutSec)
+	}
+	if patch.UpdateKeepBackups != nil {
+		cur.UpdateKeepBackups = *patch.UpdateKeepBackups
+		updates[store.SettingUpdateKeepBackups] = strconv.Itoa(cur.UpdateKeepBackups)
+	}
+	if patch.UpdateCheckInsecure != nil {
+		cur.UpdateCheckInsecure = *patch.UpdateCheckInsecure
+		updates[store.SettingUpdateCheckInsecure] = strconv.FormatBool(cur.UpdateCheckInsecure)
+	}
 
 	if err := validateRuntimeSettings(cur, s.consoleListen()); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -266,10 +321,9 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to save settings")
 		return
 	}
-	// Self-hosted update sources are read from the effective settings, so a new
-	// update_dir / update_base_url is live on the next request; the updater keeps
-	// its own copy for local-first client packages.
-	s.syncUpdateSources()
+	// Push the complete update policy into the updater: sources, interval,
+	// timeouts, backups and TLS verification take effect immediately.
+	s.syncUpdateSettings()
 	// Hot-apply the new settings to the rust data plane immediately.
 	if !s.applyOrFail(w) {
 		return
@@ -310,6 +364,18 @@ func validateRuntimeSettings(rs store.RuntimeSettings, consoleListen string) err
 		if _, err := config.ParsePortRanges(rs.PortRange); err != nil {
 			return fmt.Errorf("port_range: %w", err)
 		}
+	}
+	if rs.UpdateIntervalSec < 60 || rs.UpdateIntervalSec > 86400 {
+		return fmt.Errorf("update_interval_sec must be between 60 and 86400 (seconds)")
+	}
+	if rs.UpdateTimeoutSec < 1 || rs.UpdateTimeoutSec > 3600 {
+		return fmt.Errorf("update_timeout_sec must be between 1 and 3600 (seconds)")
+	}
+	if rs.UpdateStallTimeoutSec < 1 || rs.UpdateStallTimeoutSec > 600 {
+		return fmt.Errorf("update_stall_timeout_sec must be between 1 and 600 (seconds)")
+	}
+	if rs.UpdateKeepBackups < 0 || rs.UpdateKeepBackups > 10 {
+		return fmt.Errorf("update_keep_backups must be between 0 and 10")
 	}
 	return nil
 }
@@ -375,17 +441,30 @@ func validateUpdateURL(raw string) error {
 	return nil
 }
 
-// syncUpdateSources pushes the effective update settings into the updater so its
-// local-first client packages and manifest URL follow the console.
-func (s *Server) syncUpdateSources() {
+// SyncUpdateSettings pushes the persisted update policy into the updater. It is
+// called at startup (so stored console settings override TOML/env) and after
+// every settings write.
+func (s *Server) SyncUpdateSettings() { s.syncUpdateSettings() }
+
+// syncUpdateSettings pushes the effective update settings into the updater so
+// sources, interval, timeouts, backups and TLS verification follow the console
+// without a restart.
+func (s *Server) syncUpdateSettings() {
 	if s.updater == nil {
 		return
 	}
 	rs, err := s.effectiveSettings()
 	if err != nil {
-		s.log.Warn("load settings for update sources failed", "err", err)
+		s.log.Warn("load settings for updater failed", "err", err)
 		return
 	}
-	s.updater.SetUpdateDir(rs.UpdateDir)
-	s.updater.SetUpdateURL(rs.UpdateURL)
+	s.updater.Configure(updater.UpdateSettings{
+		URL:          rs.UpdateURL,
+		Dir:          rs.UpdateDir,
+		Interval:     time.Duration(rs.UpdateIntervalSec) * time.Second,
+		Timeout:      time.Duration(rs.UpdateTimeoutSec) * time.Second,
+		StallTimeout: time.Duration(rs.UpdateStallTimeoutSec) * time.Second,
+		KeepBackups:  rs.UpdateKeepBackups,
+		Insecure:     rs.UpdateCheckInsecure,
+	})
 }

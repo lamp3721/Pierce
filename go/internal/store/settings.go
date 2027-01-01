@@ -22,6 +22,12 @@ const (
 	SettingUpdateDir     = "update_dir"
 	SettingUpdateBaseURL = "update_base_url"
 	SettingUpdateURL     = "update_url"
+	// Runtime update policy (console-editable; store overrides TOML).
+	SettingUpdateIntervalSec     = "update_interval_sec"
+	SettingUpdateTimeoutSec      = "update_timeout_sec"
+	SettingUpdateStallTimeoutSec = "update_stall_timeout_sec"
+	SettingUpdateKeepBackups     = "update_keep_backups"
+	SettingUpdateCheckInsecure   = "update_check_insecure"
 )
 
 // Removed pre-2.1 entry keys. They are only read to migrate into
@@ -52,6 +58,12 @@ type RuntimeSettings struct {
 	// UpdateURL is the release manifest used for server self-updates and for
 	// client updates when no local package exists; empty disables it.
 	UpdateURL string
+	// Runtime update policy; store values override the TOML defaults.
+	UpdateIntervalSec     int
+	UpdateTimeoutSec      int
+	UpdateStallTimeoutSec int
+	UpdateKeepBackups     int
+	UpdateCheckInsecure   bool
 }
 
 // AllSettings returns every key/value pair in the settings table.
@@ -246,6 +258,25 @@ func (s *Store) EffectiveSettings(defaults RuntimeSettings) (RuntimeSettings, er
 	}
 	if err := parseInt(SettingHeartbeatSec, &out.HeartbeatSec); err != nil {
 		return out, err
+	}
+	if err := parseInt(SettingUpdateIntervalSec, &out.UpdateIntervalSec); err != nil {
+		return out, err
+	}
+	if err := parseInt(SettingUpdateTimeoutSec, &out.UpdateTimeoutSec); err != nil {
+		return out, err
+	}
+	if err := parseInt(SettingUpdateStallTimeoutSec, &out.UpdateStallTimeoutSec); err != nil {
+		return out, err
+	}
+	if err := parseInt(SettingUpdateKeepBackups, &out.UpdateKeepBackups); err != nil {
+		return out, err
+	}
+	if v, ok := vals[SettingUpdateCheckInsecure]; ok {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return out, fmt.Errorf("invalid stored %s %q: %w", SettingUpdateCheckInsecure, v, err)
+		}
+		out.UpdateCheckInsecure = b
 	}
 	return out, nil
 }
