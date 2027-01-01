@@ -3,6 +3,7 @@ package updater
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -190,5 +191,93 @@ func TestLocalIndexNeverEscapesUpdateDir(t *testing.T) {
 	}
 	if !idx.Empty() {
 		t.Fatalf("empty dir must yield an empty index")
+	}
+}
+
+func TestCheckUpdateBaseReachable(t *testing.T) {
+	unreachable := []string{
+		"http://127.0.0.1:8080",
+		"http://127.5.6.7:8080",
+		"http://localhost:8080",
+		"http://LOCALHOST.:8080",
+		"http://app.localhost:8080",
+		"http://0.0.0.0:8080",
+		"http://[::1]:8080",
+		"http://[::]:8080",
+	}
+	for _, base := range unreachable {
+		err := CheckUpdateBaseReachable(base)
+		if err == nil || !errors.Is(err, ErrUpdateBaseUnreachable) {
+			t.Fatalf("CheckUpdateBaseReachable(%q) = %v, want ErrUpdateBaseUnreachable", base, err)
+		}
+		if !strings.Contains(err.Error(), "update_base_url") {
+			t.Fatalf("message for %q is not actionable: %v", base, err)
+		}
+	}
+	reachable := []string{
+		"",
+		"https://pierce.example.com",
+		"http://203.0.113.10:8080",
+		"http://192.168.1.5:8080",
+	}
+	for _, base := range reachable {
+		if err := CheckUpdateBaseReachable(base); err != nil {
+			t.Fatalf("CheckUpdateBaseReachable(%q) = %v, want nil", base, err)
+		}
+	}
+}
+
+func TestClientAssetRejectsLoopbackBaseForLocalPackage(t *testing.T) {
+	dir := t.TempDir()
+	writeLocalPkg(t, dir, "pierce-client-v2.2.1-linux-x86_64.tar.gz", "local-pkg")
+	up := New(Options{
+		URL:            "",
+		UpdateDir:      dir,
+		TargetID:       "linux-x86_64",
+		CurrentVersion: "v2.0.0",
+		BinaryPath:     filepath.Join(t.TempDir(), "pierce-server"),
+	})
+
+	for _, base := range []string{
+		"http://127.0.0.1:8080",
+		"http://localhost:8080",
+		"http://0.0.0.0:8080",
+		"http://[::1]:8080",
+	} {
+		_, _, _, err := up.ClientAsset(context.Background(), base)
+		if err == nil || !errors.Is(err, ErrUpdateBaseUnreachable) {
+			t.Fatalf("ClientAsset(%q) err = %v, want ErrUpdateBaseUnreachable", base, err)
+		}
+	}
+
+	// A client-reachable base still resolves the local package.
+	_, _, asset, err := up.ClientAsset(context.Background(), "http://203.0.113.10:8080")
+	if err != nil {
+		t.Fatalf("ClientAsset with public base: %v", err)
+	}
+	if asset == nil || asset.URL != "http://203.0.113.10:8080/update/pierce-client-v2.2.1-linux-x86_64.tar.gz" {
+		t.Fatalf("asset = %+v", asset)
+	}
+}
+
+func TestClientAssetFallsBackDespiteLoopbackBase(t *testing.T) {
+	assetName := "pierce-client-v1.5.0-x86_64-unknown-linux-gnu.tar.gz"
+	rs := newReleaseServer(t, "v1.5.0", assetName, []byte("pkg"))
+	sha := strings.Repeat("a", 64)
+	rs.setManifestJSON(Manifest{
+		Schema: 1, Version: "v1.5.0", URLBase: rs.urlBase(),
+		Targets: []Target{{ID: "linux-x86_64", Client: &Asset{Name: assetName, SHA256: sha, Size: 3}}},
+	})
+	// update_dir has no package for this target: the GitHub fallback must not
+	// be blocked by a loopback base URL, since it never uses it.
+	up := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), rs.manifestURL(), &fakeSupervisor{})
+	up.SetUpdateDir(t.TempDir())
+
+	version, _, asset, err := up.ClientAsset(context.Background(), "http://127.0.0.1:8080")
+	if err != nil {
+		t.Fatalf("ClientAsset fallback: %v", err)
+	}
+	if version != "v1.5.0" || asset.URL != rs.urlBase()+"/"+assetName {
+		t.Fatalf("fallback = %q %+v", version, asset)
 	}
 }

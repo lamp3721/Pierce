@@ -60,6 +60,10 @@ func (s *Server) writeClientUpdateError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "update_disabled", err.Error())
 		return
 	}
+	if errors.Is(err, updater.ErrUpdateBaseUnreachable) {
+		writeError(w, http.StatusConflict, "update_base_unreachable", err.Error())
+		return
+	}
 	writeError(w, http.StatusBadGateway, "manifest_failed", err.Error())
 }
 

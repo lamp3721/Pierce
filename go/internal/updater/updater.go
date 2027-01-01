@@ -30,6 +30,11 @@ type Supervisor interface {
 	Restart(ctx context.Context, timeout time.Duration) error
 }
 
+// downloadAttempts bounds how many times one archive download is retried
+// before the update cycle fails; each retry resumes from the bytes already
+// fetched, so a slow but flaky link still makes progress.
+const downloadAttempts = 3
+
 // Options configures an Updater.
 type Options struct {
 	URL            string
@@ -253,7 +258,9 @@ func (u *Updater) Subscribe() (<-chan Status, func()) {
 func (u *Updater) updateStatus(fn func(*Status)) Status {
 	u.mu.Lock()
 	fn(&u.status)
-	u.status.CheckURL = u.ManifestURL()
+	if u.status.CheckURL == "" {
+		u.status.CheckURL = u.ManifestURL()
+	}
 	st := u.status
 	subs := make([]chan Status, 0, len(u.subs))
 	for ch := range u.subs {
@@ -276,13 +283,14 @@ func (u *Updater) Start(parent context.Context) {
 		u.runMu.Unlock()
 		return
 	}
-	if u.ManifestURL() == "" {
+	if !u.Enabled() {
 		u.updateStatus(func(s *Status) {
 			s.State = StateIdle
 			s.CurrentVersion = u.opts.CurrentVersion
 			s.LatestVersion = ""
 			s.LastError = ""
-			s.Note = "auto-update disabled (update_url is empty)"
+			s.CheckURL = ""
+			s.Note = "auto-update disabled (no update_url and no local server package)"
 		})
 		u.runMu.Unlock()
 		return
@@ -336,40 +344,107 @@ func (u *Updater) run(ctx context.Context) {
 	}
 }
 
+// Enabled reports whether any update source is configured: a self-hosted
+// pierce-server package in update_dir, or the release manifest at update_url.
+func (u *Updater) Enabled() bool {
+	if u == nil {
+		return false
+	}
+	if u.ManifestURL() != "" {
+		return true
+	}
+	return u.hasLocalServer()
+}
+
+// hasLocalServer reports whether update_dir holds a pierce-server archive for
+// this platform. The scan is the source-of-truth check the self-update loop
+// uses before deciding to fall back to update_url.
+func (u *Updater) hasLocalServer() bool {
+	dir := u.UpdateDir()
+	if dir == "" {
+		return false
+	}
+	index, err := ScanLocal(dir)
+	if err != nil {
+		u.log.Warn("scan update_dir for server package failed", "dir", dir, "err", err)
+		return false
+	}
+	_, ok := index.Server(u.opts.TargetID)
+	return ok
+}
+
+// localServerManifest builds a release manifest from update_dir when it carries
+// a pierce-server archive for this target. ok=false means "nothing local, use
+// update_url"; a non-nil error is only for a real scan failure.
+func (u *Updater) localServerManifest() (*Manifest, bool, error) {
+	dir := u.UpdateDir()
+	if dir == "" {
+		return nil, false, nil
+	}
+	index, err := ScanLocal(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	if _, ok := index.Server(u.opts.TargetID); !ok {
+		return nil, false, nil
+	}
+	return index.Manifest("file://" + filepath.ToSlash(dir)), true, nil
+}
+
 // CheckOnce performs one manifest check and, if a newer target exists,
 // downloads/verifies/installs/restarts with rollback on failure.
+//
+// The self-hosted update_dir is checked first: a local pierce-server archive
+// is installed straight off disk with no HTTP at all. Only when nothing local
+// is found does it fetch the release manifest from update_url.
 func (u *Updater) CheckOnce(ctx context.Context) {
-	if u.ManifestURL() == "" {
+	localManifest, hasLocal, localErr := u.localServerManifest()
+	if localErr != nil {
+		u.log.Warn("scan update_dir for server package failed", "dir", u.UpdateDir(), "err", localErr)
+	}
+	if !hasLocal && u.ManifestURL() == "" {
 		u.updateStatus(func(s *Status) {
 			s.State = StateIdle
 			s.CheckURL = ""
 			s.LastError = ""
-			s.Note = "auto-update disabled (update_url is empty)"
+			s.Note = "auto-update disabled (no update_url and no local server package)"
 		})
 		return
 	}
 	prev := u.Status()
+	localDir := ""
+	checkURL := u.ManifestURL()
+	if hasLocal {
+		localDir = u.UpdateDir()
+		checkURL = "local:" + localDir
+	}
 	u.updateStatus(func(s *Status) {
 		s.State = StateChecking
-		s.CheckURL = u.ManifestURL()
+		s.CheckURL = checkURL
 		s.LastError = ""
 		s.Note = ""
 	})
-	u.log.Info("checking for updates", "url", u.ManifestURL(), "current_version", prev.CurrentVersion)
+	u.log.Info("checking for updates", "source", checkURL, "current_version", prev.CurrentVersion)
 
-	manifest, err := u.fetchManifest(ctx)
-	if err != nil {
-		u.log.Warn("update check failed", "url", u.ManifestURL(), "err", err)
-		u.updateStatus(func(s *Status) {
-			if prev.State != "" && prev.State != StateChecking {
-				s.State = prev.State
-			} else {
-				s.State = StateIdle
-			}
-			s.LastCheckedAt = time.Now().Unix()
-			s.LastError = err.Error()
-		})
-		return
+	var manifest *Manifest
+	var err error
+	if hasLocal {
+		manifest = localManifest
+	} else {
+		manifest, err = u.fetchManifest(ctx)
+		if err != nil {
+			u.log.Warn("update check failed", "source", checkURL, "err", err)
+			u.updateStatus(func(s *Status) {
+				if prev.State != "" && prev.State != StateChecking {
+					s.State = prev.State
+				} else {
+					s.State = StateIdle
+				}
+				s.LastCheckedAt = time.Now().Unix()
+				s.LastError = err.Error()
+			})
+			return
+		}
 	}
 
 	target, ok := FindTarget(manifest, u.opts.TargetID)
@@ -402,11 +477,11 @@ func (u *Updater) CheckOnce(ctx context.Context) {
 			s.LastError = ""
 			s.Note = manifest.Notes
 		})
-		u.log.Info("already up to date", "version", curVer)
+		u.log.Info("already up to date", "version", curVer, "source", checkURL)
 		return
 	case cmp < 0:
 		u.failStreak = 0
-		msg := fmt.Sprintf("manifest version %s is behind current %s", manifest.Version, curVer)
+		msg := fmt.Sprintf("%s version %s is behind current %s", sourceLabel(checkURL), manifest.Version, curVer)
 		u.log.Warn("清单版本落后，不执行更新", "manifest_version", manifest.Version, "current_version", curVer)
 		u.updateStatus(func(s *Status) {
 			s.State = StateIdle
@@ -425,11 +500,19 @@ func (u *Updater) CheckOnce(ctx context.Context) {
 		s.LastError = ""
 		s.Note = manifest.Notes
 	})
-	u.log.Info("new version available", "current", curVer, "latest", manifest.Version)
-	u.updateServer(ctx, manifest, target, curVer)
+	u.log.Info("new version available", "current", curVer, "latest", manifest.Version, "source", checkURL)
+	u.updateServer(ctx, manifest, target, curVer, localDir)
 }
 
-func (u *Updater) updateServer(ctx context.Context, manifest *Manifest, target *Target, oldVersion string) {
+// sourceLabel renders the check source for log lines and messages.
+func sourceLabel(checkURL string) string {
+	if strings.HasPrefix(checkURL, "local:") {
+		return "local"
+	}
+	return "manifest"
+}
+
+func (u *Updater) updateServer(ctx context.Context, manifest *Manifest, target *Target, oldVersion, localDir string) {
 	if u.opts.Supervisor == nil {
 		u.failUpdate(manifest.Version, errors.New("supervisor is not configured"))
 		return
@@ -455,7 +538,7 @@ func (u *Updater) updateServer(ctx context.Context, manifest *Manifest, target *
 			lastErr = ctx.Err()
 			break
 		}
-		bp, err := u.installAttempt(ctx, manifest, target.Server)
+		bp, err := u.installAttempt(ctx, manifest, target.Server, localDir)
 		if err == nil {
 			backupPath = bp
 			lastErr = nil
@@ -548,7 +631,7 @@ func (u *Updater) failUpdate(latestVersion string, err error) {
 	u.log.Error("update failed", "err", err)
 }
 
-func (u *Updater) installAttempt(ctx context.Context, manifest *Manifest, asset *Asset) (string, error) {
+func (u *Updater) installAttempt(ctx context.Context, manifest *Manifest, asset *Asset, localDir string) (string, error) {
 	binDir := filepath.Dir(u.opts.BinaryPath)
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return "", fmt.Errorf("create binary dir: %w", err)
@@ -560,7 +643,7 @@ func (u *Updater) installAttempt(ctx context.Context, manifest *Manifest, asset 
 	defer os.RemoveAll(tmpDir)
 
 	pkgPath := filepath.Join(tmpDir, "package.tar.gz")
-	if err := u.downloadAsset(ctx, manifest, asset, pkgPath); err != nil {
+	if err := u.downloadAsset(ctx, manifest, asset, pkgPath, localDir); err != nil {
 		return "", err
 	}
 	extracted, err := extractServerBinary(pkgPath, tmpDir)

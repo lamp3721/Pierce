@@ -33,9 +33,9 @@ func (s *Server) handleVersionCheck(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusConflict, "update_disabled", "auto-update is not enabled")
 		return
 	}
-	st := s.updater.Status()
-	if st.CheckURL == "" {
-		writeError(w, http.StatusConflict, "update_disabled", "auto-update is not enabled (update_url is empty)")
+	if !s.updater.Enabled() {
+		writeError(w, http.StatusConflict, "update_disabled",
+			"auto-update is not enabled (no update_url and no local server package in update_dir)")
 		return
 	}
 	accepted := s.updater.TriggerCheck()

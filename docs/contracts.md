@@ -289,8 +289,8 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 | GET | `/api/clients` | | `{clients:[Client]}` |
 | POST | `/api/clients` | `{name}` | `{client:Client, token:"..."}` 201（token 只此一次返回） |
 | PUT | `/api/clients/{id}` | `{pool_target?:number\|null, pool_max?:number\|null, direct?:boolean\|null}` | `{client:Client}` 200；null/缺省 = 继承全局 / 自动；保存即 `apply` 下发 CONFIG |
-| POST | `/api/clients/{id}/update` | | 下发客户端更新：202 `{version, requested, skipped}`；`update_url` 为空 409 `update_disabled`；拉清单失败 502 `manifest_failed`（message 带原因） |
-| POST | `/api/clients/update` | 可选 `{ids?:string[]}`（缺省 = 全部在线客户端） | 202 `{version, requested, skipped:[{id,reason}]}`（离线缺省跳过 `offline`；显式 id 不存在 `not_found`） |
+| POST | `/api/clients/{id}/update` | | 下发客户端更新：202 `{version, requested, skipped}`；`update_url` 为空 409 `update_disabled`；本地包但 base 为回环/未指定 409 `update_base_unreachable`；拉清单失败 502 `manifest_failed`（message 带原因） |
+| POST | `/api/clients/update` | 可选 `{ids?:string[]}`（缺省 = 全部在线客户端） | 202 `{version, requested, skipped:[{id,reason}]}`（离线缺省跳过 `offline`；显式 id 不存在 `not_found`）；错误码同 `/api/clients/{id}/update` |
 | DELETE | `/api/clients/{id}/update` | | 取消未开始的指令 204；客户端已开始更换 409 `update_in_progress` |
 | DELETE | `/api/clients/{id}` | | 204 |
 | GET | `/api/certs` | | `{certs:[Cert]}` |
@@ -521,17 +521,18 @@ https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json
 | `update_timeout_sec` | `300` | 清单拉取 / 下载 / 校验超时（秒） |
 | `update_keep_backups` | `1` | 保留 `rust_bin + ".bak"` 等历史备份个数；默认保留上一版 `.bak` 用于回滚 |
 | `update_check_insecure` | `false` | 默认校验证书；仅自签内网测试可设 `true` 跳过 TLS 校验 |
-| `update_dir` | `./update` | 自托管更新包目录（相对路径按**配置文件所在目录**解析，不存在不报错）。把 `pierce-client-<版本>-<target>.tar.gz` / `pierce-server-<版本>-<target>.tar.gz` 放进来即由 pierced 自己对外提供；留空 = 关闭自托管 |
+| `update_dir` | `./update` | 自托管更新包目录（相对路径按**配置文件所在目录**解析，不存在不报错）。把 `pierce-server-<版本>-<target>.tar.gz` 放进来即**服务端自更新本地优先**（见 §7.3）；把 `pierce-client-<版本>-<target>.tar.gz` 放进来即由 pierced 自己对外提供客户端包；留空 = 关闭自托管 |
 | `update_base_url` | `""` | pierced 对外可达的基础 URL（如 `https://pierce.example.com`），用于拼自托管下载地址；留空按当前请求的 scheme + Host 推导 |
 
 对应环境变量：`PIERCE_UPDATE_URL`（可设为空以关闭）、`PIERCE_UPDATE_INTERVAL_SEC`、`PIERCE_UPDATE_TIMEOUT_SEC`、`PIERCE_UPDATE_KEEP_BACKUPS`、`PIERCE_UPDATE_CHECK_INSECURE`、`PIERCE_UPDATE_DIR`、`PIERCE_UPDATE_BASE_URL`。
 
 ### 7.3 版本比对与更新流程
 
-- `pierced` 启动时立刻拉取一次清单，之后每 `update_interval_sec` 拉取；拉取失败不致命，保留上次状态并记录 `last_error`（`/api/version` 可见 + 日志），下个周期重试。
-- 版本比较：与当前版本比较 `manifest.version` —— 相同 → `idle`；低于当前 → 只告警「清单版本落后」并保持 `idle`，不动作；有新版 → 进入 `updating`。
-- 仅更新 `rust_bin` 指向的 `pierce-server` 二进制（不碰配置目录、SQLite、证书、`web/dist`）：
-  1. 下载 `server` tar.gz 到二进制同目录临时目录；
+- **来源优先级**：每次检查先看 `update_dir` 里有没有本平台（`target`）的 `pierce-server-<version>-<target>.tar.gz` —— 有就以它为唯一来源（版本取该本地包，`status.check_url = local:<update_dir>`），**完全不发 HTTP**，包直接从磁盘拷贝并校验 `sha256`/`size`；没有才回落到 `update_url` 拉清单（原有 GitHub 流程不变）。`update_url` 为空且本地也没有 → `idle` + `disabled` 提示，不动作。
+- `pierced` 启动时立刻检查一次，之后每 `update_interval_sec` 检查；远程拉取失败不致命，保留上次状态并记录 `last_error`（`/api/version` 可见 + 日志），下个周期重试。
+- 版本比较：与当前版本比较 `manifest.version` —— 相同 → `idle`；低于当前 → 只告警「清单版本落后」并保持 `idle`，不动作；有新版 → 进入 `updating`。本地包同样走这套比较：本地版本不高于当前版本时不重启（`note` 说明是本地包落后/已是最新）。
+- **只更新 `rust_bin` 指向的 `pierce-server` 二进制**（不碰配置目录、SQLite、证书、`web/dist`）；`pierced`（Go 控制面）**不会自更新**，需手动替换，替换后重启 `pierced` 生效：
+  1. 取 `server` tar.gz 到二进制同目录临时目录：来源是本地包时直接从 `update_dir` 拷贝（离线也能更新），否则 HTTP 下载（`Range` 断点续传 + 最多 3 次重试，每次重试从已下载字节继续）；
   2. 校验 `sha256`（可选校验 `size`），不匹配直接失败，绝不替换；
   3. 解压其中的 `pierce-server`，写临时文件、`fsync`、设为可执行；
   4. 旧二进制改名为 `rust_bin + ".bak"`（按 `update_keep_backups` 轮转 `.bak.1`…），原子 `rename` 新二进制覆盖；
@@ -608,9 +609,10 @@ webhook URL 不写死，只来自仓库 Variables；非 2xx 响应使工作流�
 └─ pierce-client-v2.2.1-aarch64-unknown-linux-gnu.tar.gz
 ```
 
+- **发布包开箱即用**：release 的服务端包 `pierce-server-<version>-<target>.tar.gz` 已内置同版本的 `update/pierce-client-<version>-<target>.tar.gz`。解压后直接 `./pierced`，默认 `update_dir=./update` 就是本地自托管源，客户端更新完全不经过 GitHub。
 - **文件命名**：`pierce-client-<version>-<target>.tar.gz` / `pierce-server-<version>-<target>.tar.gz`。`target` 用发布工作流的 Rust triple（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`aarch64-apple-darwin`…）或直接写清单 id（`linux-x86_64`）；每个 target 只宣告**版本最高**的那一份。
 - **清单**：`GET /update/manifest.json` 每次请求实时扫描 `update_dir`、现算 `sha256` 与 `size`（按 文件大小+mtime 缓存，换包自动重算），按 §7.1 schema 输出，**不落盘**。`version` 取所有 target 里的最高版本，`url_base` = `<update_base_url 或请求推导>/update`。目录为空或不存在 → 404。
 - **下载**：`GET /update/<name>`（公开、免 JWT）只允许 `.tar.gz` / `.json` / `.txt`，拒绝 `..` 与绝对路径，越界或不存在一律 404。
-- **base URL**：优先 `update_base_url`（如 `https://pierce.example.com`）；留空时按当前请求的 scheme + Host 推导（`X-Forwarded-Proto` 优先），清单与客户端指令用同一个 base，保证客户端能直接下载。
+- **base URL**：优先 `update_base_url`（如 `https://pierce.example.com`）；留空时按当前请求的 scheme + Host 推导（`X-Forwarded-Proto` 优先），清单与客户端指令用同一个 base，保证客户端能直接下载。`update_base_url` 必须是**客户端可达**的地址：推导或配置出的 host 若是回环/未指定（`127.0.0.0/8`、`::1`、`localhost`、`0.0.0.0`、`::`），走本地自托管包时直接拒绝——`GET /update/manifest.json`、`POST /api/clients/{id}/update`、`POST /api/clients/update` 返回 409 `update_base_unreachable`，message 点名该 host 并提示在控制台设置 `update_base_url`（如 `http://<公网IP或域名>:8080`）并放行端口。回落 `update_url`（GitHub）时 base 不参与下载地址，不做此校验。
 - **客户端下发优先本地**：构造指令时先查 `update_dir` 是否含本 target 的 client 包——有就直接用（url = `<base>/update/<name>`，sha/size 本地算），**完全不发 HTTP 请求**；本地没有该 target 的包时才回落到 `update_url` 拉清单，原有 GitHub 流程不变。`update_url` 留空即只用本地。
-- **服务端自更新不受影响**：§7.3 的 `pierce-server` 自更新仍只看 `update_url`；自托管目录只服务「客户端下发」与对外清单。
+- **服务端自更新同样本地优先**：把同平台的 `pierce-server-<version>-<target>.tar.gz` 放进 `update_dir`，自更新就直接从磁盘拷贝（`status.check_url = local:<update_dir>`，不发任何 HTTP），完全离线也能升级；只有 `update_dir` 里没有本 target 的 server 包时才回落 `update_url`。`pierced` 自身仍不会自更新，需要手动替换。

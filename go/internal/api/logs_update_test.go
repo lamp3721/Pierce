@@ -136,9 +136,10 @@ func TestUpdateManifestAndStaticFiles(t *testing.T) {
 	}
 	e := newTestEnvWith(t, func(c *config.Config) {
 		c.UpdateDir = updateDir
+		c.UpdateBaseURL = "https://pierce.example.com"
 	})
 
-	// Public root: no JWT required, url_base derives from the request Host.
+	// Public root: no JWT required; url_base = update_base_url + /update.
 	resp, body := e.do(http.MethodGet, "/update/manifest.json", nil, "")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("manifest: status %d body %s", resp.StatusCode, body)
@@ -167,7 +168,7 @@ func TestUpdateManifestAndStaticFiles(t *testing.T) {
 	if m.Schema != 1 || m.Version != "v2.2.1" {
 		t.Fatalf("manifest schema/version = %d/%q", m.Schema, m.Version)
 	}
-	if !strings.HasSuffix(m.URLBase, "/update") || !strings.HasPrefix(m.URLBase, "http://") {
+	if m.URLBase != "https://pierce.example.com/update" {
 		t.Fatalf("url_base = %q", m.URLBase)
 	}
 	if len(m.Targets) != 1 || m.Targets[0].ID != "linux-x86_64" {
@@ -219,6 +220,108 @@ func TestUpdateManifestDisabledWithoutUpdateDir(t *testing.T) {
 	resp, body := e.do(http.MethodGet, "/update/manifest.json", nil, "")
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("empty update_dir should 404, got %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestUpdateBaseLoopbackRejected(t *testing.T) {
+	updateDir := t.TempDir()
+	clientName := "pierce-client-v2.2.1-x86_64-unknown-linux-gnu.tar.gz"
+	if err := os.WriteFile(filepath.Join(updateDir, clientName), []byte("local-pkg"), 0o644); err != nil {
+		t.Fatalf("write package: %v", err)
+	}
+	e := newTestEnvWith(t, func(c *config.Config) {
+		c.UpdateDir = updateDir
+		// update_base_url stays empty: derived from the request Host (127.0.0.1).
+	})
+	up := updater.New(updater.Options{
+		URL:       "",
+		UpdateDir: updateDir,
+		TargetID:  updater.CurrentTargetID(),
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	e.apiSrv.SetUpdater(up)
+	token := e.login("admin", "admin123")
+
+	resp, body := e.do(http.MethodPost, "/api/clients", map[string]string{"name": "home"}, token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create client: status %d body %s", resp.StatusCode, body)
+	}
+	var created struct {
+		Client struct {
+			ID string `json:"id"`
+		} `json:"client"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatalf("decode client: %v", err)
+	}
+	id := created.Client.ID
+
+	assertUnreachable := func(name string, resp *http.Response, body []byte) {
+		t.Helper()
+		if resp.StatusCode != http.StatusConflict {
+			t.Fatalf("%s: status %d body %s, want 409", name, resp.StatusCode, body)
+		}
+		var eb struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(body, &eb); err != nil {
+			t.Fatalf("%s: decode: %v body %s", name, err, body)
+		}
+		if eb.Error.Code != "update_base_unreachable" {
+			t.Fatalf("%s: code = %q body %s", name, eb.Error.Code, body)
+		}
+		if !strings.Contains(eb.Error.Message, "update_base_url") || !strings.Contains(eb.Error.Message, "客户端无法访问") {
+			t.Fatalf("%s: message is not actionable: %q", name, eb.Error.Message)
+		}
+	}
+
+	// Derived base from the request Host is 127.0.0.1 -> rejected.
+	resp, body = e.do(http.MethodGet, "/update/manifest.json", nil, "")
+	assertUnreachable("manifest (derived 127.0.0.1)", resp, body)
+	if !strings.Contains(string(body), "127.0.0.1") {
+		t.Fatalf("message should name the offending host: %s", body)
+	}
+	resp, body = e.do(http.MethodPost, "/api/clients/"+id+"/update", nil, token)
+	assertUnreachable("client update (derived 127.0.0.1)", resp, body)
+
+	// Every loopback/unspecified base configured in the console is rejected.
+	for _, base := range []string{
+		"http://127.0.0.1:8080",
+		"http://localhost:8080",
+		"http://0.0.0.0:8080",
+		"http://[::1]:8080",
+	} {
+		resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{"update_base_url": base}, token)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("put update_base_url=%s: status %d body %s", base, resp.StatusCode, body)
+		}
+		resp, body = e.do(http.MethodGet, "/update/manifest.json", nil, "")
+		assertUnreachable("manifest ("+base+")", resp, body)
+		resp, body = e.do(http.MethodPost, "/api/clients/"+id+"/update", nil, token)
+		assertUnreachable("client update ("+base+")", resp, body)
+	}
+
+	// A client-reachable base works for both the manifest and the directive.
+	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{"update_base_url": "http://203.0.113.10:8080"}, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("put public update_base_url: status %d body %s", resp.StatusCode, body)
+	}
+	resp, body = e.do(http.MethodGet, "/update/manifest.json", nil, "")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"url_base":"http://203.0.113.10:8080/update"`) {
+		t.Fatalf("manifest with public base: status %d body %s", resp.StatusCode, body)
+	}
+	resp, body = e.do(http.MethodPost, "/api/clients/"+id+"/update", nil, token)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("client update with public base: status %d body %s", resp.StatusCode, body)
+	}
+	// The stored directive must point at the public base, not at 127.0.0.1.
+	sc := supervisor.ServerConfig{Clients: []supervisor.ClientCred{{ID: id}}}
+	e.updates.Merge(&sc)
+	if sc.Clients[0].Update == nil || !strings.HasPrefix(sc.Clients[0].Update.URL, "http://203.0.113.10:8080/update/") {
+		t.Fatalf("directive = %+v", sc.Clients[0].Update)
 	}
 }
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -11,6 +13,59 @@ import (
 // ErrUpdateDisabled is returned by ClientAsset when no update source is
 // configured (no local update_dir and an empty update_url).
 var ErrUpdateDisabled = errors.New("auto-update is disabled (update_url is empty)")
+
+// ErrUpdateBaseUnreachable is returned when a self-hosted download base URL
+// points at a loopback/unspecified host that clients on other machines can
+// never reach (e.g. derived from a console opened at http://127.0.0.1:8080).
+var ErrUpdateBaseUnreachable = errors.New("update base URL is not reachable by clients")
+
+// UnreachableUpdateBaseError carries the offending host so the message can be
+// actionable. errors.Is(err, ErrUpdateBaseUnreachable) is true.
+type UnreachableUpdateBaseError struct {
+	Host string
+}
+
+func (e *UnreachableUpdateBaseError) Error() string {
+	return fmt.Sprintf("更新下载地址是 %s，客户端无法访问。请在控制台设置 update_base_url 为客户端可达的地址（如 http://<公网IP或域名>:8080），并确认该端口对客户端放行", e.Host)
+}
+
+func (e *UnreachableUpdateBaseError) Is(target error) bool {
+	return target == ErrUpdateBaseUnreachable
+}
+
+// CheckUpdateBaseReachable rejects a base URL whose host is loopback or
+// unspecified (127.0.0.0/8, ::1, localhost, 0.0.0.0, ::): clients running on
+// another machine can never download from it. An empty base is accepted; it is
+// only meaningful for the manifest-URL fallback, which never uses it.
+func CheckUpdateBaseReachable(baseURL string) error {
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL == "" {
+		return nil
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return &UnreachableUpdateBaseError{Host: baseURL}
+	}
+	host := u.Hostname()
+	if host == "" || isUnreachableHost(host) {
+		if host == "" {
+			host = baseURL
+		}
+		return &UnreachableUpdateBaseError{Host: host}
+	}
+	return nil
+}
+
+func isUnreachableHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback() || ip.IsUnspecified()
+	}
+	return false
+}
 
 // ClientAsset resolves the client package for this platform.
 //
@@ -25,7 +80,17 @@ var ErrUpdateDisabled = errors.New("auto-update is disabled (update_url is empty
 // packages. It is the only source of that value.
 func (u *Updater) ClientAsset(ctx context.Context, baseURL string) (version string, target *Target, asset *Asset, err error) {
 	if local, ok, lerr := u.localClientAsset(baseURL); ok || lerr != nil {
-		return local.version, local.target, local.asset, lerr
+		if lerr != nil {
+			return "", nil, nil, lerr
+		}
+		// Self-hosted packages are downloaded from baseURL, so a loopback base
+		// (e.g. derived from a console opened at 127.0.0.1) is a guaranteed
+		// failure on the client: reject it with an actionable hint. The manifest
+		// fallback below never uses baseURL and is deliberately not blocked.
+		if err := CheckUpdateBaseReachable(baseURL); err != nil {
+			return "", nil, nil, err
+		}
+		return local.version, local.target, local.asset, nil
 	}
 	if u.ManifestURL() == "" {
 		return "", nil, nil, ErrUpdateDisabled

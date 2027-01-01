@@ -207,7 +207,15 @@ func (s *Server) handleUpdateManifest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no release archives in update_dir")
 		return
 	}
-	writeJSON(w, http.StatusOK, index.Manifest(s.updateBaseURL(r)))
+	// The manifest's url_base is handed to clients, so a loopback base (e.g.
+	// derived from a console opened at 127.0.0.1) is rejected instead of being
+	// advertised as a download address no client can reach.
+	base := s.updateBaseURL(r)
+	if err := updater.CheckUpdateBaseReachable(base); err != nil {
+		writeError(w, http.StatusConflict, "update_base_unreachable", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, index.Manifest(base))
 }
 
 // handleUpdateFile serves GET /update/{path...} from update_dir with traversal

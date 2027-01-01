@@ -49,24 +49,23 @@
 
 ### 自动更新（v1.4 / v1.5）
 
-- **服务端**：`pierced` 定时拉取 release 的 `manifest.json`，有新版时下载替换 `pierce-server`（sha256 校验、保留 `.bak`、重启失败自动回滚）；`update_url=""` 可关闭。
+- **服务端**：`pierced` 定时检查更新，**优先用 `update_dir` 里的 `pierce-server-<版本>-<target>.tar.gz`（直接读磁盘，离线可用）**，没有才拉 release 的 `manifest.json`；有新版时替换 `pierce-server`（sha256 校验、保留 `.bak`、重启失败自动回滚）。远程下载支持 `Range` 断点续传 + 3 次重试。`pierced` 自身**不会自更新**，需要手动替换。
 - **客户端**：服务端可经 `CONFIG.update` 主动下发客户端更新（客户端页「更新」/「全部更新」），客户端下载 → 校验 sha256 → 原子替换 → 重启存活判定 → 失败回滚，并用 `STATS.update` 回报状态；客户端自检定时兜底。
 - 完整配置项（`update_*`）、接口、状态机与失败语义以 **`docs/contracts.md` §7** 为准（本文不重复）。
 
 #### 自托管更新包（不依赖 GitHub）
 
-把发布包原样放进 `update_dir`（默认 `./update`，相对配置目录），`pierced` 就自己对外提供清单与文件，境内客户端从本机拉：
+release 的服务端包解压后 `update/` 里**已经带了同版本的客户端包**（`pierce-client-<version>-<target>.tar.gz`），直接 `./pierced` 就能把客户端更新从本机提供，控制台直接点「更新」即可，完全不碰 GitHub。也可以自己往 `update_dir`（默认 `./update`，相对配置目录）里补包，`pierced` 就自己对外提供清单与文件，境内客户端从本机拉：
 
 ```bash
-mkdir -p update
-cp pierce-client-v2.2.1-x86_64-unknown-linux-gnu.tar.gz update/
-cp pierce-server-v2.2.1-x86_64-unknown-linux-gnu.tar.gz update/
+cp pierce-client-v2.2.1-x86_64-unknown-linux-gnu.tar.gz update/   # 发布包已自带，可替换为新版本
 curl -s http://127.0.0.1:8080/update/manifest.json | head -c 300   # 实时生成，不落盘
 ```
 
 - 下发客户端更新时**优先用本地包**（url = `<base>/update/<name>`，sha256/大小本地算），本地没有该 target 才回落 `update_url`；`update_url = ""` 即纯本地。
-- `update_base_url` 留空按请求 Host 推导；也可以设成 `https://pierce.example.com` 固定下发地址。
-- 服务端自更新（`pierce-server`）仍只看 `update_url`，不受影响。
+- `update_base_url` 留空按请求 Host 推导；**客户端在别的机器时请把它设成客户端可达的公网地址**（如 `http://<公网IP或域名>:8080`）并放行该端口。若推导/配置出的是回环地址（`127.0.0.1` / `localhost` / `0.0.0.0` / `::1`），清单与客户端下发会直接返回 409 `update_base_unreachable`，而不是下发一个客户端永远连不上的地址。
+- **服务端也能离线自更新**：把新版服务端包原样放进 `update/`（例如 `cp pierce-server-v2.3.1-x86_64-unknown-linux-gnu.tar.gz update/`），`pierced` 会直接从磁盘读取并替换 `pierce-server`（`/api/version` 的 `check_url` 显示为 `local:<update_dir>`），全程不联网；也可以把包里解压出的 `pierce-server` 收进自己的发布流程。
+- `pierced`（控制面）**不会自更新**：升级 `pierced` 需要手动替换二进制并重启进程，这一步只能人工完成。
 
 ### 日志页
 

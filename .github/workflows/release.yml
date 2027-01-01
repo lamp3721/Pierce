@@ -125,18 +125,7 @@ jobs:
           mkdir -p out dist
           for d in artifacts/bin-*; do
             target="${d#artifacts/bin-}"
-            # 服务端包：pierced + pierce-server + 控制台产物 + 服务端配置
-            srv="out/pierce-server-${VERSION}-${target}"
-            mkdir -p "$srv/web"
-            cp "$d/pierced" "$d/pierce-server" "$srv/"
-            cp -r artifacts/web-dist/. "$srv/web/"
-            cp README.md "$srv/"
-            cp deploy/pierced.toml.example "$srv/pierced.toml.example"
-            # upload-artifact/download-artifact 不保留执行位（一律还原成 644），
-            # 这里显式补 +x，否则用户解包后还要手动 chmod 才能运行。
-            chmod 0755 "$srv/pierced" "$srv/pierce-server"
-            tar -czf "dist/pierce-server-${VERSION}-${target}.tar.gz" -C out "$(basename "$srv")"
-            # 客户端包：只有 pierce-client + 客户端配置
+            # 客户端包：先打出来，服务端包要把它放进 update/ 一起发布。
             cli="out/pierce-client-${VERSION}-${target}"
             mkdir -p "$cli"
             cp "$d/pierce-client" "$cli/"
@@ -144,6 +133,20 @@ jobs:
             cp deploy/client.toml.example "$cli/client.toml.example"
             chmod 0755 "$cli/pierce-client"
             tar -czf "dist/pierce-client-${VERSION}-${target}.tar.gz" -C out "$(basename "$cli")"
+            # 服务端包：pierced + pierce-server + 控制台产物 + 服务端配置 + 同版本客户端包。
+            # update/ 里自带客户端包：解压后 ./pierced 默认 update_dir=./update 即可自托管，
+            # 客户端更新直接走本机，不再依赖 GitHub 下载。
+            srv="out/pierce-server-${VERSION}-${target}"
+            mkdir -p "$srv/web" "$srv/update"
+            cp "$d/pierced" "$d/pierce-server" "$srv/"
+            cp -r artifacts/web-dist/. "$srv/web/"
+            cp README.md "$srv/"
+            cp deploy/pierced.toml.example "$srv/pierced.toml.example"
+            cp "dist/pierce-client-${VERSION}-${target}.tar.gz" "$srv/update/"
+            # upload-artifact/download-artifact 不保留执行位（一律还原成 644），
+            # 这里显式补 +x，否则用户解包后还要手动 chmod 才能运行。
+            chmod 0755 "$srv/pierced" "$srv/pierce-server"
+            tar -czf "dist/pierce-server-${VERSION}-${target}.tar.gz" -C out "$(basename "$srv")"
             # 回归断言：解包后的二进制必须可执行，避免 artifact 再次剥掉权限时静默发布。
             assert_x() {
               local pkg="$1" name="$2" member="$3"
@@ -158,9 +161,23 @@ jobs:
               fi
               rm -rf "$tmp"
             }
+            assert_file() {
+              local pkg="$1" name="$2" member="$3"
+              local tmp; tmp="$(mktemp -d)"
+              tar -xzf "$pkg" -C "$tmp"
+              if [ ! -f "$tmp/$member" ]; then
+                echo "ERR: $name 缺少 $member" >&2
+                find "$tmp" -maxdepth 3 >&2 || true
+                rm -rf "$tmp"
+                exit 1
+              fi
+              rm -rf "$tmp"
+            }
             assert_x "dist/pierce-server-${VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierced"
             assert_x "dist/pierce-server-${VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierce-server"
             assert_x "dist/pierce-client-${VERSION}-${target}.tar.gz" "客户端包" "$(basename "$cli")/pierce-client"
+            # 服务端包必须自带同版本客户端包（解压后 update/ 就是开箱即用的自托管源）。
+            assert_file "dist/pierce-server-${VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/update/pierce-client-${VERSION}-${target}.tar.gz"
           done
           ls -la dist
           ( cd dist && sha256sum *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt )
