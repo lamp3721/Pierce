@@ -125,7 +125,10 @@ jobs:
         env:
           DEPLOY_WEBHOOK: ${{ vars.DEPLOY_WEBHOOK }}
           IMAGE: ghcr.io/${{ github.repository_owner }}/pierce-server
-          TAG: ${{ steps.meta.outputs.version }}
+          # 分支推送时 metadata-action 解析不出 semver，version 输出为空 → 会带着空 tag 触发
+          # webhook，Portainer 拉不到镜像就静默不更新。分支一律走 latest（与本次构建同源），
+          # tag 推送才用 semver tag。
+          TAG: ${{ steps.meta.outputs.version || 'latest' }}
         run: |
           if [ -z "${DEPLOY_WEBHOOK:-}" ]; then
             echo "::notice::vars.DEPLOY_WEBHOOK 未配置，跳过 Portainer stack webhook"
