@@ -67,10 +67,15 @@
 ## 快速开始
 
 ```bash
+make          # 等同于 make help，列出全部目标
+make check    # 统一质量门：Go(gofmt/build/vet/test) → Rust(fmt/clippy -D warnings/test) → Web(tsc/build)
+make fmt      # 自动格式化 gofmt -w . + cargo fmt（不碰 web）
 make build    # 构建 Rust 数据面 + Go 控制面 + 前端产物
 make e2e      # 起全栈跑端到端验收（四档模式 + 热生效 + 端口冲突），退出码 0 = 全过
 make dev      # 开发模式：起 pierced（:8080）+ 前端 vite（:5173，代理 /api）
 ```
+
+`make check` 串行、失败即停，每阶段打印一行标题与耗时，最后打印总耗时；本地与 CI（`.github/workflows/ci.yml`）跑的是同一套命令，只在 Makefile 维护一份。
 
 等价的原始命令（没装 `make` 时）：
 
@@ -152,7 +157,7 @@ tar xzf pierce-client-v1.1.0-x86_64-unknown-linux-gnu.tar.gz && cd pierce-client
 
 | 工作流 | 触发 | 做什么 |
 |---|---|---|
-| `.github/workflows/ci.yml` | push main / PR | 构建检查：Rust（fmt + clippy + release build）、Go（gofmt + vet + build）、Web（tsc + build）；**不跑测试** |
+| `.github/workflows/ci.yml` | push main / PR | 只调 `make check`：Go（gofmt + build + vet + test）、Rust（fmt --check + clippy -D warnings + test）、Web（tsc + build），与本地完全同一套命令 |
 | `.github/workflows/docker.yml` | push main / tag / 改到相关路径 | 构建并推两个镜像：`ghcr.io/lamp3721/pierce-server`、`ghcr.io/lamp3721/pierce-client`（`latest`、`main`、`sha-xxxx`、版本 tag） |
 | `.github/workflows/release.yml` | 推 `v*` 标签 | 编译 `pierce-server` / `pierce-client` / `pierced`，打服务端包 + 客户端包 + SHA256SUMS |
 

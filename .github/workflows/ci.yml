@@ -12,58 +12,34 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # make check 用它作为 Go/Rust 的 TMPDIR（make 会继承环境变量）。
+  GO_TMPDIR: ${{ runner.temp }}/go-tmp
 
 jobs:
-  rust:
-    name: Rust 数据面（fmt / clippy / build）
+  check:
+    name: 质量门（make check）
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@v4
+
+      # 工具链：与本地 make check 完全一致，命令只在 Makefile 里维护一份。
       - uses: dtolnay/rust-toolchain@1.85.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo build --release --locked
-
-  go:
-    name: Go 控制面（fmt / vet / build）
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: go
-    steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
-      - name: gofmt
-        run: |
-          out=$(gofmt -l .)
-          if [ -n "$out" ]; then echo "以下文件未 gofmt："; echo "$out"; exit 1; fi
-      - run: go vet ./...
-      - run: go build ./...
-
-  web:
-    name: React 控制台（tsc / build）
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm ci
-      - run: npx tsc --noEmit
-      - run: npm run build
+
+      # 串行跑 Go → Rust → Web：gofmt/build/vet/test、rustfmt/clippy/test、tsc/vite build。
+      # node_modules 在 CI 里不存在，check-web 会自动先 npm ci。
+      - name: make check
+        run: make check
