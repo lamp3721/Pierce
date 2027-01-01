@@ -1630,19 +1630,31 @@ table.data-table tbody tr:hover {
 
 .mode-card-use {
   font-size: 11px;
+  line-height: 1.5;
   color: var(--text-faint);
+}
+
+/* 证书 / 加密范围：允许换行，不截断 */
+.mode-card-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 1px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
 }
 
 /* ------------------------- 隧道链路预览 ------------------------- */
 
 .tp-card {
   --tp-accent: var(--accent);
-  --tp-dur: 1.4s;
+  --tp-dur: 2.8s;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
   flex: 0 0 auto;
-  min-height: 132px;
   min-width: 0;
   padding: 12px;
   border-radius: 12px;
@@ -1653,7 +1665,7 @@ table.data-table tbody tr:hover {
 
 .tp-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   min-width: 0;
 }
@@ -1668,44 +1680,79 @@ table.data-table tbody tr:hover {
   border: 1px solid var(--border-strong);
   background: rgba(255, 255, 255, 0.04);
   color: var(--tp-accent);
-  white-space: nowrap;
 }
 
+/* 说明文字一律自然换行，不截断 */
 .tp-summary {
   flex: 1 1 auto;
   min-width: 0;
   font-size: 12px;
-  color: var(--text-faint);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.55;
+  color: var(--text-dim);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
+/* ---------- 阶段字幕 ---------- */
+
+/* 4 条字幕叠在同一格里：格子高度取最长那条，换行也不会被裁 */
+.tp-caps {
+  display: grid;
+  min-height: 18px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.tp-cap {
+  grid-area: 1 / 1;
+  opacity: 0;
+  color: var(--tp-accent);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  animation: tp-cap var(--tp-dur) linear infinite;
+  animation-delay: var(--tp-cap-delay, 0s);
+}
+
+@keyframes tp-cap {
+  0% {
+    opacity: 0;
+  }
+  2% {
+    opacity: 1;
+  }
+  23% {
+    opacity: 1;
+  }
+  25% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+/* ---------- 链路 ---------- */
+
 .tp-flow {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(96px, 1fr) auto minmax(96px, 1fr) auto;
   align-items: center;
-  gap: 8px;
-  flex: 1 1 auto;
+  column-gap: 8px;
+  row-gap: 4px;
   min-width: 0;
 }
 
-.tp-card.is-degraded .tp-flow {
-  filter: saturate(0.35);
-  opacity: 0.78;
-}
-
-.tp-card.is-offline .tp-flow {
-  filter: saturate(0.45);
+.tp-card.is-port .tp-flow {
+  grid-template-columns: auto minmax(120px, 1fr) auto;
 }
 
 .tp-node {
   position: relative;
-  flex: 0 1 auto;
   min-width: 0;
-  max-width: 220px;
+  max-width: 210px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   padding: 7px 9px;
   border-radius: 9px;
   border: 1px solid var(--border);
@@ -1713,26 +1760,19 @@ table.data-table tbody tr:hover {
 }
 
 .tp-node--edge {
-  flex: 0 0 auto;
   border-color: var(--border-strong);
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.02));
-}
-
-.tp-node--out {
-  flex: 0 1 auto;
-  max-width: 220px;
 }
 
 .tp-node-label {
   font-size: 9.5px;
   letter-spacing: 0.02em;
   color: var(--text-faint);
-  white-space: nowrap;
 }
 
 .tp-node-main {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 5px;
   min-width: 0;
 }
@@ -1741,10 +1781,10 @@ table.data-table tbody tr:hover {
   min-width: 0;
   font-family: var(--mono);
   font-size: 11.5px;
+  line-height: 1.5;
   color: var(--text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .tp-node--in .tp-node-value {
@@ -1766,6 +1806,7 @@ table.data-table tbody tr:hover {
   flex: 0 0 auto;
   width: 6px;
   height: 6px;
+  margin-top: 6px;
   border-radius: 50%;
   background: #47586b;
 }
@@ -1781,23 +1822,38 @@ table.data-table tbody tr:hover {
   gap: 5px;
   font-size: 11.5px;
   font-weight: 550;
+  line-height: 1.45;
   color: var(--tp-accent);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .tp-node-sub {
   font-size: 10px;
+  line-height: 1.5;
   color: var(--text-faint);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
-/* ---------- 轨道与包 ---------- */
+/* 每段轨道 + 加密标注 */
+.tp-lane {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.tp-seg {
+  font-size: 9.5px;
+  line-height: 1.35;
+  color: var(--text-faint);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 
 .tp-track {
   position: relative;
-  flex: 1 1 24px;
-  min-width: 18px;
-  align-self: stretch;
+  height: 26px;
 }
 
 .tp-track::before {
@@ -1813,7 +1869,17 @@ table.data-table tbody tr:hover {
   border-top-color: var(--border);
 }
 
-/* 包语法：密封 = 虚线 + 锁；明文 = 实心点；chip = GET /path */
+.tp-card.is-degraded .tp-flow {
+  filter: saturate(0.45);
+  opacity: 0.85;
+}
+
+.tp-card.is-offline .tp-flow {
+  filter: saturate(0.55);
+}
+
+/* ---------- 包 ---------- */
+
 .tp-packet {
   position: absolute;
   top: 50%;
@@ -1826,7 +1892,7 @@ table.data-table tbody tr:hover {
   color: var(--tp-accent);
   box-shadow: 0 0 6px currentColor;
   opacity: 0;
-  animation: tp-run-x var(--tp-dur) linear infinite;
+  animation: tp-run-x calc(var(--tp-dur) * 0.25) linear infinite;
   animation-delay: var(--tp-delay, 0s);
 }
 
@@ -1849,7 +1915,7 @@ table.data-table tbody tr:hover {
 .tp-packet--chip {
   width: auto;
   height: auto;
-  margin-top: -7px;
+  margin-top: -8px;
   border-radius: 4px;
   border: 1px solid var(--tp-accent);
   background: color-mix(in srgb, var(--tp-accent) 18%, transparent);
@@ -1859,10 +1925,314 @@ table.data-table tbody tr:hover {
 .tp-packet-chip {
   font-family: var(--mono);
   font-size: 8.5px;
-  line-height: 12px;
+  line-height: 13px;
   padding: 0 3px;
   color: var(--tp-accent);
   white-space: nowrap;
+}
+
+.tp-pipe {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tp-pipe-lanes {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+}
+
+.tp-pipe-lane {
+  height: 4px;
+  border-radius: 2px;
+  background-image: repeating-linear-gradient(90deg, var(--tp-accent) 0 5px, transparent 5px 13px);
+  background-size: 13px 100%;
+  animation: tp-flow-x calc(var(--tp-dur) * 0.22) linear infinite;
+}
+
+.tp-pipe-lane--back {
+  opacity: 0.5;
+  animation-direction: reverse;
+}
+
+.tp-pipe-tag {
+  font-size: 9.5px;
+  line-height: 1.4;
+  color: var(--text-faint);
+}
+
+.tp-card.is-degraded .tp-pipe-lanes {
+  filter: saturate(0.3);
+  opacity: 0.7;
+}
+
+/* ---------- Server 端处理动作 ---------- */
+
+.tp-locks {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+}
+
+.tp-locks svg {
+  grid-area: 1 / 1;
+}
+
+.tp-lock-open {
+  opacity: 0;
+}
+
+.tp-edge--unlock .tp-lock-closed {
+  animation: tp-lock-close var(--tp-dur) ease-out infinite;
+  animation-delay: calc(var(--tp-dur) * -0.75);
+}
+
+.tp-edge--unlock .tp-lock-open {
+  animation: tp-lock-open var(--tp-dur) ease-out infinite;
+  animation-delay: calc(var(--tp-dur) * -0.75);
+}
+
+.tp-ring {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 22px;
+  height: 22px;
+  margin: -11px 0 0 -11px;
+  border-radius: 50%;
+  border: 1px solid var(--tp-accent);
+  opacity: 0;
+  animation: tp-ring var(--tp-dur) ease-out infinite;
+  animation-delay: calc(var(--tp-dur) * -0.75);
+  pointer-events: none;
+}
+
+.tp-scan {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 0;
+  width: 1px;
+  background: var(--tp-accent);
+  box-shadow: 0 0 10px var(--tp-accent);
+  opacity: 0;
+  animation: tp-scan var(--tp-dur) linear infinite;
+  animation-delay: calc(var(--tp-dur) * -0.75);
+  pointer-events: none;
+}
+
+.tp-sni {
+  animation: tp-sni-flash var(--tp-dur) ease-out infinite;
+  animation-delay: calc(var(--tp-dur) * -0.75);
+}
+
+.tp-xff {
+  position: absolute;
+  top: -7px;
+  right: -6px;
+  font-family: var(--mono);
+  font-size: 9px;
+  line-height: 1.6;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  background: rgba(34, 211, 238, 0.16);
+  color: #a5f3fc;
+  animation: tp-xff-pop var(--tp-dur) ease-out infinite;
+  animation-delay: calc(var(--tp-dur) * -0.75);
+}
+
+@keyframes tp-lock-close {
+  0% {
+    opacity: 0;
+  }
+  14% {
+    opacity: 0;
+  }
+  24% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0;
+  }
+  64% {
+    opacity: 0;
+  }
+  74% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes tp-lock-open {
+  0% {
+    opacity: 1;
+    transform: scale(1.3);
+  }
+  20% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  28% {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.3);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  78% {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+}
+
+@keyframes tp-ring {
+  0% {
+    opacity: 0.9;
+    transform: scale(0.5);
+  }
+  10% {
+    opacity: 0.5;
+    transform: scale(1.15);
+  }
+  22% {
+    opacity: 0;
+    transform: scale(1.9);
+  }
+  50% {
+    opacity: 0.9;
+    transform: scale(0.5);
+  }
+  60% {
+    opacity: 0.5;
+    transform: scale(1.15);
+  }
+  72% {
+    opacity: 0;
+    transform: scale(1.9);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.9);
+  }
+}
+
+@keyframes tp-scan {
+  0% {
+    left: 0;
+    opacity: 0;
+  }
+  5% {
+    left: 8%;
+    opacity: 0.9;
+  }
+  18% {
+    left: 92%;
+    opacity: 0.9;
+  }
+  24% {
+    left: 100%;
+    opacity: 0;
+  }
+  50% {
+    left: 0;
+    opacity: 0;
+  }
+  55% {
+    left: 8%;
+    opacity: 0.9;
+  }
+  68% {
+    left: 92%;
+    opacity: 0.9;
+  }
+  74% {
+    left: 100%;
+    opacity: 0;
+  }
+  100% {
+    left: 100%;
+    opacity: 0;
+  }
+}
+
+@keyframes tp-sni-flash {
+  0% {
+    color: var(--tp-accent);
+    opacity: 1;
+  }
+  24% {
+    color: var(--text-faint);
+    opacity: 0.75;
+  }
+  50% {
+    color: var(--tp-accent);
+    opacity: 1;
+  }
+  74% {
+    color: var(--text-faint);
+    opacity: 0.75;
+  }
+  100% {
+    color: var(--text-faint);
+    opacity: 0.75;
+  }
+}
+
+@keyframes tp-xff-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(3px) scale(0.78);
+  }
+  8% {
+    opacity: 1;
+    transform: translateY(0) scale(1.08);
+  }
+  18% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  50% {
+    opacity: 0;
+    transform: translateY(3px) scale(0.78);
+  }
+  58% {
+    opacity: 1;
+    transform: translateY(0) scale(1.08);
+  }
+  68% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes tp-flow-x {
+  from {
+    background-position-x: 0;
+  }
+  to {
+    background-position-x: 13px;
+  }
 }
 
 @keyframes tp-run-x {
@@ -1933,324 +2303,46 @@ table.data-table tbody tr:hover {
   }
 }
 
-/* ---------- Server 端处理动作 ----------
-   请求包每 0.5 个周期到达一次 Server 端，效果动画与请求同周期、
-   负延迟让进页面立刻开始动，keyframes 在 0% 与 50% 各做一次动作，正好对上。 */
+/* ---------- 4 步原理 ---------- */
 
-.tp-locks {
-  position: relative;
-  display: inline-grid;
-  place-items: center;
-  width: 13px;
-  height: 13px;
+.tp-steps {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 10px 0 0;
+  border-top: 1px dashed var(--border);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px 18px;
+}
+
+.tp-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-dim);
+}
+
+.tp-step-num {
   flex: 0 0 auto;
-}
-
-.tp-locks svg {
-  grid-area: 1 / 1;
-}
-
-.tp-lock-open {
-  opacity: 0;
-}
-
-.tp-edge--unlock .tp-lock-closed {
-  animation: tp-lock-close var(--tp-dur) ease-out infinite;
-  animation-delay: calc(var(--tp-dur) * -0.98);
-}
-
-.tp-edge--unlock .tp-lock-open {
-  animation: tp-lock-open var(--tp-dur) ease-out infinite;
-  animation-delay: calc(var(--tp-dur) * -0.98);
-}
-
-@keyframes tp-lock-close {
-  0% {
-    opacity: 0;
-  }
-  14% {
-    opacity: 0;
-  }
-  24% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0;
-  }
-  64% {
-    opacity: 0;
-  }
-  74% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 1;
-  }
-}
-
-@keyframes tp-lock-open {
-  0% {
-    opacity: 1;
-    transform: scale(1.3);
-  }
-  20% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  28% {
-    opacity: 0;
-    transform: scale(0.85);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1.3);
-  }
-  70% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  78% {
-    opacity: 0;
-    transform: scale(0.85);
-  }
-  100% {
-    opacity: 0;
-    transform: scale(0.85);
-  }
-}
-
-.tp-ring {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 22px;
-  height: 22px;
-  margin: -11px 0 0 -11px;
-  border-radius: 50%;
-  border: 1px solid var(--tp-accent);
-  opacity: 0;
-  animation: tp-ring var(--tp-dur) ease-out infinite;
-  animation-delay: calc(var(--tp-dur) * -0.98);
-  pointer-events: none;
-}
-
-@keyframes tp-ring {
-  0% {
-    opacity: 0.9;
-    transform: scale(0.5);
-  }
-  10% {
-    opacity: 0.5;
-    transform: scale(1.15);
-  }
-  22% {
-    opacity: 0;
-    transform: scale(1.9);
-  }
-  50% {
-    opacity: 0.9;
-    transform: scale(0.5);
-  }
-  60% {
-    opacity: 0.5;
-    transform: scale(1.15);
-  }
-  72% {
-    opacity: 0;
-    transform: scale(1.9);
-  }
-  100% {
-    opacity: 0;
-    transform: scale(1.9);
-  }
-}
-
-.tp-scan {
-  position: absolute;
-  top: 4px;
-  bottom: 4px;
-  left: 0;
-  width: 1px;
-  background: var(--tp-accent);
-  box-shadow: 0 0 10px var(--tp-accent);
-  opacity: 0;
-  animation: tp-scan var(--tp-dur) linear infinite;
-  animation-delay: calc(var(--tp-dur) * -0.98);
-  pointer-events: none;
-}
-
-@keyframes tp-scan {
-  0% {
-    left: 0;
-    opacity: 0;
-  }
-  5% {
-    left: 8%;
-    opacity: 0.9;
-  }
-  18% {
-    left: 92%;
-    opacity: 0.9;
-  }
-  24% {
-    left: 100%;
-    opacity: 0;
-  }
-  50% {
-    left: 0;
-    opacity: 0;
-  }
-  55% {
-    left: 8%;
-    opacity: 0.9;
-  }
-  68% {
-    left: 92%;
-    opacity: 0.9;
-  }
-  74% {
-    left: 100%;
-    opacity: 0;
-  }
-  100% {
-    left: 100%;
-    opacity: 0;
-  }
-}
-
-.tp-sni {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  opacity: 0.62;
-  animation: tp-sni-flash var(--tp-dur) ease-out infinite;
-  animation-delay: calc(var(--tp-dur) * -0.98);
-}
-
-@keyframes tp-sni-flash {
-  0% {
-    opacity: 1;
-    color: var(--tp-accent);
-  }
-  24% {
-    opacity: 0.62;
-    color: var(--text-faint);
-  }
-  50% {
-    opacity: 1;
-    color: var(--tp-accent);
-  }
-  74% {
-    opacity: 0.62;
-    color: var(--text-faint);
-  }
-  100% {
-    opacity: 0.62;
-    color: var(--text-faint);
-  }
-}
-
-.tp-xff {
-  position: absolute;
-  top: -7px;
-  right: -6px;
-  font-family: var(--mono);
-  font-size: 9px;
-  line-height: 1.6;
-  padding: 0 4px;
-  border-radius: 4px;
-  border: 1px solid rgba(34, 211, 238, 0.45);
-  background: rgba(34, 211, 238, 0.16);
-  color: #a5f3fc;
-  animation: tp-xff-pop var(--tp-dur) ease-out infinite;
-  animation-delay: calc(var(--tp-dur) * -0.98);
-}
-
-@keyframes tp-xff-pop {
-  0% {
-    opacity: 0;
-    transform: translateY(3px) scale(0.78);
-  }
-  8% {
-    opacity: 1;
-    transform: translateY(0) scale(1.08);
-  }
-  18% {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-  50% {
-    opacity: 0;
-    transform: translateY(3px) scale(0.78);
-  }
-  58% {
-    opacity: 1;
-    transform: translateY(0) scale(1.08);
-  }
-  68% {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-  100% {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-/* ---------- port 直管：两条车道连续流动 ---------- */
-
-.tp-pipe {
-  position: relative;
-  flex: 1 1 64px;
-  min-width: 34px;
-  align-self: stretch;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 0 4px;
-}
-
-.tp-pipe-lanes {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  width: 100%;
-}
-
-.tp-pipe-lane {
-  height: 4px;
-  border-radius: 2px;
-  background-image: repeating-linear-gradient(90deg, var(--tp-accent) 0 5px, transparent 5px 13px);
-  background-size: 13px 100%;
-  animation: tp-flow-x calc(var(--tp-dur) * 0.26) linear infinite;
-}
-
-.tp-pipe-lane--back {
-  opacity: 0.5;
-  animation-direction: reverse;
-}
-
-.tp-pipe-tag {
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--tp-accent) 16%, transparent);
+  color: var(--tp-accent);
   font-size: 9.5px;
-  line-height: 1.5;
-  color: var(--text-faint);
-  white-space: nowrap;
+  font-weight: 600;
 }
 
-.tp-card.is-degraded .tp-pipe-lanes {
-  filter: saturate(0.3);
-  opacity: 0.7;
-}
-
-@keyframes tp-flow-x {
-  from {
-    background-position-x: 0;
-  }
-  to {
-    background-position-x: 13px;
-  }
+.tp-step-text {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* ---------- 图例 ---------- */
@@ -2259,11 +2351,12 @@ table.data-table tbody tr:hover {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 2px 12px;
-  padding-top: 6px;
+  gap: 3px 12px;
+  margin-top: 9px;
+  padding-top: 8px;
   border-top: 1px dashed var(--border);
   font-size: 10.5px;
-  line-height: 1.4;
+  line-height: 1.5;
   color: var(--text-faint);
 }
 
@@ -2271,7 +2364,6 @@ table.data-table tbody tr:hover {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  white-space: nowrap;
 }
 
 .tp-legend-seal {
@@ -2304,8 +2396,6 @@ table.data-table tbody tr:hover {
   background: rgba(255, 255, 255, 0.03);
 }
 
-/* ---------- 领域 chip 的一次性 pulse ---------- */
-
 .tp-pulse {
   animation: tp-pulse 180ms ease-out;
 }
@@ -2322,23 +2412,16 @@ table.data-table tbody tr:hover {
   }
 }
 
-/* ---------- 窄屏：纵向三节点 + 竖向短轨 ---------- */
+/* ---------- 窄屏：纵向链路 ---------- */
 
-@media (max-width: 720px) {
-  .tp-card {
-    min-height: 0;
-    height: auto;
+@media (max-width: 700px) {
+  .tp-flow,
+  .tp-card.is-port .tp-flow {
+    grid-template-columns: 1fr;
+    row-gap: 6px;
   }
 
-  .tp-flow {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 4px;
-  }
-
-  .tp-node,
-  .tp-node--out {
-    flex: 0 0 auto;
+  .tp-node {
     max-width: none;
     flex-direction: row;
     align-items: center;
@@ -2347,18 +2430,20 @@ table.data-table tbody tr:hover {
   }
 
   .tp-node-label {
-    flex: 0 0 52px;
+    flex: 0 0 68px;
   }
 
   .tp-node-main {
     flex: 1 1 auto;
+    align-items: center;
   }
 
-  .tp-node-sub {
-    flex: 0 0 auto;
-    max-width: 45%;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  .tp-node-dot {
+    margin-top: 0;
+  }
+
+  .tp-node--edge {
+    flex-wrap: wrap;
   }
 
   .tp-xff {
@@ -2367,35 +2452,19 @@ table.data-table tbody tr:hover {
     top: -6px;
   }
 
-  .tp-pipe {
-    flex: 0 0 auto;
-    width: 100%;
-    flex-direction: row;
-    align-items: center;
-    gap: 10px;
-    padding: 4px 2px;
-  }
-
-  .tp-pipe-lanes {
-    flex: 1 1 auto;
+  .tp-lane {
     gap: 4px;
   }
 
-  .tp-pipe-tag {
-    flex: 0 0 auto;
-  }
-
   .tp-track {
-    flex: 0 0 22px;
-    width: 2px;
-    min-width: 0;
-    align-self: center;
+    height: 34px;
   }
 
   .tp-track::before {
+    left: 50%;
+    right: auto;
     top: 0;
     bottom: 0;
-    right: auto;
     border-top: 0;
     border-left: 1px dashed var(--border-strong);
   }
@@ -2420,9 +2489,14 @@ table.data-table tbody tr:hover {
     margin-left: 0;
     transform: translateX(-50%);
   }
+
+  .tp-steps {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
 }
 
-/* ---------- 减少动态效果：全静态，但仍能看出四模式差别 ---------- */
+/* ---------- 减少动态效果 ---------- */
 
 @media (prefers-reduced-motion: reduce) {
   .tp-card,
@@ -2430,23 +2504,30 @@ table.data-table tbody tr:hover {
     animation: none !important;
   }
 
+  .tp-cap {
+    opacity: 0;
+  }
+
+  .tp-cap:first-child {
+    opacity: 1;
+  }
+
   .tp-packet {
     opacity: 1;
-    left: 26%;
+    left: 42%;
     top: 50%;
   }
 
   .tp-packet--back {
-    opacity: 0.45;
+    opacity: 0.4;
   }
 
-  .tp-flow > .tp-track .tp-packet:nth-child(2) {
+  .tp-flow .tp-lane:nth-of-type(2) .tp-packet {
     left: 58%;
   }
 
-  .tp-flow > .tp-track .tp-packet:nth-child(3) {
-    left: 82%;
-    opacity: 0.45;
+  .tp-lane .tp-track .tp-packet {
+    left: 50%;
   }
 
   .tp-scan,
@@ -2454,7 +2535,6 @@ table.data-table tbody tr:hover {
     opacity: 0;
   }
 
-  /* 静态也要能看出「开箱」：tcp 闭锁，https/http 开锁 */
   .tp-edge--unlock .tp-lock-closed {
     opacity: 0;
   }
@@ -2464,32 +2544,30 @@ table.data-table tbody tr:hover {
     transform: none;
   }
 
-  .tp-edge--scan .tp-lock-closed {
-    opacity: 1;
-  }
-
   .tp-xff {
     opacity: 1;
     transform: none;
   }
 
   .tp-sni {
-    opacity: 0.72;
+    opacity: 0.85;
+    color: var(--tp-accent);
+  }
+
+  .tp-pipe-lane {
+    animation: none;
   }
 }
 
-@media (prefers-reduced-motion: reduce) and (max-width: 720px) {
+@media (prefers-reduced-motion: reduce) and (max-width: 700px) {
   .tp-packet {
     left: 50%;
-    top: 24%;
+    top: 40%;
   }
 
-  .tp-flow > .tp-track .tp-packet:nth-child(2) {
-    top: 52%;
-  }
-
-  .tp-flow > .tp-track .tp-packet:nth-child(3) {
-    top: 78%;
+  .tp-lane .tp-track .tp-packet {
+    left: 50%;
+    top: 50%;
   }
 }
 

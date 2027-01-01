@@ -11,7 +11,7 @@ interface TunnelPreviewProps {
   bindAddr: string;
   clientName?: string;
   clientOnline?: boolean;
-  /** 卡片头部那一行说明（由 buildPreview 生成） */
+  /** 卡片头部说明（由 buildPreview 生成，允许多行不截断） */
   summary: string;
 }
 
@@ -29,17 +29,61 @@ const BADGE: Record<TunnelMode, string> = {
   http: 'http 读懂再转发',
 };
 
+/** 一圈 = 4 个阶段，放慢到能看清每一步 */
 const DURATION: Record<TunnelMode, string> = {
-  port: '1.0s',
-  tcp: '1.4s',
-  https: '1.4s',
-  http: '1.4s',
+  port: '2.4s',
+  tcp: '2.8s',
+  https: '2.8s',
+  http: '2.8s',
 };
 
 const EDGE: Record<'tcp' | 'https' | 'http', { label: string; note: string }> = {
   tcp: { label: '只看域名，不解密', note: '加密内容原样转给内网' },
   https: { label: '解开 HTTPS', note: '之后明文给内网' },
   http: { label: '解开并读懂 HTTP', note: '按路径转发 · 告诉内网真实 IP' },
+};
+
+/** 4 条原理步骤（编号 1-4，大白话，允许换行） */
+const STEPS: Record<TunnelMode, string[]> = {
+  tcp: [
+    '浏览器用 HTTPS 访问域名，Server 端只读 TLS 握手里的 SNI 域名',
+    '不解密、不碰证书，加密字节原样转给客户端',
+    '客户端交给内网服务，由内网服务自己完成 TLS 握手',
+    '证书和私钥全在内网，Server 端看不到内容',
+  ],
+  https: [
+    '浏览器 HTTPS 连 Server 端，Server 端用控制台上传的托管证书完成握手',
+    'Server 端解开 TLS，得到明文 HTTP 请求（不解析内容，只搬字节）',
+    '明文 HTTP 经隧道发到客户端（隧道段默认明文，可开 tls=true 加密），再转给内网服务',
+    '内网服务收到普通 HTTP 请求；响应原路返回并在 Server 端重新加密，内网不用配证书',
+  ],
+  http: [
+    '浏览器 HTTPS 连 Server 端，托管证书解开 TLS',
+    'Server 端解析 HTTP：读路径与请求头，补 X-Forwarded-For 等真实 IP 信息，支持 HTTP/2',
+    '以 HTTP/1.1 经隧道发到客户端（连接池复用）再转内网',
+    '响应流式回传；适合按路径分流、要 h2、要真实 IP 的场景',
+  ],
+  port: [
+    '访问 bind_addr:bind_port 这个公网独占端口',
+    'Server 端不看内容、不解密、不查域名，直接搬字节到隧道',
+    '客户端原样转给内网目标',
+    '适合 SSH / 数据库 / RDP / 裸 80·443 等任意 TCP 协议',
+  ],
+};
+
+/** 与动画同周期的 4 段阶段字幕，各占 1/4 圈 */
+const CAPTIONS: Record<TunnelMode, string[]> = {
+  port: ['① 公网端口接入', '② 不看内容直接搬字节', '③ 内网收到原样字节', '④ 双向返回'],
+  tcp: ['① 只看 SNI 域名', '② 加密内容原样转发', '③ 内网服务自己握手', '④ 响应原路返回'],
+  https: ['① 浏览器发来 HTTPS 请求', '② Server 端解开 TLS', '③ 明文 HTTP 经隧道到内网', '④ 响应返回并重新加密'],
+  http: ['① 浏览器发来 HTTPS 请求', '② 解开并读懂 HTTP · 补真实 IP', '③ 按路径转发到内网', '④ 响应流式回传'],
+};
+
+/** 两段轨道各自的加密状态标注 */
+const SEG: Record<'tcp' | 'https' | 'http', { pre: string; post: string }> = {
+  tcp: { pre: '浏览器 ↔ Server 端 · TLS 加密', post: 'Server 端 ↔ 内网 · 加密直通' },
+  https: { pre: '浏览器 ↔ Server 端 · TLS 加密', post: 'Server 端 ↔ 内网 · 明文 HTTP（可开 tls=true）' },
+  http: { pre: '浏览器 ↔ Server 端 · TLS 加密', post: 'Server 端 ↔ 内网 · 已读懂的 HTTP 请求' },
 };
 
 /** 密封 = 虚线 + 锁；明文 = 实心点；请求 chip = GET + 路径 */
@@ -71,6 +115,25 @@ function Track({ children }: { children: ReactNode }) {
   return <span className="tp-track">{children}</span>;
 }
 
+/** 4 条字幕叠在同一格里，各自错开 1/4 圈轮流显示 */
+function StageCaptions({ captions }: { captions: string[] }) {
+  return (
+    <div className="tp-caps">
+      {captions.map((text, i) => (
+        <span
+          key={text}
+          className="tp-cap"
+          style={{
+            ['--tp-cap-delay' as string]: `calc(var(--tp-dur) * ${i === 0 ? '0' : `-${(4 - i) * 0.25}`})`,
+          }}
+        >
+          {text}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 /** 隧道链路迷你预览（纯展示，不发请求） */
 export function TunnelPreview({
   mode,
@@ -84,9 +147,7 @@ export function TunnelPreview({
   summary,
 }: TunnelPreviewProps) {
   const isPort = mode === 'port';
-  const missing = isPort
-    ? !bindPort.trim() || !local.trim()
-    : domains.length === 0 || !local.trim();
+  const missing = isPort ? !bindPort.trim() || !local.trim() : domains.length === 0 || !local.trim();
 
   const domain = domains[0] ?? '<域名>';
   const inValue = isPort
@@ -96,49 +157,39 @@ export function TunnelPreview({
   const outLocal = local.trim() || '<本地目标>';
   const requestLabel = `GET ${pathPrefix.trim() || '/'}`;
 
-  // 公网侧（浏览器 ↔ Server 端）对 tcp/https/http 都是 TLS 密文 =
-  // 密封；内网侧只有 tcp 仍然密封，https 已开箱为明文，http 是解析后的请求
+  // 公网侧（浏览器 ↔ Server 端）对 tcp/https/http 都是 TLS 密文；
+  // 隧道侧只有 tcp 仍然加密，https 已开箱为明文，http 是读懂的请求
   const preFwd: PacketKind = 'sealed';
   const preBack: PacketKind = 'sealed';
   const postFwd: PacketKind = mode === 'tcp' ? 'sealed' : mode === 'https' ? 'plain' : 'chip';
   const postBack: PacketKind = mode === 'tcp' ? 'sealed' : 'plain';
 
-  // 请求包间隔 = 半个周期，Server 端处理效果也用半个周期，两者相位对齐
-  // 负延迟：进抽屉时包已经在路上、Server 端动作立刻触发，之后每圈仍与包到达对齐
-  const packets = (track: string, count: number, dir: 'fwd' | 'back', kind: PacketKind) =>
-    Array.from({ length: count }, (_, i) => (
-      <Packet
-        key={`${track}-${dir}-${i}`}
-        dir={dir}
-        kind={kind}
-        label={requestLabel}
-        delay={dir === 'fwd' ? `${(-0.98 + i * 0.5).toFixed(2)}` : `${(-0.73 + i * 0.5).toFixed(2)}`}
-      />
-    ));
-
-  const reqCount = missing ? 1 : 2;
-  const resCount = missing ? 0 : 1;
+  // 一圈 = 4 个 1/4 阶段：① 公网→Server ② Server 处理 ③ Server→内网 ④ 响应返回
+  // 包单程只跑 1/4 圈（见 .tp-packet），延迟落到对应阶段的起点
+  const LANE_DELAY = { preFwd: '0', preBack: '0.75', postFwd: '0.5', postBack: '0.75' } as const;
 
   return (
     <div
-      className={`tp-card${missing ? ' is-degraded' : ''}${clientOnline ? '' : ' is-offline'}`}
+      className={`tp-card${isPort ? ' is-port' : ''}${missing ? ' is-degraded' : ''}${
+        clientOnline ? '' : ' is-offline'
+      }`}
       style={{
         ['--tp-accent' as string]: ACCENT[mode],
-        ['--tp-dur' as string]: missing ? '2.6s' : DURATION[mode],
+        ['--tp-dur' as string]: missing ? '3.4s' : DURATION[mode],
       }}
     >
       <div className="tp-head">
         <span className="tp-badge">{BADGE[mode]}</span>
-        <span className="tp-summary" title={summary}>
-          {summary}
-        </span>
+        <span className="tp-summary">{summary}</span>
       </div>
+
+      <StageCaptions captions={CAPTIONS[mode]} />
 
       <div className="tp-flow">
         <div className="tp-node tp-node--in">
           <span className="tp-node-label">Server 端入口</span>
           <span className="tp-node-main">
-            <span className="tp-node-value tp-pulse" key={inValue} title={inValue}>
+            <span className="tp-node-value tp-pulse" key={inValue}>
               {inValue}
             </span>
             {!isPort && domains.length > 1 && <span className="tp-more">+{domains.length - 1}</span>}
@@ -146,19 +197,25 @@ export function TunnelPreview({
         </div>
 
         {isPort ? (
-          <div className="tp-pipe">
-            <span className="tp-pipe-lanes">
-              <span className="tp-pipe-lane tp-pipe-lane--fwd" />
-              <span className="tp-pipe-lane tp-pipe-lane--back" />
-            </span>
-            <span className="tp-pipe-tag">不看内容，原样转发</span>
+          <div className="tp-lane tp-lane--pipe">
+            <span className="tp-seg">公网 ↔ 内网 · 原样 TCP 字节</span>
+            <div className="tp-pipe">
+              <span className="tp-pipe-lanes">
+                <span className="tp-pipe-lane tp-pipe-lane--fwd" />
+                <span className="tp-pipe-lane tp-pipe-lane--back" />
+              </span>
+              <span className="tp-pipe-tag">不看内容，原样转发</span>
+            </div>
           </div>
         ) : (
           <>
-            <Track>
-              {packets('pre', reqCount, 'fwd', preFwd)}
-              {packets('pre', resCount, 'back', preBack)}
-            </Track>
+            <span className="tp-lane">
+              <span className="tp-seg">{SEG[mode].pre}</span>
+              <Track>
+                <Packet dir="fwd" kind={preFwd} label={requestLabel} delay={LANE_DELAY.preFwd} />
+                <Packet dir="back" kind={preBack} label={requestLabel} delay={LANE_DELAY.preBack} />
+              </Track>
+            </span>
 
             <div className={`tp-node tp-node--edge ${mode === 'tcp' ? 'tp-edge--scan' : 'tp-edge--unlock'}`}>
               <span className="tp-node-label">Server 端处理</span>
@@ -174,24 +231,25 @@ export function TunnelPreview({
                 <span>{EDGE[mode].label}</span>
               </span>
               {mode === 'tcp' ? (
-                <span className="tp-node-sub tp-sni" title={`SNI · ${domain}`}>
-                  SNI · {domain}
-                </span>
+                <span className="tp-node-sub tp-sni">SNI · {domain}</span>
               ) : (
                 <span className="tp-node-sub">{EDGE[mode].note}</span>
               )}
-              {mode === 'tcp' ? (
-                <span className="tp-scan" aria-hidden />
-              ) : (
-                <span className="tp-ring" aria-hidden />
-              )}
+              {mode === 'tcp' ? <span className="tp-scan" aria-hidden /> : <span className="tp-ring" aria-hidden />}
               {mode === 'http' && <span className="tp-xff">XFF</span>}
             </div>
 
-            <Track>
-              {packets('post', missing ? 0 : reqCount, 'fwd', postFwd)}
-              {packets('post', resCount, 'back', postBack)}
-            </Track>
+            <span className="tp-lane">
+              <span className="tp-seg">{SEG[mode].post}</span>
+              <Track>
+                {!missing && (
+                  <>
+                    <Packet dir="fwd" kind={postFwd} label={requestLabel} delay={LANE_DELAY.postFwd} />
+                    <Packet dir="back" kind={postBack} label={requestLabel} delay={LANE_DELAY.postBack} />
+                  </>
+                )}
+              </Track>
+            </span>
           </>
         )}
 
@@ -199,14 +257,23 @@ export function TunnelPreview({
           <span className="tp-node-label">内网服务</span>
           <span className="tp-node-main">
             <span className={`tp-node-dot${clientOnline ? ' is-on' : ''}`} />
-            <span className="tp-node-value" title={`${outName} · ${outLocal}`}>
+            <span className="tp-node-value">
               {outName} · {outLocal}
             </span>
           </span>
         </div>
       </div>
 
-      <div className="tp-legend" aria-hidden>
+      <ol className="tp-steps">
+        {STEPS[mode].map((text, i) => (
+          <li className="tp-step" key={text}>
+            <span className="tp-step-num">{i + 1}</span>
+            <span className="tp-step-text">{text}</span>
+          </li>
+        ))}
+      </ol>
+
+      <div className="tp-legend">
         <span className="tp-legend-item">
           <span className="tp-legend-seal">
             <Lock size={5} strokeWidth={3} />

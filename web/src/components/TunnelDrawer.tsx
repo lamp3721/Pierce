@@ -23,6 +23,8 @@ const MODES: {
   title: string;
   desc: string;
   use: string;
+  cert: string;
+  crypt: string;
   icon: typeof Globe;
 }[] = [
   {
@@ -30,6 +32,8 @@ const MODES: {
     title: 'port 端口直达',
     desc: 'Server 端独占一个公开端口，不看也不改内容，原样转给内网',
     use: 'SSH / 数据库 / RDP / 裸 80·443',
+    cert: '内网自持（SSH 密钥 / 数据库凭据）',
+    crypt: '端到端由两端协议决定，Server 端不参与',
     icon: Plug,
   },
   {
@@ -37,6 +41,8 @@ const MODES: {
     title: 'tcp 透传（只看域名）',
     desc: 'Server 端只看域名（SNI）决定转给谁，内容不解密，证书在内网',
     use: '内网自带 TLS 的 HTTPS / 任意 TLS 协议',
+    cert: '内网',
+    crypt: '浏览器 ↔ Server 端 TLS，隧道段仍是密文',
     icon: Lock,
   },
   {
@@ -44,6 +50,8 @@ const MODES: {
     title: 'https 解开转发（默认）',
     desc: 'Server 端用托管证书解开 HTTPS，再以明文转给内网 HTTP 服务（默认）',
     use: '内网只有 HTTP、要对外 HTTPS：省 CPU',
+    cert: 'Server 端托管（控制台上传）',
+    crypt: '浏览器 ↔ Server 端 TLS；隧道段默认明文，可开 tls=true',
     icon: ShieldCheck,
   },
   {
@@ -51,6 +59,8 @@ const MODES: {
     title: 'http 读懂再转发',
     desc: 'Server 端解开 HTTPS 并读懂 HTTP：可按路径分流、给内网带真实客户端 IP（X-Forwarded-For）、支持 HTTP/2',
     use: '需要 path 路由、请求头透传、h2',
+    cert: 'Server 端托管（控制台上传）',
+    crypt: '浏览器 ↔ Server 端 TLS；隧道段默认明文，可开 tls=true',
     icon: Globe,
   },
 ];
@@ -401,6 +411,10 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
                 </span>
                 <span className="mode-card-desc">{m.desc}</span>
                 <span className="mode-card-use">适用：{m.use}</span>
+                <span className="mode-card-facts">
+                  <span>证书：{m.cert}</span>
+                  <span>加密范围：{m.crypt}</span>
+                </span>
               </span>
             </button>
           ))}
