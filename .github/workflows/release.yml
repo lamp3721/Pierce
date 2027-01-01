@@ -132,6 +132,9 @@ jobs:
             cp -r artifacts/web-dist/. "$srv/web/"
             cp README.md "$srv/"
             cp deploy/pierced.toml.example "$srv/pierced.toml.example"
+            # upload-artifact/download-artifact 不保留执行位（一律还原成 644），
+            # 这里显式补 +x，否则用户解包后还要手动 chmod 才能运行。
+            chmod 0755 "$srv/pierced" "$srv/pierce-server"
             tar -czf "dist/pierce-server-${VERSION}-${target}.tar.gz" -C out "$(basename "$srv")"
             # 客户端包：只有 pierce-client + 客户端配置
             cli="out/pierce-client-${VERSION}-${target}"
@@ -139,7 +142,25 @@ jobs:
             cp "$d/pierce-client" "$cli/"
             cp README.md "$cli/"
             cp deploy/client.toml.example "$cli/client.toml.example"
+            chmod 0755 "$cli/pierce-client"
             tar -czf "dist/pierce-client-${VERSION}-${target}.tar.gz" -C out "$(basename "$cli")"
+            # 回归断言：解包后的二进制必须可执行，避免 artifact 再次剥掉权限时静默发布。
+            assert_x() {
+              local pkg="$1" name="$2" member="$3"
+              local tmp; tmp="$(mktemp -d)"
+              tar -xzf "$pkg" -C "$tmp"
+              local mode; mode="$(stat -c '%a' "$tmp/$member" 2>/dev/null || echo 0)"
+              # 检查属主执行位（不依赖挂载是否可执行，避免 noexec 环境误判）
+              if [ $(( 8#${mode} & 0100 )) -eq 0 ]; then
+                echo "ERR: $name 解包后不可执行（$member，mode=$mode）" >&2
+                ls -la "$tmp/$(dirname "$member")" >&2 || true
+                exit 1
+              fi
+              rm -rf "$tmp"
+            }
+            assert_x "dist/pierce-server-${VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierced"
+            assert_x "dist/pierce-server-${VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierce-server"
+            assert_x "dist/pierce-client-${VERSION}-${target}.tar.gz" "客户端包" "$(basename "$cli")/pierce-client"
           done
           ls -la dist
           ( cd dist && sha256sum *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt )
