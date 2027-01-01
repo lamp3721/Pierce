@@ -279,6 +279,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 | GET | `/api/settings` | | `{settings:Settings}` |
 | PUT | `/api/settings` | Settings 的子集（缺省字段不变） | `{settings:Settings}`，保存后立即 `apply` 热生效 |
 | GET | `/api/version` | | `{version:VersionStatus}`（自动更新状态） |
+| POST | `/api/version/check` | | 手动立即检查清单：202 `{version:VersionStatus, accepted:boolean}`；自动更新关闭时 409 `update_disabled` |
 | POST | `/api/auth/password` | `{old_password,new_password}` | 204 |
 | GET | `/api/events` | | SSE，`event: stats`（data = Overview，每 2s）与 `event: version`（data 同 `GET /api/version`，状态变化时推送） |
 | GET | `/api/health` | | `{ok:true}` |
@@ -474,6 +475,20 @@ https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json
 
 - `state` 取值：`idle` / `checking` / `updating` / `updated` / `failed` / `rolled_back`。
 - SSE `/api/events` 在连接建立时及状态变化时推送 `event: version`，`data` 为与 `GET /api/version` 相同的 `{"version": VersionStatus}` JSON。
+
+#### `POST /api/version/check`（受保护）——手动立即检查
+
+在控制台点「立即检查」触发一次与定时等价的完整 `CheckOnce`（拉清单 → 版本比对 → 若有新版则下载/校验 sha256/原子替换/重启/失败回滚），不等待 `update_interval_sec`，也不引入第二套更新逻辑。非阻塞：已有一次检查请求排队或正在检查/更新（`state=checking|updating`）时合并为 `accepted=false`，不会并发跑两次检查。
+
+三种响应：
+
+| 场景 | 状态码 | 响应体 |
+|---|---|---|
+| 已接受触发 | `202` | `{"version": VersionStatus, "accepted": true}`（`version` 与 `GET /api/version` 完全同形） |
+| 正在检查/更新或已有请求排队（合并） | `202` | `{"version": VersionStatus, "accepted": false}`（当前状态原样返回） |
+| `updater` 未启用或 `update_url` 为空 | `409` | `{"error":{"code":"update_disabled","message":"..."}}` |
+
+触发成功后 `CheckOnce` 会把状态置为 `checking` 并通过 SSE `event: version` 推送；`last_checked_at` 在检查完成后更新。
 
 ### 7.5 Docker 部署触发
 

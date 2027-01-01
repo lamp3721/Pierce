@@ -166,6 +166,36 @@ if pgrep -f "$BIN/pierce-server --control unix:$WORK/data/control.sock" >/dev/nu
 else
   bad "更新/重启后 pierce-server 进程不存在"
 fi
+# 手动触发立即检查（此时清单版本与当前一致，应 202 accepted=true，随后回到 idle 且 last_checked_at 增大）
+BEFORE_VER=$(curl -s "$API/api/version" -H "$AUTH")
+BEFORE_TS=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["version"]["last_checked_at"])' "$BEFORE_VER")
+# 等到下一秒再触发，确保秒级 last_checked_at 必然严格增大（不是固定 sleep，按时间轮询）
+while [ "$(date +%s)" -le "$BEFORE_TS" ]; do sleep 0.05; done
+R=$(curl -s -o "$WORK/check.out" -w '%{http_code}' -X POST "$API/api/version/check" -H "$AUTH")
+if [ "$R" = "202" ] && python3 -c '
+import json,sys
+d=json.load(open(sys.argv[1]))
+sys.exit(0 if d.get("accepted") is True and isinstance(d.get("version"),dict) else 1)
+' "$WORK/check.out"; then
+  ok "POST /api/version/check 返回 202 accepted=true"
+else
+  bad "POST /api/version/check 应返回 202 accepted=true，实际 $R $(cat "$WORK/check.out")"
+fi
+CHECK_OK=0
+for i in $(seq 1 40); do
+  sleep 0.25
+  CUR_VER=$(curl -s "$API/api/version" -H "$AUTH")
+  if python3 -c '
+import json,sys
+st=json.loads(sys.argv[2])["version"]
+sys.exit(0 if st["state"] in ("idle","updated") and st["last_checked_at"] > int(sys.argv[1]) else 1)
+' "$BEFORE_TS" "$CUR_VER"; then CHECK_OK=1; break; fi
+done
+if [ "$CHECK_OK" = "1" ]; then
+  ok "手动检查完成：state=idle 且 last_checked_at 增大（$BEFORE_TS → $(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["version"]["last_checked_at"])' "$CUR_VER")）"
+else
+  bad "手动检查后状态未回到 idle 或 last_checked_at 未增大: $CUR_VER"
+fi
 
 CLIENT_JSON=$(curl -s -X POST "$API/api/clients" -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"home"}')
 CID=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["client"]["id"])' "$CLIENT_JSON")

@@ -1,6 +1,10 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, RefreshCw, Rocket } from 'lucide-react';
 import type { VersionInfo, VersionState } from '../lib/types';
 import { formatDate } from '../lib/format';
+import { api } from '../lib/api';
+import { ApiError } from '../lib/errors';
+import { useToast } from './Toast';
 
 interface StateMeta {
   text: string;
@@ -21,29 +25,75 @@ interface VersionStripProps {
   version: VersionInfo | null;
 }
 
-/** 概览页顶部的一行版本状态条（纯展示，更新由 Server 端自动完成） */
+/** 概览页顶部的一行版本状态条：展示当前/最新版本与自动更新状态，并可手动触发一次检查 */
 export function VersionStrip({ version }: VersionStripProps) {
+  const toast = useToast();
+  const [override, setOverride] = useState<VersionInfo | null>(null);
+  const [checking, setChecking] = useState(false);
+  const overrideTimer = useRef<number | undefined>(undefined);
+
+  const clearOverride = useCallback(() => {
+    if (overrideTimer.current) window.clearTimeout(overrideTimer.current);
+    overrideTimer.current = undefined;
+    setOverride(null);
+  }, []);
+
+  // SSE / 轮询推到新状态后交回服务端数据；乐观覆盖只用于点击后的短暂过渡
+  useEffect(() => {
+    clearOverride();
+  }, [version, clearOverride]);
+
+  useEffect(
+    () => () => {
+      if (overrideTimer.current) window.clearTimeout(overrideTimer.current);
+    },
+    [],
+  );
+
   if (!version) return null;
 
-  const busy = version.state === 'checking' || version.state === 'updating';
-  const error = version.last_error.trim();
+  const info = override ?? version;
+  const busy = info.state === 'checking' || info.state === 'updating';
+  const error = info.last_error.trim();
   // failed 且拿不到最新版本 = 清单拉取失败（不是更新失败），文案要与「更新失败」区分开
-  const checkFailed = version.state === 'failed' && !version.latest_version;
+  const checkFailed = info.state === 'failed' && !info.latest_version;
   const meta = checkFailed
     ? { text: '检查失败', tone: 'pill--err' as const, note: '无法获取版本清单，稍后自动重试' }
-    : (STATE_META[version.state] ?? STATE_META.idle);
-  const hasUpdate = !!version.latest_version && version.latest_version !== version.current_version;
+    : (STATE_META[info.state] ?? STATE_META.idle);
+  const hasUpdate = !!info.latest_version && info.latest_version !== info.current_version;
   const unknown = !hasUpdate && !!error;
 
   const title = [
     `状态：${meta.text}`,
-    `最近检查：${version.last_checked_at ? formatDate(version.last_checked_at) : '—'}`,
-    `最近更新：${version.last_updated_at ? formatDate(version.last_updated_at) : '—'}`,
-    version.check_url ? `清单：${version.check_url}` : '',
+    `最近检查：${info.last_checked_at ? formatDate(info.last_checked_at) : '—'}`,
+    `最近更新：${info.last_updated_at ? formatDate(info.last_updated_at) : '—'}`,
+    info.check_url ? `清单：${info.check_url}` : '',
     error ? `错误：${error}` : '',
   ]
     .filter(Boolean)
     .join('\n');
+
+  const runCheck = async () => {
+    if (checking || busy) return;
+    setChecking(true);
+    try {
+      const res = await api.checkVersion();
+      // 乐观覆盖：立刻按后端返回的状态显示，SSE 随后会再推一次
+      setOverride(res.version);
+      if (overrideTimer.current) window.clearTimeout(overrideTimer.current);
+      overrideTimer.current = window.setTimeout(() => setOverride(null), 2000);
+      toast.success(res.accepted ? '已开始检查更新' : '正在检查 / 更新中，无需重复触发');
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'update_disabled') {
+        // 后端关闭了自动更新：直接展示后端说明，不当作崩溃
+        toast.error(e.message);
+      } else {
+        toast.error(e instanceof ApiError ? e.message : '检查失败，请稍后再试');
+      }
+    } finally {
+      setChecking(false);
+    }
+  };
 
   return (
     <div className={`ver-strip${hasUpdate ? ' is-new' : ''}`} title={title}>
@@ -53,12 +103,12 @@ export function VersionStrip({ version }: VersionStripProps) {
 
       <span className="ver-main">
         <span className="ver-label">当前版本</span>
-        <b className="ver-num mono">{version.current_version || '—'}</b>
+        <b className="ver-num mono">{info.current_version || '—'}</b>
         {hasUpdate ? (
           <>
             <ArrowRight size={12} className="ver-arrow" />
             <span className="ver-label">最新</span>
-            <b className="ver-num mono is-latest">{version.latest_version}</b>
+            <b className="ver-num mono is-latest">{info.latest_version}</b>
           </>
         ) : unknown ? (
           <span className="ver-hint">版本未知</span>
@@ -68,6 +118,17 @@ export function VersionStrip({ version }: VersionStripProps) {
       </span>
 
       <span className="ver-note">{busy ? meta.note : hasUpdate ? '检测到新版本，Server 端将自动更新' : meta.note}</span>
+
+      <button
+        type="button"
+        className="btn btn-ghost btn-sm ver-check"
+        onClick={() => void runCheck()}
+        disabled={checking || busy}
+        title="立即向版本清单检查一次"
+      >
+        <RefreshCw size={12} className={checking || busy ? 'ver-spin' : undefined} />
+        立即检查
+      </button>
 
       {error && !busy && (
         <span className="ver-error mono" title={error}>

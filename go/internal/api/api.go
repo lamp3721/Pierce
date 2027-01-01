@@ -63,6 +63,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("GET /api/settings", s.handleGetSettings)
 	protected.HandleFunc("PUT /api/settings", s.handlePutSettings)
 	protected.HandleFunc("GET /api/version", s.handleVersion)
+	protected.HandleFunc("POST /api/version/check", s.handleVersionCheck)
 	protected.HandleFunc("GET /api/events", s.handleEvents)
 	protected.HandleFunc("/api/", s.handleAPINotFound)
 

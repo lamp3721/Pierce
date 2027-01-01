@@ -1186,6 +1186,52 @@ func TestVersionEndpoint(t *testing.T) {
 		!strings.Contains(env.Version.Note, "disabled") {
 		t.Fatalf("unexpected disabled updater status: %+v", env.Version)
 	}
+	// Disabled updater -> POST /api/version/check 409 update_disabled.
+	resp, body = e.do(http.MethodPost, "/api/version/check", nil, token)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), `"update_disabled"`) {
+		t.Fatalf("POST version/check disabled: status %d body %s", resp.StatusCode, body)
+	}
+
+	// No updater attached at all -> 409 too.
+	e.apiSrv.SetUpdater(nil)
+	resp, body = e.do(http.MethodPost, "/api/version/check", nil, token)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), `"update_disabled"`) {
+		t.Fatalf("POST version/check nil updater: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Enabled updater (not started): first trigger 202 accepted=true, second 202 accepted=false.
+	up2 := updater.New(updater.Options{
+		URL:            "https://example.com/manifest.json",
+		CurrentVersion: "v9.0.0",
+		BinaryPath:     filepath.Join(t.TempDir(), "pierce-server"),
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	e.apiSrv.SetUpdater(up2)
+	resp, body = e.do(http.MethodPost, "/api/version/check", nil, token)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST version/check: status %d body %s", resp.StatusCode, body)
+	}
+	var checkResp struct {
+		Version  updater.Status `json:"version"`
+		Accepted bool           `json:"accepted"`
+	}
+	if err := json.Unmarshal(body, &checkResp); err != nil {
+		t.Fatalf("decode version/check: %v", err)
+	}
+	if !checkResp.Accepted || checkResp.Version.CurrentVersion != "v9.0.0" ||
+		checkResp.Version.CheckURL != "https://example.com/manifest.json" {
+		t.Fatalf("unexpected version/check response: %+v", checkResp)
+	}
+	resp, body = e.do(http.MethodPost, "/api/version/check", nil, token)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("second POST version/check: status %d body %s", resp.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &checkResp); err != nil {
+		t.Fatalf("decode second version/check: %v", err)
+	}
+	if checkResp.Accepted {
+		t.Fatalf("second POST version/check should be coalesced (accepted=false): %s", body)
+	}
 }
 
 func TestPasswordChange(t *testing.T) {

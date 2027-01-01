@@ -357,6 +357,114 @@ func TestUpdateFetchFailureKeepsState(t *testing.T) {
 	}
 }
 
+func TestTriggerCheckCoalescesAndRejectsBusy(t *testing.T) {
+	up := New(Options{URL: "https://example.com/manifest.json", CurrentVersion: "v1.0.0", BinaryPath: "/nonexistent"})
+	if !up.TriggerCheck() {
+		t.Fatalf("idle TriggerCheck() = false, want true")
+	}
+	if len(up.trigger) != 1 {
+		t.Fatalf("trigger channel len = %d, want 1", len(up.trigger))
+	}
+	if up.TriggerCheck() {
+		t.Fatalf("second TriggerCheck() while queued = true, want false (coalesced)")
+	}
+	<-up.trigger
+
+	up.updateStatus(func(s *Status) { s.State = StateChecking })
+	if up.TriggerCheck() {
+		t.Fatalf("TriggerCheck() while checking = true, want false")
+	}
+	up.updateStatus(func(s *Status) { s.State = StateUpdating })
+	if up.TriggerCheck() {
+		t.Fatalf("TriggerCheck() while updating = true, want false")
+	}
+	up.updateStatus(func(s *Status) { s.State = StateIdle })
+	if !up.TriggerCheck() {
+		t.Fatalf("TriggerCheck() after returning to idle = false, want true")
+	}
+}
+
+func TestTriggerCheckRunsCheckInLoop(t *testing.T) {
+	var mu sync.Mutex
+	requests := 0
+	manifest := []byte(`{"schema":1,"version":"v1.0.0","url_base":"https://example.com/download/v1.0.0","targets":[{"id":"linux-x86_64"}]}`)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		_, _ = w.Write(manifest)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "pierce-server")
+	if err := os.WriteFile(binPath, []byte("old"), 0o755); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	up := New(Options{
+		URL:            srv.URL + "/manifest.json",
+		Interval:       time.Hour,
+		Timeout:        2 * time.Second,
+		Insecure:       true,
+		CurrentVersion: "v1.0.0",
+		TargetID:       "linux-x86_64",
+		BinaryPath:     binPath,
+		HealthTimeout:  time.Second,
+		Supervisor:     &fakeSupervisor{},
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	up.Start(ctx)
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stopCancel()
+		_ = up.Stop(stopCtx)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := requests
+		mu.Unlock()
+		st := up.Status()
+		if n >= 1 && st.State == StateIdle && st.LastCheckedAt > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	n1 := requests
+	mu.Unlock()
+	if n1 < 1 {
+		t.Fatalf("initial check did not fetch manifest")
+	}
+	t1 := up.Status().LastCheckedAt
+	// Ensure a later check lands in a strictly greater unix second.
+	for time.Now().Unix() <= t1 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !up.TriggerCheck() {
+		t.Fatalf("TriggerCheck() = false, want true")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	ok := false
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := requests
+		mu.Unlock()
+		st := up.Status()
+		if n > n1 && st.State == StateIdle && st.LastCheckedAt > t1 {
+			ok = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ok {
+		t.Fatalf("run loop did not execute triggered check: requests=%d state=%+v", requests, up.Status())
+	}
+}
+
 func TestUpdateDisabled(t *testing.T) {
 	up := New(Options{URL: "", CurrentVersion: "v1.0.0", BinaryPath: "/nonexistent"})
 	if st := up.Status(); st.State != StateIdle || st.CurrentVersion != "v1.0.0" || !strings.Contains(st.Note, "disabled") {

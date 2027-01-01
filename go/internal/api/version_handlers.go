@@ -27,3 +27,20 @@ func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
 		Version updater.Status `json:"version"`
 	}{Version: s.versionStatus()})
 }
+
+func (s *Server) handleVersionCheck(w http.ResponseWriter, _ *http.Request) {
+	if s.updater == nil {
+		writeError(w, http.StatusConflict, "update_disabled", "auto-update is not enabled")
+		return
+	}
+	st := s.updater.Status()
+	if st.CheckURL == "" {
+		writeError(w, http.StatusConflict, "update_disabled", "auto-update is not enabled (update_url is empty)")
+		return
+	}
+	accepted := s.updater.TriggerCheck()
+	writeJSON(w, http.StatusAccepted, struct {
+		Version  updater.Status `json:"version"`
+		Accepted bool           `json:"accepted"`
+	}{Version: s.updater.Status(), Accepted: accepted})
+}

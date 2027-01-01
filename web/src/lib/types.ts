@@ -188,6 +188,12 @@ export interface VersionInfo {
   last_updated_at: number;
 }
 
+/** POST /api/version/check 的返回：accepted=false 表示已有检查/更新在进行 */
+export interface CheckVersionResult {
+  version: VersionInfo;
+  accepted: boolean;
+}
+
 export interface ApiErrorBody {
   error: {
     code: string;

@@ -388,6 +388,15 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
   if (m === 'GET' && path === '/api/health') return { ok: true } as T;
   if (m === 'GET' && path === '/api/version') return { version: { ...state.version } } as T;
 
+  if (m === 'POST' && path === '/api/version/check') {
+    // 演示：立刻置 checking，1.2s 后回到 idle（真实后端会随后经 SSE 推送最终状态）
+    state.version = { ...state.version, state: 'checking', last_checked_at: now() };
+    window.setTimeout(() => {
+      state.version = { ...state.version, state: 'idle', last_checked_at: now() };
+    }, 1200);
+    return { version: { ...state.version }, accepted: true } as T;
+  }
+
   if (path === '/api/settings') {
     if (m === 'GET') return { settings: { ...state.settings } } as T;
     if (m === 'PUT') {

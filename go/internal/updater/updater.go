@@ -83,6 +83,7 @@ type Updater struct {
 	status     Status
 	subs       map[chan Status]struct{}
 	failStreak int
+	trigger    chan struct{}
 
 	runMu  sync.Mutex
 	cancel context.CancelFunc
@@ -120,11 +121,29 @@ func New(opts Options) *Updater {
 	}
 	opts.URL = strings.TrimSpace(opts.URL)
 	return &Updater{
-		opts:   opts,
-		client: newHTTPClient(opts.Insecure),
-		log:    log,
-		status: DefaultStatus(opts.CurrentVersion, opts.URL),
-		subs:   make(map[chan Status]struct{}),
+		opts:    opts,
+		client:  newHTTPClient(opts.Insecure),
+		log:     log,
+		status:  DefaultStatus(opts.CurrentVersion, opts.URL),
+		subs:    make(map[chan Status]struct{}),
+		trigger: make(chan struct{}, 1),
+	}
+}
+
+// TriggerCheck requests an immediate manifest check. It never blocks: repeated
+// requests are coalesced by a buffer-1 channel, and it returns false while a
+// check/update is already in progress (state=checking|updating) or one request
+// is already queued.
+func (u *Updater) TriggerCheck() bool {
+	st := u.Status()
+	if st.State == StateChecking || st.State == StateUpdating {
+		return false
+	}
+	select {
+	case u.trigger <- struct{}{}:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -232,6 +251,8 @@ func (u *Updater) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			u.CheckOnce(ctx)
+		case <-u.trigger:
 			u.CheckOnce(ctx)
 		}
 	}

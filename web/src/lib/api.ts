@@ -1,6 +1,17 @@
 import { ApiError } from './errors';
 import { mockEnabled, mockEvents, mockRequest, mockVersion } from './mock';
-import type { Cert, Client, LoginResponse, Overview, Settings, Tunnel, TunnelInput, User, VersionInfo } from './types';
+import type {
+  Cert,
+  CheckVersionResult,
+  Client,
+  LoginResponse,
+  Overview,
+  Settings,
+  Tunnel,
+  TunnelInput,
+  User,
+  VersionInfo,
+} from './types';
 
 const TOKEN_KEY = 'pierce.token';
 const USER_KEY = 'pierce.user';
@@ -138,6 +149,7 @@ export const api = {
     request<void>('POST', '/api/auth/password', { old_password, new_password }),
 
   version: () => request<{ version: VersionInfo }>('GET', '/api/version'),
+  checkVersion: () => request<CheckVersionResult>('POST', '/api/version/check'),
 
   certs: () => request<{ certs: Cert[] }>('GET', '/api/certs'),
   createCert: (domain: string, cert_pem: string, key_pem: string) =>
