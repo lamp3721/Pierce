@@ -273,6 +273,21 @@ R=$(curl -s -o /dev/null -w '%{http_code}' "$API/")
 [ "$R" = "200" ] && ok "GET / 返回控制台 index.html（$R）" || bad "控制台首页 $R"
 R=$(curl -s -o /dev/null -w '%{http_code}' "$API/tunnels")
 [ "$R" = "200" ] && ok "SPA 回退：/tunnels → 200" || bad "SPA 回退 $R"
+# 不存在的 hashed 资源必须 404，绝不能回落成 index.html（否则浏览器拿 HTML 当 JS → 白屏）
+R=$(curl -s -o "$WORK/asset-missing.out" -w '%{http_code}' "$API/assets/not-exist.js")
+CT=$(curl -s -o /dev/null -w '%{content_type}' "$API/assets/not-exist.js")
+if [ "$R" = "404" ] && [ "${CT#text/html}" = "$CT" ]; then
+  ok "缺失的 /assets/*.js 返回 404 且非 text/html（$R, $CT）"
+else
+  bad "缺失资源应 404 且非 HTML，实际 $R $CT $(head -c 120 "$WORK/asset-missing.out")"
+fi
+# index.html 必须 no-cache，避免发版后老用户卡在旧 index
+CC=$(curl -sI "$API/" | tr -d '\r' | awk 'tolower($1)=="cache-control:"{ $1=""; sub(/^ /,""); print }')
+if [ "${CC#*no-cache}" != "$CC" ]; then
+  ok "index.html Cache-Control 含 no-cache（$CC）"
+else
+  bad "index.html Cache-Control 应含 no-cache，实际 '$CC'"
+fi
 
 say "9. 热生效：新增一条 port 隧道（不重启）"
 HOT_PORT=""

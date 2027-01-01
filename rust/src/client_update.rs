@@ -472,7 +472,11 @@ pub fn save_status(config_path: &Path, status: &UpdateStatus) -> Result<()> {
 
 pub fn load_status(config_path: &Path) -> Option<UpdateStatus> {
     let text = std::fs::read_to_string(state_file(config_path)).ok()?;
-    serde_json::from_str(&text).ok()
+    let mut st: UpdateStatus = serde_json::from_str(&text).ok()?;
+    // The running binary is the truth: a state file written by the process this
+    // one just replaced still names the old version.
+    st.current_version = VERSION.to_string();
+    Some(st)
 }
 
 // ---------------------------------------------------------------------------
@@ -972,6 +976,28 @@ mod tests {
             "an older release must not downgrade"
         );
         assert!(!is_newer("garbage", "1.2.3"), "unparseable never wins");
+    }
+
+    /// The update loop compares the manifest against [`VERSION`], so a release
+    /// build that injects `PIERCE_VERSION` must not keep "upgrading" to the
+    /// release it already runs (the v1.4.0 bug: `0.1.0` vs `v1.4.0` always
+    /// looked newer, so the client replaced and restarted itself every cycle).
+    #[test]
+    fn version_compares_against_the_injected_version() {
+        match option_env!("PIERCE_VERSION") {
+            Some(v) => assert_eq!(VERSION, v, "a release build reports its tag"),
+            None => assert_eq!(VERSION, env!("CARGO_PKG_VERSION")),
+        }
+        assert!(is_newer("v99.0.0", VERSION), "newer release still wins");
+        assert!(!is_newer(VERSION, VERSION), "never newer than itself");
+        let same = format!("v{}", VERSION.trim_start_matches('v'));
+        assert!(!is_newer(&same, VERSION), "same tag with or without 'v'");
+        if is_newer(VERSION, "v0.0.1") {
+            assert!(
+                !is_newer("v0.0.1", VERSION),
+                "an older release must not downgrade"
+            );
+        }
     }
 
     fn tar_entry(name: &str, body: &[u8]) -> Vec<u8> {

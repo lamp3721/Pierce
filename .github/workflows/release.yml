@@ -60,7 +60,17 @@ jobs:
           workspaces: rust
 
       - name: 构建 pierce-server / pierce-client（Rust 数据面）
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        # 仅把形如 v1.4.1 的 tag 传进去；空值/非 v 开头必须 unset，
+        # 否则 option_env!("PIERCE_VERSION") 会拿到空串把版本号弄空。
+        env:
+          PIERCE_VERSION: ${{ github.ref_name }}
+        run: |
+          if [ -n "${PIERCE_VERSION:-}" ] && [ "${PIERCE_VERSION#v}" != "$PIERCE_VERSION" ]; then
+            export PIERCE_VERSION
+          else
+            unset PIERCE_VERSION
+          fi
+          cargo build --release --locked --target ${{ matrix.target }}
         working-directory: rust
 
       - uses: actions/setup-go@v5
@@ -75,8 +85,18 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: '0'
         run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME:-}"
+          LDFLAGS="-s -w"
+          # 仅在 tag 形如 v1.4.1 时注入版本号，否则保留 internal/version 默认值。
+          if [ -n "${VERSION}" ] && [ "${VERSION#v}" != "${VERSION}" ]; then
+            LDFLAGS="${LDFLAGS} -X pierce/pierced/internal/version.Version=${VERSION}"
+          else
+            VERSION=""
+          fi
+          echo "pierced build version=${VERSION:-<default>}"
           mkdir -p dist
-          ( cd go && go build -trimpath -ldflags "-s -w" -o "$GITHUB_WORKSPACE/dist/pierced${{ matrix.ext }}" ./cmd/pierced )
+          ( cd go && go build -trimpath -ldflags "${LDFLAGS}" -o "$GITHUB_WORKSPACE/dist/pierced${{ matrix.ext }}" ./cmd/pierced )
           cp "rust/target/${{ matrix.target }}/release/pierce-server${{ matrix.ext }}" "dist/pierce-server${{ matrix.ext }}"
           cp "rust/target/${{ matrix.target }}/release/pierce-client${{ matrix.ext }}" "dist/pierce-client${{ matrix.ext }}"
           ls -la dist

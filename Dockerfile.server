@@ -12,17 +12,33 @@ RUN npm run build
 
 # ---------- 2. Rust 数据面 ----------
 FROM rust:1.85-bookworm AS rust
+# 发版 tag（形如 v1.4.1）以环境变量注入；空值/非 v 开头必须 unset，
+# 否则 option_env!("PIERCE_VERSION") 会拿到空串把版本号弄空。
+ARG PIERCE_VERSION=""
 WORKDIR /src/rust
 COPY rust/ ./
-RUN cargo build --release --locked --bin pierce-server
+RUN set -eux; \
+    if [ -n "${PIERCE_VERSION:-}" ] && [ "${PIERCE_VERSION#v}" != "$PIERCE_VERSION" ]; then \
+      export PIERCE_VERSION; \
+    else \
+      unset PIERCE_VERSION; \
+    fi; \
+    cargo build --release --locked --bin pierce-server
 
 # ---------- 3. Go 控制面 ----------
 FROM golang:1.26-bookworm AS go
+# 发版 tag（形如 v1.4.1）注入 pierced 版本号；空值/非 v 开头不注入。
+ARG VERSION=""
 WORKDIR /src/go
 COPY go/go.mod go/go.sum ./
 RUN go mod download
 COPY go/ ./
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/pierced ./cmd/pierced
+RUN set -eux; \
+    LDFLAGS="-s -w"; \
+    if [ -n "${VERSION:-}" ] && [ "${VERSION#v}" != "$VERSION" ]; then \
+      LDFLAGS="${LDFLAGS} -X pierce/pierced/internal/version.Version=${VERSION}"; \
+    fi; \
+    CGO_ENABLED=0 go build -trimpath -ldflags "${LDFLAGS}" -o /out/pierced ./cmd/pierced
 
 # ---------- 4. 运行镜像 ----------
 FROM debian:bookworm-slim

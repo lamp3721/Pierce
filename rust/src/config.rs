@@ -509,7 +509,7 @@ mod tests {
                     borrow_timeouts: 0,
                     wait_ms_avg: 0.8,
                     wait_ms_max: 4.2,
-                    version: "0.1.0".into(),
+                    version: crate::VERSION.into(),
                 },
             )]),
             tunnels: BTreeMap::from([(
@@ -582,7 +582,7 @@ mod tests {
         assert_eq!(c["connected_at"], 1767225000u64);
         assert_eq!(c["work_conns"], 4);
         assert_eq!(c["idle_conns"], 3);
-        assert_eq!(c["version"], "0.1.0");
+        assert_eq!(c["version"], crate::VERSION);
         assert_eq!(c["ready_conns"], 2);
         assert_eq!(c["reuse_conns"], 1);
         assert_eq!(c["borrow_hits"], 1280);

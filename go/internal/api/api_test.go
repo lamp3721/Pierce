@@ -53,6 +53,12 @@ func newTestEnvWith(t *testing.T, mutate func(*config.Config)) *testEnv {
 	if err := os.WriteFile(filepath.Join(webDir, "app.js"), []byte("console.log('pierce')"), 0o644); err != nil {
 		t.Fatalf("write app.js: %v", err)
 	}
+	if err := os.MkdirAll(filepath.Join(webDir, "assets"), 0o755); err != nil {
+		t.Fatalf("mkdir assets: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(webDir, "assets", "index-abc123.js"), []byte("console.log('asset')"), 0o644); err != nil {
+		t.Fatalf("write hashed asset: %v", err)
+	}
 
 	cfg := config.Default()
 	cfg.DataDir = dataDir
@@ -1286,18 +1292,48 @@ func TestCertsAndStaticFallback(t *testing.T) {
 		t.Fatalf("delete cert: status %d", resp.StatusCode)
 	}
 
-	// Static SPA fallback.
+	// Static SPA fallback: index.html must be no-cache.
 	resp, body = e.do(http.MethodGet, "/", nil, "")
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "pierce-console") {
 		t.Fatalf("GET /: status %d body %s", resp.StatusCode, body)
+	}
+	if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-cache") {
+		t.Fatalf("GET / Cache-Control = %q, want no-cache", cc)
 	}
 	resp, body = e.do(http.MethodGet, "/tunnels/123", nil, "")
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "pierce-console") {
 		t.Fatalf("SPA fallback: status %d body %s", resp.StatusCode, body)
 	}
+	if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-cache") {
+		t.Fatalf("SPA fallback Cache-Control = %q, want no-cache", cc)
+	}
+	// Navigation path without an extension also falls back.
+	resp, body = e.do(http.MethodGet, "/tunnels", nil, "")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "pierce-console") {
+		t.Fatalf("SPA fallback /tunnels: status %d body %s", resp.StatusCode, body)
+	}
+	// A missing hashed asset must 404, never return index.html as text/html.
+	resp, body = e.do(http.MethodGet, "/assets/not-exist.js", nil, "")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing asset: status %d body %s", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); strings.Contains(ct, "text/html") {
+		t.Fatalf("missing asset must not be HTML, Content-Type = %q", ct)
+	}
+	// Real hashed assets under /assets/ are immutable.
+	resp, body = e.do(http.MethodGet, "/assets/index-abc123.js", nil, "")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "asset") {
+		t.Fatalf("hashed asset: status %d body %s", resp.StatusCode, body)
+	}
+	if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("hashed asset Cache-Control = %q, want immutable", cc)
+	}
 	resp, body = e.do(http.MethodGet, "/app.js", nil, "")
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "pierce") {
 		t.Fatalf("static asset: status %d body %s", resp.StatusCode, body)
+	}
+	if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-cache") {
+		t.Fatalf("static asset Cache-Control = %q, want no-cache", cc)
 	}
 	// Unknown /api path with auth -> JSON 404.
 	resp, body = e.do(http.MethodGet, "/api/nope", nil, token)

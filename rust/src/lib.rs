@@ -20,5 +20,15 @@ pub mod client;
 pub mod client_update;
 pub mod client_webui;
 
-/// Version reported to the control plane (`StatsSnapshot.clients.*.version`).
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Version reported to the control plane (`StatsSnapshot.clients.*.version`),
+/// printed in the local WebUI, and compared against the release manifest by the
+/// self-update loop.
+///
+/// A release build injects the published tag (`PIERCE_VERSION=v1.4.0`) so the
+/// binary reports the version it was actually released as instead of the
+/// workspace crate version; without it this falls back to `Cargo.toml`, which
+/// keeps plain `cargo build` / `cargo test` working.
+pub const VERSION: &str = match option_env!("PIERCE_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};

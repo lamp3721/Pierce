@@ -63,6 +63,18 @@ jobs:
             type=sha,format=short
             type=raw,value=latest,enable={{is_default_branch}}
 
+      # 把镜像 tag 归一成版本号：semver tag（meta 输出 1.4.1）补 v 前缀，
+      # 分支（main 等）输出空串，由 Dockerfile 里的守卫跳过注入、保留默认版本。
+      - name: 解析注入版本号
+        id: ver
+        run: |
+          V="${{ steps.meta.outputs.version }}"
+          case "$V" in
+            v[0-9]*) echo "version=${V}" >> "$GITHUB_OUTPUT" ;;
+            [0-9]*)  echo "version=v${V}" >> "$GITHUB_OUTPUT" ;;
+            *)       echo "version=" >> "$GITHUB_OUTPUT" ;;
+          esac
+
       - name: 构建并推送
         id: build
         uses: docker/build-push-action@v6
@@ -72,6 +84,10 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # VERSION → pierced（Go ldflags）；PIERCE_VERSION → pierce-server/pierce-client（Rust）
+          build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
+            PIERCE_VERSION=${{ steps.ver.outputs.version }}
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
           platforms: linux/amd64
