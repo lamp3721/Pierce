@@ -1,6 +1,6 @@
 # Pierce 端到端验收记录
 
-- 日期：2027-01-01（v1.2 ingress + v1.3 通信优化 + v1.4 自动更新复测）
+- 日期：2027-01-01（v1.2 ingress + v1.3 通信优化 + v1.4 自动更新 + v1.4.1 白屏修复复测）
 - 环境：本机环回，12 核，Linux 容器；`pierce-server` / `pierce-client` release、`pierced`、`web/dist` 均为当前 HEAD 构建
 - 复现：`bash scripts/e2e.sh`（或 `make e2e`），退出码 0 = 全过
 - 截图：`docs/shots/`（Chromium 无头实拍：登录 / 概览 / 隧道 / 新建隧道抽屉 / 客户端 / 证书 / 设置）
@@ -23,7 +23,7 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 | ssh | tcp（SNI 透传） | 8443，SNI `ssh.example.com` | 127.0.0.1:19003（TLS，openssl s_server） |
 | nas-http | port（端口直达） | 独占端口 18081 | 127.0.0.1:19001（HTTP） |
 
-## 2. 功能验收：30/30 PASS
+## 2. 功能验收：32/32 PASS
 
 | # | 用例 | 结果 |
 |---|---|---|
@@ -50,8 +50,10 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 | 21 | **关闭后端口释放**：`mode=port` 申请 `bind_port=18091` 被接受（绑定失败只体现在 `port_errors`），随后删除 | PASS |
 | 22 | **重新打开 Ingress**：`PUT {"ingress_enabled":true}` → overview `http.listening=true`，再申请 `bind_port=18091` 返回 `400 port_reserved` | PASS |
 | 23 | **C5 指标透出**：`/api/overview` 的 `server.relay` 含 `splice_enabled`(bool)、`pipe_capacity`(>0)、`splice_conns`/`copy_conns`(非负整数)；跑过流量后 `copy_conns` 或 `splice_conns > 0` | PASS |
+| 24 | **缺失静态资源返回 404**：`GET /assets/not-exist.js` → 404（此前一律回落 `index.html`，浏览器把 HTML 当 JS 执行 → 模块加载失败 → 整页白屏） | PASS |
+| 25 | **静态缓存头**：`/` 与 SPA 回落响应 `Cache-Control: no-cache`；`/assets/<真实文件>` 为 `public, max-age=31536000, immutable` | PASS |
 
-Rust 侧 `cargo test`：**50 单测 + 16 集成全绿**（新增 splice 4MiB 逐字节校验、ALPN `pierce/1` 自签入口、P3「连续 2 请求内网 dial 次数==1」、C7 死连接重试、C6 借连接等待/超时/补池）。
+Rust 侧 `cargo test`：**57 单测 + 16 集成 + 4 更新演练全绿**（新增 splice 4MiB 逐字节校验、ALPN `pierce/1` 自签入口、P3「连续 2 请求内网 dial 次数==1」、C7 死连接重试、C6 借连接等待/超时/补池）。
 `cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`go vet`、`go test -race`、`npx tsc --noEmit` 全绿。
 
 ## 2b. 自动更新（v1.4，服务端 + 客户端）
@@ -61,6 +63,13 @@ Rust 侧 `cargo test`：**50 单测 + 16 集成全绿**（新增 splice 4MiB 逐
 - **Docker**：`docker.yml` 镜像推送成功后 POST Portainer stack webhook（`vars.DEPLOY_WEBHOOK`），main 分支自动触发。
 - **发版**：`release.yml` 生成 `dist/manifest.json` 随 Release 资产发布（url_base 指向该 Release），稳定 URL `releases/latest/download/manifest.json`。
 - e2e 含本地假清单演练（2b 节准备清单 + 4a 节服务端更新断言）：`state=updated`、`current_version=v99.0.0`、重启成功、`.bak` 保留。
+
+## 2b2. 白屏修复与版本号注入（v1.4.1）
+
+- **SPA 回落收窄**：只有「不以 `/assets/` 开头且无扩展名」的导航路径才回落 `index.html`；缺失的 `/assets/*.js|css` 直接 404，不再把 HTML 当 JS 返回。
+- **缓存头**：`/assets/` 命中真实文件 `public, max-age=31536000, immutable`；`index.html` 与回落响应 `no-cache`（避免旧 index 引用已删除的 hash chunk 而白屏）。
+- **版本注入**：`release.yml` 用 `-X pierce/pierced/internal/version.Version=<tag>` 注入 `pierced`；Rust 用 `PIERCE_VERSION` 环境变量覆盖 `option_env!`（空值/非 `v` 开头一律 unset，避免版本号变空）；`Dockerfile.server`/`Dockerfile.client` 加 `ARG` 与同守卫，`docker.yml` 把镜像 tag 归一成 `v1.4.1` 后同时传两个 build-args。
+- 修复前 `pierce-client` 自报 `0.1.0` 而清单是 `v1.4.0`，每个检查周期都会判「有新版本」→ 下载替换重启，永远追不上；注入后版本一致，`is_newer` 判定为相等即不动。
 
 ## 2c. 通信优化（v1.3，`scripts/bench.sh`：基线见 `docs/bench-baseline.json`）
 
