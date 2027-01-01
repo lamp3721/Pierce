@@ -349,6 +349,14 @@ mk "{\"name\":\"ssh\",\"client_id\":\"$CID\",\"mode\":\"tcp\",\"domains\":[\"ssh
 mk "{\"name\":\"dual-web\",\"client_id\":\"$CID\",\"mode\":\"https\",\"domains\":[\"dual.example.com\"],\"path_prefix\":\"/\",\"local\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
 mk "{\"name\":\"dual-tls\",\"client_id\":\"$CID\",\"mode\":\"tcp\",\"domains\":[\"dual.example.com\"],\"local\":\"127.0.0.1:19003\",\"enabled\":true}" >/dev/null
 mk "{\"name\":\"nas-http\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":$PORT_TUNNEL,\"local\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
+# 路由唯一性：同域同 path 的重复 https 隧道必须 409，并点名占用者 web1（dual.example.com 的 tcp+https 是允许的活例）
+R=$(curl -s -o "$WORK/route-conflict.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"name\":\"web-dup\",\"client_id\":\"$CID\",\"mode\":\"https\",\"domains\":[\"app.example.com\"],\"path_prefix\":\"/\",\"local\":\"127.0.0.1:19001\",\"enabled\":true}")
+if [ "$R" = "409" ] && grep -q '"conflict"' "$WORK/route-conflict.out" && grep -q 'app.example.com' "$WORK/route-conflict.out" && grep -q 'web1' "$WORK/route-conflict.out"; then
+  ok "同域同 path 的重复 https 隧道被拒（409 conflict，点名 web1）"
+else
+  bad "同域同 path 重复隧道应返回 409 conflict，实际 $R $(cat "$WORK/route-conflict.out")"
+fi
 curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c 'import sys,json;[print("  tunnel:",t["name"],t["mode"],t["bind_port"] or "",t["domains"]) for t in json.load(sys.stdin)["tunnels"]]'
 
 say "5. 启动 pierce-client"

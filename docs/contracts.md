@@ -130,6 +130,8 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 
 同一域名可同时挂 `mode=tcp`（TLS 透传到内网 443）与 `mode=https` / `mode=http`（终止后到内网 80）：**TLS 连接走 tcp 条目，明文 HTTP 连接走非 tcp 条目**（http/https 间再按 `path_prefix` 选最长）。若该域名下**存在任何非 tcp 隧道**（http/https），路径不匹配时明文请求直接回 **404**，不回落 tcp（避免把明文写进内网 443 的 TLS 端口）；只有该域名下**全部隧道都是 tcp** 时，明文才回落到 tcp 裸字节直通。
 
+**唯一性约束（创建/更新校验，命中返回 `409 conflict`）**：同一域名（忽略大小写、去端口、通配按字面比较）下，同类隧道不能重叠——两条 `tcp` 同域即冲突（TLS 连接只能命中一条）；两条非 `tcp`（`https`/`http`）同域且 `path_prefix` 归一后相同（空视为 `/`，去尾斜杠）即冲突。允许同域 `tcp` + `https`/`http` 共存，也允许同域多条非 `tcp` 但 `path_prefix` 不同（按最长前缀分流）；更新时排除自身。
+
 ### `mode=https` / `mode=tcp`（直通）规则
 - 每条浏览器连接借一条 work 连接（绑定直连：就绪池取 → 直接转发；多隧道：空闲池取 → 发 ATTACH 后**不等确认**立即转发），之后**双向裸字节转发**（Linux 优先 splice），不改写任何字节。
 - keep-alive 由浏览器 ↔ 内网端到端保持：浏览器连接开着，work 连接就跟着复用；任一侧关闭/出错 → 关闭 work 连接（客户端自动补池）。

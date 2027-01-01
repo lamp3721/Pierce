@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -157,6 +158,14 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, code, msg)
 		return
 	}
+	if status, msg := s.checkTunnelRouteConflict(f, ""); status != 0 {
+		code := "conflict"
+		if status == http.StatusInternalServerError {
+			code = "internal_error"
+		}
+		writeError(w, status, code, msg)
+		return
+	}
 
 	id, err := store.NewID()
 	if err != nil {
@@ -239,6 +248,14 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	status, msg := s.checkTunnelRefs(f.name, id)
 	if status != 0 {
+		code := "conflict"
+		if status == http.StatusInternalServerError {
+			code = "internal_error"
+		}
+		writeError(w, status, code, msg)
+		return
+	}
+	if status, msg := s.checkTunnelRouteConflict(f, id); status != 0 {
 		code := "conflict"
 		if status == http.StatusInternalServerError {
 			code = "internal_error"
@@ -331,4 +348,99 @@ func (s *Server) checkTunnelRefs(name, excludeID string) (int, string) {
 		return http.StatusConflict, "tunnel name already exists"
 	}
 	return 0, ""
+}
+
+// normalizeTunnelDomain lowercases a domain and strips any :port suffix (and
+// IPv6 brackets) so conflict checks match the data plane's host normalization.
+// Wildcards are compared literally: *.example.com only equals *.example.com.
+func normalizeTunnelDomain(domain string) string {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	if strings.HasPrefix(d, "[") {
+		if i := strings.Index(d, "]"); i > 0 {
+			d = d[1:i]
+		}
+	} else if i := strings.LastIndex(d, ":"); i >= 0 && !strings.Contains(d[i+1:], ":") {
+		d = d[:i]
+	}
+	return strings.TrimRight(d, ".")
+}
+
+// normalizeTunnelPathPrefix folds an empty prefix to "/" and removes trailing
+// slashes so "", "/", "/api" and "/api/" compare equal.
+func normalizeTunnelPathPrefix(prefix string) string {
+	p := strings.TrimSpace(prefix)
+	if p == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	p = path.Clean(p)
+	if p == "." {
+		return "/"
+	}
+	return p
+}
+
+// tunnelRouteClass groups modes that share a routing decision: tcp entries are
+// picked by SNI/TLS, non-tcp entries (https/http) by Host (+ path_prefix).
+func tunnelRouteClass(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), "tcp") {
+		return "tcp"
+	}
+	return "plain"
+}
+
+// checkTunnelRouteConflict rejects a tunnel that would make routing
+// non-deterministic: same domain + same class (tcp vs non-tcp) + same
+// path_prefix for non-tcp entries. tcp + https/http on the same domain is
+// allowed (TLS goes to tcp, plaintext to the non-tcp entry), as are multiple
+// non-tcp entries with different path prefixes.
+func (s *Server) checkTunnelRouteConflict(f tunnelFields, excludeID string) (int, string) {
+	if f.mode == "port" || len(f.domains) == 0 {
+		return 0, ""
+	}
+	existing, err := s.store.ListTunnels()
+	if err != nil {
+		s.log.Error("list tunnels for route conflict check failed", "err", err)
+		return http.StatusInternalServerError, "failed to validate tunnel routes"
+	}
+	class := tunnelRouteClass(f.mode)
+	pathPrefix := normalizeTunnelPathPrefix(f.pathPrefix)
+	for _, t := range existing {
+		if t.ID == excludeID || t.Mode == "port" {
+			continue
+		}
+		if tunnelRouteClass(t.Mode) != class {
+			continue
+		}
+		if class != "tcp" && normalizeTunnelPathPrefix(t.PathPrefix) != pathPrefix {
+			continue
+		}
+		for _, domain := range f.domains {
+			norm := normalizeTunnelDomain(domain)
+			if norm == "" {
+				continue
+			}
+			for _, other := range t.Domains {
+				if normalizeTunnelDomain(other) != norm {
+					continue
+				}
+				return http.StatusConflict, routeConflictMessage(norm, class, t)
+			}
+		}
+	}
+	return 0, ""
+}
+
+func routeConflictMessage(domain, class string, other store.Tunnel) string {
+	if class == "tcp" {
+		return fmt.Sprintf("域名 %s 已被隧道 %s（tcp）占用；同一域名只能有一条 tcp 透传隧道，请换一个域名，或把该域名的明文入口建为 mode=https / mode=http（它们与 tcp 不冲突）", domain, other.Name)
+	}
+	otherMode := other.Mode
+	if otherMode == "" {
+		otherMode = "https"
+	}
+	otherPath := normalizeTunnelPathPrefix(other.PathPrefix)
+	return fmt.Sprintf("域名 %s 已被隧道 %s（%s %s）占用；同域非 tcp 隧道需使用不同的 path_prefix，若要让 443 走透传请建 mode=tcp，它不与明文条目冲突", domain, other.Name, otherMode, otherPath)
 }
