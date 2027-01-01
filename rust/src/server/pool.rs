@@ -59,6 +59,8 @@ pub enum WorkCmd {
     Attach {
         tunnel: String,
         mode: String,
+        /// `"udp"` selects the datagram relay; empty = TCP stream path.
+        proto: String,
         reply: oneshot::Sender<RawWorkConn>,
     },
     Ping,
@@ -389,20 +391,26 @@ impl Pool {
         client_id: &str,
         tunnel: &str,
         mode: &str,
+        proto: &str,
     ) -> Result<Borrowed, PierceError> {
-        if let Some((work_id, cmd)) = self.pop_ready(client_id, tunnel) {
-            let (rtx, rrx) = oneshot::channel();
-            if cmd.send(WorkCmd::Take { reply: rtx }).is_ok() {
-                match tokio::time::timeout(HANDOVER_TIMEOUT, rrx).await {
-                    Ok(Ok(conn)) => return Ok(self.borrowed(client_id, work_id, conn)),
-                    _ => {
-                        self.work_closed(client_id, work_id);
-                        return Err(PierceError::NoIdle);
+        // UDP sessions are connectionless: they never use the bound-direct
+        // ready pool (a ready socket is a pre-dialed TCP stream), only generic
+        // idle work connections that get an `ATTACH{proto=udp}`.
+        if proto != "udp" {
+            if let Some((work_id, cmd)) = self.pop_ready(client_id, tunnel) {
+                let (rtx, rrx) = oneshot::channel();
+                if cmd.send(WorkCmd::Take { reply: rtx }).is_ok() {
+                    match tokio::time::timeout(HANDOVER_TIMEOUT, rrx).await {
+                        Ok(Ok(conn)) => return Ok(self.borrowed(client_id, work_id, conn)),
+                        _ => {
+                            self.work_closed(client_id, work_id);
+                            return Err(PierceError::NoIdle);
+                        }
                     }
                 }
+                self.work_closed(client_id, work_id);
+                return Err(PierceError::NoIdle);
             }
-            self.work_closed(client_id, work_id);
-            return Err(PierceError::NoIdle);
         }
         let Some((work_id, cmd)) = self.pop_idle(client_id) else {
             return Err(PierceError::NoIdle);
@@ -412,6 +420,7 @@ impl Pool {
             .send(WorkCmd::Attach {
                 tunnel: tunnel.to_string(),
                 mode: mode.to_string(),
+                proto: proto.to_string(),
                 reply: rtx,
             })
             .is_err()

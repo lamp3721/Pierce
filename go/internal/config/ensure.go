@@ -71,8 +71,8 @@ func renderDefaultConfig(c *Config) string {
 		key, value, comment string
 	}{
 		{"listen", str(c.Listen), "控制台 + REST API（管理面，独立安全域）"},
-		{"data_dir", str(c.DataDir), "SQLite、证书、JWT 密钥、控制口 socket 的目录"},
-		{"rust_bin", str(c.RustBin), "数据面 pierce-server 二进制路径（自动更新会替换它）"},
+		{"data_dir", str(c.DataDir), "SQLite、证书、JWT 密钥、控制口 socket 的目录；相对路径按本配置文件所在目录解析（默认 ./data，留在解压目录内）"},
+		{"rust_bin", str(c.RustBin), "数据面 pierce-server 路径；相对路径按 pierced 所在目录解析（默认 ./pierce-server，发布包与 pierced 同目录）"},
 		{"tunnel_listen", list(c.TunnelListen), "客户端接入口：只接受 pierce 客户端（明文帧，或 TLS + ALPN pierce/1），不接受任何浏览器流量；默认只开 5000"},
 		{"public_listen", list(c.PublicListen), "公网接入口：只接受浏览器/公网流量（按 Host/SNI 路由到隧道）；不需要公网访问就留空 []"},
 		{"admin_user", str(c.AdminUser), "首次启动写入 SQLite 的管理员用户名，之后改密码走控制台"},
@@ -82,7 +82,7 @@ func renderDefaultConfig(c *Config) string {
 		{"pool_max", intv(c.PoolMax), "空闲池上限（idle+inflight 均不可超）"},
 		{"http_idle_per_tunnel", intv(c.HTTPIdlePerTunnel), "mode=http 每隧道已附着连接复用上限"},
 		{"heartbeat_sec", intv(c.HeartbeatSec), "控制连接心跳间隔（秒）"},
-		{"web_dir", str(c.WebDir), "控制台静态产物目录（SPA 回退 index.html）"},
+		{"web_dir", str(c.WebDir), "控制台静态产物目录（SPA 回退 index.html）；相对路径按本配置文件所在目录解析（默认 ./web）"},
 		{"port_range", str(c.PortRange), "可选：port 模式 bind_port 允许范围，留空 = 不限（如 10000-20000）；tunnel/public 入口与控制台端口始终保留"},
 		{"update_url", str(c.UpdateURL), "版本清单 URL；留空 = 关闭自动更新，非空必须是 https"},
 		{"update_interval_sec", intv(c.UpdateIntervalSec), "自动更新检查周期（秒），最小 60"},

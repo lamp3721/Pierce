@@ -52,14 +52,14 @@ public_listen = ["127.0.0.1:18091"]
 	if want := []string{"127.0.0.1:18444", "127.0.0.1:18445"}; !reflect.DeepEqual(cfg.PublicListen, want) {
 		t.Fatalf("env public_listen = %v, want %v", cfg.PublicListen, want)
 	}
-	if cfg.RustBin != "../rust/target/release/pierce-server" {
-		t.Fatalf("default rust_bin = %q", cfg.RustBin)
+	if want := filepath.Join(dir, "pierce-server"); cfg.RustBin != want {
+		t.Fatalf("rust_bin = %q, want %q (anchored to the config dir)", cfg.RustBin, want)
 	}
 	if cfg.AdminUser != "admin" || cfg.AdminPassword != "admin123" {
 		t.Fatalf("default admin = %q/%q", cfg.AdminUser, cfg.AdminPassword)
 	}
-	if cfg.WebDir != "../web/dist" {
-		t.Fatalf("default web_dir = %q", cfg.WebDir)
+	if want := filepath.Join(dir, "web"); cfg.WebDir != want {
+		t.Fatalf("web_dir = %q, want %q (anchored to the config dir)", cfg.WebDir, want)
 	}
 	if cfg.HeartbeatSec != 30 {
 		t.Fatalf("env heartbeat_sec override = %d", cfg.HeartbeatSec)
@@ -314,6 +314,10 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 		t.Fatalf("Load generated config: %v", err)
 	}
 	want := config.Default()
+	cfgDir := filepath.Dir(path)
+	want.DataDir = filepath.Join(cfgDir, "./data")
+	want.RustBin = filepath.Join(cfgDir, "./pierce-server")
+	want.WebDir = filepath.Join(cfgDir, "./web")
 	if cfg.Listen != want.Listen || cfg.DataDir != want.DataDir || cfg.RustBin != want.RustBin ||
 		!reflect.DeepEqual(cfg.TunnelListen, want.TunnelListen) ||
 		!reflect.DeepEqual(cfg.PublicListen, want.PublicListen) ||

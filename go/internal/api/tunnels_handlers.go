@@ -14,6 +14,7 @@ type tunnelInput struct {
 	Name       string   `json:"name"`
 	ClientID   string   `json:"client_id"`
 	Mode       string   `json:"mode"`
+	Proto      string   `json:"proto"`
 	BindPort   *int     `json:"bind_port"`
 	BindAddr   string   `json:"bind_addr"`
 	Domains    []string `json:"domains"`
@@ -26,6 +27,7 @@ type tunnelFields struct {
 	name       string
 	clientID   string
 	mode       string
+	proto      string
 	bindPort   *int
 	bindAddr   string
 	domains    []string
@@ -44,6 +46,9 @@ func (in *tunnelInput) normalize() (tunnelFields, error) {
 		return f, errors.New("client_id is required")
 	}
 	f.mode = strings.ToLower(strings.TrimSpace(in.Mode))
+	// proto is only meaningful for mode=port; values are not validated here
+	// (the data plane decides), only trimmed/lower-cased and passed through.
+	f.proto = strings.ToLower(strings.TrimSpace(in.Proto))
 	switch f.mode {
 	case "", "http", "https", "tcp", "port":
 	default:
@@ -91,10 +96,14 @@ func (f *tunnelFields) applyDefaults(defaultMode string) error {
 		if *f.bindPort < 1 || *f.bindPort > 65535 {
 			return errors.New("bind_port must be between 1 and 65535")
 		}
+		if f.proto == "" {
+			f.proto = "tcp"
+		}
 		f.pathPrefix = ""
 	} else {
 		f.bindPort = nil
 		f.bindAddr = ""
+		f.proto = ""
 	}
 	return nil
 }
@@ -165,6 +174,7 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		Name:       f.name,
 		ClientID:   f.clientID,
 		Mode:       f.mode,
+		Proto:      f.proto,
 		BindPort:   f.bindPort,
 		BindAddr:   f.bindAddr,
 		Domains:    f.domains,
@@ -238,6 +248,7 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 	updated.Name = f.name
 	updated.ClientID = f.clientID
 	updated.Mode = f.mode
+	updated.Proto = f.proto
 	updated.BindPort = f.bindPort
 	updated.BindAddr = f.bindAddr
 	updated.Domains = f.domains

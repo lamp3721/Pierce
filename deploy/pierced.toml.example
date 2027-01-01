@@ -1,7 +1,7 @@
 # Pierce 服务端最小配置（其余运行参数在控制台「设置」里改）
 listen          = "0.0.0.0:8080"   # 控制台 + REST API（管理面）
-data_dir        = "./data"          # SQLite、证书、JWT 密钥、控制口 socket
-rust_bin        = "./pierce-server" # 数据面服务端二进制
+data_dir        = "./data"          # SQLite、证书、JWT 密钥、控制口 socket（相对本配置所在目录）
+rust_bin        = "./pierce-server" # 数据面服务端二进制（相对本配置所在目录；与 pierced 同目录）
 
 # 客户端接入口：只接受 Pierce 客户端（明文 pierce 帧，或 TLS + ALPN pierce/1）。
 # 默认只开 5000；客户端的 server 就填 <公网IP>:5000。
@@ -13,4 +13,4 @@ public_listen   = ["0.0.0.0:80", "0.0.0.0:443"]
 
 admin_user      = "admin"
 admin_password  = "admin123"        # 首次启动写入 SQLite，登录后请在控制台改密码
-web_dir         = "./web"           # 控制台静态产物
+web_dir         = "./web"           # 控制台静态产物（相对本配置所在目录）

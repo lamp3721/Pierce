@@ -72,6 +72,7 @@ type TunnelCfg struct {
 	Name       string   `json:"name"`
 	ClientID   string   `json:"client_id"`
 	Mode       string   `json:"mode"`
+	Proto      string   `json:"proto,omitempty"`
 	BindPort   *int     `json:"bind_port,omitempty"`
 	BindAddr   string   `json:"bind_addr,omitempty"`
 	Domains    []string `json:"domains"`

@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS tunnels (
 	mode        TEXT NOT NULL,
 	bind_port   INTEGER,
 	bind_addr   TEXT,
+	proto       TEXT NOT NULL DEFAULT '',
 	domains     TEXT NOT NULL,
 	path_prefix TEXT NOT NULL DEFAULT '',
 	local       TEXT NOT NULL,
@@ -120,6 +121,10 @@ func Open(dataDir string) (*Store, error) {
 	s := &Store{db: db, dataDir: abs}
 	// Lightweight migrations for databases created by earlier versions.
 	if err := s.ensureColumn("tunnels", "bind_port", "INTEGER"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.ensureColumn("tunnels", "proto", "TEXT"); err != nil {
 		_ = db.Close()
 		return nil, err
 	}

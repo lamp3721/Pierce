@@ -180,6 +180,7 @@ mod tests {
             name: name.into(),
             client_id: "home".into(),
             mode: mode.into(),
+            proto: None,
             domains: domains.iter().map(|s| s.to_string()).collect(),
             path_prefix: prefix.into(),
             local: "127.0.0.1:1".into(),

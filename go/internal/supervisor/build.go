@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"pierce/pierced/internal/config"
 	"pierce/pierced/internal/store"
@@ -137,6 +138,11 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 				tc.BindPort = &v
 			}
 			tc.BindAddr = t.BindAddr
+			// Only mode=port is protocol-aware; empty means tcp.
+			tc.Proto = strings.TrimSpace(t.Proto)
+			if tc.Proto == "" {
+				tc.Proto = "tcp"
+			}
 		}
 		sc.Tunnels = append(sc.Tunnels, tc)
 	}

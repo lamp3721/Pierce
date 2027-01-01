@@ -33,6 +33,13 @@ impl Stream for tokio_rustls::client::TlsStream<TcpStream> {}
 impl Stream for tokio_rustls::server::TlsStream<PrefixedStream> {}
 impl Stream for tokio_rustls::client::TlsStream<PrefixedStream> {}
 impl Stream for tokio::io::DuplexStream {}
+#[cfg(unix)]
+impl Stream for tokio::net::UnixStream {
+    fn raw_fd(&self) -> Option<RawFd> {
+        use std::os::fd::AsRawFd;
+        Some(self.as_raw_fd())
+    }
+}
 
 /// A [`Stream`] with a few bytes that must be delivered before the socket's
 /// own bytes (sniffed ClientHello, `FrameReader` leftovers, …).

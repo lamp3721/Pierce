@@ -14,7 +14,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use pierce_core::util::PrefixedIo;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
@@ -2778,4 +2778,151 @@ async fn duplicate_address_in_both_lists_uses_tunnel_role() {
     );
     let _client = spawn_client(&client_cfg);
     wait_online(&server.control, "home").await;
+}
+
+// ---------------------------------------------------------------------------
+// UDP port tunnels (proto=udp) and unix-socket local targets
+// ---------------------------------------------------------------------------
+
+async fn spawn_udp_echo_backend() -> (u16, tokio::task::JoinHandle<()>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = sock.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let mut buf = [0u8; 65_535];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+            let _ = sock.send_to(&buf[..n], peer).await;
+        }
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn udp_port_tunnel_relays_datagrams_bidirectionally() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("udp");
+    let server = start_server(&dir.path).await;
+    let (echo_port, _echo) = spawn_udp_echo_backend().await;
+    let local = format!("127.0.0.1:{echo_port}");
+    let tun = stable_port();
+    let bind = stable_port();
+
+    apply(
+        &server.control,
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [],
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "clients": [{"id":"home","token":"tok-udp"}],
+            "tunnels": [{
+                "name":"dns","client_id":"home","mode":"port","proto":"udp",
+                "bind_port": bind, "bind_addr":"127.0.0.1",
+                "local": local, "enabled":true
+            }]
+        }),
+    )
+    .await;
+
+    let toml = format!(
+        "server = \"127.0.0.1:{tun}\"\nclient_id = \"home\"\ntoken = \"tok-udp\"\npool = 2\npool_max = 8\n\n[[tunnels]]\nname = \"dns\"\nmode = \"port\"\nproto = \"udp\"\nlocal = \"{local}\"\n"
+    );
+    let cfg_path = dir.path.join("client-udp.toml");
+    std::fs::write(&cfg_path, toml).unwrap();
+    let _client = spawn_client(&cfg_path);
+    wait_online(&server.control, "home").await;
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.connect(("127.0.0.1", bind)).await.unwrap();
+    client.send(b"hello-udp").await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = timeout(T, client.recv(&mut buf))
+        .await
+        .expect("UDP reply timeout")
+        .unwrap();
+    assert_eq!(&buf[..n], b"hello-udp", "UDP datagram must round-trip");
+
+    // A second datagram from the same peer reuses the session.
+    client.send(b"again").await.unwrap();
+    let n = timeout(T, client.recv(&mut buf))
+        .await
+        .expect("second UDP reply timeout")
+        .unwrap();
+    assert_eq!(&buf[..n], b"again");
+
+    let s = stats(&server.control).await;
+    assert_eq!(s["tunnels"]["dns"]["proto"], "udp", "{s}");
+    assert!(s["tunnels"]["dns"]["rx_bytes"].as_u64().unwrap() > 0, "{s}");
+    assert!(s["tunnels"]["dns"]["tx_bytes"].as_u64().unwrap() > 0, "{s}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_local_tunnel_relays_streams() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("unix");
+    let server = start_server(&dir.path).await;
+    let sock_path = dir.path.join("echo.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let echo = tokio::spawn(async move {
+        loop {
+            let Ok((mut conn, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = conn.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if conn.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let local = format!("unix:{}", sock_path.display());
+    let tun = stable_port();
+    let bind = stable_port();
+
+    apply(
+        &server.control,
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [],
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "clients": [{"id":"home","token":"tok-unix"}],
+            "tunnels": [{
+                "name":"sock","client_id":"home","mode":"port",
+                "bind_port": bind, "bind_addr":"127.0.0.1",
+                "local": local, "enabled":true
+            }]
+        }),
+    )
+    .await;
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun,
+        "home",
+        "tok-unix",
+        2,
+        &[("sock", "port", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", bind)).await.unwrap();
+    stream.write_all(b"through-unix").await.unwrap();
+    let mut got = [0u8; 12];
+    timeout(T, stream.read_exact(&mut got))
+        .await
+        .expect("unix relay timeout")
+        .unwrap();
+    assert_eq!(&got, b"through-unix");
+
+    let s = stats(&server.control).await;
+    assert!(
+        s["tunnels"]["sock"]["rx_bytes"].as_u64().unwrap() > 0,
+        "{s}"
+    );
+    echo.abort();
 }

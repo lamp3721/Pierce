@@ -28,7 +28,9 @@ const columns: Column<Tunnel>[] = [
       <div className="cell-stack">
         <span style={{ color: 'var(--text)', fontWeight: 550 }}>{t.name}</span>
         <span className="cell-sub mono">
-          {t.mode === 'port' ? `端口 ${t.bind_port ?? '—'} · ${t.client_id}` : t.client_id}
+          {t.mode === 'port'
+            ? `${t.proto === 'udp' ? 'UDP ' : ''}端口 ${t.bind_port ?? '—'} · ${t.client_id}`
+            : t.client_id}
         </span>
       </div>
     ),

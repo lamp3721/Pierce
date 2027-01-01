@@ -355,6 +355,7 @@ async fn run_pool_work(
             WorkEvent::Cmd(Some(WorkCmd::Attach {
                 tunnel,
                 mode,
+                proto,
                 reply,
             })) => {
                 let frame = Frame::json(
@@ -363,6 +364,7 @@ async fn run_pool_work(
                     &AttachPayload {
                         tunnel: tunnel.clone(),
                         mode,
+                        proto: proto.clone(),
                     },
                 );
                 let frame = match frame {

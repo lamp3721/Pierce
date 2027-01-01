@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -71,12 +72,97 @@ type Config struct {
 	UpdateCheckInsecure bool     `toml:"update_check_insecure"`
 }
 
+// ResolveRustBin turns the configured rust_bin into the absolute path of the
+// pierce-server data-plane binary.
+//
+// The anchor is the directory of the pierced executable itself (resolved
+// through symlinks) — never the current working directory, which is not
+// reliable: a release tarball may be unpacked anywhere.
+//   - relative path          -> resolved against the pierced directory
+//   - absolute path that exists  -> used as-is
+//   - absolute path that is missing -> fall back to the same basename inside
+//     the pierced directory (fellBack=true); no other directory is probed
+//   - nothing found          -> error naming both the configured value and the
+//     attempted path in the pierced directory
+func ResolveRustBin(rustBin string) (resolved string, fellBack bool, err error) {
+	exeDir, err := ExecutableDir()
+	if err != nil {
+		return "", false, err
+	}
+	return resolveRustBin(rustBin, exeDir)
+}
+
+// ExecutableDir returns the absolute directory of the running pierced binary,
+// with symlinks resolved. It is the anchor for every default path, so a
+// release tarball unpacked anywhere keeps all of its files inside that
+// directory regardless of the current working directory.
+func ExecutableDir() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("resolve pierced executable: %w", err)
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	return filepath.Dir(exe), nil
+}
+
+// ResolveConfigPath anchors a relative --config path (or the PIERCE_CONFIG
+// value) to exeDir. Absolute paths are returned unchanged.
+func ResolveConfigPath(path, exeDir string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		path = "pierced.toml"
+	}
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(exeDir, path)
+}
+
+// resolveAgainstDir resolves a possibly-relative path against base. Empty and
+// absolute paths are returned unchanged (absolute paths are trimmed of ".").
+func resolveAgainstDir(base, path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return path
+	}
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	return filepath.Clean(filepath.Join(base, path))
+}
+
+func resolveRustBin(rustBin, exeDir string) (resolved string, fellBack bool, err error) {
+	bin := strings.TrimSpace(rustBin)
+	if bin == "" {
+		bin = Default().RustBin
+	}
+	if !filepath.IsAbs(bin) {
+		// Relative: always anchor to the pierced directory.
+		return filepath.Join(exeDir, bin), false, nil
+	}
+	if isRegularFile(bin) {
+		return bin, false, nil
+	}
+	attempt := filepath.Join(exeDir, filepath.Base(bin))
+	if isRegularFile(attempt) {
+		return attempt, true, nil
+	}
+	return "", false, fmt.Errorf("找不到数据面 pierce-server：配置值 %q 不存在，同目录尝试 %q 也不存在", bin, attempt)
+}
+
+func isRegularFile(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode().IsRegular()
+}
+
 // Default returns the contract defaults.
 func Default() *Config {
 	return &Config{
 		Listen:              "0.0.0.0:8080",
 		DataDir:             "./data",
-		RustBin:             "../rust/target/release/pierce-server",
+		RustBin:             "./pierce-server",
 		TunnelListen:        append([]string(nil), DefaultTunnelListen...),
 		PublicListen:        append([]string(nil), DefaultPublicListen...),
 		AdminUser:           "admin",
@@ -87,7 +173,7 @@ func Default() *Config {
 		HTTPIdlePerTunnel:   32,
 		PortRange:           "",
 		HeartbeatSec:        15,
-		WebDir:              "../web/dist",
+		WebDir:              "./web",
 		UpdateURL:           DefaultUpdateURL,
 		UpdateIntervalSec:   3600,
 		UpdateTimeoutSec:    300,
@@ -200,6 +286,15 @@ func Load(path string) (*Config, error) {
 	}
 	if err := applyEnv(cfg); err != nil {
 		return nil, err
+	}
+	if path != "" {
+		// Relative data_dir / web_dir / rust_bin are anchored to the config
+		// file's directory: the release layout keeps everything next to
+		// pierced, and the working directory must never leak into the paths.
+		base := filepath.Dir(path)
+		cfg.DataDir = resolveAgainstDir(base, cfg.DataDir)
+		cfg.WebDir = resolveAgainstDir(base, cfg.WebDir)
+		cfg.RustBin = resolveAgainstDir(base, cfg.RustBin)
 	}
 	cfg.TunnelListen = NormalizeEntryList(cfg.TunnelListen)
 	cfg.PublicListen = NormalizeEntryList(cfg.PublicListen)

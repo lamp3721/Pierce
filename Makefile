@@ -140,7 +140,7 @@ bench:
 
 dev: build-go build-rust build-web
 	@echo "pierced: http://127.0.0.1:8080   vite: http://127.0.0.1:5173"
-	@( cd '$(ROOT)/go' && ../bin/pierced --config pierced.toml & \
+	@( cd '$(ROOT)/go' && ../bin/pierced --config '$(ROOT)/go/pierced.toml' & \
 	   PID=$$!; cd '$(ROOT)/web' && $(NPM) run dev; kill $$PID 2>/dev/null )
 
 clean:

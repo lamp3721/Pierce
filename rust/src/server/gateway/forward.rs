@@ -269,7 +269,7 @@ async fn checkout(state: &Arc<ServerState>, client_id: &str, tunnel: &str) -> Op
     let deadline = tokio::time::Instant::now() + ATTACH_WAIT;
     let wait_started = tokio::time::Instant::now();
     let borrowed = loop {
-        match state.pool.borrow(client_id, tunnel, "http").await {
+        match state.pool.borrow(client_id, tunnel, "http", "").await {
             Ok(b) => {
                 if wait_started.elapsed() > Duration::from_millis(1) {
                     state

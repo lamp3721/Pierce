@@ -20,14 +20,16 @@ use bytes::Buf;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::client_update::{is_newer, UpdateHandle, UpdateState};
 use crate::io::{PrefixedStream, Stream};
 use crate::proto::{
-    write_frame, AttachPayload, ConfigPayload, ConfigTunnel, Frame, FrameReader, FrameType,
-    HelloErrPayload, HelloOkPayload, HelloPayload, NeedWorkPayload, StatsPayload, StatsTunnel,
-    ALPN_TUNNEL,
+    base64_decode, write_frame, AttachPayload, ConfigPayload, ConfigTunnel, Frame, FrameReader,
+    FrameType, HelloErrPayload, HelloOkPayload, HelloPayload, NeedWorkPayload, StatsPayload,
+    StatsTunnel, UdpInPayload, ALPN_TUNNEL,
 };
 use crate::proto::{ClientUpdateDirective, ClientUpdateReport};
 use crate::relay::relay;
@@ -36,6 +38,8 @@ use crate::VERSION;
 
 /// Local dial timeout after `ATTACH` (§1.2.B).
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a UDP relay waits for the local target to answer one datagram.
+const UDP_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Handshake timeout (§10 ruling 5).
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -96,6 +100,11 @@ pub struct ClientTunnelCfg {
     /// `http` | `https` | `tcp` | `port` (defaults to `https`).
     #[serde(default = "default_mode")]
     pub mode: String,
+    /// `mode=port` transport: `tcp` (default) or `udp`.
+    #[serde(default)]
+    pub proto: String,
+    /// Local target: `host:port` (TCP/UDP) or a unix socket path
+    /// (`unix:/path.sock`, or a bare/relative socket path).
     pub local: String,
 }
 
@@ -137,14 +146,14 @@ pub fn load_client_config(path: &str) -> Result<ClientFileConfig> {
 /// is disabled until a manifest URL is provided.
 pub const DEFAULT_CLIENT_TOML: &str = r#"# Pierce 客户端配置（首次启动自动生成；已存在则不会被覆盖）
 #
-# 不带 --config 启动时也会在默认路径（./client.toml）生成这份文件；
-# 已经存在就一字不改，可放心反复重启。
+# 默认 client.toml 放在 pierce-client 可执行文件同目录（与当前工作目录无关）；
+# 不带 --config 时在此生成这份文件，已存在就一字不改，可放心反复重启。
 #
-# 接入方式看端口：填服务端隧道端口（默认 7000）→ tls = false；
+# 接入方式看端口：填服务端隧道端口（默认 5000）→ tls = false；
 # 填网关端口（和浏览器共用）→ tls = true，走 ALPN pierce/1。
 # 隧道、连接池等运行配置由服务端控制台下发并写回本文件，这里只填接入信息。
 
-server    = ""                  # 例如 "1.2.3.4:7000"
+server    = ""                  # 例如 "1.2.3.4:5000"
 client_id = ""                  # 控制台「客户端」页新建后得到的 id
 token     = ""                  # 控制台里生成的一次性 token
 tls       = false               # true 时用 TLS（ALPN pierce/1）连接 server
@@ -267,6 +276,9 @@ pub fn render_client_toml(cfg: &ClientFileConfig) -> String {
             q(&t.mode),
             q(&t.local)
         ));
+        if !t.proto.is_empty() && t.proto != "tcp" {
+            out.push_str(&format!("proto = {}\n", q(&t.proto)));
+        }
     }
     out
 }
@@ -364,12 +376,21 @@ impl State {
         if map.is_empty() {
             return None;
         }
+        // A `proto=udp` port tunnel has no pre-dialable stream, so it can never
+        // be a bound-direct target (it uses the ATTACH + datagram path).
+        let stream_target = |t: &ClientTunnelCfg| {
+            !(t.mode.eq_ignore_ascii_case("port") && t.proto.eq_ignore_ascii_case("udp"))
+        };
+        let candidate = map
+            .iter()
+            .find(|(_, t)| stream_target(t))
+            .map(|(name, _)| name.clone());
         let forced = *self
             .direct_override
             .read()
             .unwrap_or_else(|e| e.into_inner());
         if map.len() == 1 || forced == Some(true) {
-            map.keys().next().cloned()
+            candidate
         } else {
             None
         }
@@ -386,6 +407,34 @@ impl State {
             .unwrap_or_else(|e| e.into_inner())
             .get(name)
             .map(|t| t.local.clone())
+    }
+
+    /// Directory a relative unix-socket `local` is anchored to: the config
+    /// file's directory when known, otherwise the executable's directory.
+    fn local_base_dir(&self) -> PathBuf {
+        if let Some(p) = &self.config_path {
+            if let Some(dir) = p.parent() {
+                if !dir.as_os_str().is_empty() {
+                    return dir.to_path_buf();
+                }
+            }
+        }
+        crate::client_webui::exe_dir()
+    }
+
+    /// Resolve a relative unix-socket `local` against [`Self::local_base_dir`].
+    /// `host:port` targets and absolute paths are returned unchanged.
+    fn resolve_local(&self, local: &str) -> String {
+        let t = local.trim();
+        if !is_unix_local(t) {
+            return local.to_string();
+        }
+        let raw = unix_target(t);
+        if raw.is_empty() || Path::new(raw).is_absolute() {
+            return local.to_string();
+        }
+        let resolved = self.local_base_dir().join(raw);
+        format!("unix:{}", resolved.display())
     }
 
     fn tunnel_stats(&self, name: &str) -> Arc<ClientTunnelStats> {
@@ -409,6 +458,7 @@ impl State {
                 ClientTunnelCfg {
                     name: t.name,
                     mode: t.mode,
+                    proto: t.proto,
                     local: t.local,
                 },
             );
@@ -1139,12 +1189,18 @@ async fn work_conn_once(state: Arc<State>, slot: WorkerSlot) -> Result<()> {
                 // One connection left the idle pool: let the supervisor refill
                 // right away instead of waiting for its fallback tick.
                 state.work_notify.notify_one();
+                // UDP port tunnels are connectionless: keep the frame stream
+                // and relay datagrams instead of dialing a TCP/unix stream.
+                if p.proto == "udp" {
+                    return udp_relay(state, p.tunnel, reader, wr, gen_token).await;
+                }
                 // Optimistic attach (§1.2.B): dial now; bytes that arrived
                 // meanwhile stay in the socket buffer / our leftover prefix.
                 let Some(local) = state.tunnel_local(&p.tunnel) else {
                     tracing::debug!(tunnel = %p.tunnel, "ATTACH for unknown tunnel, closing");
                     return Ok(());
                 };
+                let local = state.resolve_local(&local);
                 let stats = state.tunnel_stats(&p.tunnel);
                 let conn = match dial_local(&local).await {
                     Some(c) => c,
@@ -1157,7 +1213,7 @@ async fn work_conn_once(state: Arc<State>, slot: WorkerSlot) -> Result<()> {
                 tracing::debug!(tunnel = %p.tunnel, local = %local, mode = %p.mode, "attached");
                 let (rd, leftover) = reader.into_parts();
                 let tunnel_io = PrefixedStream::new(leftover, rd.unsplit(wr));
-                let local_io = PrefixedStream::boxed(Box::new(conn));
+                let local_io = PrefixedStream::boxed(conn);
                 let _ = relay(local_io, tunnel_io, gen_token, stats).await;
                 return Ok(());
             }
@@ -1166,14 +1222,125 @@ async fn work_conn_once(state: Arc<State>, slot: WorkerSlot) -> Result<()> {
     }
 }
 
-async fn dial_local(local: &str) -> Option<TcpStream> {
+/// Whether `local` names a unix socket rather than a `host:port` target.
+///
+/// Explicit `unix:` always wins; a bare path that is absolute, starts with
+/// `./`, or ends in `.sock` is treated as a socket too.
+fn is_unix_local(local: &str) -> bool {
+    let t = local.trim();
+    if t.starts_with("unix:") {
+        return true;
+    }
+    !t.is_empty() && (t.starts_with('/') || t.starts_with("./") || t.ends_with(".sock"))
+}
+
+/// Path part of a `local` (strips the optional `unix:` prefix).
+fn unix_target(local: &str) -> &str {
+    local.trim().strip_prefix("unix:").unwrap_or(local.trim())
+}
+
+/// Dial the tunnel's local target: a TCP stream, or a unix stream when
+/// `local` is a socket path. Both are streaming, so the same relay applies.
+async fn dial_local(local: &str) -> Option<Box<dyn Stream>> {
+    if is_unix_local(local) {
+        let path = unix_target(local);
+        #[cfg(unix)]
+        {
+            let conn = tokio::time::timeout(DIAL_TIMEOUT, UnixStream::connect(path))
+                .await
+                .ok()?
+                .ok()?;
+            tracing::debug!(local = %local, path = %path, "dialed unix socket");
+            return Some(Box::new(conn));
+        }
+        #[cfg(not(unix))]
+        {
+            tracing::warn!(local = %local, "unix socket targets are not supported here");
+            return None;
+        }
+    }
     let conn = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(local))
         .await
         .ok()?
         .ok()?;
     let _ = conn.set_nodelay(true);
     crate::util::set_quickack(&conn);
-    Some(conn)
+    Some(Box::new(conn))
+}
+
+/// `proto=udp`: relay datagrams between the tunnel and one local UDP target.
+///
+/// The server sends `UDP_DATAGRAM{src,data}` frames; each is sent to `local`
+/// and the first reply within [`UDP_REPLY_TIMEOUT`] goes back as
+/// `UDP_DATAGRAM{dst:src,data}` so the server can answer the original peer.
+async fn udp_relay(
+    state: Arc<State>,
+    tunnel: String,
+    mut reader: FrameReader<tokio::io::ReadHalf<Box<dyn Stream>>>,
+    mut wr: tokio::io::WriteHalf<Box<dyn Stream>>,
+    gen_token: tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let Some(local) = state.tunnel_local(&tunnel) else {
+        tracing::debug!(tunnel = %tunnel, "UDP ATTACH for unknown tunnel, closing");
+        return Ok(());
+    };
+    let local = state.resolve_local(&local);
+    let stats = state.tunnel_stats(&tunnel);
+    if is_unix_local(&local) {
+        stats.dial_errors.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(tunnel = %tunnel, local = %local, "UDP target must be host:port");
+        return Ok(());
+    }
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    if let Err(e) = sock.connect(&local).await {
+        stats.dial_errors.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(tunnel = %tunnel, local = %local, error = %e, "UDP connect local failed");
+        return Ok(());
+    }
+    tracing::debug!(tunnel = %tunnel, local = %local, "UDP session attached");
+    let mut buf = vec![0u8; 65_535];
+    loop {
+        let frame = tokio::select! {
+            _ = gen_token.cancelled() => return Ok(()),
+            r = reader.read_frame() => match r {
+                Ok(f) => f,
+                Err(_) => return Ok(()),
+            },
+        };
+        match frame.typ {
+            FrameType::UdpDatagram => {
+                let Ok(p) = frame.json_payload::<UdpInPayload>() else {
+                    continue;
+                };
+                let Some(data) = base64_decode(&p.data) else {
+                    continue;
+                };
+                if let Err(e) = sock.send(&data).await {
+                    tracing::debug!(tunnel = %tunnel, error = %e, "UDP send to local failed");
+                    continue;
+                }
+                stats
+                    .rx_bytes
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                match tokio::time::timeout(UDP_REPLY_TIMEOUT, sock.recv(&mut buf)).await {
+                    Ok(Ok(n)) => {
+                        stats.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        let f = Frame::udp_out(&p.src, &buf[..n])?;
+                        write_frame(&mut wr, &f).await?;
+                    }
+                    _ => {
+                        tracing::debug!(tunnel = %tunnel, src = %p.src,
+                            "no UDP reply from local within timeout");
+                    }
+                }
+            }
+            FrameType::Ping => write_frame(&mut wr, &Frame::pong(&frame.payload)).await?,
+            FrameType::Pong => {}
+            FrameType::GoAway => return Ok(()),
+            other => tracing::debug!(tunnel = %tunnel, typ = other.name(),
+                "ignoring frame on UDP session"),
+        }
+    }
 }
 
 /// Bound direct mode: the local target is dialed before the server ever asks
@@ -1189,6 +1356,7 @@ async fn direct_relay(
     let local = state
         .tunnel_local(&tunnel)
         .ok_or_else(|| anyhow!("unknown tunnel {tunnel}"))?;
+    let local = state.resolve_local(&local);
     let stats = state.tunnel_stats(&tunnel);
     let Some(conn) = dial_local(&local).await else {
         stats.dial_errors.fetch_add(1, Ordering::Relaxed);
@@ -1233,7 +1401,7 @@ async fn direct_relay(
     state.attached.fetch_add(1, Ordering::Relaxed);
     slot.attached.store(true, Ordering::Release);
     state.work_notify.notify_one();
-    let local_io = PrefixedStream::boxed(Box::new(conn));
+    let local_io = PrefixedStream::boxed(conn);
     // Bytes read while peeking for PING frames are payload: keep them in front.
     let tunnel_io = PrefixedStream::new(pre.freeze(), io.into_inner());
     let _ = relay(local_io, tunnel_io, gen_token, stats).await;
@@ -1356,6 +1524,7 @@ local = "127.0.0.1:8080"
             name: "web1".into(),
             mode: "https".into(),
             local: "127.0.0.1:8080".into(),
+            proto: String::new(),
         }]);
         assert_eq!(st.tunnel_local("web1").as_deref(), Some("127.0.0.1:8080"));
         st.set_tunnels(vec![]);
@@ -1375,14 +1544,84 @@ local = "127.0.0.1:8080"
                 name: "web1".into(),
                 mode: "https".into(),
                 local: "127.0.0.1:8080".into(),
+                proto: String::new(),
             },
             ConfigTunnel {
                 name: "web2".into(),
                 mode: "https".into(),
                 local: "127.0.0.1:8081".into(),
+                proto: String::new(),
             },
         ]);
         assert!(st.direct_tunnel().is_none());
+    }
+
+    #[test]
+    fn detects_unix_local_targets() {
+        assert!(is_unix_local("unix:/run/app.sock"));
+        assert!(is_unix_local("unix:relative/app.sock"));
+        assert!(is_unix_local("/run/app.sock"));
+        assert!(is_unix_local("./app.sock"));
+        assert!(is_unix_local("app.sock"));
+        assert!(!is_unix_local("127.0.0.1:8080"));
+        assert!(!is_unix_local("localhost:80"));
+        assert!(!is_unix_local("example.com:443"));
+        assert_eq!(unix_target("unix:/run/app.sock"), "/run/app.sock");
+        assert_eq!(unix_target("/run/app.sock"), "/run/app.sock");
+    }
+
+    #[test]
+    fn relative_unix_local_anchors_to_the_config_dir() {
+        let dir = temp_dir("localbase");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg =
+            parse_client_config("server = \"127.0.0.1:5000\"\nclient_id = \"home\"\n").unwrap();
+        let st = State::with_shutdown(
+            cfg,
+            CancellationToken::new(),
+            Some(dir.join("client.toml")),
+            None,
+        );
+        assert_eq!(
+            st.resolve_local("app.sock"),
+            format!("unix:{}", dir.join("app.sock").display())
+        );
+        assert_eq!(
+            st.resolve_local("unix:sub/app.sock"),
+            format!("unix:{}", dir.join("sub/app.sock").display())
+        );
+        assert_eq!(st.resolve_local("/abs/app.sock"), "/abs/app.sock");
+        assert_eq!(st.resolve_local("unix:/abs/app.sock"), "unix:/abs/app.sock");
+        assert_eq!(st.resolve_local("127.0.0.1:8080"), "127.0.0.1:8080");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dial_local_connects_a_unix_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = temp_dir("unixdial");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("echo.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 16];
+            let n = conn.read(&mut buf).await.unwrap();
+            conn.write_all(&buf[..n]).await.unwrap();
+        });
+        let mut io = dial_local(&format!("unix:{}", sock.display()))
+            .await
+            .expect("unix dial must succeed");
+        io.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), io.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got, b"ping");
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn temp_dir(tag: &str) -> PathBuf {

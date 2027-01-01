@@ -21,6 +21,9 @@ pub const HEADER_LEN: usize = 10;
 pub const MAX_DATA_PAYLOAD: usize = 32768;
 /// Upper bound for any non-DATA frame payload (JSON frames). §10 ruling 2.
 pub const MAX_OTHER_PAYLOAD: usize = 65536;
+/// Cap on the payload of one `UDP_DATAGRAM` frame (must hold a full 64 KiB
+/// UDP datagram plus its JSON envelope).
+pub const MAX_UDP_PAYLOAD: usize = 70000;
 /// PING / PONG payload length.
 pub const PING_LEN: usize = 8;
 
@@ -44,6 +47,8 @@ pub const TYPE_ATTACH: u8 = 0x30;
 pub const TYPE_ATTACH_OK: u8 = 0x31;
 pub const TYPE_ATTACH_ERR: u8 = 0x32;
 pub const TYPE_NEED_WORK: u8 = 0x33;
+/// `proto=udp` port-mode datagram frame (`UDP_DATAGRAM`, `docs/contracts.md`).
+pub const TYPE_UDP_DATAGRAM: u8 = 0x40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FrameType {
@@ -63,6 +68,8 @@ pub enum FrameType {
     AttachOk,
     AttachErr,
     NeedWork,
+    /// One UDP datagram relayed over a `proto=udp` port-mode work connection.
+    UdpDatagram,
 }
 
 impl FrameType {
@@ -84,6 +91,7 @@ impl FrameType {
             TYPE_ATTACH_OK => FrameType::AttachOk,
             TYPE_ATTACH_ERR => FrameType::AttachErr,
             TYPE_NEED_WORK => FrameType::NeedWork,
+            TYPE_UDP_DATAGRAM => FrameType::UdpDatagram,
             _ => return None,
         })
     }
@@ -106,6 +114,7 @@ impl FrameType {
             FrameType::AttachOk => TYPE_ATTACH_OK,
             FrameType::AttachErr => TYPE_ATTACH_ERR,
             FrameType::NeedWork => TYPE_NEED_WORK,
+            FrameType::UdpDatagram => TYPE_UDP_DATAGRAM,
         }
     }
 
@@ -127,6 +136,7 @@ impl FrameType {
             FrameType::AttachOk => "ATTACH_OK",
             FrameType::AttachErr => "ATTACH_ERR",
             FrameType::NeedWork => "NEED_WORK",
+            FrameType::UdpDatagram => "UDP_DATAGRAM",
         }
     }
 
@@ -149,6 +159,7 @@ impl FrameType {
             FrameType::AttachOk,
             FrameType::AttachErr,
             FrameType::NeedWork,
+            FrameType::UdpDatagram,
         ]
     }
 }
@@ -229,6 +240,31 @@ impl Frame {
         )
     }
 
+    /// One datagram addressed to the local target (server → client).
+    pub fn udp_in(src: &str, data: &[u8]) -> Result<Frame, ProtoError> {
+        Frame::json(
+            FrameType::UdpDatagram,
+            0,
+            &UdpInPayload {
+                src: src.to_string(),
+                data: base64_encode(data),
+            },
+        )
+    }
+
+    /// One datagram from the local target back to the public peer (client →
+    /// server).
+    pub fn udp_out(dst: &str, data: &[u8]) -> Result<Frame, ProtoError> {
+        Frame::json(
+            FrameType::UdpDatagram,
+            0,
+            &UdpOutPayload {
+                dst: dst.to_string(),
+                data: base64_encode(data),
+            },
+        )
+    }
+
     /// Decode the payload as JSON.
     pub fn json_payload<T: DeserializeOwned>(&self) -> Result<T, ProtoError> {
         Ok(serde_json::from_slice(&self.payload)?)
@@ -246,6 +282,21 @@ impl Frame {
                         typ: self.typ.name(),
                         len: self.payload.len(),
                         max: MAX_OTHER_PAYLOAD,
+                    });
+                }
+            }
+            FrameType::UdpDatagram => {
+                if self.stream != 0 {
+                    return Err(ProtoError::malformed(
+                        self.typ,
+                        "connection-level frame must use stream 0",
+                    ));
+                }
+                if self.payload.len() > MAX_UDP_PAYLOAD {
+                    return Err(ProtoError::TooLarge {
+                        typ: self.typ.name(),
+                        len: self.payload.len(),
+                        max: MAX_UDP_PAYLOAD,
                     });
                 }
             }
@@ -340,6 +391,28 @@ pub struct AttachPayload {
     pub tunnel: String,
     #[serde(default = "default_https_mode")]
     pub mode: String,
+    /// `mode=port` transport overlay: `"udp"` selects the datagram relay; empty
+    /// (omitted on the wire) means the TCP stream path.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proto: String,
+}
+
+/// Payload of a `UDP_DATAGRAM` frame in the server → client direction: one
+/// datagram from the public client, addressed at the tunnel's `local` target.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UdpInPayload {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub src: String,
+    pub data: String,
+}
+
+/// Payload of a `UDP_DATAGRAM` frame in the client → server direction: the
+/// reply (or any datagram) back from the local target, carrying the public
+/// peer's original address so the server can send it back to the right source.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UdpOutPayload {
+    pub dst: String,
+    pub data: String,
 }
 
 /// Payload of `NEED_WORK` (server → client, control connection).
@@ -355,13 +428,17 @@ pub struct GoAwayPayload {
 }
 
 /// One tunnel definition pushed to clients via `CONFIG`.
-/// `mode` is `http` | `https` | `tcp` (defaults to `https` when omitted).
+/// `mode` is `http` | `https` | `tcp` | `port` (defaults to `https` when
+/// omitted). `proto` is `mode=port` only (`"udp"` for the datagram relay,
+/// omitted for TCP so existing JSON stays unchanged).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConfigTunnel {
     pub name: String,
     #[serde(default = "default_https_mode")]
     pub mode: String,
     pub local: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proto: String,
 }
 
 fn default_https_mode() -> String {
@@ -660,6 +737,77 @@ impl<R: tokio::io::AsyncRead + Unpin> FrameReader<R> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// base64 (small, dependency-free codec for UDP_DATAGRAM payloads)
+// ---------------------------------------------------------------------------
+
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 (with `=` padding), used to carry raw datagrams inside a
+/// JSON frame without escaping problems.
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(B64_ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ALPHABET[(n >> 6) as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ALPHABET[n as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Decode standard base64. Returns `None` on any malformed input.
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut vals: Vec<u8> = Vec::with_capacity(text.len());
+    for (i, c) in text.bytes().enumerate() {
+        match c {
+            b'A'..=b'Z' => vals.push(c - b'A'),
+            b'a'..=b'z' => vals.push(c - b'a' + 26),
+            b'0'..=b'9' => vals.push(c - b'0' + 52),
+            b'+' => vals.push(62),
+            b'/' => vals.push(63),
+            b'=' => {
+                // Padding is only valid in the final block.
+                if i + 4 < text.len() {
+                    return None;
+                }
+            }
+            b' ' | b'\n' | b'\r' | b'\t' => {}
+            _ => return None,
+        }
+    }
+    if vals.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(vals.len() / 4 * 3);
+    for chunk in vals.chunks(4) {
+        let n = ((chunk[0] as u32) << 18)
+            | ((*chunk.get(1).unwrap_or(&0) as u32) << 12)
+            | ((*chunk.get(2).unwrap_or(&0) as u32) << 6)
+            | (*chunk.get(3).unwrap_or(&0) as u32);
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,6 +854,7 @@ mod tests {
                 FrameType::Open => Frame::new(FrameType::Open, 0, Bytes::new()),
                 FrameType::Ping => Frame::ping(&[1, 2, 3, 4, 5, 6, 7, 8]),
                 FrameType::Pong => Frame::pong(&[1, 2, 3, 4, 5, 6, 7, 8]),
+                FrameType::UdpDatagram => Frame::udp_in("127.0.0.1:5353", b"dgram").unwrap(),
                 FrameType::GoAway => Frame::goaway("shutdown").unwrap(),
                 FrameType::Hello => Frame::json(
                     FrameType::Hello,
@@ -749,6 +898,7 @@ mod tests {
                             name: "web1".into(),
                             mode: "https".into(),
                             local: "127.0.0.1:8080".into(),
+                            proto: String::new(),
                         }],
                         ..Default::default()
                     },
@@ -763,6 +913,7 @@ mod tests {
                     &AttachPayload {
                         tunnel: "web1".into(),
                         mode: "https".into(),
+                        proto: String::new(),
                     },
                 )
                 .unwrap(),
@@ -964,6 +1115,41 @@ mod tests {
     }
 
     #[test]
+    fn base64_roundtrip_and_udp_frames() {
+        for data in [
+            b"".as_slice(),
+            b"x",
+            b"hello udp",
+            &[0u8, 255, 128, 1, 2, 3],
+        ] {
+            let enc = base64_encode(data);
+            assert_eq!(base64_decode(&enc).as_deref(), Some(data));
+        }
+        let f = Frame::udp_in("1.2.3.4:5", b"ping").unwrap();
+        assert_eq!(f.typ, FrameType::UdpDatagram);
+        let p: UdpInPayload = f.json_payload().unwrap();
+        assert_eq!(p.src, "1.2.3.4:5");
+        assert_eq!(base64_decode(&p.data).unwrap(), b"ping");
+        let f = Frame::udp_out("1.2.3.4:5", &[0u8, 1, 2]).unwrap();
+        let p: UdpOutPayload = f.json_payload().unwrap();
+        assert_eq!(p.dst, "1.2.3.4:5");
+        assert_eq!(base64_decode(&p.data).unwrap(), vec![0u8, 1, 2]);
+        // Omitted `proto` keeps the AttachPayload JSON shape unchanged.
+        let f = Frame::json(
+            FrameType::Attach,
+            0,
+            &AttachPayload {
+                tunnel: "web1".into(),
+                mode: "port".into(),
+                proto: String::new(),
+            },
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+        assert!(v.get("proto").is_none(), "{v}");
+    }
+
+    #[test]
     fn config_payload_carries_an_optional_update_directive() {
         // No directive: the field is absent, so pre-1.5 clients see the same
         // JSON they always did.
@@ -972,6 +1158,7 @@ mod tests {
                 name: "web1".into(),
                 mode: "https".into(),
                 local: "127.0.0.1:8080".into(),
+                proto: String::new(),
             }],
             pool_target: Some(32),
             pool_max: Some(128),

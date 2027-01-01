@@ -5,7 +5,7 @@
 //! tunnels / pool settings are managed on the server console and pushed over
 //! `CONFIG` — the client applies them hot and writes them back into this file.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -28,14 +28,62 @@ use crate::proto::ClientUpdateDirective;
 
 const INDEX_HTML: &str = include_str!("client_webui.html");
 
-/// `--config` may name a file or a directory (a directory means `<dir>/client.toml`).
-pub fn resolve_config_path(arg: &str) -> PathBuf {
-    let p = PathBuf::from(arg);
-    if p.is_dir() {
-        p.join("client.toml")
-    } else {
-        p
+/// Directory of the running executable. Every relative default is anchored here
+/// so the client never depends on the current working directory: the config
+/// file, `update_state.json` and the WebUI write target all stay inside the
+/// unpacked package directory next to `pierce-client`.
+pub(crate) fn exe_dir() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    exe.parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Lexically normalize `.` / `..` without touching the filesystem or symlinks.
+fn normalize_lexically(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Never climb above a root / prefix; a pop at the root is a no-op.
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
     }
+    out
+}
+
+/// Resolve a `--config` argument against an explicit base directory.
+///
+/// * absolute → used as given;
+/// * relative (including a bare directory name) → joined onto `base`;
+/// * a directory (existing, or ending in a separator) → `<dir>/client.toml`.
+fn resolve_config_at(base: &Path, arg: &str) -> PathBuf {
+    let raw = Path::new(arg);
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base.join(raw)
+    };
+    let normalized = normalize_lexically(&joined);
+    let looks_like_dir = normalized.is_dir() || arg.ends_with('/') || arg.ends_with('\\');
+    if looks_like_dir {
+        normalized.join("client.toml")
+    } else {
+        normalized
+    }
+}
+
+/// Resolve the `--config` argument for the running client.
+///
+/// Relative arguments are anchored to the executable's directory (not the
+/// current working directory). A directory means `<dir>/client.toml`.
+pub fn resolve_config_path(arg: &str) -> PathBuf {
+    resolve_config_at(&exe_dir(), arg)
 }
 
 pub struct Webui {
@@ -456,4 +504,93 @@ fn json_resp(status: u16, v: &serde_json::Value) -> Response<Full<Bytes>> {
 
 fn err_json(status: u16, msg: &str) -> Response<Full<Bytes>> {
     json_resp(status, &json!({"ok": false, "error": msg}))
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    fn temp_base(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pierce-cfgpath-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn default_config_lands_in_exe_dir() {
+        // ① no --config → <exeDir>/client.toml, absolute, independent of cwd.
+        let got = resolve_config_path("client.toml");
+        assert!(
+            got.is_absolute(),
+            "default config path must be absolute: {got:?}"
+        );
+        assert_eq!(got, exe_dir().join("client.toml"));
+        // The "./client.toml" spelling must resolve to the same place.
+        assert_eq!(
+            resolve_config_path("./client.toml"),
+            exe_dir().join("client.toml")
+        );
+    }
+
+    #[test]
+    fn relative_path_resolves_against_exe_dir() {
+        // ② explicit relative path is joined onto the base, not cwd.
+        let base = temp_base("rel");
+        let got = resolve_config_at(&base, "sub/custom.toml");
+        assert_eq!(got, base.join("sub").join("custom.toml"));
+        // Dot segments are normalized but stay under the base.
+        let got = resolve_config_at(&base, "./sub/./x.toml");
+        assert_eq!(got, base.join("sub").join("x.toml"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn absolute_path_is_used_as_given() {
+        // ③ absolute path untouched.
+        let base = temp_base("abs");
+        let got = resolve_config_at(&base, "/etc/pierce/client.toml");
+        assert_eq!(got, PathBuf::from("/etc/pierce/client.toml"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn directory_argument_appends_client_toml() {
+        // ④ an existing directory → <base>/<dir>/client.toml.
+        let base = temp_base("dir");
+        std::fs::create_dir_all(base.join("conf")).unwrap();
+        assert_eq!(
+            resolve_config_at(&base, "conf"),
+            base.join("conf").join("client.toml")
+        );
+        // An absolute directory works the same way.
+        let abs = base.join("conf");
+        assert_eq!(
+            resolve_config_at(&base, abs.to_str().unwrap()),
+            abs.join("client.toml")
+        );
+        // A trailing separator is treated as a directory even if not created yet.
+        assert_eq!(
+            resolve_config_at(&base, "newdir/"),
+            base.join("newdir").join("client.toml")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_is_independent_of_current_working_directory() {
+        // ⑤ anchored to the base; a base outside cwd still wins.
+        let base = temp_base("cwd");
+        let got = resolve_config_at(&base, "client.toml");
+        assert_eq!(got, base.join("client.toml"));
+        // And the public entry point always resolves under the exe dir.
+        assert!(resolve_config_path("client.toml").starts_with(exe_dir()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

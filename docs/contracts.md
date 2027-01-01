@@ -141,7 +141,8 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 - 服务端为该隧道**独占绑定**一个公开端口 `bind_port`（1–65535，缺省监听 `0.0.0.0`，可用 `bind_addr` 指定某个地址）。**不嗅探、不解析、不路由**：accept 到连接 → 借一条 work 连接 → 双向裸字节转发（splice）。这是全系统最快的一条路径。
 - `port` 隧道**不参与**公网入口的 SNI/Host 路由；`bind_port` 与入口地址 / 其它隧道端口冲突时，该隧道 `bind_failed`，**不影响**其它隧道。
 - **保留端口**：`tunnel_listen` 与 `public_listen` 里的**所有**地址端口 + 控制台 `listen` 端口，自动推导；`mode=port` 不能占用——API 创建/修改直接 `400 port_reserved`。从列表里删掉某地址，它的端口立刻释放。若绕过 API 下发，`port_errors` 回报 `port_reserved: <port> 是入口地址或控制台端口（tunnel_listen/public_listen/listen 保留），port 模式不能占用`。
-- `local` 是客户端拨号目标（如 `127.0.0.1:80`、`127.0.0.1:443`、`127.0.0.1:22`）。
+- `local` 是客户端拨号目标，支持 `host:port`（如 `127.0.0.1:80`、`127.0.0.1:22`）或 `unix:/path`（客户端侧用 UnixStream 连接本地 Unix socket）。
+- `proto`（仅 `mode=port` 有效，可选，默认 `tcp`）：`tcp` 走 TCP 1:1 端口映射；`udp` 走 UDP 中继。其它模式忽略该字段。
 - `apply` 热生效：新增/删除隧道或改 `bind_port` → 关旧监听、开新监听，**在途连接不断**。
 - 绑定失败（端口占用 / 无权限 <1024 / 非法端口）→ `apply` 仍返回 `ok:true`，但在 `port_errors` 里回报；该隧道统计 `online:false, error:"bind_failed: ..."`（见 §3）。
 - 统计：字节、并发连接数；`requests` 记 0。
@@ -221,12 +222,12 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
     {"name":"ssh","client_id":"home","mode":"tcp","domains":["ssh.example.com"],
      "path_prefix":"","local":"127.0.0.1:22","enabled":true},
     {"name":"nas-ssh","client_id":"home","mode":"port","bind_port":2222,"bind_addr":"0.0.0.0",
-     "local":"127.0.0.1:22","enabled":true}
+     "proto":"tcp","local":"127.0.0.1:22","enabled":true}
   ],
   "port_range": ""
 }
 ```
-`tunnel_listen` / `public_listen` 是两个地址数组（见 §2），Go 直接按 settings 下发，不再做 ingress 开关解析。`clients[]` 可选 `pool_target` / `pool_max`（`number|null`，`null` = 继承全局）与 `direct`（`bool|null`，`null` = 自动判定，`true/false` = 强制开/关绑定直连；控制台「客户端」页管理）。`tunnels[]` 可选 `bind_addr`（仅 `mode=port` 使用；缺省 `0.0.0.0`）。`clients[].update` 可选：仅当该客户端有一条尚未完成的服务端下发更新指令（`requested`/`updating`）时出现，字段固定为 `version`/`url`/`sha256`/`size`/`timeout_sec`；客户端完成（版本等于 `version`）、上报失败或超时后该字段不再下发。`default_cert` / `certs` / `port_range` 可为 `null` 或缺省。`mode=port` 的隧道必须带 `bind_port`。`apply` 必须**热生效**：新增/删除/改入口地址、端口、域名、证书都无需重启进程。
+`tunnel_listen` / `public_listen` 是两个地址数组（见 §2），Go 直接按 settings 下发，不再做 ingress 开关解析。`clients[]` 可选 `pool_target` / `pool_max`（`number|null`，`null` = 继承全局）与 `direct`（`bool|null`，`null` = 自动判定，`true/false` = 强制开/关绑定直连；控制台「客户端」页管理）。`tunnels[]` 可选 `bind_addr`（仅 `mode=port` 使用；缺省 `0.0.0.0`）与 `proto`（仅 `mode=port` 使用，`tcp`|`udp`，缺省 `tcp`）。`clients[].update` 可选：仅当该客户端有一条尚未完成的服务端下发更新指令（`requested`/`updating`）时出现，字段固定为 `version`/`url`/`sha256`/`size`/`timeout_sec`；客户端完成（版本等于 `version`）、上报失败或超时后该字段不再下发。`default_cert` / `certs` / `port_range` 可为 `null` 或缺省。`mode=port` 的隧道必须带 `bind_port`。`apply` 必须**热生效**：新增/删除/改入口地址、端口、域名、证书都无需重启进程。
 
 ### StatsSnapshot
 ```json
@@ -297,7 +298,8 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 
 ```ts
 Tunnel = { id:string, name:string, client_id:string, mode:"http"|"https"|"tcp"|"port", bind_port:number|null, domains:string[],
-           path_prefix:string, local:string, enabled:boolean, created_at:number, updated_at:number,
+           proto?:"tcp"|"udp",   // 仅 mode=port；缺省 tcp
+           path_prefix:string, local:string, /* host:port 或 unix:/path */ enabled:boolean, created_at:number, updated_at:number,
            stats?:{rx_bytes:number,tx_bytes:number,requests:number,errors:number,active_streams:number,online:boolean,
                    error:string,reuse_hits:number,reuse_misses:number,splice_conns:number,copy_conns:number} }
 Client = { id:string, name:string, online:boolean, remote_addr:string, connected_at:number|null,
@@ -338,11 +340,29 @@ Overview = { server:{uptime_sec:number,
 
 > `pierced` 不传 `--config` 也能启动：首次启动会在默认路径（`./pierced.toml`，或 `PIERCE_CONFIG` 指定的路径）自动生成带中文注释的默认配置（`Default()` 叠加 `PIERCE_*` 后的值，权限 600）。**已存在的文件永远不会被覆盖或重写**；Docker 镜像里预置的 `/etc/pierce/pierced.toml` 同样原样保留。
 
+### 路径解析规则（发布包自包含，不依赖工作目录）
+
+发布包布局：`pierced`、`pierce-server`、`web/`、`pierced.toml.example` 全在同一个解压目录。所有默认路径都落在**这个目录内**，与当前工作目录（cwd）无关：
+
+| 路径 | 基准目录 | 默认 |
+|---|---|---|
+| `--config` 相对路径 / 未传 / `PIERCE_CONFIG` 相对路径 | `pierced` 可执行文件所在目录（`os.Executable()` 解析符号链接后取目录） | `<exeDir>/pierced.toml` |
+| `data_dir` 相对路径 | **配置文件所在目录** | `./data` → `<configDir>/data` |
+| `web_dir` 相对路径 | 同上 | `./web` → `<configDir>/web` |
+| `rust_bin` 相对路径 | 同上 | `./pierce-server` → `<configDir>/pierce-server` |
+
+- 绝对路径一律原样使用（显式配置优先）；不会因为 cwd 不同而改写到别处。
+- `rust_bin` 的绝对路径若不存在，只在 `pierced` 同目录找同名文件（`basename`），找到就用并打 `warn`（说明配置值与实际路径）；仍找不到则启动失败，错误同时给出配置值和同目录尝试的完整路径。**不会去其它目录搜索。**
+- 默认配置（无 `--config`、无 `PIERCE_CONFIG`）只写到 `<exeDir>/pierced.toml`；已存在则永不覆盖。
+- 交给数据面前统一转绝对路径，避免子进程工作目录不同导致找不到文件。
+
+开发仓库里 `go/pierced.toml` 用相对路径（`../rust/target/release/pierce-server`、`../web/dist`），它们按该文件所在的 `go/` 解析，与发布包规则一致。
+
 ### `go/pierced.toml`（`pierced --config`，字段也支持同名环境变量 `PIERCE_*`）
 ```toml
 listen          = "0.0.0.0:8080"   # 控制台 + API
 data_dir        = "./data"          # SQLite、证书、控制口 socket
-rust_bin        = "../rust/target/release/pierce-server"
+rust_bin        = "./pierce-server"
 tunnel_listen   = ["0.0.0.0:5000"]              # 客户端接入（只收 pierce 客户端）
 public_listen   = ["0.0.0.0:80", "0.0.0.0:443"]  # 公网访问（按 Host/SNI 路由；留空 [] = 纯隧道）
 admin_user      = "admin"

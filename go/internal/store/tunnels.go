@@ -13,6 +13,7 @@ type Tunnel struct {
 	Name       string
 	ClientID   string
 	Mode       string
+	Proto      string
 	BindPort   *int
 	BindAddr   string
 	Domains    []string
@@ -23,7 +24,7 @@ type Tunnel struct {
 	UpdatedAt  int64
 }
 
-const tunnelColumns = `id, name, client_id, mode, bind_port, bind_addr, domains, path_prefix, local, enabled, created_at, updated_at`
+const tunnelColumns = `id, name, client_id, mode, proto, bind_port, bind_addr, domains, path_prefix, local, enabled, created_at, updated_at`
 
 // CreateTunnel inserts a tunnel.
 func (s *Store) CreateTunnel(t Tunnel) error {
@@ -38,9 +39,9 @@ func (s *Store) CreateTunnel(t Tunnel) error {
 		return fmt.Errorf("encode domains: %w", err)
 	}
 	_, err = s.db.Exec(
-		`INSERT INTO tunnels (id, name, client_id, mode, bind_port, bind_addr, domains, path_prefix, local, enabled, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.Name, t.ClientID, t.Mode, nullablePort(t.BindPort), nullableText(t.BindAddr),
+		`INSERT INTO tunnels (id, name, client_id, mode, proto, bind_port, bind_addr, domains, path_prefix, local, enabled, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.Name, t.ClientID, t.Mode, t.Proto, nullablePort(t.BindPort), nullableText(t.BindAddr),
 		string(domains), t.PathPrefix, t.Local, boolInt(t.Enabled), t.CreatedAt, t.UpdatedAt,
 	)
 	if isUniqueErr(err) {
@@ -59,9 +60,9 @@ func (s *Store) UpdateTunnel(t Tunnel) error {
 		return fmt.Errorf("encode domains: %w", err)
 	}
 	res, err := s.db.Exec(
-		`UPDATE tunnels SET name = ?, client_id = ?, mode = ?, bind_port = ?, bind_addr = ?, domains = ?,
+		`UPDATE tunnels SET name = ?, client_id = ?, mode = ?, proto = ?, bind_port = ?, bind_addr = ?, domains = ?,
 		 path_prefix = ?, local = ?, enabled = ?, updated_at = ? WHERE id = ?`,
-		t.Name, t.ClientID, t.Mode, nullablePort(t.BindPort), nullableText(t.BindAddr),
+		t.Name, t.ClientID, t.Mode, t.Proto, nullablePort(t.BindPort), nullableText(t.BindAddr),
 		string(domains), t.PathPrefix, t.Local, boolInt(t.Enabled), t.UpdatedAt, t.ID,
 	)
 	if isUniqueErr(err) {
@@ -153,7 +154,7 @@ func scanTunnel(sc scanner) (Tunnel, error) {
 		enabled  int
 	)
 	if err := sc.Scan(
-		&t.ID, &t.Name, &t.ClientID, &t.Mode, &bindPort, &bindAddr, &domains,
+		&t.ID, &t.Name, &t.ClientID, &t.Mode, &t.Proto, &bindPort, &bindAddr, &domains,
 		&t.PathPrefix, &t.Local, &enabled, &t.CreatedAt, &t.UpdatedAt,
 	); err != nil {
 		return t, err

@@ -290,7 +290,7 @@ pub(crate) async fn serve_raw(
 ) -> Option<PrefixedStream> {
     let stats = state.stats.get_or_create(tunnel);
     let _guard = stats.stream_guard();
-    let borrowed = match state.acquire_live(client_id, tunnel, mode).await {
+    let borrowed = match state.acquire_live(client_id, tunnel, mode, "").await {
         Ok(b) => b,
         Err(e) => {
             stats.errors.fetch_add(1, Ordering::Relaxed);

@@ -27,6 +27,7 @@ function toInput(t: Tunnel, patch: Partial<TunnelInput> = {}): TunnelInput {
     name: t.name,
     client_id: t.client_id,
     mode: t.mode,
+    proto: t.proto ?? 'tcp',
     bind_port: t.bind_port ?? null,
     bind_addr: t.bind_addr ?? '',
     domains: t.domains ?? [],
@@ -134,8 +135,11 @@ export function Tunnels() {
       title: '模式',
       width: 82,
       render: (t) => (
-        <span className={`badge-mode ${t.mode}`} title={MODE_HINT[t.mode]}>
-          {t.mode}
+        <span
+          className={`badge-mode ${t.mode}`}
+          title={t.mode === 'port' && t.proto === 'udp' ? `${MODE_HINT[t.mode]} · UDP 中继` : MODE_HINT[t.mode]}
+        >
+          {t.mode === 'port' && t.proto === 'udp' ? 'port·udp' : t.mode}
         </span>
       ),
     },
@@ -147,7 +151,8 @@ export function Tunnels() {
           const pub = t.bind_addr ? `${t.bind_addr}:${t.bind_port}` : `${t.bind_port ?? '—'}`;
           return (
             <span className="mono" style={{ color: 'var(--text-dim)' }}>
-              端口 {pub} → {t.local}
+              端口 {t.proto === 'udp' ? 'UDP ' : ''}
+              {pub} → {t.local}
             </span>
           );
         }

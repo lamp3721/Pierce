@@ -17,11 +17,14 @@ use pierce_core::client_webui::{self, Webui};
     about = "Pierce data plane client (outbound tunnel + local config WebUI)"
 )]
 struct Args {
-    /// Path to the client TOML config file (a directory means `<dir>/client.toml`).
+    /// Path to the client TOML config file.
     ///
-    /// A missing file is created with commented defaults on first start; an
-    /// existing file is never overwritten.
-    #[arg(long, default_value = "./client.toml")]
+    /// Relative paths (including a bare directory name) are resolved against
+    /// the `pierce-client` executable's directory, not the current working
+    /// directory. A directory means `<dir>/client.toml`. A missing file is
+    /// created with commented defaults on first start; an existing file is
+    /// never overwritten.
+    #[arg(long, default_value = "client.toml")]
     config: String,
     /// Listen address of the local config WebUI.
     #[arg(long, default_value = "0.0.0.0:8081")]
@@ -49,6 +52,10 @@ fn main() -> Result<()> {
     init_logging(&args.log_level);
 
     let config_path = client_webui::resolve_config_path(&args.config);
+    // Absolute, anchored to the executable's directory: the config file (and
+    // the update_state.json written next to it) stays inside the package no
+    // matter which directory the client was launched from.
+    tracing::info!(config = %config_path.display(), "client config path resolved");
     // First start without a config file: write a commented default one so the
     // user finds something to edit instead of an empty directory. An existing
     // file is never touched, and a write failure is not fatal.

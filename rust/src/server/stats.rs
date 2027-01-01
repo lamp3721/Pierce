@@ -25,6 +25,8 @@ pub struct TunnelStats {
     /// Relays on this tunnel per primitive (C5).
     pub splice_conns: AtomicU64,
     pub copy_conns: AtomicU64,
+    /// `mode=port` transport reported in the snapshot (`"udp"` or empty/TCP).
+    proto: Mutex<String>,
 }
 
 impl TunnelStats {
@@ -41,7 +43,13 @@ impl TunnelStats {
             reuse_misses: self.reuse_misses.load(Ordering::Relaxed),
             splice_conns: self.splice_conns.load(Ordering::Relaxed),
             copy_conns: self.copy_conns.load(Ordering::Relaxed),
+            proto: self.proto.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
+    }
+
+    /// Record the `mode=port` transport (`""` for TCP / non-port tunnels).
+    pub fn set_proto(&self, proto: &str) {
+        *self.proto.lock().unwrap_or_else(|e| e.into_inner()) = proto.to_string();
     }
 }
 

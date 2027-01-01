@@ -7,7 +7,7 @@ import { TunnelPreview } from './TunnelPreview';
 import { useToast } from './Toast';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
-import type { Client, Tunnel, TunnelInput, TunnelMode } from '../lib/types';
+import type { Client, Tunnel, TunnelInput, TunnelMode, TunnelProto } from '../lib/types';
 
 interface TunnelDrawerProps {
   open: boolean;
@@ -67,6 +67,16 @@ const MODES: {
 
 const DOMAIN_RE = /^(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
 const LOCAL_RE = /^[^\s:]+:\d{1,5}$/;
+const UNIX_RE = /^unix:/i;
+const SOCK_PATH_RE = /\.sock$/i;
+
+/** 本地目标是否 unix socket：unix:/path 或裸 .sock 路径 */
+function isUnixLocal(raw: string): boolean {
+  const v = raw.trim();
+  if (!v || /\s/.test(v)) return false;
+  if (UNIX_RE.test(v)) return v.slice(5).trim().length > 0;
+  return SOCK_PATH_RE.test(v);
+}
 
 const DEFAULT_LOCAL: Record<TunnelMode, string> = {
   https: '127.0.0.1:8080',
@@ -86,6 +96,7 @@ function suggestName(domain: string): string {
 
 function buildPreview(
   mode: TunnelMode,
+  proto: TunnelProto,
   domains: string[],
   pathPrefix: string,
   local: string,
@@ -99,7 +110,11 @@ function buildPreview(
   if (mode === 'port') {
     const port = bindPort.trim() || '<端口>';
     const pub = bindAddr.trim() ? `${bindAddr.trim()}:${port}` : `:${port}`;
-    return `公网 ${pub} → 内网 ${target}：端口直达，不看也不改内容`;
+    const udp = proto === 'udp';
+    const targetText = isUnixLocal(local) ? `unix socket ${local.trim()}` : target;
+    return `公网 ${pub} ${udp ? 'UDP' : 'TCP'} → 内网 ${targetText}：${
+      udp ? 'UDP 中继，按报文原样转发' : '端口直达，不看也不改内容'
+    }`;
   }
   if (mode === 'tcp') {
     return `tls://${domain}${more} → ${target} · Server 端只看域名（SNI）决定转给谁，内容不解密，证书在内网`;
@@ -180,6 +195,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
   const toast = useToast();
 
   const [mode, setMode] = useState<TunnelMode>('https');
+  const [proto, setProto] = useState<TunnelProto>('tcp');
   const [name, setName] = useState('');
   const [nameTouched, setNameTouched] = useState(false);
   const [clientId, setClientId] = useState('');
@@ -202,6 +218,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
     setDomainInput('');
     if (editing) {
       setMode(editing.mode);
+      setProto(editing.proto === 'udp' ? 'udp' : 'tcp');
       setName(editing.name);
       setNameTouched(true);
       setClientId(editing.client_id);
@@ -213,6 +230,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
       setEnabled(editing.enabled);
     } else {
       setMode('https');
+      setProto('tcp');
       setName('');
       setNameTouched(false);
       setClientId(clients[0]?.id ?? '');
@@ -252,7 +270,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
     setDomainInput('');
   };
 
-  const preview = buildPreview(mode, domains, pathPrefix, local, bindPort, bindAddr);
+  const preview = buildPreview(mode, proto, domains, pathPrefix, local, bindPort, bindAddr);
   const selectedClient = clients.find((c) => c.id === clientId);
 
   // 就地校验：提交时全量校验，出错后边改边复验
@@ -262,9 +280,19 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
     return '';
   };
   const checkLocal = (v: string) => {
-    if (!v.trim()) return '请填写本地目标，例如 127.0.0.1:8080';
-    if (!LOCAL_RE.test(v.trim())) return '格式应为 host:port，例如 127.0.0.1:8080';
-    return '';
+    const t = v.trim();
+    if (!t) return '请填写本地目标，例如 127.0.0.1:8080 或 unix:/run/app.sock';
+    if (UNIX_RE.test(t)) {
+      if (!isUnixLocal(t)) return 'unix: 后面要跟 socket 路径，例如 unix:/run/app.sock';
+      return '';
+    }
+    if (isUnixLocal(t)) return '';
+    if (LOCAL_RE.test(t)) {
+      const port = Number(t.split(':').pop());
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return '端口必须是 1–65535';
+      return '';
+    }
+    return '格式应为 host:port（如 127.0.0.1:8080）或 unix:/run/app.sock';
   };
   const checkBindPort = (raw: string) => {
     if (!raw.trim()) return 'port 模式必须填写公开端口（1–65535）';
@@ -338,6 +366,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
       name: name.trim(),
       client_id: clientId,
       mode,
+      proto: mode === 'port' ? proto : 'tcp',
       bind_port: mode === 'port' ? Number(bindPort.trim()) : null,
       bind_addr: mode === 'port' ? bindAddr.trim() : '',
       domains: mode === 'port' ? [] : allDomains,
@@ -372,9 +401,9 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
     <Modal
       open={open}
       title={editing ? `编辑隧道 · ${editing.name}` : '新建隧道'}
-      subtitle="先选模式，再填参数；下方链路预览实时显示最终效果"
+      subtitle="选模式 → 看链路 → 填参数，保存后立即热生效"
       onClose={onClose}
-      width={720}
+      width={860}
       panelClassName="modal-tunnel"
       backdropClassName="modal-backdrop-tunnel"
       footer={
@@ -392,8 +421,12 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
         </>
       }
     >
-      <section className="modal-section">
-        <div className="modal-section-title">1 · 选择模式</div>
+      <section className="td-sec">
+        <header className="td-sec-head">
+          <span className="td-sec-num">1</span>
+          <span className="td-sec-title">选择模式</span>
+          <span className="td-sec-hint">决定流量怎么走，下面的参数会跟着变</span>
+        </header>
         <div className="mode-grid">
           {MODES.map((m) => (
             <button
@@ -403,19 +436,28 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
               onClick={() => setMode(m.value)}
               aria-pressed={mode === m.value}
             >
-              <span className="mode-card-icon">
-                <m.icon size={16} />
-              </span>
-              <span className="mode-card-body">
-                <span className="mode-card-title">
-                  {m.title}
-                  {mode === m.value && <Check size={13} />}
+              <span className="mode-card-top">
+                <span className="mode-card-icon">
+                  <m.icon size={16} />
                 </span>
-                <span className="mode-card-desc">{m.desc}</span>
-                <span className="mode-card-use">适用：{m.use}</span>
-                <span className="mode-card-facts">
-                  <span>证书：{m.cert}</span>
-                  <span>加密范围：{m.crypt}</span>
+                <span className="mode-card-title">{m.title}</span>
+                <span className="mode-card-check" aria-hidden>
+                  <Check size={11} strokeWidth={3} />
+                </span>
+              </span>
+              <span className="mode-card-desc">{m.desc}</span>
+              <span className="mode-card-use">
+                <b>适用</b>
+                {m.use}
+              </span>
+              <span className="mode-card-facts">
+                <span>
+                  <b>证书</b>
+                  {m.cert}
+                </span>
+                <span>
+                  <b>加密</b>
+                  {m.crypt}
                 </span>
               </span>
             </button>
@@ -423,21 +465,33 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
         </div>
       </section>
 
-      <TunnelPreview
-        key={mode}
-        mode={mode}
-        domains={domains}
-        pathPrefix={pathPrefix}
-        local={local}
-        bindPort={bindPort}
-        bindAddr={bindAddr}
-        clientName={selectedClient?.name}
-        clientOnline={selectedClient?.online ?? false}
-        summary={preview}
-      />
+      <section className="td-sec">
+        <header className="td-sec-head">
+          <span className="td-sec-num">2</span>
+          <span className="td-sec-title">链路预览</span>
+          <span className="td-sec-hint">跟着下面的参数实时变化</span>
+        </header>
+        <TunnelPreview
+          key={mode}
+          mode={mode}
+          proto={proto}
+          domains={domains}
+          pathPrefix={pathPrefix}
+          local={local}
+          bindPort={bindPort}
+          bindAddr={bindAddr}
+          clientName={selectedClient?.name}
+          clientOnline={selectedClient?.online ?? false}
+          summary={preview}
+        />
+      </section>
 
-      <section className="modal-section">
-        <div className="modal-section-title">2 · 填写参数</div>
+      <section className="td-sec">
+        <header className="td-sec-head">
+          <span className="td-sec-num">3</span>
+          <span className="td-sec-title">填写参数</span>
+          <span className="td-sec-hint">只列出当前模式需要的字段</span>
+        </header>
         <div className="form-stack">
           <div className="field-row">
             <div className="field">
@@ -527,6 +581,31 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
           )}
 
           {mode === 'port' && (
+            <div className="field">
+              <span className="field-label">传输协议 proto</span>
+              <div className="seg-row">
+                <div className="seg" role="radiogroup" aria-label="传输协议">
+                  {(['tcp', 'udp'] as const).map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      role="radio"
+                      aria-checked={proto === p}
+                      className={`seg-btn${proto === p ? ' active' : ''}`}
+                      onClick={() => setProto(p)}
+                    >
+                      {p.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+                <span className="seg-hint">
+                  {proto === 'udp' ? 'UDP 中继：适合 DNS / QUIC / 游戏等 UDP 服务' : 'TCP：SSH / 数据库 / RDP 等长连接'}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {mode === 'port' && (
             <div className="field-row">
               <div className="field">
                 <label htmlFor="td-bind-port">公开端口 bind_port</label>
@@ -575,14 +654,14 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
                 setLocal(e.target.value);
                 revalidate('local', e.target.value);
               }}
-              placeholder={DEFAULT_LOCAL[mode]}
+              placeholder={mode === 'port' && proto === 'udp' ? '127.0.0.1:53' : DEFAULT_LOCAL[mode]}
             />
             {errors.local ? (
               <div className="field-error">{errors.local}</div>
             ) : (
               <span className="hint">
                 {mode === 'port'
-                  ? 'host:port，内网侧任意 TCP 服务（80/443/22/3306…）'
+                  ? `host:port，或 unix:/run/app.sock 这类 socket 路径（相对路径按客户端配置目录解析）；内网侧 ${proto === 'udp' ? 'UDP' : 'TCP'} 服务`
                   : mode === 'tcp'
                     ? 'host:port，内网侧带 TLS 的服务'
                     : 'host:port，内网侧明文 HTTP 服务'}

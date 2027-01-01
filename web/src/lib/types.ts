@@ -28,11 +28,16 @@ export interface TunnelStats {
 
 export type TunnelMode = 'http' | 'https' | 'tcp' | 'port';
 
+/** 端口直达的传输协议：仅 mode=port 有效，默认 tcp */
+export type TunnelProto = 'tcp' | 'udp';
+
 export interface Tunnel {
   id: string;
   name: string;
   client_id: string;
   mode: TunnelMode;
+  /** mode=port 时的传输协议；缺省按 tcp 处理 */
+  proto?: TunnelProto;
   /** mode=port 时独占绑定的公开端口，其它模式为 null */
   bind_port: number | null;
   /** mode=port 时可选绑定地址，缺省监听 0.0.0.0 */
@@ -50,6 +55,7 @@ export interface TunnelInput {
   name: string;
   client_id: string;
   mode: TunnelMode;
+  proto?: TunnelProto;
   bind_port?: number | null;
   bind_addr?: string;
   domains: string[];

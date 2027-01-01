@@ -123,8 +123,8 @@
       <div class="grid">
         <label class="field full">
           <span class="lbl">服务器地址 <em style="color:var(--danger);font-style:normal">*</em></span>
-          <input id="server" type="text" class="mono" placeholder="1.2.3.4:7000（服务端隧道端口），或网关端口 + 打开 TLS">
-          <span class="hint">看端口选：填 <code>服务器IP:7000</code>（明文隧道端口）→ 下面的 TLS <b>关</b>；填 <code>域名/IP:8443</code>（网关端口，和浏览器共用）→ 下面的 TLS <b>开</b></span>
+          <input id="server" type="text" class="mono" placeholder="1.2.3.4:5000（服务端隧道入口，明文或 TLS 都行）">
+          <span class="hint">服务端隧道入口默认是 <code>服务器IP:5000</code>，同一个端口两种连法都支持：服务端用明文接入就选下面的 TLS <b>关</b>，用 TLS 接入就选 TLS <b>开</b>。选错会握手失败、连不上</span>
         </label>
 
         <label class="field">
@@ -140,7 +140,7 @@
         <div class="switch full">
           <div class="txt">
             <b>TLS 连接（ALPN pierce/1）</b>
-            <span class="hint">跟上面服务器地址的端口对应：<code>:7000</code> 明文隧道端口 → <b>关</b>；<code>:8443</code> 网关端口 → <b>开</b>。填错会握手失败、连不上</span>
+            <span class="hint">跟上面服务器地址对应：填的是 <code>:5000</code> 这个隧道入口。TLS <b>开</b> = 走 TLS（ALPN pierce/1），TLS <b>关</b> = 明文，按服务端入口的配置二选一。选错会握手失败、连不上</span>
           </div>
           <label class="toggle"><input id="tls" type="checkbox"><span></span></label>
         </div>

@@ -38,14 +38,18 @@ func run() error {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
+	// Every default path is anchored to the pierced binary's directory, never
+	// to the current working directory: a release tarball unpacked anywhere
+	// keeps its config/data/web next to the binary.
+	exeDir, err := config.ExecutableDir()
+	if err != nil {
+		return err
+	}
 	path := *configPath
 	if envPath := os.Getenv("PIERCE_CONFIG"); envPath != "" && (path == "pierced.toml" || path == "") {
 		path = envPath
 	}
-	absConfig, err := filepath.Abs(path)
-	if err != nil {
-		return fmt.Errorf("resolve config path: %w", err)
-	}
+	absConfig := config.ResolveConfigPath(path, exeDir)
 	if created, err := config.EnsureFile(absConfig); err != nil {
 		return err
 	} else if created {
@@ -55,11 +59,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	absDataDir, err := filepath.Abs(cfg.DataDir)
-	if err != nil {
-		return fmt.Errorf("resolve data_dir: %w", err)
+	if !filepath.IsAbs(cfg.DataDir) {
+		return fmt.Errorf("data_dir 必须是绝对路径或配置目录下的相对路径（当前为 %q）", cfg.DataDir)
 	}
-	cfg.DataDir = absDataDir
 
 	st, err := store.Open(cfg.DataDir)
 	if err != nil {
@@ -88,10 +90,18 @@ func run() error {
 	provider := func() (supervisor.ServerConfig, error) {
 		return supervisor.BuildConfig(st, cfg)
 	}
+	rustBin, fellBack, err := config.ResolveRustBin(cfg.RustBin)
+	if err != nil {
+		return fmt.Errorf("%w（请把 pierce-server 放到与 pierced 同目录，或在配置里把 rust_bin 指向实际位置）", err)
+	}
+	if fellBack {
+		logger.Warn("配置的 rust_bin 不存在，改用与 pierced 同目录下的 pierce-server",
+			"configured", cfg.RustBin, "using", rustBin)
+	}
 	clientUpdates := supervisor.NewClientUpdateStore()
 	sup := supervisor.New(supervisor.Options{
 		DataDir:       cfg.DataDir,
-		RustBin:       cfg.RustBin,
+		RustBin:       rustBin,
 		Provider:      provider,
 		ClientUpdates: clientUpdates,
 		Logger:        logger,

@@ -60,6 +60,44 @@ pub struct ClientCfg {
     pub update: Option<crate::proto::ClientUpdateDirective>,
 }
 
+/// Transport protocol of a `mode=port` tunnel. TCP by default; `udp` makes
+/// the server bind a `UdpSocket` and relay datagrams without connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PortProto {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl PortProto {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PortProto::Tcp => "tcp",
+            PortProto::Udp => "udp",
+        }
+    }
+}
+
+/// Parse `proto`: optional, case-insensitive `tcp` | `udp`, normalized lower.
+fn deserialize_port_proto<'de, D>(deserializer: D) -> Result<Option<PortProto>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    match raw {
+        None => Ok(None),
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "tcp" => Ok(Some(PortProto::Tcp)),
+            "udp" => Ok(Some(PortProto::Udp)),
+            "" => Ok(None),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid proto {other:?}: expected tcp or udp"
+            ))),
+        },
+    }
+}
+
 /// One tunnel in `ServerConfig.tunnels`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TunnelCfg {
@@ -68,10 +106,15 @@ pub struct TunnelCfg {
     pub client_id: String,
     #[serde(default = "default_https")]
     pub mode: String,
+    /// `mode=port` transport: `tcp` (default) or `udp`.
+    #[serde(default, deserialize_with = "deserialize_port_proto")]
+    pub proto: Option<PortProto>,
     #[serde(default)]
     pub domains: Vec<String>,
     #[serde(default)]
     pub path_prefix: String,
+    /// Local target the client dials: `host:port` for TCP/UDP, or a unix
+    /// socket path (`unix:/abs/or/rel/path.sock`, or a bare socket path).
     #[serde(default)]
     pub local: String,
     #[serde(default = "default_true")]
@@ -112,6 +155,16 @@ impl TunnelCfg {
 
     pub fn is_valid_mode(&self) -> bool {
         self.is_http() || self.is_https() || self.is_tcp() || self.is_port()
+    }
+
+    /// Effective `mode=port` transport protocol (`tcp` when unset).
+    pub fn port_proto(&self) -> PortProto {
+        self.proto.unwrap_or_default()
+    }
+
+    /// `mode=port` on UDP (connectionless datagram relay).
+    pub fn is_udp_port(&self) -> bool {
+        self.is_port() && self.port_proto() == PortProto::Udp
     }
 
     /// `bind_addr:bind_port` for `mode=port` tunnels.
@@ -258,6 +311,10 @@ pub struct TunnelSnapshot {
     pub splice_conns: u64,
     #[serde(default)]
     pub copy_conns: u64,
+    /// `mode=port` transport marked when it is not plain TCP (`"udp"`); TCP
+    /// tunnels omit the field so the snapshot shape is unchanged.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proto: String,
 }
 
 /// `StatsSnapshot.relay`: which byte-moving primitive the process uses.
@@ -400,6 +457,47 @@ mod tests {
         assert_eq!(t2.port_addr().as_deref(), Some("127.0.0.1:8443"));
         let cfg: ServerConfig = serde_json::from_str(r#"{"port_range":"10000-20000"}"#).unwrap();
         assert_eq!(cfg.port_range.as_deref(), Some("10000-20000"));
+    }
+
+    #[test]
+    fn proto_defaults_to_tcp_and_udp_parses_normalized() {
+        let t: TunnelCfg = serde_json::from_str(
+            r#"{"name":"p","mode":"port","bind_port":5353,"local":"127.0.0.1:53"}"#,
+        )
+        .unwrap();
+        assert_eq!(t.proto, None, "absent proto means tcp");
+        assert_eq!(t.port_proto(), PortProto::Tcp);
+        assert!(!t.is_udp_port());
+
+        let u: TunnelCfg = serde_json::from_str(
+            r#"{"name":"p","mode":"port","proto":" UDP ","bind_port":5353,"local":"127.0.0.1:53"}"#,
+        )
+        .unwrap();
+        assert_eq!(u.proto, Some(PortProto::Udp), "proto is normalized to udp");
+        assert!(u.is_udp_port());
+        assert_eq!(u.port_proto().as_str(), "udp");
+
+        let bad = serde_json::from_str::<TunnelCfg>(
+            r#"{"name":"p","mode":"port","proto":"icmp","bind_port":53}"#,
+        );
+        let msg = bad.expect_err("invalid proto must fail").to_string();
+        assert!(
+            msg.contains("invalid proto") && msg.contains("icmp"),
+            "clear error expected, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn unix_local_path_is_preserved_verbatim() {
+        let t: TunnelCfg =
+            serde_json::from_str(r#"{"name":"s","mode":"https","local":"unix:/run/app.sock"}"#)
+                .unwrap();
+        assert_eq!(t.local, "unix:/run/app.sock");
+        let cfg: ServerConfig = serde_json::from_str(
+            r#"{"tunnels":[{"name":"s","mode":"https","local":"unix:relative/app.sock"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.tunnels[0].local, "unix:relative/app.sock");
     }
 
     #[test]
@@ -566,6 +664,7 @@ mod tests {
                     reuse_misses: 1,
                     splice_conns: 0,
                     copy_conns: 12,
+                    proto: String::new(),
                 },
             )]),
             relay: RelaySnapshot {

@@ -1,5 +1,6 @@
 # Pierce 客户端配置（示例；通常不用手写：启动 pierce-client 后打开 http://<host>:8081 在 WebUI 里配置，保存即生成此文件并热生效）
-# 不带 --config 启动也会自动生成默认 client.toml（./client.toml）；已存在的文件不会被覆盖。
+# 默认 client.toml 就在 pierce-client 可执行文件同目录（解压目录内），与当前工作目录无关；
+# 不带 --config 时在此自动生成，已存在的文件不会被覆盖。
 server    = "1.2.3.4:5000"     # 服务端 tunnel_listen 端口（默认 5000）；tls = true 时走 TLS + ALPN pierce/1
 client_id = "home"              # 控制台「客户端」里新建后得到的 id
 token     = "在控制台里生成的一次性 token"
@@ -7,3 +8,16 @@ tls       = false               # true 时用 TLS 连接 server（ALPN pierce/1�
 # ca_file = "/path/ca.pem"      # 可选：校验服务端证书；缺省不校验（适配自签）
 pool      = 32                  # 预建的空闲连接数
 pool_max  = 128
+
+# 隧道表由服务端下发并写回（这里仅示意字段）。port 模式可选 proto：
+# [[tunnels]]
+# name  = "dns-udp"
+# mode  = "port"          # port 模式走独占端口
+# proto = "udp"           # 可选 tcp|udp，默认 tcp；udp 走 UDP 中继
+# local = "127.0.0.1:53"
+#
+# local 也支持 Unix socket（客户端侧走 UnixStream）：
+# [[tunnels]]
+# name  = "docker"
+# mode  = "https"
+# local = "unix:/var/run/docker.sock"

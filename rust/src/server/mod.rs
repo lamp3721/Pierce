@@ -104,6 +104,11 @@ impl ActiveConfig {
                 name: t.name.clone(),
                 mode: t.mode.clone(),
                 local: t.local.clone(),
+                proto: if t.is_udp_port() {
+                    "udp".to_string()
+                } else {
+                    String::new()
+                },
             })
             .collect();
         let direct = self
@@ -310,9 +315,16 @@ impl ServerState {
         // --- stats + pools ------------------------------------------------
         let names: Vec<String> = cfg.tunnels.iter().map(|t| t.name.clone()).collect();
         self.stats.sync(&names);
+        // Mark `proto=udp` port tunnels in the snapshot so the console does not
+        // treat them as TCP pool tunnels.
+        for t in &cfg.tunnels {
+            let proto = if t.is_udp_port() { "udp" } else { "" };
+            self.stats.get_or_create(&t.name).set_proto(proto);
+        }
 
         // --- mode=port exclusive listeners ---------------------------------
-        let mut desired_ports: Vec<(String, String, String)> = Vec::new(); // name, addr, client
+        // name, addr, client_id, udp
+        let mut desired_ports: Vec<(String, String, String, bool)> = Vec::new();
         let mut port_errors: BTreeMap<String, String> = BTreeMap::new();
         for t in &cfg.tunnels {
             if !t.is_port() {
@@ -353,7 +365,7 @@ impl ServerState {
                     continue;
                 }
             }
-            desired_ports.push((t.name.clone(), addr, t.client_id.clone()));
+            desired_ports.push((t.name.clone(), addr, t.client_id.clone(), t.is_udp_port()));
         }
         {
             let mut old = {
@@ -361,25 +373,32 @@ impl ServerState {
                 std::mem::take(&mut l.ports)
             };
             let mut kept: HashMap<String, PortListener> = HashMap::new();
-            // (name, addr, client_id, listener this tunnel ran before)
-            let mut pending: Vec<(String, String, String, Option<PortListener>)> = Vec::new();
-            for (name, addr, client_id) in desired_ports {
+            // (name, addr, client_id, udp, listener this tunnel ran before)
+            let mut pending: Vec<(String, String, String, bool, Option<PortListener>)> = Vec::new();
+            for (name, addr, client_id, udp) in desired_ports {
+                let proto = if udp { "udp" } else { "tcp" };
                 match old.remove(&name) {
-                    // Same address: keep the running listener untouched.
-                    Some(pl) if pl.addr == addr => {
+                    // Same address and protocol: keep the running listener.
+                    Some(pl) if pl.addr == addr && pl.proto == proto => {
                         kept.insert(name, pl);
                     }
-                    old_pl => pending.push((name, addr, client_id, old_pl)),
+                    old_pl => pending.push((name, addr, client_id, udp, old_pl)),
                 }
             }
             // Bind the new address FIRST. Only once it is bound is the old
             // listener of that tunnel stopped, so a failed bind leaves the
             // previous listener (and its port) serving instead of leaving the
             // tunnel with no listener at all.
-            let mut failed: Vec<(String, String, String, Option<PortListener>, std::io::Error)> =
-                Vec::new();
-            for (name, addr, client_id, old_pl) in pending {
-                match ports::bind_port_listener(&addr) {
+            let mut failed: Vec<(
+                String,
+                String,
+                String,
+                bool,
+                Option<PortListener>,
+                std::io::Error,
+            )> = Vec::new();
+            for (name, addr, client_id, udp, old_pl) in pending {
+                match ports::bind_port(&addr, udp) {
                     Ok(listener) => {
                         let spawned = self.spawn_port(name.clone(), addr, client_id, listener);
                         tracing::info!(tunnel = %name, addr = %spawned.addr, "port tunnel listening");
@@ -390,14 +409,14 @@ impl ServerState {
                         }
                         kept.insert(name, spawned);
                     }
-                    Err(e) => failed.push((name, addr, client_id, old_pl, e)),
+                    Err(e) => failed.push((name, addr, client_id, udp, old_pl, e)),
                 }
             }
             // A bind can lose to one of *our own* listeners that is about to
             // be stopped (two port tunnels swapping ports in one apply): stop
             // that listener and retry once. Any other failure keeps the old
             // listener of the tunnel serving and records `bind_failed`.
-            for (name, addr, client_id, old_pl, err) in failed {
+            for (name, addr, client_id, udp, old_pl, err) in failed {
                 let owner = old
                     .iter()
                     .find(|(_, pl)| pl.addr == addr)
@@ -408,7 +427,7 @@ impl ServerState {
                             pl.cancel.cancel();
                             let _ = pl.handle.await;
                         }
-                        ports::bind_port_listener(&addr)
+                        ports::bind_port(&addr, udp)
                     }
                     None => Err(err),
                 };
@@ -523,22 +542,16 @@ impl ServerState {
         Ok(port_errors)
     }
 
-    /// Spawn the accept loop for one `mode=port` listener and wrap its handle.
+    /// Spawn the accept/recv loop for one `mode=port` listener and wrap it.
     fn spawn_port(
         self: &Arc<Self>,
         name: String,
         addr: String,
         client_id: String,
-        listener: TcpListener,
+        bind: ports::PortBind,
     ) -> PortListener {
         let cancel = CancellationToken::new();
-        let handle =
-            ports::spawn_port_listener(listener, self.clone(), name, client_id, cancel.clone());
-        PortListener {
-            addr,
-            cancel,
-            handle,
-        }
+        ports::spawn_port_listener(addr, bind, self.clone(), name, client_id, cancel)
     }
 
     /// Diff one role's entry listeners: bind new addresses first, then stop
@@ -646,12 +659,13 @@ impl ServerState {
         client_id: &str,
         tunnel: &str,
         mode: &str,
+        proto: &str,
     ) -> Result<Borrowed, PierceError> {
         let deadline = Instant::now() + BORROW_WAIT;
         let session_cancel = self.pool.session_token(client_id);
         let mut wait_started: Option<Instant> = None;
         loop {
-            match self.pool.borrow(client_id, tunnel, mode).await {
+            match self.pool.borrow(client_id, tunnel, mode, proto).await {
                 Ok(b) => {
                     if let Some(t0) = wait_started {
                         let us = t0.elapsed().as_micros() as u64;
@@ -710,9 +724,11 @@ impl ServerState {
         client_id: &str,
         tunnel: &str,
         mode: &str,
+        proto: &str,
     ) -> Result<Borrowed, PierceError> {
         for attempt in 0..2 {
-            let Borrowed { io, lease, cancel } = self.acquire(client_id, tunnel, mode).await?;
+            let Borrowed { io, lease, cancel } =
+                self.acquire(client_id, tunnel, mode, proto).await?;
             let (early, dead, raw) = crate::relay::probe_now(io).await;
             if dead {
                 drop(lease);
@@ -940,7 +956,7 @@ mod tests {
 
         let stats = state.stats.get_or_create("web1");
         let borrowed = state
-            .acquire_live("home", "web1", "port")
+            .acquire_live("home", "web1", "port", "")
             .await
             .expect("the dead connection must be dropped and the live one used");
         assert_eq!(
@@ -960,7 +976,7 @@ mod tests {
         let state = ServerState::new();
         online_client(&state, "home");
 
-        let res = state.acquire("home", "web1", "port").await;
+        let res = state.acquire("home", "web1", "port", "").await;
         assert!(res.is_err(), "an empty pool must eventually time out");
 
         let snap = state.pool.snapshot(&[]);
@@ -982,7 +998,7 @@ mod tests {
         });
 
         let borrowed = state
-            .acquire("home", "web1", "port")
+            .acquire("home", "web1", "port", "")
             .await
             .expect("a refill during the wait must satisfy the borrow");
         drop(borrowed);

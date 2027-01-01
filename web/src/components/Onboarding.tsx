@@ -13,7 +13,7 @@ interface OnboardingProps {
 function guessServer(entryAddr: string): string {
   const [host, port] = entryAddr.split(':');
   const h = !host || host === '0.0.0.0' || host === '::' ? window.location.hostname : host;
-  return `${h}:${port || '8443'}`;
+  return `${h}:${port || '5000'}`;
 }
 
 /** 首次使用引导：建客户端 → 建隧道 → 启动客户端 */

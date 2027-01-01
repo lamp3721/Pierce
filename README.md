@@ -38,7 +38,7 @@
 | `https`（默认） | `:443`（public_listen）+ SNI | 托管证书终止 TLS，随后**字节直通**（不解析 HTTP） | 明文 HTTP | 内网只有 HTTP、要对外 HTTPS |
 | `http` | `:80` / `:443`（public_listen）+ SNI/Host | 终止 TLS + **解析 HTTP**（h2/h1），补 `X-Forwarded-*`、按 `path_prefix` 路由 | HTTP/1.1（复用池） | 要 h2 / path 路由 / 转发头 |
 | `tcp` | `:443`（public_listen）+ SNI | **TLS 透传**（端到端加密，证书在内网） | 自带证书的 HTTPS / 任意 TLS | 内网自己能上 TLS |
-| `port` | 独占 `bind_port` | accept 即搬字节，**不嗅探、不解析、不路由** | 任意 TCP 端口 | 端口 1:1 映射：SSH / DB / RDP / 裸 80、443 |
+| `port` | 独占 `bind_port` | accept 即搬字节，**不嗅探、不解析、不路由**（`proto=udp` 则走 UDP 中继） | 任意 TCP/UDP 端口 | 端口 1:1 映射：SSH / DB / RDP / 裸 80、443 / DNS(UDP) |
 
 ### 域名分流入口开关（Ingress）
 
@@ -84,7 +84,8 @@ cd go && ../bin/pierced --config pierced.toml      # 控制台 http://127.0.0.1:
 
 # 3) 起客户端：没有配置文件也能启动，打开 http://127.0.0.1:8081 在 WebUI 里填服务器 / 客户端 ID / Token
 #    （ID 和 token 在控制台「客户端」页新建后得到）；保存即写入 client.toml 并热生效
-./rust/target/release/pierce-client --config client.toml
+#    默认 client.toml 放在 pierce-client 可执行文件同目录（与当前工作目录无关）
+./rust/target/release/pierce-client
 
 # 4) 端到端验收（自动起全栈、跑完清理）
 bash scripts/e2e.sh
@@ -142,8 +143,9 @@ tar xzf pierce-server-v1.1.0-x86_64-unknown-linux-gnu.tar.gz && cd pierce-server
 ./pierced --config pierced.toml.example       # 控制台 http://127.0.0.1:8080
 
 # 客户端（内网机器）：无配置也能起，浏览器打开 http://<host>:8081 配置，保存即生成 client.toml 并热生效
+# 默认 client.toml 生成在 pierce-client 同目录（解压目录内），与当前工作目录无关
 tar xzf pierce-client-v1.1.0-x86_64-unknown-linux-gnu.tar.gz && cd pierce-client-v1.1.0-x86_64-unknown-linux-gnu
-./pierce-client --config client.toml          # 默认 WebUI 监听 0.0.0.0:8081（--webui-listen 可改）
+./pierce-client                               # 默认 WebUI 监听 0.0.0.0:8081（--webui-listen 可改）
 ```
 
 ### 工作流
@@ -163,11 +165,13 @@ tar xzf pierce-client-v1.1.0-x86_64-unknown-linux-gnu.tar.gz && cd pierce-client
 ```toml
 listen          = "0.0.0.0:8080"   # 控制台 + REST API
 data_dir        = "./data"          # SQLite、证书、控制口 socket
-rust_bin        = "../rust/target/release/pierce-server"
-web_dir         = "../web/dist"
+rust_bin        = "./pierce-server"  # 相对路径按 pierced 所在目录解析，不是当前工作目录
+web_dir         = "./web"
 admin_user      = "admin"           # 仅首次启动写入 SQLite（bcrypt）；改密码走 POST /api/auth/password
 admin_password  = "admin123"
 ```
+
+> **发布包自包含，路径与 cwd 无关**：不传 `--config` 时配置写到 `<pierced 所在目录>/pierced.toml`；配置里的 `data_dir` / `web_dir` / `rust_bin` 相对路径都按**配置文件所在目录**解析（默认 `./data`、`./web`、`./pierce-server`），所以解压到任意目录、在里面或从任何 cwd 启动，配置/数据/web/数据面二进制都留在解压目录内。绝对路径原样使用；`rust_bin` 写了绝对路径但不存在时，只会去 `pierced` 同目录找同名文件（并 warn），找不到就启动失败并提示放同目录或改 `rust_bin`。
 
 > **配置的唯一入口是服务端控制台**：客户端本地只填「连哪个服务端 + 身份」（`server` / `client_id` / `token`）；连上之后隧道、连接池等全部在服务端控制台操作，通过 `CONFIG` 帧下发到客户端热生效并自动写回客户端本地的 `client.toml`——客户端连上之后就不用再管了。启动后打开 `http://127.0.0.1:8080`，在「**设置**」里改 `tunnel_listen` / `public_listen` / `pool_target` / `pool_low` / `pool_max` / `http_idle_per_tunnel` / `port_range` / `heartbeat_sec`（`PUT /api/settings`，写 SQLite 后立刻 `apply` 热生效）；在「隧道 / 客户端 / 证书」页管理对应资源。
 > `pierced.toml` 里的同名运行字段（`tunnel_listen`、`public_listen`、`pool_*` 等）只作为**首次启动的默认值**（settings 表为空时采用），不必手改；也可用 REST 等价操作：`GET/PUT /api/settings`、`POST /api/auth/password`。
@@ -185,7 +189,9 @@ pool_max  = 128
 [[tunnels]]
 name  = "web1"
 mode  = "https"                 # http | https | tcp | port
-local = "127.0.0.1:8080"
+local = "127.0.0.1:8080"        # host:port；也支持 unix:/path（如 unix:/var/run/docker.sock）
+# port 模式可选 proto（tcp|udp，默认 tcp）：
+# name = "dns-udp"; mode = "port"; proto = "udp"; local = "127.0.0.1:53"
 ```
 
 隧道（控制台表单等价；REST 如下，全部都要 `Authorization: Bearer <jwt>`）：
@@ -210,7 +216,7 @@ curl -s -X POST http://127.0.0.1:8080/api/tunnels -H "Authorization: Bearer $TOK
 curl -s -X POST http://127.0.0.1:8080/api/tunnels -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{
     "name":"nas-ssh","client_id":"home","mode":"port","bind_port":2222,
-    "local":"127.0.0.1:22","enabled":true}'
+    "local":"127.0.0.1:22","enabled":true}'   # proto 可选（tcp|udp，默认 tcp）；local 也可写 unix:/path'
 ```
 
 # 3) 改运行参数（等价于控制台「设置」页；保存即写 SQLite 并 apply 热生效）

@@ -36,7 +36,7 @@ function addrErr(raw: string, index: number, list: string[], peers: string[], pe
   const v = raw.trim();
   if (!v) return '地址不能为空';
   const m = ADDR_RE.exec(v);
-  if (!m) return '格式应为 host:port，例如 0.0.0.0:7000';
+  if (!m) return '格式应为 host:port，例如 0.0.0.0:5000';
   const port = Number(m[2]);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return '端口必须在 1–65535';
   if (CONSOLE_PORT && m[2] === CONSOLE_PORT) return `端口 ${m[2]} 是控制台自己在用，不能写进列表`;
@@ -127,7 +127,7 @@ const HEARTBEAT_FIELDS: FieldDef[] = [
 
 const ALL_FIELDS: FieldDef[] = [...POOL_FIELDS, ...LIMIT_FIELDS, ...HEARTBEAT_FIELDS];
 
-const TUNNEL_QUICK = ['5000', '8443'];
+const TUNNEL_QUICK = ['5000'];
 const PUBLIC_QUICK = ['80', '443'];
 
 const toDraft = (s: Settings): Draft => ({

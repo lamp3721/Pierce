@@ -1,6 +1,8 @@
 package api
 
 import (
+	"strings"
+
 	"pierce/pierced/internal/store"
 	"pierce/pierced/internal/supervisor"
 )
@@ -31,6 +33,7 @@ type TunnelDTO struct {
 	Name       string          `json:"name"`
 	ClientID   string          `json:"client_id"`
 	Mode       string          `json:"mode"`
+	Proto      string          `json:"proto,omitempty"`
 	BindPort   *int            `json:"bind_port"`
 	BindAddr   string          `json:"bind_addr,omitempty"`
 	Domains    []string        `json:"domains"`
@@ -140,6 +143,7 @@ func tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelStats) TunnelDT
 		Name:       t.Name,
 		ClientID:   t.ClientID,
 		Mode:       t.Mode,
+		Proto:      effectiveProto(t),
 		BindPort:   bindPort,
 		BindAddr:   t.BindAddr,
 		Domains:    domains,
@@ -162,6 +166,18 @@ func tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelStats) TunnelDT
 			CopyConns:     st.CopyConns,
 		},
 	}
+}
+
+// effectiveProto reports the tunnel's transport protocol. Only mode=port is
+// protocol-aware; an unset proto means tcp (backward compatible).
+func effectiveProto(t store.Tunnel) string {
+	if t.Mode != "port" {
+		return ""
+	}
+	if strings.TrimSpace(t.Proto) == "" {
+		return "tcp"
+	}
+	return t.Proto
 }
 
 func clientDTO(c store.Client, stats map[string]supervisor.ClientStats, update *supervisor.ClientUpdateStatus) ClientDTO {

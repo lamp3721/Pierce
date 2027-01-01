@@ -1,9 +1,11 @@
 import type { ReactNode } from 'react';
 import { Eye, Lock, Unlock } from 'lucide-react';
-import type { TunnelMode } from '../lib/types';
+import type { TunnelMode, TunnelProto } from '../lib/types';
 
 interface TunnelPreviewProps {
   mode: TunnelMode;
+  /** 仅 mode=port 时有意义：tcp / udp */
+  proto?: TunnelProto;
   domains: string[];
   pathPrefix: string;
   local: string;
@@ -137,6 +139,7 @@ function StageCaptions({ captions }: { captions: string[] }) {
 /** 隧道链路迷你预览（纯展示，不发请求） */
 export function TunnelPreview({
   mode,
+  proto = 'tcp',
   domains,
   pathPrefix,
   local,
@@ -179,7 +182,7 @@ export function TunnelPreview({
       }}
     >
       <div className="tp-head">
-        <span className="tp-badge">{BADGE[mode]}</span>
+        <span className="tp-badge">{isPort && proto === 'udp' ? 'port · UDP 中继' : BADGE[mode]}</span>
         <span className="tp-summary">{summary}</span>
       </div>
 
@@ -198,7 +201,7 @@ export function TunnelPreview({
 
         {isPort ? (
           <div className="tp-lane tp-lane--pipe">
-            <span className="tp-seg">公网 ↔ 内网 · 原样 TCP 字节</span>
+            <span className="tp-seg">公网 ↔ 内网 · 原样 {proto === 'udp' ? 'UDP 报文' : 'TCP 字节'}</span>
             <div className="tp-pipe">
               <span className="tp-pipe-lanes">
                 <span className="tp-pipe-lane tp-pipe-lane--fwd" />

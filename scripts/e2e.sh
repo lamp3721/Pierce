@@ -57,6 +57,15 @@ say "2. 起内网服务：19001(HTTP) 19002(HTTP) 19003(TLS，SNI 透传目标)"
 ( cd "$WORK/www1" && python3 -m http.server 19001 --bind 127.0.0.1 >/dev/null 2>&1 & )
 ( cd "$WORK/www2" && python3 -m http.server 19002 --bind 127.0.0.1 >/dev/null 2>&1 & )
 openssl s_server -accept 127.0.0.1:19003 -cert "$WORK/certs/ssh.crt" -key "$WORK/certs/ssh.key" -www -quiet >/dev/null 2>&1 &
+cat > "$WORK/udp_echo.py" <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 19004))
+while True:
+    data, addr = s.recvfrom(65535)
+    s.sendto(data, addr)
+PY
+python3 "$WORK/udp_echo.py" >/dev/null 2>&1 &
 sleep 1
 curl -sf http://127.0.0.1:19001/ | grep -q WEB1-OK && echo "  19001 ok" || echo "  19001 FAIL"
 curl -sf http://127.0.0.1:19002/ | grep -q WEB2-OK && echo "  19002 ok" || echo "  19002 FAIL"
@@ -403,6 +412,80 @@ else
   bad "互斥③：tunnel 口 15000 不应返回四档路由内容"
 fi
 
+say "6c. UDP 隧道（proto=udp）与 local=unix:/path"
+# proto=udp 的 port 隧道：创建 + proto 回传
+R=$(curl -s -o "$WORK/udp-create.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"name\":\"dns-udp\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":18083,\"local\":\"127.0.0.1:19004\",\"proto\":\"udp\",\"enabled\":true}")
+if [ "$R" = "201" ] && python3 -c '
+import json,sys
+t=json.load(open(sys.argv[1]))
+sys.exit(0 if t.get("proto")=="udp" and t.get("mode")=="port" and t.get("bind_port")==18083 else 1)
+' "$WORK/udp-create.out"; then
+  ok "创建 proto=udp 的 port 隧道（201，proto 回传）"
+else
+  bad "proto=udp 隧道创建失败，实际 $R $(cat "$WORK/udp-create.out")"
+fi
+
+# 数据面绑定成功（该隧道 online=true 且无 port 错误）
+UDP_ONLINE=0
+for i in $(seq 1 20); do
+  sleep 0.3
+  if curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c '
+import sys,json
+for t in json.load(sys.stdin)["tunnels"]:
+    if t.get("name")=="dns-udp":
+        s=t.get("stats") or {}
+        sys.exit(0 if s.get("online") and not s.get("error") else 1)
+sys.exit(1)
+'; then UDP_ONLINE=1; break; fi
+done
+if [ "$UDP_ONLINE" = "1" ]; then
+  ok "UDP 隧道 bind 成功（数据面 online）"
+else
+  bad "UDP 隧道未上线: $(curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c 'import sys,json;print([t.get("stats") for t in json.load(sys.stdin)["tunnels"] if t.get("name")=="dns-udp"])' 2>/dev/null)"
+fi
+
+# UDP 中继回环：发一个报文经 18083 到 127.0.0.1:19004 并原样返回
+if python3 - <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(2)
+try:
+    s.sendto(b"PIERCE-UDP", ("127.0.0.1", 18083))
+    data, _ = s.recvfrom(65535)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if data == b"PIERCE-UDP" else 1)
+PY
+then
+  ok "UDP 隧道：18083 → 127.0.0.1:19004 回环成功"
+else
+  bad "UDP 隧道回环失败（18083 → 19004 无回包）"
+fi
+
+# local=unix:/path：创建被接受，且经 CONFIG 下发写回客户端配置
+R=$(curl -s -o "$WORK/unix-create.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"name\":\"unix-web\",\"client_id\":\"$CID\",\"mode\":\"https\",\"domains\":[\"unix.example.com\"],\"local\":\"unix:/tmp/pierce-e2e.sock\",\"enabled\":true}")
+if [ "$R" = "201" ] && python3 -c '
+import json,sys
+t=json.load(open(sys.argv[1]))
+sys.exit(0 if t.get("local")=="unix:/tmp/pierce-e2e.sock" and t.get("mode")=="https" else 1)
+' "$WORK/unix-create.out"; then
+  ok "创建 local=unix:/path 隧道（201，local 原样回传）"
+else
+  bad "local=unix:/path 隧道创建失败，实际 $R $(cat "$WORK/unix-create.out")"
+fi
+UNIX_PUSHED=0
+for i in $(seq 1 20); do
+  sleep 0.3
+  if grep -q 'unix:/tmp/pierce-e2e.sock' "$WORK/client.toml" 2>/dev/null; then UNIX_PUSHED=1; break; fi
+done
+if [ "$UNIX_PUSHED" = "1" ]; then
+  ok "unix local 已随 CONFIG 下发并写回客户端 client.toml"
+else
+  bad "unix local 未下发到客户端配置"
+fi
+
 say "7. 连接复用与统计"
 for i in 1 2 3; do curl -sk --max-time 5 --resolve "app.example.com:18444:127.0.0.1" "https://app.example.com:18444/" >/dev/null; done
 sleep 3   # 等 stats 事件（2s 一次）
@@ -482,7 +565,7 @@ start_auto_pierced() {
     PIERCE_CONFIG="$AUTO_CFG" \
     PIERCE_LISTEN="127.0.0.1:$AUTO_PORT" \
     PIERCE_DATA_DIR="$AUTO/data" \
-    PIERCE_RUST_BIN="$AUTO/missing-pierce-server" \
+    PIERCE_RUST_BIN="$BIN/pierce-server" \
     PIERCE_WEB_DIR="$ROOT/web/dist" \
     PIERCE_TUNNEL_LISTEN="127.0.0.1:18191" \
     PIERCE_PUBLIC_LISTEN="127.0.0.1:18190" \
