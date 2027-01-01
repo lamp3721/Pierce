@@ -7,13 +7,14 @@
 //! ALPN `pierce/1` so one public port serves both browsers and the tunnel.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use anyhow::{anyhow, bail, Result};
 use bytes::Buf;
 use serde::Deserialize;
@@ -111,10 +112,89 @@ pub fn parse_client_config(toml_str: &str) -> Result<ClientFileConfig> {
     Ok(cfg)
 }
 
+/// Parse a client TOML without the bootstrap checks.
+///
+/// An auto-generated `client.toml` starts with empty `server` / `client_id`:
+/// the local WebUI is where the user fills them in. Reading such a file must
+/// succeed (so the WebUI can show it and the next save can rewrite it); the
+/// serving path is what refuses to run with an empty bootstrap.
+pub fn parse_client_file(toml_str: &str) -> Result<ClientFileConfig> {
+    Ok(toml::from_str(toml_str)?)
+}
+
 pub fn load_client_config(path: &str) -> Result<ClientFileConfig> {
     let text =
         std::fs::read_to_string(path).map_err(|e| anyhow!("cannot read config {path}: {e}"))?;
-    parse_client_config(&text)
+    parse_client_file(&text)
+}
+
+/// Default `client.toml` written on first start.
+///
+/// Everything the WebUI cannot edit for you lives here with a comment: the
+/// bootstrap stays empty (the browser fills it in) and the self-update block
+/// is disabled until a manifest URL is provided.
+pub const DEFAULT_CLIENT_TOML: &str = r#"# Pierce 客户端配置（首次启动自动生成；已存在则不会被覆盖）
+#
+# 不带 --config 启动时也会在默认路径（./client.toml）生成这份文件；
+# 已经存在就一字不改，可放心反复重启。
+#
+# 接入方式看端口：填服务端隧道端口（默认 7000）→ tls = false；
+# 填网关端口（和浏览器共用）→ tls = true，走 ALPN pierce/1。
+# 隧道、连接池等运行配置由服务端控制台下发并写回本文件，这里只填接入信息。
+
+server    = ""                  # 例如 "1.2.3.4:7000"
+client_id = ""                  # 控制台「客户端」页新建后得到的 id
+token     = ""                  # 控制台里生成的一次性 token
+tls       = false               # true 时用 TLS（ALPN pierce/1）连接 server
+# ca_file = "/path/ca.pem"      # 可选：校验服务端证书；留空则不校验（适配自签）
+pool      = 32                  # 预建的空闲连接数
+pool_max  = 128                 # 连接数上限
+
+# ---- 自动更新（可选）----
+# update_url 留空 = 关闭自动更新；填 https 清单地址才开启，例如：
+#   update_url = "https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json"
+update_url          = ""
+update_interval_sec = 3600      # 检查周期（秒，最小 60）
+update_timeout_sec  = 300       # 清单与安装包的下载超时（秒）
+update_keep_backups = 1         # 替换后保留几份旧二进制（.bak0…）
+"#;
+
+/// Write a commented default `client.toml` when `path` does not exist.
+///
+/// Never overwrites an existing file, so a running client (and its WebUI) keeps
+/// its own settings across restarts. Returns whether a file was created.
+pub fn ensure_config_file(path: &Path) -> Result<bool> {
+    if path.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create config dir {}", parent.display()))?;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    // `create_new` keeps a file that appeared meanwhile (another instance, a
+    // config mount) intact: the loop is idempotent and never clobbers.
+    let mut f = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => {
+            return Err(anyhow!("create config {}: {e}", path.display()));
+        }
+    };
+    use std::io::Write;
+    f.write_all(DEFAULT_CLIENT_TOML.as_bytes())
+        .with_context(|| format!("write config {}", path.display()))?;
+    f.sync_all()
+        .with_context(|| format!("fsync config {}", path.display()))?;
+    Ok(true)
 }
 
 /// Live connection status of the client, shared with the local WebUI.
@@ -1197,5 +1277,94 @@ local = "127.0.0.1:8080"
             },
         ]);
         assert!(st.direct_tunnel().is_none());
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "pierce-ensure-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn ensure_config_file_writes_a_parseable_default() {
+        let dir = temp_dir("new");
+        let path = dir.join("client.toml");
+        assert!(
+            ensure_config_file(&path).expect("write default"),
+            "a missing file must be created"
+        );
+        assert!(path.exists());
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("update_url"), "{text}");
+        assert!(
+            text.contains("manifest.json"),
+            "comment explains how to enable"
+        );
+
+        // Exactly the call the binary makes: the generated file must load.
+        let cfg = load_client_config(&path.to_string_lossy()).expect("default file parses");
+        assert_eq!(cfg.server, "");
+        assert_eq!(cfg.client_id, "");
+        assert_eq!(cfg.token, "");
+        assert!(!cfg.tls);
+        assert_eq!(cfg.pool, Some(32));
+        assert_eq!(cfg.pool_max, Some(128));
+        assert_eq!(cfg.update_url, "");
+        assert_eq!(cfg.update_interval_sec, 3600);
+        assert_eq!(cfg.update_timeout_sec, 300);
+        assert_eq!(cfg.update_keep_backups, 1);
+        assert!(cfg.tunnels.is_empty());
+
+        // The bootstrap check still rejects it, so the client never dials "".
+        assert!(parse_client_config(&text).is_err());
+
+        // Idempotent: a second call neither recreates nor rewrites.
+        assert!(!ensure_config_file(&path).expect("second call"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_config_file_never_overwrites_an_existing_file() {
+        let dir = temp_dir("keep");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("client.toml");
+        let custom = "server = \"10.0.0.1:7000\"
+client_id = \"home\"
+token = \"secret\"
+";
+        std::fs::write(&path, custom).unwrap();
+
+        assert!(!ensure_config_file(&path).expect("existing file is left alone"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), custom);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_config_file_creates_missing_parent_directories() {
+        let dir = temp_dir("nested");
+        let path = dir.join("a").join("b").join("client.toml");
+        assert!(ensure_config_file(&path).expect("nested create"));
+        assert!(path.exists());
+        assert!(load_client_config(&path.to_string_lossy()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_config_file_is_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("mode");
+        let path = dir.join("client.toml");
+        assert!(ensure_config_file(&path).unwrap());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the config carries the token");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

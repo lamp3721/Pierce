@@ -325,6 +325,8 @@ Overview = { server:{uptime_sec:number, gateway_listen:string, tunnel_listen:str
 
 ## 5. 配置文件
 
+> `pierced` 不传 `--config` 也能启动：首次启动会在默认路径（`./pierced.toml`，或 `PIERCE_CONFIG` 指定的路径）自动生成带中文注释的默认配置（`Default()` 叠加 `PIERCE_*` 后的值，权限 600）。**已存在的文件永远不会被覆盖或重写**；Docker 镜像里预置的 `/etc/pierce/pierced.toml` 同样原样保留。
+
 ### `go/pierced.toml`（`pierced --config`，字段也支持同名环境变量 `PIERCE_*`）
 ```toml
 listen          = "0.0.0.0:8080"   # 控制台 + API

@@ -152,6 +152,8 @@ tar xzf pierce-client-v1.1.0-x86_64-unknown-linux-gnu.tar.gz && cd pierce-client
 
 **`pierced.toml` 只留启动最小项**（控制面；字段也支持 `PIERCE_*` 环境变量）：
 
+> **不传 `--config` 也能启动**：首次启动会在默认路径（`./pierced.toml`，或 `PIERCE_CONFIG` 指定的路径）自动生成一份带中文注释的默认配置，内容与 `Default()` 叠加 `PIERCE_*` 后的值一致。**已存在的文件永远不会被覆盖**（Docker 镜像里的 `/etc/pierce/pierced.toml` 也保持不变），生成后可直接编辑或用控制台设置。
+
 ```toml
 listen          = "0.0.0.0:8080"   # 控制台 + REST API
 data_dir        = "./data"          # SQLite、证书、控制口 socket

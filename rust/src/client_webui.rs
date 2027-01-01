@@ -141,6 +141,18 @@ impl Webui {
                 }
                 continue;
             };
+            if cfg.server.trim().is_empty() || cfg.client_id.trim().is_empty() {
+                // A freshly generated default file has an empty bootstrap: the
+                // WebUI is what fills it in, so do not dial an empty address.
+                if let Ok(mut st) = self.status.write() {
+                    st.online = false;
+                    st.last_error = None;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
             let cancel = CancellationToken::new();
             let mut run = {
                 let cancel = cancel.clone();
@@ -245,6 +257,7 @@ impl Webui {
         match cfg {
             Some(c) => json!({
                 "configured": true,
+                "bootstrap_ready": !c.server.trim().is_empty() && !c.client_id.trim().is_empty(),
                 "server": c.server,
                 "client_id": c.client_id,
                 "token": c.token,
@@ -262,6 +275,7 @@ impl Webui {
             }),
             None => json!({
                 "configured": false,
+                "bootstrap_ready": false,
                 "server": "",
                 "client_id": "",
                 "token": "",
@@ -292,10 +306,23 @@ impl Webui {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_some();
+        // A generated default file exists but has an empty bootstrap: the page
+        // must still say "未配置" until the user fills in server + client_id.
+        let bootstrap_ready = self
+            .disk_config()
+            .or_else(|| {
+                self.config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            })
+            .map(|c| !c.server.trim().is_empty() && !c.client_id.trim().is_empty())
+            .unwrap_or(false);
         json!({
             "online": st.online,
             "last_error": st.last_error,
             "configured": configured,
+            "bootstrap_ready": bootstrap_ready,
             "config_path": self.config_path,
             "update": self.update_json(),
         })

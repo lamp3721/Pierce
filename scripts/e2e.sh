@@ -319,6 +319,63 @@ else
   bad "index.html Cache-Control 应含 no-cache，实际 '$CC'"
 fi
 
+say "8b. 首次启动自动生成配置（不传 --config，幂等）"
+AUTO="$WORK/auto"; rm -rf "$AUTO"; mkdir -p "$AUTO"
+AUTO_PORT=""
+for p in $(seq 18180 18189); do
+  if ! (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then AUTO_PORT=$p; break; fi
+done
+[ -n "$AUTO_PORT" ] || AUTO_PORT=18180
+AUTO_CFG="$AUTO/pierced.toml"
+start_auto_pierced() {
+  env \
+    PIERCE_CONFIG="$AUTO_CFG" \
+    PIERCE_LISTEN="127.0.0.1:$AUTO_PORT" \
+    PIERCE_DATA_DIR="$AUTO/data" \
+    PIERCE_RUST_BIN="$AUTO/missing-pierce-server" \
+    PIERCE_WEB_DIR="$ROOT/web/dist" \
+    PIERCE_INGRESS_ENABLED=false \
+    PIERCE_UPDATE_URL="" \
+    "$BIN/pierced" > "$1" 2>&1 &
+  echo $!
+}
+P1=$(start_auto_pierced "$AUTO/run1.log")
+for i in $(seq 1 60); do
+  curl -sf "http://127.0.0.1:$AUTO_PORT/api/health" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+if [ -f "$AUTO_CFG" ] && grep -q '^# pierced configuration' "$AUTO_CFG" && grep -q "listen = \"127.0.0.1:$AUTO_PORT\"" "$AUTO_CFG"; then
+  ok "未传 --config 时自动生成带注释的 $AUTO_CFG"
+else
+  bad "首次启动未生成预期配置: $(ls -la "$AUTO" 2>/dev/null | head)"
+fi
+if grep -q 'generated default config' "$AUTO/run1.log"; then
+  ok "首次启动日志提示 generated default config"
+else
+  bad "首次启动日志缺少 generated default config: $(head -5 "$AUTO/run1.log")"
+fi
+R=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$AUTO_PORT/api/health")
+[ "$R" = "200" ] && ok "自动生成配置后控制台 API 可达（$R）" || bad "自动生成配置后 API 健康检查 $R"
+H1=$(sha256sum "$AUTO_CFG" | awk '{print $1}')
+kill -TERM "$P1" 2>/dev/null; wait "$P1" 2>/dev/null || true
+P2=$(start_auto_pierced "$AUTO/run2.log")
+for i in $(seq 1 60); do
+  curl -sf "http://127.0.0.1:$AUTO_PORT/api/health" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+H2=$(sha256sum "$AUTO_CFG" | awk '{print $1}')
+if [ "$H1" = "$H2" ]; then
+  ok "第二次启动未重写配置文件（sha256 不变）"
+else
+  bad "第二次启动重写了配置文件（$H1 → $H2）"
+fi
+if grep -q 'generated default config' "$AUTO/run2.log"; then
+  bad "第二次启动仍报告生成配置"
+else
+  ok "第二次启动未再次生成配置"
+fi
+kill -TERM "$P2" 2>/dev/null; wait "$P2" 2>/dev/null || true
+
 say "9. 热生效：新增一条 port 隧道（不重启）"
 HOT_PORT=""
 for p in $(seq 18082 18090); do

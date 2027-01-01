@@ -224,8 +224,8 @@ async function loadConfig() {
     $('update_interval_sec').value = c.update_interval_sec == null ? 3600 : c.update_interval_sec;
     $('update_timeout_sec').value = c.update_timeout_sec == null ? 300 : c.update_timeout_sec;
     $('update_keep_backups').value = c.update_keep_backups == null ? 1 : c.update_keep_backups;
-    if (!c.configured) {
-      showBanner('还没有配置文件：填好下面的内容点「保存并应用」，会自动生成配置文件并立即连接。', 'info');
+    if (!c.bootstrap_ready) {
+      showBanner('还缺接入信息：填好服务器地址与客户端 ID 点「保存并应用」，写入配置文件后立即连接。', 'info');
     }
   } catch (e) {
     showBanner('读取配置失败：' + e, 'err');
@@ -245,7 +245,7 @@ async function pollStatus() {
     const pill = $('pill');
     if (s.online) {
       pill.className = 'pill ok'; $('pillText').textContent = '已连接';
-    } else if (!s.configured) {
+    } else if (!s.bootstrap_ready) {
       pill.className = 'pill warn'; $('pillText').textContent = '未配置';
     } else {
       pill.className = 'pill warn'; $('pillText').textContent = '未连接';

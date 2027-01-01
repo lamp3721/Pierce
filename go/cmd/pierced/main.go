@@ -42,7 +42,16 @@ func run() error {
 	if envPath := os.Getenv("PIERCE_CONFIG"); envPath != "" && (path == "pierced.toml" || path == "") {
 		path = envPath
 	}
-	cfg, err := config.Load(path)
+	absConfig, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("resolve config path: %w", err)
+	}
+	if created, err := config.EnsureFile(absConfig); err != nil {
+		return err
+	} else if created {
+		logger.Info("generated default config", "path", absConfig)
+	}
+	cfg, err := config.Load(absConfig)
 	if err != nil {
 		return err
 	}

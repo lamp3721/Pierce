@@ -3,6 +3,7 @@ package config_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"pierce/pierced/internal/config"
@@ -144,6 +145,143 @@ func TestResolveIngressAddrs(t *testing.T) {
 	h, s = config.ResolveIngressAddrs(false, "127.0.0.1:18091", "127.0.0.1:18444")
 	if h != "" || s != "" {
 		t.Fatalf("disabled addrs must be empty, got %q/%q", h, s)
+	}
+}
+
+func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
+	clearPierceEnv(t)
+	path := filepath.Join(t.TempDir(), "pierced.toml")
+	created, err := config.EnsureFile(path)
+	if err != nil {
+		t.Fatalf("EnsureFile: %v", err)
+	}
+	if !created {
+		t.Fatalf("EnsureFile created = false, want true")
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat generated config: %v", err)
+	}
+	if mode := fi.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("generated config mode = %o, want 600", mode)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read generated config: %v", err)
+	}
+	text := string(data)
+	for _, want := range []string{"# pierced", "listen = ", "ingress_enabled = ", "update_url = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("generated config missing %q:\n%s", want, text)
+		}
+	}
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load generated config: %v", err)
+	}
+	want := config.Default()
+	if cfg.Listen != want.Listen || cfg.DataDir != want.DataDir || cfg.RustBin != want.RustBin ||
+		cfg.GatewayListen != want.GatewayListen || cfg.TunnelListen != want.TunnelListen ||
+		cfg.IngressEnabled != want.IngressEnabled || cfg.IngressHTTPListen != want.IngressHTTPListen ||
+		cfg.IngressHTTPSListen != want.IngressHTTPSListen || cfg.AdminUser != want.AdminUser ||
+		cfg.AdminPassword != want.AdminPassword || cfg.PoolTarget != want.PoolTarget ||
+		cfg.PoolLow != want.PoolLow || cfg.PoolMax != want.PoolMax ||
+		cfg.HTTPIdlePerTunnel != want.HTTPIdlePerTunnel || cfg.PortRange != want.PortRange ||
+		cfg.HeartbeatSec != want.HeartbeatSec || cfg.WebDir != want.WebDir ||
+		cfg.UpdateURL != want.UpdateURL || cfg.UpdateIntervalSec != want.UpdateIntervalSec ||
+		cfg.UpdateTimeoutSec != want.UpdateTimeoutSec || cfg.UpdateKeepBackups != want.UpdateKeepBackups ||
+		cfg.UpdateCheckInsecure != want.UpdateCheckInsecure {
+		t.Fatalf("generated config does not match Default:\n got=%+v\nwant=%+v", cfg, want)
+	}
+}
+
+func TestEnsureFileNeverOverwritesExisting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pierced.toml")
+	custom := []byte("# custom\nlisten = \"127.0.0.1:19999\"\n")
+	if err := os.WriteFile(path, custom, 0o600); err != nil {
+		t.Fatalf("write custom config: %v", err)
+	}
+	created, err := config.EnsureFile(path)
+	if err != nil {
+		t.Fatalf("EnsureFile: %v", err)
+	}
+	if created {
+		t.Fatalf("EnsureFile created = true for existing file")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read custom config: %v", err)
+	}
+	if string(got) != string(custom) {
+		t.Fatalf("existing config modified:\n got=%q\nwant=%q", got, custom)
+	}
+}
+
+func TestEnsureFileCreatesParentDirs(t *testing.T) {
+	clearPierceEnv(t)
+	path := filepath.Join(t.TempDir(), "nested", "dir", "pierced.toml")
+	created, err := config.EnsureFile(path)
+	if err != nil {
+		t.Fatalf("EnsureFile: %v", err)
+	}
+	if !created {
+		t.Fatalf("EnsureFile created = false, want true")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("generated config missing: %v", err)
+	}
+}
+
+func TestEnsureFileEmptyPath(t *testing.T) {
+	created, err := config.EnsureFile("")
+	if err != nil {
+		t.Fatalf("EnsureFile empty path: %v", err)
+	}
+	if created {
+		t.Fatalf("EnsureFile empty path created = true, want false")
+	}
+}
+
+func TestEnsureFileAppliesEnvOverrides(t *testing.T) {
+	clearPierceEnv(t)
+	t.Setenv("PIERCE_LISTEN", "127.0.0.1:18080")
+	t.Setenv("PIERCE_UPDATE_URL", "")
+	path := filepath.Join(t.TempDir(), "pierced.toml")
+	created, err := config.EnsureFile(path)
+	if err != nil {
+		t.Fatalf("EnsureFile: %v", err)
+	}
+	if !created {
+		t.Fatalf("EnsureFile created = false, want true")
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Listen != "127.0.0.1:18080" || cfg.UpdateURL != "" {
+		t.Fatalf("env overrides not reflected: %+v", cfg)
+	}
+}
+
+// clearPierceEnv removes any inherited PIERCE_* variables so generated defaults
+// match config.Default() in these tests, then restores them afterwards.
+func clearPierceEnv(t *testing.T) {
+	t.Helper()
+	for _, kv := range os.Environ() {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok || !strings.HasPrefix(key, "PIERCE_") {
+			continue
+		}
+		old, had := os.LookupEnv(key)
+		_ = os.Unsetenv(key)
+		t.Cleanup(func() {
+			if had {
+				_ = os.Setenv(key, old)
+			} else {
+				_ = os.Unsetenv(key)
+			}
+		})
 	}
 }
 

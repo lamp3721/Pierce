@@ -18,6 +18,9 @@ use pierce_core::client_webui::{self, Webui};
 )]
 struct Args {
     /// Path to the client TOML config file (a directory means `<dir>/client.toml`).
+    ///
+    /// A missing file is created with commented defaults on first start; an
+    /// existing file is never overwritten.
     #[arg(long, default_value = "./client.toml")]
     config: String,
     /// Listen address of the local config WebUI.
@@ -46,6 +49,22 @@ fn main() -> Result<()> {
     init_logging(&args.log_level);
 
     let config_path = client_webui::resolve_config_path(&args.config);
+    // First start without a config file: write a commented default one so the
+    // user finds something to edit instead of an empty directory. An existing
+    // file is never touched, and a write failure is not fatal.
+    match client::ensure_config_file(&config_path) {
+        Ok(true) => {
+            let shown = std::path::absolute(&config_path).unwrap_or_else(|_| config_path.clone());
+            tracing::info!(
+                path = %shown.display(),
+                "已生成默认 client.toml；浏览器打开 http://<本机>:8081 填写服务器与 token，保存即写入该文件"
+            );
+        }
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "生成默认 client.toml 失败，继续启动 WebUI")
+        }
+    }
     // A missing or broken config is not fatal: the WebUI comes up and lets
     // the user fill it in (and saving writes the file back).
     let initial = match client::load_client_config(&config_path.to_string_lossy()) {

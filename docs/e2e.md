@@ -1,6 +1,6 @@
 # Pierce 端到端验收记录
 
-- 日期：2027-01-01（v1.2 ingress + v1.3 通信优化 + v1.4 自动更新 + v1.4.1 白屏修复 + v1.4.2 四模式详解复测）
+- 日期：2027-01-01（v1.2 ingress + v1.3 通信优化 + v1.4 自动更新 + v1.4.1 白屏修复 + v1.4.2 四模式详解 + v1.4.3 手动检查 + v1.4.4 配置自动生成复测）
 - 环境：本机环回，12 核，Linux 容器；`pierce-server` / `pierce-client` release、`pierced`、`web/dist` 均为当前 HEAD 构建
 - 复现：`bash scripts/e2e.sh`（或 `make e2e`），退出码 0 = 全过
 - 截图：`docs/shots/`（Chromium 无头实拍：登录 / 概览 / 隧道 / 新建隧道抽屉 / 客户端 / 证书 / 设置）
@@ -23,7 +23,7 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 | ssh | tcp（SNI 透传） | 8443，SNI `ssh.example.com` | 127.0.0.1:19003（TLS，openssl s_server） |
 | nas-http | port（端口直达） | 独占端口 18081 | 127.0.0.1:19001（HTTP） |
 
-## 2. 功能验收：32/32 PASS
+## 2. 功能验收：39/39 PASS
 
 | # | 用例 | 结果 |
 |---|---|---|
@@ -52,6 +52,7 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 | 23 | **C5 指标透出**：`/api/overview` 的 `server.relay` 含 `splice_enabled`(bool)、`pipe_capacity`(>0)、`splice_conns`/`copy_conns`(非负整数)；跑过流量后 `copy_conns` 或 `splice_conns > 0` | PASS |
 | 24 | **缺失静态资源返回 404**：`GET /assets/not-exist.js` → 404（此前一律回落 `index.html`，浏览器把 HTML 当 JS 执行 → 模块加载失败 → 整页白屏） | PASS |
 | 25 | **静态缓存头**：`/` 与 SPA 回落响应 `Cache-Control: no-cache`；`/assets/<真实文件>` 为 `public, max-age=31536000, immutable` | PASS |
+| 26 | **首次启动自动生成配置**：不带 `--config` 启动 pierced → 生成 `pierced.toml`（0600）、日志提示、API 可达；二次启动文件 sha256 不变 | PASS |
 
 Rust 侧 `cargo test`：**57 单测 + 16 集成 + 4 更新演练全绿**（新增 splice 4MiB 逐字节校验、ALPN `pierce/1` 自签入口、P3「连续 2 请求内网 dial 次数==1」、C7 死连接重试、C6 借连接等待/超时/补池）。
 `cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`go vet`、`go test -race`、`npx tsc --noEmit` 全绿。
