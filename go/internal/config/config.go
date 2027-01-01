@@ -70,6 +70,17 @@ type Config struct {
 	UpdateTimeoutSec    int      `toml:"update_timeout_sec"`
 	UpdateKeepBackups   int      `toml:"update_keep_backups"`
 	UpdateCheckInsecure bool     `toml:"update_check_insecure"`
+	// UpdateDir holds release archives served by pierced itself (self-hosted
+	// updates); empty disables self-hosting. Relative paths are anchored to the
+	// config file's directory.
+	UpdateDir string `toml:"update_dir"`
+	// UpdateBaseURL is the public root pierced is reachable at (e.g.
+	// https://pierce.example.com). Empty derives it from the request Host.
+	UpdateBaseURL string `toml:"update_base_url"`
+	// ConfigDir is the directory of the config file that was loaded. It anchors
+	// relative paths entered at runtime (e.g. update_dir); it is never read from
+	// TOML.
+	ConfigDir string `toml:"-"`
 }
 
 // ResolveRustBin turns the configured rust_bin into the absolute path of the
@@ -179,6 +190,8 @@ func Default() *Config {
 		UpdateTimeoutSec:    300,
 		UpdateKeepBackups:   1,
 		UpdateCheckInsecure: false,
+		UpdateDir:           "./update",
+		UpdateBaseURL:       "",
 	}
 }
 
@@ -292,10 +305,13 @@ func Load(path string) (*Config, error) {
 		// file's directory: the release layout keeps everything next to
 		// pierced, and the working directory must never leak into the paths.
 		base := filepath.Dir(path)
+		cfg.ConfigDir = base
 		cfg.DataDir = resolveAgainstDir(base, cfg.DataDir)
 		cfg.WebDir = resolveAgainstDir(base, cfg.WebDir)
 		cfg.RustBin = resolveAgainstDir(base, cfg.RustBin)
+		cfg.UpdateDir = resolveAgainstDir(base, cfg.UpdateDir)
 	}
+	cfg.UpdateBaseURL = strings.TrimRight(strings.TrimSpace(cfg.UpdateBaseURL), "/")
 	cfg.TunnelListen = NormalizeEntryList(cfg.TunnelListen)
 	cfg.PublicListen = NormalizeEntryList(cfg.PublicListen)
 	cfg.UpdateURL = strings.TrimSpace(cfg.UpdateURL)
@@ -404,6 +420,8 @@ func applyEnv(cfg *Config) error {
 	str("PIERCE_ADMIN_PASSWORD", &cfg.AdminPassword)
 	str("PIERCE_PORT_RANGE", &cfg.PortRange)
 	str("PIERCE_WEB_DIR", &cfg.WebDir)
+	str("PIERCE_UPDATE_DIR", &cfg.UpdateDir)
+	str("PIERCE_UPDATE_BASE_URL", &cfg.UpdateBaseURL)
 	if v, ok := os.LookupEnv("PIERCE_UPDATE_URL"); ok {
 		cfg.UpdateURL = strings.TrimSpace(v)
 	}

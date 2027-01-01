@@ -62,7 +62,9 @@ func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to create client")
 		return
 	}
-	s.applyConfig()
+	if !s.applyOrFail(w) {
+		return
+	}
 	state := s.supervisorState()
 	writeJSON(w, http.StatusCreated, struct {
 		Client ClientDTO `json:"client"`
@@ -87,7 +89,9 @@ func (s *Server) handleDeleteClient(w http.ResponseWriter, r *http.Request) {
 	if s.clientUpdates != nil {
 		s.clientUpdates.Delete(id)
 	}
-	s.applyConfig()
+	if !s.applyOrFail(w) {
+		return
+	}
 	writeNoContent(w)
 }
 
@@ -139,7 +143,9 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update client config")
 		return
 	}
-	s.applyConfig()
+	if !s.applyOrFail(w) {
+		return
+	}
 	rec, err := s.store.GetClient(id)
 	if err != nil {
 		s.log.Error("load client failed", "err", err)

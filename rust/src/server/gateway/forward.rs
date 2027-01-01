@@ -295,7 +295,8 @@ async fn checkout(state: &Arc<ServerState>, client_id: &str, tunnel: &str) -> Op
         }
     };
     stats.reuse_misses.fetch_add(1, Ordering::Relaxed);
-    state.maybe_replenish(client_id, false);
+    // Bound-direct clients cannot observe `Take`; ask for a replacement now.
+    state.maybe_replenish(client_id, true);
     let guard = stats.stream_guard();
     let counted = CountingStream::new(borrowed.io, stats.clone(), guard);
     // `borrowed.cancel` fires when the client's control connection dies; the

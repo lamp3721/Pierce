@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -224,11 +225,11 @@ func TestSupervisorApplyMergesAndClearsClientUpdate(t *testing.T) {
 		t.Fatalf("first op = %v, want apply", op["op"])
 	}
 	next() // stats op
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = s.readLoop(ctx, client, nil) }()
 	// Trigger a second apply to inspect its config.
-	if err := s.Apply(); err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
-	apply := next()
+	apply := applyWithAck(t, s, server, next)
 	cfg := apply["config"].(map[string]any)
 	clients := cfg["clients"].([]any)
 	home := clients[0].(map[string]any)
@@ -246,10 +247,7 @@ func TestSupervisorApplyMergesAndClearsClientUpdate(t *testing.T) {
 	s.handleStats(StatsSnapshot{Ts: 1000, Clients: map[string]ClientStats{
 		"home": {Online: true, Version: "v1.5.0"},
 	}})
-	if err := s.Apply(); err != nil {
-		t.Fatalf("Apply after update: %v", err)
-	}
-	apply = next()
+	apply = applyWithAck(t, s, server, next)
 	clients = apply["config"].(map[string]any)["clients"].([]any)
 	home = clients[0].(map[string]any)
 	if _, still := home["update"]; still {

@@ -53,6 +53,29 @@
 - **客户端**：服务端可经 `CONFIG.update` 主动下发客户端更新（客户端页「更新」/「全部更新」），客户端下载 → 校验 sha256 → 原子替换 → 重启存活判定 → 失败回滚，并用 `STATS.update` 回报状态；客户端自检定时兜底。
 - 完整配置项（`update_*`）、接口、状态机与失败语义以 **`docs/contracts.md` §7** 为准（本文不重复）。
 
+#### 自托管更新包（不依赖 GitHub）
+
+把发布包原样放进 `update_dir`（默认 `./update`，相对配置目录），`pierced` 就自己对外提供清单与文件，境内客户端从本机拉：
+
+```bash
+mkdir -p update
+cp pierce-client-v2.2.1-x86_64-unknown-linux-gnu.tar.gz update/
+cp pierce-server-v2.2.1-x86_64-unknown-linux-gnu.tar.gz update/
+curl -s http://127.0.0.1:8080/update/manifest.json | head -c 300   # 实时生成，不落盘
+```
+
+- 下发客户端更新时**优先用本地包**（url = `<base>/update/<name>`，sha256/大小本地算），本地没有该 target 才回落 `update_url`；`update_url = ""` 即纯本地。
+- `update_base_url` 留空按请求 Host 推导；也可以设成 `https://pierce.example.com` 固定下发地址。
+- 服务端自更新（`pierce-server`）仍只看 `update_url`，不受影响。
+
+### 日志页
+
+控制面与数据面日志收口进同一个环形缓冲（默认最近 2000 行），控制台「日志」页读它：
+
+- `GET /api/logs?limit=&level=&since=`（受保护）→ `{lines:[{ts,level,source,msg}]}`，正序；`level` 是下限过滤（`warn` 只出 warn/error），`since` 是 Unix 秒。
+- `GET /api/logs/follow`（受保护）→ SSE `event: log`，先回放最近 200 行再实时推。
+- `source` 区分 `pierced`（控制面）与 `rust.stdout` / `rust.stderr`（数据面子进程），排查「数据面起不来」直接看日志页即可。
+
 ---
 
 ## 快速开始

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pencil, Plus, Trash2 } from 'lucide-react';
 import { Card } from '../components/Card';
 import { Table } from '../components/Table';
@@ -14,6 +14,7 @@ import { ApiError } from '../lib/errors';
 import type { Tunnel, TunnelInput, TunnelMode } from '../lib/types';
 import { formatBytes, formatNumber } from '../lib/format';
 import { useLoader } from '../lib/useLoader';
+import { useEvents } from '../lib/events';
 
 const MODE_HINT: Record<TunnelMode, string> = {
   port: '端口直达：Server 端不看也不改内容，原样转发',
@@ -38,15 +39,44 @@ function toInput(t: Tunnel, patch: Partial<TunnelInput> = {}): TunnelInput {
   };
 }
 
+const POLL_MS = 4500;
+/** 刚保存/切换的行在这段时间内优先保留本地值，避免被旧轮询快照冲掉 */
+const RECENT_MS = 15000;
+
 export function Tunnels() {
   const toast = useToast();
+  const { overview } = useEvents();
+  const portErrors = overview?.server.apply?.port_errors ?? {};
+  const tunnelsRef = useRef<Tunnel[]>([]);
+  const recentRef = useRef<Map<string, number>>(new Map());
+
   const loadAll = useCallback(async () => {
     const [t, c] = await Promise.all([api.tunnels(), api.clients()]);
-    return { tunnels: t.tunnels, clients: c.clients };
+    const nowMs = Date.now();
+    const local = tunnelsRef.current;
+    const remoteIds = new Set(t.tunnels.map((x) => x.id));
+    const merged = t.tunnels.map((remote) => {
+      const localRow = local.find((x) => x.id === remote.id);
+      const savedAt = recentRef.current.get(remote.id) ?? 0;
+      // 本地刚保存的行（updated_at 不旧于远端）保留配置字段，统计用远端补齐
+      if (localRow && nowMs - savedAt < RECENT_MS && localRow.updated_at >= remote.updated_at) {
+        return { ...localRow, stats: remote.stats ?? localRow.stats };
+      }
+      return remote;
+    });
+    for (const localRow of local) {
+      const savedAt = recentRef.current.get(localRow.id) ?? 0;
+      if (!remoteIds.has(localRow.id) && nowMs - savedAt < RECENT_MS) merged.push(localRow);
+    }
+    return { tunnels: merged, clients: c.clients };
   }, []);
-  const { data, loading, error, reload, setData } = useLoader(loadAll, '加载隧道失败');
+  const { data, loading, error, reload, setData } = useLoader(loadAll, '加载隧道失败', POLL_MS);
   const tunnels = data?.tunnels ?? [];
   const clients = data?.clients ?? [];
+
+  useEffect(() => {
+    tunnelsRef.current = tunnels;
+  }, [tunnels]);
 
   const [busyId, setBusyId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -62,7 +92,12 @@ export function Tunnels() {
 
   const patchTunnels = useCallback(
     (updater: (list: Tunnel[]) => Tunnel[]) => {
-      setData((prev) => (prev ? { ...prev, tunnels: updater(prev.tunnels) } : prev));
+      setData((prev) => {
+        if (!prev) return prev;
+        const next = updater(prev.tunnels);
+        tunnelsRef.current = next;
+        return { ...prev, tunnels: next };
+      });
     },
     [setData],
   );
@@ -78,17 +113,21 @@ export function Tunnels() {
   };
 
   const handleSaved = (tunnel: Tunnel, created: boolean) => {
+    recentRef.current.set(tunnel.id, Date.now());
     patchTunnels((list) => (created ? [...list, tunnel] : list.map((t) => (t.id === tunnel.id ? tunnel : t))));
   };
 
   const toggleEnabled = async (t: Tunnel, next: boolean) => {
     setBusyId(t.id);
+    recentRef.current.set(t.id, Date.now());
     patchTunnels((list) => list.map((x) => (x.id === t.id ? { ...x, enabled: next } : x)));
     try {
       const updated = await api.updateTunnel(t.id, toInput(t, { enabled: next }));
+      recentRef.current.set(t.id, Date.now());
       patchTunnels((list) => list.map((x) => (x.id === t.id ? updated : x)));
       toast.success(`隧道 ${t.name} 已${next ? '启用' : '停用'}`);
     } catch (e) {
+      recentRef.current.delete(t.id);
       patchTunnels((list) => list.map((x) => (x.id === t.id ? { ...x, enabled: t.enabled } : x)));
       toast.error(e instanceof ApiError ? e.message : '切换失败');
     } finally {
@@ -101,6 +140,7 @@ export function Tunnels() {
     setDeleting(true);
     try {
       await api.deleteTunnel(pendingDelete.id);
+      recentRef.current.delete(pendingDelete.id);
       patchTunnels((list) => list.filter((t) => t.id !== pendingDelete.id));
       toast.success(`已删除隧道 ${pendingDelete.name}`);
       setPendingDelete(null);
@@ -193,22 +233,36 @@ export function Tunnels() {
     {
       key: 'online',
       title: '状态',
-      width: 104,
+      width: 188,
       render: (t) => {
         const err = t.stats?.error?.trim();
-        if (err) {
-          return (
-            <span className="pill pill--err" title={err}>
-              {err.split(':')[0].trim()}
-            </span>
-          );
-        }
+        const portErr = t.mode === 'port' ? (portErrors[t.name] ?? '').trim() : '';
         const online = !!t.stats?.online && t.enabled;
+        const hasErr = !!(err || portErr);
+        const dotState = hasErr ? 'err' : online ? 'on' : t.enabled ? 'warn' : 'off';
+        const label = portErr
+          ? online
+            ? '在线 · 端口异常'
+            : '端口绑定失败'
+          : err
+            ? err.split(':')[0].trim()
+            : online
+              ? '在线'
+              : t.enabled
+                ? '离线'
+                : '停用';
         return (
-          <span className="inline" style={{ fontSize: 12.5 }}>
-            <StatusDot state={online ? 'on' : t.enabled ? 'warn' : 'off'} />
-            {online ? '在线' : t.enabled ? '离线' : '停用'}
-          </span>
+          <div className="cell-stack tunnel-status-cell">
+            <span className="inline" style={{ fontSize: 12.5 }} title={portErr || err || undefined}>
+              <StatusDot state={dotState} />
+              <span style={hasErr ? { color: '#fca5a5' } : undefined}>{label}</span>
+            </span>
+            {portErr && (
+              <span className="pill pill--err tunnel-port-err" title={portErr}>
+                {portErr}
+              </span>
+            )}
+          </div>
         );
       },
     },

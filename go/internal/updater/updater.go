@@ -43,6 +43,9 @@ type Options struct {
 	HealthTimeout  time.Duration
 	Supervisor     Supervisor
 	Logger         *slog.Logger
+	// UpdateDir holds self-hosted release archives; empty disables the local
+	// update source (the updater then only uses URL).
+	UpdateDir string
 }
 
 // Status is the auto-update status exposed by /api/version and SSE.
@@ -78,6 +81,11 @@ type Updater struct {
 	opts   Options
 	client *http.Client
 	log    *slog.Logger
+
+	// Runtime-updatable sources (settings override the TOML defaults).
+	srcMu       sync.RWMutex
+	updateDir   string
+	manifestURL string
 
 	mu         sync.Mutex
 	status     Status
@@ -120,14 +128,84 @@ func New(opts Options) *Updater {
 		}
 	}
 	opts.URL = strings.TrimSpace(opts.URL)
+	opts.UpdateDir = strings.TrimSpace(opts.UpdateDir)
 	return &Updater{
-		opts:    opts,
-		client:  newHTTPClient(opts.Insecure),
-		log:     log,
-		status:  DefaultStatus(opts.CurrentVersion, opts.URL),
-		subs:    make(map[chan Status]struct{}),
-		trigger: make(chan struct{}, 1),
+		opts:        opts,
+		client:      newHTTPClient(opts.Insecure),
+		log:         log,
+		updateDir:   opts.UpdateDir,
+		manifestURL: opts.URL,
+		status:      DefaultStatus(opts.CurrentVersion, opts.URL),
+		subs:        make(map[chan Status]struct{}),
+		trigger:     make(chan struct{}, 1),
 	}
+}
+
+// ManifestURL returns the manifest URL currently in use.
+func (u *Updater) ManifestURL() string {
+	if u == nil {
+		return ""
+	}
+	u.srcMu.RLock()
+	defer u.srcMu.RUnlock()
+	return u.manifestURL
+}
+
+// SetUpdateURL replaces the manifest URL at runtime (console settings override
+// the TOML default). When the periodic loop is already running the change takes
+// effect immediately via a provoked check; otherwise it is used by the next
+// start, which the status note spells out.
+func (u *Updater) SetUpdateURL(raw string) {
+	if u == nil {
+		return
+	}
+	raw = strings.TrimSpace(raw)
+	u.srcMu.Lock()
+	changed := u.manifestURL != raw
+	u.manifestURL = raw
+	u.srcMu.Unlock()
+	if !changed {
+		return
+	}
+	u.runMu.Lock()
+	running := u.cancel != nil
+	u.runMu.Unlock()
+	u.updateStatus(func(s *Status) {
+		s.CheckURL = raw
+		s.LastError = ""
+		switch {
+		case raw == "":
+			s.State = StateIdle
+			s.Note = "auto-update disabled (update_url is empty)"
+		case !running:
+			s.Note = "update_url 已保存，将在 pierced 重启后生效"
+		default:
+			s.Note = ""
+		}
+	})
+	if running && raw != "" {
+		u.TriggerCheck()
+	}
+}
+
+// SetUpdateDir replaces the self-hosted release directory at runtime.
+func (u *Updater) SetUpdateDir(dir string) {
+	if u == nil {
+		return
+	}
+	u.srcMu.Lock()
+	u.updateDir = strings.TrimSpace(dir)
+	u.srcMu.Unlock()
+}
+
+// UpdateDir returns the self-hosted release directory currently in use.
+func (u *Updater) UpdateDir() string {
+	if u == nil {
+		return ""
+	}
+	u.srcMu.RLock()
+	defer u.srcMu.RUnlock()
+	return u.updateDir
 }
 
 // TriggerCheck requests an immediate manifest check. It never blocks: repeated
@@ -175,7 +253,7 @@ func (u *Updater) Subscribe() (<-chan Status, func()) {
 func (u *Updater) updateStatus(fn func(*Status)) Status {
 	u.mu.Lock()
 	fn(&u.status)
-	u.status.CheckURL = u.opts.URL
+	u.status.CheckURL = u.ManifestURL()
 	st := u.status
 	subs := make([]chan Status, 0, len(u.subs))
 	for ch := range u.subs {
@@ -198,7 +276,7 @@ func (u *Updater) Start(parent context.Context) {
 		u.runMu.Unlock()
 		return
 	}
-	if u.opts.URL == "" {
+	if u.ManifestURL() == "" {
 		u.updateStatus(func(s *Status) {
 			s.State = StateIdle
 			s.CurrentVersion = u.opts.CurrentVersion
@@ -261,7 +339,7 @@ func (u *Updater) run(ctx context.Context) {
 // CheckOnce performs one manifest check and, if a newer target exists,
 // downloads/verifies/installs/restarts with rollback on failure.
 func (u *Updater) CheckOnce(ctx context.Context) {
-	if u.opts.URL == "" {
+	if u.ManifestURL() == "" {
 		u.updateStatus(func(s *Status) {
 			s.State = StateIdle
 			s.CheckURL = ""
@@ -273,15 +351,15 @@ func (u *Updater) CheckOnce(ctx context.Context) {
 	prev := u.Status()
 	u.updateStatus(func(s *Status) {
 		s.State = StateChecking
-		s.CheckURL = u.opts.URL
+		s.CheckURL = u.ManifestURL()
 		s.LastError = ""
 		s.Note = ""
 	})
-	u.log.Info("checking for updates", "url", u.opts.URL, "current_version", prev.CurrentVersion)
+	u.log.Info("checking for updates", "url", u.ManifestURL(), "current_version", prev.CurrentVersion)
 
 	manifest, err := u.fetchManifest(ctx)
 	if err != nil {
-		u.log.Warn("update check failed", "url", u.opts.URL, "err", err)
+		u.log.Warn("update check failed", "url", u.ManifestURL(), "err", err)
 		u.updateStatus(func(s *Status) {
 			if prev.State != "" && prev.State != StateChecking {
 				s.State = prev.State

@@ -89,6 +89,8 @@ func renderDefaultConfig(c *Config) string {
 		{"update_timeout_sec", intv(c.UpdateTimeoutSec), "清单拉取/下载/校验超时（秒）"},
 		{"update_keep_backups", intv(c.UpdateKeepBackups), "保留上一版 .bak 的个数，默认 1 以便回滚"},
 		{"update_check_insecure", bool(c.UpdateCheckInsecure), "true 时跳过清单/下载的 TLS 校验（仅自签内网测试用）"},
+		{"update_dir", str(c.UpdateDir), "自托管更新包目录：把 pierce-client-<版本>-<target>.tar.gz 放进来，客户端直接从本服务下载；相对路径按本配置文件所在目录解析（默认 ./update，留空则关闭自托管）"},
+		{"update_base_url", str(c.UpdateBaseURL), "本服务对外基础 URL（如 https://pierce.example.com），用于拼自托管下载地址；留空则按请求的 scheme+Host 自动推导"},
 	}
 
 	for i, l := range lines {

@@ -3413,3 +3413,196 @@ table.data-table tbody tr:hover {
     animation: none;
   }
 }
+
+/* ------------------------- 日志页 ------------------------- */
+
+.log-filter .seg-btn {
+  min-width: 0;
+  padding: 5px 10px;
+  font-size: 11px;
+  letter-spacing: 0;
+}
+
+.log-auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.log-banner {
+  padding: 12px 14px 0;
+}
+
+.log-view {
+  height: min(62vh, 620px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 6px 14px 10px;
+  background: #080d14;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.log-row {
+  display: grid;
+  grid-template-columns: auto auto auto minmax(0, 1fr);
+  align-items: start;
+  gap: 4px 10px;
+  padding: 6px 0;
+  border-bottom: 1px dashed rgba(28, 39, 53, 0.75);
+}
+
+.log-row:last-child {
+  border-bottom: none;
+}
+
+.log-time {
+  color: var(--text-faint);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  padding-top: 1px;
+}
+
+.log-level {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 42px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.log-level--debug {
+  color: #8b98a9;
+  border-color: rgba(148, 163, 184, 0.3);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.log-level--info {
+  color: #b6d8ff;
+  border-color: rgba(77, 159, 255, 0.35);
+  background: rgba(77, 159, 255, 0.13);
+}
+
+.log-level--warn {
+  color: #fcd57a;
+  border-color: rgba(251, 191, 36, 0.35);
+  background: var(--warn-soft);
+}
+
+.log-level--error {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.38);
+  background: var(--danger-soft);
+}
+
+.log-source {
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-faint);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.log-source--out {
+  color: #86efdc;
+  border-color: rgba(45, 212, 191, 0.28);
+  background: rgba(45, 212, 191, 0.08);
+}
+
+.log-source--err {
+  color: #fdba74;
+  border-color: rgba(251, 146, 60, 0.3);
+  background: rgba(251, 146, 60, 0.08);
+}
+
+.log-msg {
+  min-width: 0;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.log-row--error .log-msg {
+  color: #fecaca;
+}
+
+.log-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 220px;
+  padding: 32px 16px;
+  color: var(--text-faint);
+  font-size: 13px;
+  text-align: center;
+}
+
+.log-empty-sub {
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+
+@media (max-width: 620px) {
+  .log-row {
+    grid-template-columns: auto auto minmax(0, 1fr);
+    row-gap: 3px;
+  }
+
+  .log-msg {
+    grid-column: 1 / -1;
+  }
+
+  .log-view {
+    height: min(58vh, 520px);
+    padding: 6px 10px 10px;
+  }
+}
+
+/* 隧道行内端口错误标签与概览「配置生效」行 */
+.tunnel-status-cell {
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.tunnel-port-err {
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.kv-apply {
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.kv-apply b {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.kv-apply b.is-err {
+  color: #fca5a5;
+}

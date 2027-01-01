@@ -3,6 +3,7 @@ import { ApiError } from './errors';
 import type {
   Cert,
   Client,
+  LogLine,
   Overview,
   SeriesPoint,
   Settings,
@@ -40,6 +41,9 @@ const DEFAULT_SETTINGS: Settings = {
   http_idle_per_tunnel: 32,
   port_range: '',
   heartbeat_sec: 15,
+  update_dir: './update',
+  update_base_url: '',
+  update_url: 'https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json',
 };
 
 interface MockState {
@@ -365,6 +369,13 @@ export function mockOverview(): Overview {
           return { addr, role: 'public' as const, listening: true, error: '' };
         }),
       ],
+      apply: {
+        ok: true,
+        pending: false,
+        error: '',
+        port_errors: { db: '端口 3306 被占用，已保留旧监听' },
+        at: now(),
+      },
       relay: {
         // 本机内核/环境不满足 splice，统一走用户态 copy；pipe 容量 8 KiB
         splice_enabled: false,
@@ -446,6 +457,63 @@ function startMockClientUpdate(client: Client) {
   }, 2200);
 }
 
+// ---------- 日志 mock（带不同级别/来源，轮询时周期性追加新行，便于看自动滚动） ----------
+
+let mockLogs: LogLine[] = [];
+let mockLogLastAt = 0;
+let mockLogSeq = 0;
+
+const MOCK_LOG_TEMPLATES: { level: LogLine['level']; source: string; msg: string }[] = [
+  { level: 'debug', source: 'pierced', msg: 'config snapshot refreshed: 2 entries, 4 clients' },
+  { level: 'info', source: 'pierced', msg: 'apply ok: tunnel table updated, 2 entries listening' },
+  { level: 'info', source: 'rust.stdout', msg: 'pierce-server: accept loop running on 0.0.0.0:5000' },
+  { level: 'debug', source: 'rust.stdout', msg: 'pool refill: client=home idle=3 target=32' },
+  { level: 'warn', source: 'pierced', msg: 'public entry 0.0.0.0:443 bind_failed: address already in use' },
+  { level: 'info', source: 'rust.stdout', msg: 'client home connected from 203.0.113.24:51422' },
+  { level: 'error', source: 'rust.stderr', msg: 'tunnel web1: upstream dial 127.0.0.1:8080 failed: connection refused' },
+  { level: 'warn', source: 'rust.stderr', msg: 'tls handshake took 820ms, slow client?' },
+  { level: 'info', source: 'pierced', msg: 'client update requested: home → v1.5.0' },
+  { level: 'debug', source: 'pierced', msg: 'sse subscriber connected: /api/events' },
+];
+
+function initMockLogs() {
+  const t = now();
+  const seeds: { level: LogLine['level']; source: string; msg: string }[] = [
+    { level: 'info', source: 'pierced', msg: 'pierced started, console listening on :8080' },
+    { level: 'info', source: 'rust.stdout', msg: 'pierce-server: listening on 0.0.0.0:5000' },
+    { level: 'info', source: 'rust.stdout', msg: 'pierce-server: public entries 0.0.0.0:80 ready, 0.0.0.0:443 bind_failed' },
+    { level: 'warn', source: 'pierced', msg: 'public entry 0.0.0.0:443 bind_failed: address already in use' },
+    { level: 'debug', source: 'pierced', msg: 'config loaded: 2 tunnel_listen, 2 public_listen, 4 clients' },
+    { level: 'info', source: 'rust.stdout', msg: 'client home connected from 203.0.113.24:51422' },
+    { level: 'info', source: 'rust.stdout', msg: 'client studio-mac connected from 198.51.100.18:49312' },
+    { level: 'info', source: 'pierced', msg: 'tunnel web1 ready: https://app.example.com → 127.0.0.1:8080' },
+    { level: 'warn', source: 'rust.stderr', msg: 'tunnel ssh: slow upstream handshake 1.4s' },
+    { level: 'debug', source: 'rust.stdout', msg: 'http pool: api reused 12 idle connections' },
+    { level: 'error', source: 'rust.stderr', msg: 'tunnel web1: upstream dial 127.0.0.1:8080 failed: connection refused' },
+    { level: 'info', source: 'pierced', msg: 'version check: current v1.0.0, latest v1.1.0' },
+  ];
+  // 补足到 30 行，保证默认就有滚动条，便于观察自动滚动
+  while (seeds.length < 30) {
+    const tpl = MOCK_LOG_TEMPLATES[seeds.length % MOCK_LOG_TEMPLATES.length];
+    seeds.push(tpl);
+  }
+  mockLogs = seeds.map((x, i) => ({ ts: t - (seeds.length - i) * 3, ...x }));
+  mockLogLastAt = t;
+  mockLogSeq = 0;
+}
+
+function ensureMockLogs() {
+  if (mockLogs.length === 0) initMockLogs();
+  // 每 2 秒追加一条，模拟实时日志流
+  const t = now();
+  if (t - mockLogLastAt >= 2) {
+    const tpl = MOCK_LOG_TEMPLATES[mockLogSeq % MOCK_LOG_TEMPLATES.length];
+    mockLogSeq += 1;
+    mockLogLastAt = t;
+    mockLogs = [...mockLogs.slice(-299), { ts: t, ...tpl }];
+  }
+}
+
 export function mockRequest<T>(method: string, rawPath: string, input?: unknown): T {
   const path = rawPath.split('?')[0].replace(/\/+$/, '') || '/';
   const m = method.toUpperCase();
@@ -460,6 +528,23 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
   if (m === 'GET' && path === '/api/overview') return mockOverview() as T;
   if (m === 'GET' && path === '/api/health') return { ok: true } as T;
   if (m === 'GET' && path === '/api/version') return { version: { ...state.version } } as T;
+
+  if (m === 'GET' && path === '/api/logs') {
+    ensureMockLogs();
+    const qs = rawPath.includes('?') ? rawPath.slice(rawPath.indexOf('?') + 1) : '';
+    const params = new URLSearchParams(qs);
+    const level = params.get('level') ?? '';
+    const since = Number(params.get('since') ?? '0');
+    const limitRaw = Number(params.get('limit') ?? '300');
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 300;
+    let lines = mockLogs.filter((l) => {
+      if (level && level !== 'all' && l.level !== level) return false;
+      if (Number.isFinite(since) && since > 0 && l.ts <= since) return false;
+      return true;
+    });
+    lines = lines.slice(-limit);
+    return { lines: clone(lines) } as T;
+  }
 
   if (m === 'POST' && path === '/api/version/check') {
     // 演示：立刻置 checking，1.2s 后回到 idle（真实后端会随后经 SSE 推送最终状态）
@@ -697,4 +782,7 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
 
 export function resetMock() {
   state = createState();
+  mockLogs = [];
+  mockLogLastAt = 0;
+  mockLogSeq = 0;
 }

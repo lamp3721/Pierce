@@ -25,7 +25,14 @@ const (
 	shutdownGrace   = 3 * time.Second
 )
 
-var errProcessExited = errors.New("rust process exited")
+// applyAckTimeout bounds how long Apply waits for the data plane's apply
+// acknowledgement. A variable so tests can shorten it.
+var applyAckTimeout = 3 * time.Second
+
+var (
+	errProcessExited = errors.New("rust process exited")
+	errConnLost      = errors.New("control connection lost before the data plane acknowledged apply")
+)
 
 // Options configures a Supervisor.
 type Options struct {
@@ -50,17 +57,24 @@ type Supervisor struct {
 	shutdownSent bool
 	applyAck     bool
 	connSeq      uint64
-	currentCmd   *exec.Cmd
-	portErrors   map[string]string
-	snapshot     StatsSnapshot
-	series       []SeriesPoint
-	prevRx       int64
-	prevTx       int64
-	prevReqs     int64
-	prevTs       int64
-	hasPrev      bool
-	lastRxBps    int64
-	lastTxBps    int64
+	// needsApply is the dirty flag: the persisted config has not been
+	// acknowledged by the data plane (offline apply, timeout or rejection).
+	// The next connection always replays the full config, which clears it.
+	needsApply bool
+	applyWait  chan error
+	applyErr   string
+	applyAt    int64
+	currentCmd *exec.Cmd
+	portErrors map[string]string
+	snapshot   StatsSnapshot
+	series     []SeriesPoint
+	prevRx     int64
+	prevTx     int64
+	prevReqs   int64
+	prevTs     int64
+	hasPrev    bool
+	lastRxBps  int64
+	lastTxBps  int64
 
 	writeMu sync.Mutex
 	applyMu sync.Mutex
@@ -225,16 +239,99 @@ func (s *Supervisor) waitReady(ctx context.Context, afterSeq uint64, timeout tim
 	}
 }
 
-// Apply pushes the current full ServerConfig to the data plane. It is a no-op
-// while the data plane is offline.
+// Apply pushes the current full ServerConfig to the data plane and waits for
+// its acknowledgement. While the data plane is offline it only marks the
+// configuration dirty: that is still not an error (the config is persisted and
+// replayed on the next connection).
 func (s *Supervisor) Apply() error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	conn := s.currentConn()
 	if conn == nil {
+		s.mu.Lock()
+		s.needsApply = true
+		s.mu.Unlock()
 		return nil
 	}
-	return s.sendApply(conn)
+	return s.applyAndWait(conn)
+}
+
+// applyAndWait sends the full config on conn and blocks until the data plane
+// answers op=apply, the connection drops, or applyAckTimeout expires. Any
+// failure marks the configuration dirty so the next connection replays it.
+// Callers must hold applyMu.
+func (s *Supervisor) applyAndWait(conn net.Conn) error {
+	done := make(chan error, 1)
+	s.mu.Lock()
+	s.applyWait = done
+	s.mu.Unlock()
+
+	err := s.sendApply(conn)
+	if err != nil {
+		s.clearApplyWait(done)
+		s.recordApply(err)
+		return err
+	}
+	select {
+	case err = <-done:
+	case <-time.After(applyAckTimeout):
+		s.clearApplyWait(done)
+		err = fmt.Errorf("data plane did not acknowledge apply within %s", applyAckTimeout)
+	}
+	s.recordApply(err)
+	return err
+}
+
+func (s *Supervisor) clearApplyWait(done chan error) {
+	s.mu.Lock()
+	if s.applyWait == done {
+		s.applyWait = nil
+	}
+	s.mu.Unlock()
+}
+
+// recordApply stores the last apply outcome for GET /api/overview
+// (server.apply) and keeps the dirty flag in sync.
+func (s *Supervisor) recordApply(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.applyAt = time.Now().Unix()
+	if err != nil {
+		s.applyErr = err.Error()
+		s.needsApply = true
+		return
+	}
+	s.applyErr = ""
+	s.needsApply = false
+}
+
+// applyStatusLocked renders the last apply outcome for the overview snapshot.
+func (s *Supervisor) applyStatusLocked() ApplyStatus {
+	portErrors := make(map[string]string, len(s.portErrors))
+	for name, msg := range s.portErrors {
+		portErrors[name] = msg
+	}
+	return ApplyStatus{
+		Ok:         s.applyErr == "",
+		Pending:    s.needsApply,
+		Error:      s.applyErr,
+		PortErrors: portErrors,
+		At:         s.applyAt,
+	}
+}
+
+// failApplyWaitLocked wakes a pending Apply when the control connection goes
+// away mid-apply, so the caller learns immediately instead of timing out.
+func (s *Supervisor) failApplyWaitLocked() {
+	if s.applyWait == nil {
+		return
+	}
+	waiter := s.applyWait
+	s.applyWait = nil
+	select {
+	case waiter <- errConnLost:
+	default:
+	}
 }
 
 func (s *Supervisor) currentConn() net.Conn {
@@ -286,6 +383,7 @@ func (s *Supervisor) State() State {
 		RxBps:     s.lastRxBps,
 		TxBps:     s.lastTxBps,
 		Connected: s.connected,
+		Apply:     s.applyStatusLocked(),
 		Series:    make([]SeriesPoint, len(s.series)),
 	}
 	copy(st.Series, s.series)
@@ -461,6 +559,7 @@ func (s *Supervisor) detach(conn net.Conn) {
 		s.conn = nil
 		s.connected = false
 		s.applyAck = false
+		s.failApplyWaitLocked()
 		s.offlineLocked()
 		s.lastRxBps = 0
 		s.lastTxBps = 0
@@ -474,6 +573,7 @@ func (s *Supervisor) markOffline() {
 	s.mu.Lock()
 	s.connected = false
 	s.applyAck = false
+	s.failApplyWaitLocked()
 	s.offlineLocked()
 	s.lastRxBps = 0
 	s.lastTxBps = 0
@@ -528,6 +628,7 @@ func (s *Supervisor) stopGeneration(gen *generation) {
 		s.conn = nil
 	}
 	s.connected = false
+	s.failApplyWaitLocked()
 	s.mu.Unlock()
 
 	if gen.hasExited() {
@@ -560,6 +661,12 @@ func (s *Supervisor) onConnected(conn net.Conn) {
 	s.applyMu.Unlock()
 	if err != nil {
 		s.log.Error("initial apply failed", "err", err)
+	} else {
+		// A fresh connection always receives the full config, so a config
+		// dropped while the data plane was offline counts as replayed.
+		s.mu.Lock()
+		s.needsApply = false
+		s.mu.Unlock()
 	}
 	// Ask for an immediate stats snapshot in addition to the 2s pushes.
 	if err := s.writeLine(conn, map[string]any{"op": "stats"}); err != nil {
@@ -676,22 +783,57 @@ func (s *Supervisor) handleLine(line string) {
 			s.handleStats(*m.Stats)
 		}
 	}
-	if m.Op == "apply" && (m.Ok == nil || *m.Ok) {
-		s.setPortErrors(m.PortErrors)
-		s.mu.Lock()
-		s.applyAck = true
-		s.mu.Unlock()
-		for name, msg := range m.PortErrors {
-			s.log.Warn("tunnel port bind error", "tunnel", name, "error", msg)
-		}
-	}
-	if m.Ok != nil && !*m.Ok {
+	if m.Op == "apply" {
+		s.handleApplyAck(m)
+	} else if m.Ok != nil && !*m.Ok {
 		code, msg := "error", ""
 		if m.Error != nil {
 			code, msg = m.Error.Code, m.Error.Message
 		}
 		s.log.Warn("rust control op failed", "op", m.Op, "code", code, "message", msg)
 	}
+}
+
+// handleApplyAck resolves a pending Apply with the data plane's answer and
+// records the outcome for GET /api/overview (server.apply).
+func (s *Supervisor) handleApplyAck(m inboundMessage) {
+	if m.Ok == nil || *m.Ok {
+		s.setPortErrors(m.PortErrors)
+		s.mu.Lock()
+		s.applyAck = true
+		waiter := s.applyWait
+		s.applyWait = nil
+		s.mu.Unlock()
+		if waiter != nil {
+			select {
+			case waiter <- nil:
+			default:
+			}
+		}
+		for name, msg := range m.PortErrors {
+			s.log.Warn("tunnel port bind error", "tunnel", name, "error", msg)
+		}
+		return
+	}
+	code, msg := "error", ""
+	if m.Error != nil {
+		code, msg = m.Error.Code, m.Error.Message
+	}
+	s.log.Warn("rust control op failed", "op", m.Op, "code", code, "message", msg)
+	s.mu.Lock()
+	waiter := s.applyWait
+	s.applyWait = nil
+	s.mu.Unlock()
+	err := fmt.Errorf("data plane rejected apply: %s: %s", code, msg)
+	if waiter != nil {
+		select {
+		case waiter <- err:
+		default:
+		}
+		return
+	}
+	// No caller is waiting (e.g. the initial apply on connect).
+	s.recordApply(err)
 }
 
 func (s *Supervisor) setPortErrors(in map[string]string) {

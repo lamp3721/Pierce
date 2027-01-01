@@ -340,6 +340,9 @@ func TestApplySendsLatestProviderConfig(t *testing.T) {
 	if op := next(); op["op"] != "stats" {
 		t.Fatalf("onConnected second op = %v, want stats", op["op"])
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = s.readLoop(ctx, client, nil) }()
 
 	// Settings changed in SQLite -> provider returns new values -> Apply pushes them.
 	current.TunnelListen = []string{"127.0.0.1:15000"}
@@ -349,13 +352,7 @@ func TestApplySendsLatestProviderConfig(t *testing.T) {
 	current.PoolMax = 192
 	current.HTTPIdlePerTunnel = 48
 	current.HeartbeatSec = 20
-	if err := s.Apply(); err != nil {
-		t.Fatalf("apply: %v", err)
-	}
-	line := next()
-	if line["op"] != "apply" {
-		t.Fatalf("apply op = %v", line["op"])
-	}
+	line := applyWithAck(t, s, server, next)
 	cfg, ok := line["config"].(map[string]any)
 	if !ok {
 		t.Fatalf("apply missing config: %v", line)
@@ -384,6 +381,35 @@ func TestSpawnArgsHaveNoServerSubcommand(t *testing.T) {
 			t.Fatalf("argv must not contain the removed 'server' subcommand: %v", args)
 		}
 	}
+}
+
+// ackApply replies to an apply op the way the real data plane does.
+func ackApply(t *testing.T, conn net.Conn) {
+	t.Helper()
+	if _, err := conn.Write([]byte("{\"ok\":true,\"op\":\"apply\"}\n")); err != nil {
+		t.Fatalf("write apply ack: %v", err)
+	}
+}
+
+// applyWithAck runs Apply, reads the op it sent and acknowledges it.
+func applyWithAck(t *testing.T, s *Supervisor, dataConn net.Conn, next func() map[string]any) map[string]any {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- s.Apply() }()
+	line := next()
+	if line["op"] != "apply" {
+		t.Fatalf("apply op = %v, want apply", line["op"])
+	}
+	ackApply(t, dataConn)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Apply did not return after ack")
+	}
+	return line
 }
 
 func waitFor(t *testing.T, cond func() bool) {

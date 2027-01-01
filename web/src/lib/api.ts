@@ -6,6 +6,7 @@ import type {
   Client,
   ClientUpdateResult,
   LoginResponse,
+  LogsResponse,
   Overview,
   Settings,
   Tunnel,
@@ -117,7 +118,17 @@ export async function request<T>(method: string, path: string, body?: unknown): 
   }
 
   if (!res.ok) {
-    throw new ApiError(res.status, errBody?.code ?? `http_${res.status}`, errBody?.message || res.statusText || '请求失败');
+    const code = errBody?.code ?? `http_${res.status}`;
+    const rawMsg = errBody?.message || res.statusText || '请求失败';
+    // 写接口已落库但数据面未确认生效：给出可操作的中文说明，不吞成「保存失败」
+    if ((res.status === 502 || res.status === 500) && code === 'apply_failed') {
+      throw new ApiError(
+        res.status,
+        code,
+        `已保存到数据库，但数据面未确认生效：${rawMsg}，请稍后重试或查看日志页`,
+      );
+    }
+    throw new ApiError(res.status, code, rawMsg);
   }
   return data as T;
 }
@@ -156,6 +167,15 @@ export const api = {
 
   version: () => request<{ version: VersionInfo }>('GET', '/api/version'),
   checkVersion: () => request<CheckVersionResult>('POST', '/api/version/check'),
+
+  logs: (params?: { limit?: number; level?: string; since?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.limit != null) q.set('limit', String(params.limit));
+    if (params?.level && params.level !== 'all') q.set('level', params.level);
+    if (params?.since != null && params.since > 0) q.set('since', String(params.since));
+    const qs = q.toString();
+    return request<LogsResponse>('GET', `/api/logs${qs ? `?${qs}` : ''}`);
+  },
 
   certs: () => request<{ certs: Cert[] }>('GET', '/api/certs'),
   createCert: (domain: string, cert_pem: string, key_pem: string) =>

@@ -7,10 +7,21 @@ import (
 
 	"pierce/pierced/internal/auth"
 	"pierce/pierced/internal/config"
+	"pierce/pierced/internal/logstore"
 	"pierce/pierced/internal/store"
 	"pierce/pierced/internal/supervisor"
 	"pierce/pierced/internal/updater"
 )
+
+// Supervisor is the data-plane control seam used by the API. The real
+// implementation is *supervisor.Supervisor; tests substitute a fake to exercise
+// apply failures.
+type Supervisor interface {
+	// Apply pushes the persisted config and waits for the data-plane ack.
+	Apply() error
+	// State returns the latest runtime snapshot.
+	State() supervisor.State
+}
 
 // Server wires the REST API handlers to the store, auth manager and
 // supervisor.
@@ -18,15 +29,16 @@ type Server struct {
 	cfg           *config.Config
 	store         *store.Store
 	auth          *auth.Manager
-	sup           *supervisor.Supervisor
+	sup           Supervisor
 	updater       *updater.Updater
 	clientUpdates *supervisor.ClientUpdateStore
+	logs          *logstore.Ring
 	log           *slog.Logger
 	webDir        string
 }
 
 // New creates an API server.
-func New(cfg *config.Config, st *store.Store, am *auth.Manager, sup *supervisor.Supervisor, log *slog.Logger) *Server {
+func New(cfg *config.Config, st *store.Store, am *auth.Manager, sup Supervisor, log *slog.Logger) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -40,6 +52,7 @@ func New(cfg *config.Config, st *store.Store, am *auth.Manager, sup *supervisor.
 		auth:          am,
 		sup:           sup,
 		clientUpdates: supervisor.NewClientUpdateStore(),
+		logs:          logstore.New(logstore.DefaultSize),
 		log:           log,
 		webDir:        webDir,
 	}
@@ -60,6 +73,10 @@ func (s *Server) Handler() http.Handler {
 	root := http.NewServeMux()
 	root.HandleFunc("GET /api/health", s.handleHealth)
 	root.HandleFunc("POST /api/auth/login", s.handleLogin)
+	// Self-hosted release archives: clients download without a JWT, so these
+	// live on the public root next to the console.
+	root.HandleFunc("GET /update/manifest.json", s.handleUpdateManifest)
+	root.HandleFunc("GET /update/{path...}", s.handleUpdateFile)
 
 	protected := http.NewServeMux()
 	protected.HandleFunc("GET /api/auth/me", s.handleMe)
@@ -81,6 +98,8 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("DELETE /api/certs/{id}", s.handleDeleteCert)
 	protected.HandleFunc("GET /api/settings", s.handleGetSettings)
 	protected.HandleFunc("PUT /api/settings", s.handlePutSettings)
+	protected.HandleFunc("GET /api/logs", s.handleLogs)
+	protected.HandleFunc("GET /api/logs/follow", s.handleLogsFollow)
 	protected.HandleFunc("GET /api/version", s.handleVersion)
 	protected.HandleFunc("POST /api/version/check", s.handleVersionCheck)
 	protected.HandleFunc("GET /api/events", s.handleEvents)
@@ -108,15 +127,28 @@ func (s *Server) supervisorState() supervisor.State {
 	return s.sup.State()
 }
 
-// applyConfig pushes the latest persisted configuration to the data plane.
-// Failures are logged; the request has already been committed to SQLite.
-func (s *Server) applyConfig() {
+// applyConfig pushes the latest persisted configuration to the data plane and
+// reports whether the data plane acknowledged it. It is not an error for the
+// data plane to be offline: the config is persisted and replayed on connect.
+func (s *Server) applyConfig() error {
 	if s.sup == nil {
-		return
+		return nil
 	}
-	if err := s.sup.Apply(); err != nil {
-		s.log.Warn("apply config to data plane failed", "err", err)
+	return s.sup.Apply()
+}
+
+// applyOrFail applies the current config and, when the data plane did not
+// acknowledge it, writes 502 apply_failed and returns false. The write has
+// already been committed to SQLite, which the message states explicitly.
+func (s *Server) applyOrFail(w http.ResponseWriter) bool {
+	err := s.applyConfig()
+	if err == nil {
+		return true
 	}
+	s.log.Error("apply config to data plane failed", "err", err)
+	writeError(w, http.StatusBadGateway, "apply_failed",
+		"配置已保存，但数据面未确认生效："+err.Error())
+	return false
 }
 
 // effectivePortRange returns the effective allowed bind_port range

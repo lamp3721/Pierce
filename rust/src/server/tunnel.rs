@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::BytesMut;
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -22,9 +23,7 @@ use crate::util::{now_ms, rand_u64, random_hex16};
 
 /// Handshake must complete within this long (§10 ruling 5).
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
-/// Idle work connection: keep-alive PING after 55s, close after 90s (§1.2.5).
-const IDLE_PING_MS: u64 = 55_000;
-const IDLE_MAX_MS: u64 = 90_000;
+
 async fn reject<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, code: &str, message: &str) {
     let frame = Frame::json(
         FrameType::HelloErr,
@@ -225,39 +224,15 @@ fn apply_client_stats(state: &ServerState, client_id: &str, payload: &StatsPaylo
 enum WorkEvent {
     Cmd(Option<WorkCmd>),
     Frame(Result<Frame, crate::proto::ProtoError>),
-    Tick,
 }
 
-/// Before handing a raw socket to the gateway, make sure no PONG is still in
-/// flight (a PONG arriving after handover would be forwarded as payload).
-async fn drain_pending_pong(
-    reader: &mut FrameReader<ReadHalf<Box<dyn Stream>>>,
-    wr: &mut WriteHalf<Box<dyn Stream>>,
-    outstanding: &mut bool,
-) {
-    if !*outstanding {
-        return;
-    }
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
-    while *outstanding {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        match timeout(remaining, reader.read_frame()).await {
-            Ok(Ok(f)) if f.typ == FrameType::Pong => *outstanding = false,
-            Ok(Ok(f)) if f.typ == FrameType::Ping => {
-                let _ = write_frame(wr, &Frame::pong(&f.payload)).await;
-            }
-            Ok(Ok(_)) => {}
-            _ => break,
-        }
-    }
-    *outstanding = false;
-}
+/// Cap on the raw bytes a bound-direct socket may buffer before handover.
+/// Past this we stop reading (the relay continues after `Take`) so a peer that
+/// floods before the first browser connection cannot grow memory without bound.
+const BOUND_LEFTOVER_MAX: usize = 64 * 1024;
 
 async fn run_pool_work(
-    mut reader: FrameReader<ReadHalf<Box<dyn Stream>>>,
+    reader: FrameReader<ReadHalf<Box<dyn Stream>>>,
     mut wr: WriteHalf<Box<dyn Stream>>,
     state: Arc<ServerState>,
     _active: Arc<ActiveConfig>,
@@ -269,89 +244,126 @@ async fn run_pool_work(
     if write_frame(&mut wr, &hello_ok).await.is_err() {
         return;
     }
-    let (work_id, mut cmd_rx) = state.pool.register_work(&client_id, bound.clone());
-    tracing::debug!(client = %client_id, work_id, bound = ?bound, "work connection in pool");
+    let (work_id, cmd_rx) = state.pool.register_work(&client_id, bound.clone());
+    match &bound {
+        Some(tunnel) => tracing::debug!(
+            client = %client_id, work_id, tunnel = %tunnel,
+            "bound-direct work connection in pool"
+        ),
+        None => tracing::debug!(client = %client_id, work_id, "work connection in pool"),
+    }
 
-    let mut last_activity = now_ms();
-    let mut last_ping = 0u64;
-    let mut ping_outstanding = false;
-    let mut ticker = tokio::time::interval(Duration::from_secs(5));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    match bound {
+        // Bound direct: HELLO_OK is the last frame. The socket is raw bytes
+        // from here on, so the pool monitors EOF/errors with a plain read and
+        // hands the bytes + socket to the gateway on Take.
+        Some(_) => run_bound_work(reader, wr, state, client_id, work_id, cmd_rx).await,
+        // Multi-tunnel: still frame-coded until ATTACH is written.
+        None => run_attach_work(reader, wr, state, client_id, work_id, cmd_rx).await,
+    }
+}
+
+/// Bound-direct pool entry: no frames, no idle heartbeat. Read raw bytes into a
+/// bounded leftover buffer only to notice EOF/errors; hand everything over on
+/// `Take`. TCP keepalive on the socket keeps the path alive while it waits.
+async fn run_bound_work(
+    reader: FrameReader<ReadHalf<Box<dyn Stream>>>,
+    wr: WriteHalf<Box<dyn Stream>>,
+    state: Arc<ServerState>,
+    client_id: String,
+    work_id: u64,
+    mut cmd_rx: mpsc::UnboundedReceiver<WorkCmd>,
+) {
+    use tokio::io::AsyncReadExt;
+    // Keep any bytes the HELLO FrameReader already buffered: they are payload.
+    let (mut rd, hello_leftover) = reader.into_parts();
+    let mut leftover = BytesMut::from(&hello_leftover[..]);
+    let mut keep_reading = leftover.len() < BOUND_LEFTOVER_MAX;
+    let mut buf = vec![0u8; 16 * 1024];
     let mut handoff: Option<oneshot::Sender<RawWorkConn>> = None;
 
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => match cmd {
+                Some(WorkCmd::Take { reply }) => {
+                    tracing::debug!(client = %client_id, work_id, "direct handover");
+                    handoff = Some(reply);
+                    break;
+                }
+                Some(WorkCmd::Attach { .. }) => {
+                    tracing::warn!(client = %client_id, work_id,
+                        "ATTACH on a bound-direct socket, closing");
+                    break;
+                }
+                Some(WorkCmd::Close) | None => break,
+            },
+            r = async {
+                if keep_reading {
+                    rd.read(&mut buf).await
+                } else {
+                    std::future::pending().await
+                }
+            } => match r {
+                Ok(0) => {
+                    tracing::debug!(client = %client_id, work_id,
+                        "bound work socket closed while idle in the pool");
+                    break;
+                }
+                Ok(n) => {
+                    leftover.extend_from_slice(&buf[..n]);
+                    if leftover.len() >= BOUND_LEFTOVER_MAX {
+                        keep_reading = false;
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(client = %client_id, work_id, error = %e,
+                        "bound work socket read failed");
+                    break;
+                }
+            },
+        }
+    }
+
+    if let Some(reply) = handoff {
+        let io = rd.unsplit(wr);
+        tracing::debug!(client = %client_id, work_id, leftover = leftover.len(),
+            "bound-direct handover");
+        let _ = reply.send(RawWorkConn {
+            io,
+            leftover: leftover.freeze(),
+        });
+        return;
+    }
+    state.pool.work_closed(&client_id, work_id);
+    state.maybe_replenish(&client_id, false);
+}
+
+/// Multi-tunnel pool entry: frame-coded until ATTACH. No PING/PONG and no idle
+/// timeout — transport keepalive is the only liveness mechanism.
+async fn run_attach_work(
+    mut reader: FrameReader<ReadHalf<Box<dyn Stream>>>,
+    mut wr: WriteHalf<Box<dyn Stream>>,
+    state: Arc<ServerState>,
+    client_id: String,
+    work_id: u64,
+    mut cmd_rx: mpsc::UnboundedReceiver<WorkCmd>,
+) {
+    let mut handoff: Option<oneshot::Sender<RawWorkConn>> = None;
     loop {
         let ev = tokio::select! {
             cmd = cmd_rx.recv() => WorkEvent::Cmd(cmd),
             r = reader.read_frame() => WorkEvent::Frame(r),
-            _ = ticker.tick() => WorkEvent::Tick,
         };
         match ev {
-            WorkEvent::Tick => {
-                let idle = now_ms().saturating_sub(last_activity);
-                if idle > IDLE_MAX_MS {
-                    tracing::debug!(client = %client_id, work_id, "idle work connection closed after 90s");
-                    break;
-                }
-                if idle > IDLE_PING_MS && now_ms().saturating_sub(last_ping) > 10_000 {
-                    last_ping = now_ms();
-                    ping_outstanding = true;
-                    if write_frame(&mut wr, &Frame::ping(&rand_u64().to_be_bytes()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-            WorkEvent::Frame(Ok(frame)) => {
-                last_activity = now_ms();
-                match frame.typ {
-                    FrameType::Ping => {
-                        let _ = write_frame(&mut wr, &Frame::pong(&frame.payload)).await;
-                    }
-                    FrameType::Pong => {
-                        ping_outstanding = false;
-                    }
-                    FrameType::GoAway => break,
-                    FrameType::Open
-                    | FrameType::Data
-                    | FrameType::Window
-                    | FrameType::Close
-                    | FrameType::AttachOk
-                    | FrameType::AttachErr
-                    | FrameType::NeedWork => {
-                        tracing::warn!(typ = frame.typ.name(), client = %client_id,
-                            "wrong-mode frame on pool work connection");
-                        let _ = write_frame(
-                            &mut wr,
-                            &Frame::goaway("wrong_mode_frame")
-                                .unwrap_or_else(|_| Frame::empty(FrameType::GoAway)),
-                        )
-                        .await;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            WorkEvent::Frame(Err(_)) => break,
             WorkEvent::Cmd(None) | WorkEvent::Cmd(Some(WorkCmd::Close)) => break,
-            WorkEvent::Cmd(Some(WorkCmd::Ping)) => {
-                if write_frame(&mut wr, &Frame::ping(&rand_u64().to_be_bytes()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            // Bound direct mode: the client already dialed the local target, so
-            // the socket can be handed over with zero frames (§1.2.A).
+            // Defensive: an unbound connection is normally only handed over
+            // after ATTACH.
             WorkEvent::Cmd(Some(WorkCmd::Take { reply })) => {
-                drain_pending_pong(&mut reader, &mut wr, &mut ping_outstanding).await;
-                tracing::debug!(client = %client_id, work_id, "direct handover");
+                tracing::debug!(client = %client_id, work_id,
+                    "direct handover on an unbound work connection");
                 handoff = Some(reply);
                 break;
             }
-            // Multi-tunnel: write ATTACH and hand over at once (optimistic).
             WorkEvent::Cmd(Some(WorkCmd::Attach {
                 tunnel,
                 mode,
@@ -374,22 +386,44 @@ async fn run_pool_work(
                 if write_frame(&mut wr, &frame).await.is_err() {
                     break;
                 }
-                drain_pending_pong(&mut reader, &mut wr, &mut ping_outstanding).await;
-                tracing::debug!(client = %client_id, work_id, tunnel = %tunnel, "optimistic attach");
+                tracing::debug!(client = %client_id, work_id, tunnel = %tunnel,
+                    "optimistic attach");
                 handoff = Some(reply);
                 break;
             }
+            WorkEvent::Frame(Ok(frame)) => match frame.typ {
+                FrameType::GoAway => break,
+                FrameType::Open
+                | FrameType::Data
+                | FrameType::Window
+                | FrameType::Close
+                | FrameType::AttachOk
+                | FrameType::AttachErr
+                | FrameType::NeedWork => {
+                    tracing::warn!(typ = frame.typ.name(), client = %client_id,
+                        "wrong-mode frame on pool work connection");
+                    let _ = write_frame(
+                        &mut wr,
+                        &Frame::goaway("wrong_mode_frame")
+                            .unwrap_or_else(|_| Frame::empty(FrameType::GoAway)),
+                    )
+                    .await;
+                    break;
+                }
+                // PING/PONG are control-connection only now: ignore them here
+                // rather than paying an application-level heartbeat.
+                _ => {}
+            },
+            WorkEvent::Frame(Err(_)) => break,
         }
     }
 
     if let Some(reply) = handoff {
-        // Raw byte mode from here on: hand the whole socket to the gateway.
         let (rd, leftover) = reader.into_parts();
         let io = rd.unsplit(wr);
         let _ = reply.send(RawWorkConn { io, leftover });
         return;
     }
-
     state.pool.work_closed(&client_id, work_id);
     state.maybe_replenish(&client_id, false);
 }

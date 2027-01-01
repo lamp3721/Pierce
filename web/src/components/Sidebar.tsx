@@ -1,5 +1,5 @@
 import { NavLink } from 'react-router-dom';
-import { LayoutDashboard, MonitorSmartphone, ShieldCheck, SlidersHorizontal, Waypoints, Waves } from 'lucide-react';
+import { LayoutDashboard, MonitorSmartphone, ScrollText, ShieldCheck, SlidersHorizontal, Waypoints, Waves } from 'lucide-react';
 
 export const NAV_GROUPS = [
   {
@@ -13,7 +13,10 @@ export const NAV_GROUPS = [
   },
   {
     title: '系统',
-    items: [{ to: '/settings', label: '设置', icon: SlidersHorizontal, end: false }],
+    items: [
+      { to: '/logs', label: '日志', icon: ScrollText, end: false },
+      { to: '/settings', label: '设置', icon: SlidersHorizontal, end: false },
+    ],
   },
 ];
 

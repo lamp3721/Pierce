@@ -135,6 +135,12 @@ export interface Settings {
   http_idle_per_tunnel: number;
   port_range: string;
   heartbeat_sec: number;
+  /** 更新包本地目录（默认 ./update） */
+  update_dir: string;
+  /** 更新资源对外基础 URL；留空按请求自动推导 */
+  update_base_url: string;
+  /** 版本清单 URL；留空 = 只用本机更新包 */
+  update_url: string;
 }
 
 /** 单个入口地址的监听状态（Overview.server.entry[]） */
@@ -159,9 +165,19 @@ export interface RelayStats {
   copy_conns: number;
 }
 
+/** 数据面配置生效状态（Overview.server.apply） */
+export interface ServerApply {
+  ok: boolean;
+  pending: boolean;
+  error: string;
+  port_errors: Record<string, string>;
+  at: number;
+}
+
 export interface OverviewServer {
   uptime_sec: number;
   entry: EntryStatus[];
+  apply?: ServerApply;
   relay: RelayStats;
   clients_online: number;
   clients_total: number;
@@ -219,4 +235,19 @@ export interface ApiErrorBody {
     code: string;
     message: string;
   };
+}
+
+/** 日志级别与来源（GET /api/logs） */
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+export type LogSource = 'pierced' | 'rust.stdout' | 'rust.stderr';
+
+export interface LogLine {
+  ts: number;
+  level: LogLevel;
+  source: LogSource | string;
+  msg: string;
+}
+
+export interface LogsResponse {
+  lines: LogLine[];
 }

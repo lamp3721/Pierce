@@ -18,6 +18,10 @@ const (
 	SettingHTTPIdlePerTunnel = "http_idle_per_tunnel"
 	SettingPortRange         = "port_range"
 	SettingHeartbeatSec      = "heartbeat_sec"
+	// Self-hosted update sources; all three fall back to the TOML defaults.
+	SettingUpdateDir     = "update_dir"
+	SettingUpdateBaseURL = "update_base_url"
+	SettingUpdateURL     = "update_url"
 )
 
 // Removed pre-2.1 entry keys. They are only read to migrate into
@@ -39,6 +43,15 @@ type RuntimeSettings struct {
 	HTTPIdlePerTunnel int
 	PortRange         string
 	HeartbeatSec      int
+	// UpdateDir is the self-hosted release directory (absolute); empty
+	// disables self-hosting.
+	UpdateDir string
+	// UpdateBaseURL is the public root used to build download URLs; empty
+	// derives it from the current request.
+	UpdateBaseURL string
+	// UpdateURL is the release manifest used for server self-updates and for
+	// client updates when no local package exists; empty disables it.
+	UpdateURL string
 }
 
 // AllSettings returns every key/value pair in the settings table.
@@ -193,6 +206,16 @@ func (s *Store) EffectiveSettings(defaults RuntimeSettings) (RuntimeSettings, er
 	if v, ok := vals[SettingPortRange]; ok {
 		out.PortRange = v
 	}
+	// A stored empty value is meaningful here: it disables the source instead
+	// of falling back to the TOML default.
+	stringVal := func(key string, dst *string) {
+		if v, ok := vals[key]; ok {
+			*dst = strings.TrimSpace(v)
+		}
+	}
+	stringVal(SettingUpdateDir, &out.UpdateDir)
+	stringVal(SettingUpdateBaseURL, &out.UpdateBaseURL)
+	stringVal(SettingUpdateURL, &out.UpdateURL)
 	parseInt := func(key string, dst *int) error {
 		v, ok := vals[key]
 		if !ok {

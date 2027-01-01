@@ -96,7 +96,9 @@ func (s *Server) handleCreateCert(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to save certificate")
 		return
 	}
-	s.applyConfig()
+	if !s.applyOrFail(w) {
+		return
+	}
 	writeJSON(w, http.StatusCreated, certDTO(rec))
 }
 
@@ -121,7 +123,9 @@ func (s *Server) handleDeleteCert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	removeCertFiles(s.store.DataDir(), id)
-	s.applyConfig()
+	if !s.applyOrFail(w) {
+		return
+	}
 	writeNoContent(w)
 }
 

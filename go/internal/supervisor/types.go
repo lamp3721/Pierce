@@ -150,6 +150,22 @@ type SeriesPoint struct {
 	Reqs  int64 `json:"reqs"`
 }
 
+// ApplyStatus is the last apply outcome surfaced as Overview.server.apply
+// (contracts.md §4).
+type ApplyStatus struct {
+	// Ok is true when the last apply was acknowledged (or none happened yet).
+	Ok bool
+	// Pending is true while the persisted config has not been acknowledged by
+	// the data plane; the next connection replays it.
+	Pending bool
+	// Error is empty when the last apply succeeded.
+	Error string
+	// PortErrors maps tunnel name -> bind failure reported by the data plane.
+	PortErrors map[string]string
+	// At is the unix time of the last apply attempt (0 = never).
+	At int64
+}
+
 // State is an immutable view of supervisor runtime data.
 type State struct {
 	Stats     StatsSnapshot
@@ -157,6 +173,7 @@ type State struct {
 	TxBps     int64
 	Series    []SeriesPoint
 	Connected bool
+	Apply     ApplyStatus
 }
 
 // ConfigProvider builds the complete ServerConfig from persisted state.

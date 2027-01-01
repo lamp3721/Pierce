@@ -342,6 +342,65 @@ async fn wait_idle(control: &Path, client_id: &str, want: u64) -> Value {
 // Tiny local HTTP/1.1 backend (keep-alive aware)
 // ---------------------------------------------------------------------------
 
+/// HTTP backend whose *first* accepted connection is closed after
+/// `first_close_after` (simulating a service reaping an idle keep-alive
+/// connection); later connections serve normal responses. Used to prove the
+/// ready pool notices a dead pre-dialed connection instead of handing it out.
+async fn spawn_http_backend_first_conn_closes(
+    first_close_after: Duration,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let mut idx = 0usize;
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let i = idx;
+            idx += 1;
+            tokio::spawn(async move {
+                if i == 0 {
+                    tokio::time::sleep(first_close_after).await;
+                    return; // drop: closes the pre-dialed idle connection
+                }
+                let mut buf: Vec<u8> = Vec::new();
+                let mut tmp = [0u8; 8192];
+                loop {
+                    while find(&buf, b"\r\n\r\n").is_none() {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let pos = find(&buf, b"\r\n\r\n").unwrap();
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                    buf.drain(..pos + 4);
+                    let path = head
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let body = format!("hello after close: {path}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    if sock.write_all(resp.as_bytes()).await.is_err() || sock.flush().await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, handle)
+}
+
 struct HttpBackend {
     port: u16,
     /// Total accepted TCP connections (to verify no re-dial).
@@ -2925,4 +2984,154 @@ async fn unix_socket_local_tunnel_relays_streams() {
         "{s}"
     );
     echo.abort();
+}
+
+// ---------------------------------------------------------------------------
+// ready-pool liveness: a local connection that dies while idle must be replaced
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ready_pool_replaces_a_local_connection_closed_while_idle() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("localclose");
+    let server = start_server(&dir.path).await;
+    // First (pre-dialed) connection dies after 1s; later ones answer normally.
+    let (backend_port, _backend) =
+        spawn_http_backend_first_conn_closes(Duration::from_secs(1)).await;
+    let local = format!("127.0.0.1:{backend_port}");
+
+    let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+            "public_listen": [format!("127.0.0.1:{gw_port}")],
+            "pool_target": 1, "pool_low": 1, "pool_max": 4,
+            "clients": [{"id":"home","token":"tok-close"}],
+            "tunnels": [{
+                "name":"web1","client_id":"home","mode":"http",
+                "domains":["close.test.example"],
+                "path_prefix":"/","local":local,"enabled":true
+            }]
+        })
+    })
+    .await;
+    // Single tunnel + pool=1: the one work connection is bound-direct to local.
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-close",
+        1,
+        &[("web1", "http", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+
+    // Let the backend close the idle pre-dialed connection, then wait for the
+    // client to notice the EOF and refill before sending a real request.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+
+    let (status, _, body) = plain_http(gw_port, "close.test.example", "/after-close").await;
+    assert_eq!(status, 200, "body={body}");
+    assert_eq!(body, "hello after close: /after-close");
+}
+
+// ---------------------------------------------------------------------------
+// bound-direct: HELLO_OK is the last frame; local bytes are raw payload
+// ---------------------------------------------------------------------------
+
+/// Local service that speaks first: it writes a banner immediately after accept,
+/// then echoes whatever the browser sends. SSH/MySQL/SMTP behave like this.
+async fn spawn_banner_echo_backend() -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if sock.write_all(b"WELCOME-BANNER\r\n").await.is_err() {
+                    return;
+                }
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn bound_direct_passes_banner_first_bytes_and_the_request() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("banner");
+    let server = start_server(&dir.path).await;
+    let (backend_port, _backend) = spawn_banner_echo_backend().await;
+    let local = format!("127.0.0.1:{backend_port}");
+    let tun = stable_port();
+    let bind = stable_port();
+
+    apply(
+        &server.control,
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [],
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "clients": [{"id":"home","token":"tok-banner"}],
+            "tunnels": [{
+                "name":"sock","client_id":"home","mode":"port",
+                "bind_port": bind, "bind_addr":"127.0.0.1",
+                "local": local, "enabled":true
+            }]
+        }),
+    )
+    .await;
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun,
+        "home",
+        "tok-banner",
+        2,
+        &[("sock", "port", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+    // Let the bound-direct connection pre-dial and the banner arrive.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", bind)).await.unwrap();
+    // Banner was emitted before any request; it must arrive verbatim.
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 64];
+    let deadline = tokio::time::Instant::now() + T;
+    while !seen.windows(14).any(|w| w == b"WELCOME-BANNER") {
+        let n = timeout(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            stream.read(&mut buf),
+        )
+        .await
+        .expect("banner must reach the browser side")
+        .unwrap();
+        assert!(n > 0, "connection closed before the banner");
+        seen.extend_from_slice(&buf[..n]);
+    }
+    assert!(
+        seen.starts_with(b"WELCOME-BANNER\r\n"),
+        "banner must be the first raw bytes: {:?}",
+        String::from_utf8_lossy(&seen)
+    );
+
+    // The first request still works after the banner (the old frame parser
+    // would have mis-read the banner as a frame and killed the connection).
+    stream.write_all(b"ping").await.unwrap();
+    let mut echoed = [0u8; 4];
+    timeout(T, stream.read_exact(&mut echoed))
+        .await
+        .expect("request echo timeout")
+        .unwrap();
+    assert_eq!(&echoed, b"ping");
 }

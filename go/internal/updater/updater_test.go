@@ -493,7 +493,7 @@ func TestClientAssetResolvesClientPackage(t *testing.T) {
 		}},
 	})
 	up := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), rs.manifestURL(), &fakeSupervisor{})
-	version, target, asset, err := up.ClientAsset(context.Background())
+	version, target, asset, err := up.ClientAsset(context.Background(), "")
 	if err != nil {
 		t.Fatalf("ClientAsset: %v", err)
 	}
@@ -521,7 +521,7 @@ func TestClientAssetResolvesClientPackage(t *testing.T) {
 
 func TestClientAssetDisabled(t *testing.T) {
 	up := New(Options{URL: "", CurrentVersion: "v1.0.0", BinaryPath: "/nonexistent"})
-	_, _, _, err := up.ClientAsset(context.Background())
+	_, _, _, err := up.ClientAsset(context.Background(), "")
 	if !errors.Is(err, ErrUpdateDisabled) {
 		t.Fatalf("ClientAsset disabled err = %v, want ErrUpdateDisabled", err)
 	}
@@ -537,7 +537,7 @@ func TestClientAssetManifestErrors(t *testing.T) {
 		Targets: []Target{{ID: "linux-aarch64", Client: &Asset{Name: "x.tar.gz", SHA256: strings.Repeat("b", 64)}}},
 	})
 	up := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), rs.manifestURL(), &fakeSupervisor{})
-	if _, _, _, err := up.ClientAsset(context.Background()); err == nil || !strings.Contains(err.Error(), "not found") {
+	if _, _, _, err := up.ClientAsset(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("missing target err = %v, want not found", err)
 	}
 
@@ -546,7 +546,7 @@ func TestClientAssetManifestErrors(t *testing.T) {
 		Schema: 1, Version: "v1.5.0", URLBase: rs.urlBase(),
 		Targets: []Target{{ID: "linux-x86_64", Server: &Asset{Name: "s.tar.gz", SHA256: strings.Repeat("b", 64)}}},
 	})
-	if _, _, _, err := up.ClientAsset(context.Background()); err == nil || !strings.Contains(err.Error(), "no client asset") {
+	if _, _, _, err := up.ClientAsset(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "no client asset") {
 		t.Fatalf("missing client asset err = %v, want no client asset", err)
 	}
 
@@ -555,13 +555,13 @@ func TestClientAssetManifestErrors(t *testing.T) {
 		Schema: 1, Version: "v1.5.0", URLBase: rs.urlBase(),
 		Targets: []Target{{ID: "linux-x86_64", Client: &Asset{Name: "c.tar.gz"}}},
 	})
-	if _, _, _, err := up.ClientAsset(context.Background()); err == nil || !strings.Contains(err.Error(), "sha256") {
+	if _, _, _, err := up.ClientAsset(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "sha256") {
 		t.Fatalf("missing sha256 err = %v, want sha256", err)
 	}
 
 	// Manifest fetch failure.
 	bad := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), "https://127.0.0.1:1/manifest.json", &fakeSupervisor{})
-	if _, _, _, err := bad.ClientAsset(context.Background()); err == nil {
+	if _, _, _, err := bad.ClientAsset(context.Background(), ""); err == nil {
 		t.Fatalf("ClientAsset should fail when manifest is unreachable")
 	}
 }

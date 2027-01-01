@@ -10,7 +10,7 @@ import { StatusDot } from '../components/StatusDot';
 import { VersionStrip } from '../components/VersionStrip';
 import { useEvents } from '../lib/events';
 import type { Tunnel } from '../lib/types';
-import { formatBps, formatBytes, formatClock, formatDuration, formatNumber } from '../lib/format';
+import { formatBps, formatBytes, formatClock, formatDate, formatDuration, formatNumber } from '../lib/format';
 
 function tunnelMeta(t: Tunnel) {
   const error = t.stats?.error?.trim();
@@ -109,6 +109,36 @@ export function Overview() {
   const publicEntries = entries.filter((e) => e.role === 'public');
   const entryAddr = (tunnelEntries.find((e) => e.listening) ?? tunnelEntries[0])?.addr ?? '';
 
+  // 数据面配置生效状态（server.apply 可选，旧后端没有时显示 —）
+  const apply = server.apply;
+  const applyPortErrs = Object.entries(apply?.port_errors ?? {});
+  let applyDot: 'on' | 'warn' | 'err' = 'on';
+  let applyText = '—';
+  let applyTitle = '数据面配置生效状态';
+  if (apply) {
+    if (apply.error) {
+      applyDot = 'err';
+      applyText = `失败：${apply.error}`;
+      applyTitle = `配置应用失败：${apply.error}`;
+    } else if (apply.pending) {
+      applyDot = 'warn';
+      applyText = '有变更待应用';
+      applyTitle = '有配置变更尚未应用到数据面';
+    } else if (applyPortErrs.length > 0) {
+      applyDot = 'warn';
+      applyText = `已生效（${applyPortErrs.length} 个端口异常）`;
+      applyTitle = '配置已生效，但有端口绑定失败';
+    } else {
+      applyDot = 'on';
+      applyText = '已生效';
+      applyTitle = '配置已应用到数据面';
+    }
+    if (applyPortErrs.length > 0) {
+      applyTitle += `\n端口异常：${applyPortErrs.map(([name, msg]) => `${name}：${msg}`).join('；')}`;
+    }
+    if (apply.at) applyTitle += `\n最近应用：${formatDate(apply.at, true)}`;
+  }
+
   const showOnboarding = server.clients_total === 0 || server.tunnels_total === 0;
 
   return (
@@ -194,6 +224,11 @@ export function Overview() {
           </span>
           <span className="kv">
             运行时长 <b>{formatDuration(server.uptime_sec)}</b>
+          </span>
+          <span className="kv kv-apply" title={applyTitle}>
+            配置生效
+            <StatusDot state={applyDot} />
+            <b className={apply?.error ? 'is-err' : undefined}>{applyText}</b>
           </span>
           <span className="kv kv-entry-group" title="只给内网 pierce-client 连进来用">
             客户端接入

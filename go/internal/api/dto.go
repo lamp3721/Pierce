@@ -43,6 +43,9 @@ type TunnelDTO struct {
 	CreatedAt  int64           `json:"created_at"`
 	UpdatedAt  int64           `json:"updated_at"`
 	Stats      *TunnelStatsDTO `json:"stats,omitempty"`
+	// PortErrors is set on tunnel write responses only when the data plane
+	// reported bind failures in the apply ack (tunnel name -> reason).
+	PortErrors map[string]string `json:"port_errors,omitempty"`
 }
 
 // ClientDTO matches the contract Client type. The token is never included.
@@ -84,6 +87,7 @@ type ServerOverview struct {
 	UptimeSec      int64      `json:"uptime_sec"`
 	Entry          []EntryDTO `json:"entry"`
 	Relay          RelayDTO   `json:"relay"`
+	Apply          ApplyDTO   `json:"apply"`
 	ClientsOnline  int        `json:"clients_online"`
 	ClientsTotal   int        `json:"clients_total"`
 	TunnelsTotal   int        `json:"tunnels_total"`
@@ -91,6 +95,17 @@ type ServerOverview struct {
 	ActiveStreams  int64      `json:"active_streams"`
 	RxBps          int64      `json:"rx_bps"`
 	TxBps          int64      `json:"tx_bps"`
+}
+
+// ApplyDTO is Overview.server.apply: whether the last config push was
+// acknowledged by the data plane, plus its trouble spots.
+type ApplyDTO struct {
+	Ok      bool   `json:"ok"`
+	Pending bool   `json:"pending"`
+	Error   string `json:"error"`
+	// PortErrors maps tunnel name -> bind failure reason; empty when none.
+	PortErrors map[string]string `json:"port_errors"`
+	At         int64             `json:"at"`
 }
 
 // RelayDTO is Overview.server.relay.

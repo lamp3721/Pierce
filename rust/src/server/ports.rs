@@ -145,8 +145,7 @@ async fn handle_conn(
     client_id: String,
     tunnel: String,
 ) {
-    let _ = stream.set_nodelay(true);
-    crate::util::set_quickack(&stream);
+    crate::util::tune_tcp(&stream);
     // Exclusive port: no sniffing, no routing — borrow and relay. A failed
     // attach has nowhere to write an error, so the connection just closes.
     let public = PrefixedStream::boxed(Box::new(stream));

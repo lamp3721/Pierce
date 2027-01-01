@@ -42,7 +42,7 @@ func (s *Server) clientUpdateDirective(r *http.Request) (string, supervisor.Clie
 	if s.updater == nil {
 		return "", supervisor.ClientUpdateDirective{}, updater.ErrUpdateDisabled
 	}
-	version, _, asset, err := s.updater.ClientAsset(r.Context())
+	version, _, asset, err := s.updater.ClientAsset(r.Context(), s.updateBaseURL(r))
 	if err != nil {
 		return "", supervisor.ClientUpdateDirective{}, err
 	}
@@ -89,7 +89,9 @@ func (s *Server) handleRequestClientUpdate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.clientUpdates.Request(id, directive)
-	s.applyConfig()
+	if !s.applyOrFail(w) {
+		return
+	}
 	writeJSON(w, http.StatusAccepted, struct {
 		Version   string                `json:"version"`
 		Requested int                   `json:"requested"`
@@ -156,7 +158,9 @@ func (s *Server) handleRequestClientUpdates(w http.ResponseWriter, r *http.Reque
 			requested++
 		}
 	}
-	s.applyConfig()
+	if !s.applyOrFail(w) {
+		return
+	}
 	writeJSON(w, http.StatusAccepted, struct {
 		Version   string                `json:"version"`
 		Requested int                   `json:"requested"`
@@ -176,6 +180,8 @@ func (s *Server) handleCancelClientUpdate(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusConflict, "update_in_progress", "client update is already in progress")
 		return
 	}
-	s.applyConfig()
+	if !s.applyOrFail(w) {
+		return
+	}
 	writeNoContent(w)
 }

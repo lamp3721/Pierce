@@ -34,7 +34,7 @@ func newHTTPClient(insecure bool) *http.Client {
 func (u *Updater) fetchManifest(ctx context.Context) (*Manifest, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, u.opts.Timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.opts.URL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.ManifestURL(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("build manifest request: %w", err)
 	}

@@ -138,16 +138,31 @@ pub fn bind_listener_socket(
     tokio::net::TcpListener::from_std(socket.into())
 }
 
-/// Best-effort `TCP_QUICKACK` (Linux only; not sticky, re-armed per socket).
-pub fn set_quickack(stream: &tokio::net::TcpStream) {
+/// One place that tunes every established data socket: `TCP_NODELAY`,
+/// `TCP_QUICKACK` (Linux) and `SO_KEEPALIVE`.
+///
+/// Liveness belongs to the transport, not the protocol: a data connection has
+/// no application-level idle heartbeat or idle timeout. `SO_KEEPALIVE` keeps
+/// the client→server NAT/firewall mapping warm and discovers a silently dead
+/// peer within about a minute (30s idle, probes every 10s, 3 retries on
+/// platforms that support them) — including for *attached* connections, which
+/// the old PING/IDLE_MAX scheme never covered. All best-effort: a failure is
+/// traced but never fails the connection.
+pub fn tune_tcp(stream: &tokio::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
     #[cfg(target_os = "linux")]
     {
         let sref = socket2::SockRef::from(stream);
         let _ = sref.set_tcp_quickack(true);
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = stream;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    #[cfg(not(any(windows, target_vendor = "apple")))]
+    let keepalive = keepalive.with_retries(3);
+    let sref = socket2::SockRef::from(stream);
+    if let Err(e) = sref.set_tcp_keepalive(&keepalive) {
+        tracing::trace!(error = %e, "set SO_KEEPALIVE failed");
     }
 }
 
@@ -260,5 +275,24 @@ mod tests {
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(random_hex(32).len(), 64);
         assert_ne!(random_hex16(), random_hex16());
+    }
+
+    #[tokio::test]
+    async fn tune_tcp_enables_keepalive_on_a_live_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dial = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
+        let (server, _) = listener.accept().await.unwrap();
+        let client = dial.await.unwrap();
+        tune_tcp(&server);
+        tune_tcp(&client);
+        assert!(
+            socket2::SockRef::from(&server).keepalive().unwrap(),
+            "server side must have SO_KEEPALIVE"
+        );
+        assert!(
+            socket2::SockRef::from(&client).keepalive().unwrap(),
+            "client side must have SO_KEEPALIVE"
+        );
     }
 }

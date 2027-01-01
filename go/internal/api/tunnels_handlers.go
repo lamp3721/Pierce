@@ -193,7 +193,9 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to create tunnel")
 		return
 	}
-	s.applyConfig()
+	if !s.applyOrFail(w) {
+		return
+	}
 	s.writeTunnel(w, rec, http.StatusCreated)
 }
 
@@ -270,7 +272,9 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	s.applyConfig()
+	if !s.applyOrFail(w) {
+		return
+	}
 	s.writeTunnel(w, updated, http.StatusOK)
 }
 
@@ -285,7 +289,9 @@ func (s *Server) handleDeleteTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to delete tunnel")
 		return
 	}
-	s.applyConfig()
+	if !s.applyOrFail(w) {
+		return
+	}
 	writeNoContent(w)
 }
 
@@ -300,7 +306,16 @@ func (s *Server) rejectReservedPort(w http.ResponseWriter, port int) bool {
 
 func (s *Server) writeTunnel(w http.ResponseWriter, t store.Tunnel, status int) {
 	state := s.supervisorState()
-	writeJSON(w, status, tunnelDTO(t, state.Stats.Tunnels))
+	dto := tunnelDTO(t, state.Stats.Tunnels)
+	// A bind failure is not a failed write: report it alongside the saved
+	// tunnel so the console can say "端口绑定失败，已保留旧监听".
+	if len(state.Apply.PortErrors) > 0 {
+		dto.PortErrors = make(map[string]string, len(state.Apply.PortErrors))
+		for name, msg := range state.Apply.PortErrors {
+			dto.PortErrors[name] = msg
+		}
+	}
+	writeJSON(w, status, dto)
 }
 
 // checkTunnelRefs returns a non-zero HTTP status when the tunnel name is

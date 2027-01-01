@@ -99,8 +99,7 @@ pub async fn handle_tunnel_entry_conn(
     peer: SocketAddr,
     state: Arc<ServerState>,
 ) {
-    let _ = stream.set_nodelay(true);
-    crate::util::set_quickack(&stream);
+    crate::util::tune_tcp(&stream);
     let Some(first) = peek_first_byte(&stream).await else {
         return;
     };
@@ -146,8 +145,7 @@ pub async fn handle_public_entry_conn(
     peer: SocketAddr,
     state: Arc<ServerState>,
 ) {
-    let _ = stream.set_nodelay(true);
-    crate::util::set_quickack(&stream);
+    crate::util::tune_tcp(&stream);
     let Some(first) = peek_first_byte(&stream).await else {
         return;
     };
@@ -298,7 +296,9 @@ pub(crate) async fn serve_raw(
             return Some(public);
         }
     };
-    state.maybe_replenish(client_id, false);
+    // Bound-direct clients cannot observe `Take` (no frames), so tell them
+    // right away that a ready connection left the pool.
+    state.maybe_replenish(client_id, true);
     let crate::server::pool::Borrowed { io, lease, cancel } = borrowed;
     if let Err(e) = relay(public, io, cancel, stats.clone()).await {
         tracing::debug!(error = %e, tunnel, "passthrough ended");

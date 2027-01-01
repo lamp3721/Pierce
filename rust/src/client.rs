@@ -16,7 +16,6 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use anyhow::{anyhow, bail, Result};
-use bytes::Buf;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -315,6 +314,10 @@ struct State {
     work_notify: tokio::sync::Notify,
     /// Bound-direct decision used by the current generation of work conns.
     binding: RwLock<Option<String>>,
+    /// Connections the server explicitly asked for via `NEED_WORK{count}`.
+    /// The client cannot observe a `Take` (bound-direct has no frames), so it
+    /// honors the server's count when a ready connection was borrowed.
+    need_work: AtomicU32,
     /// Cancelled when the tunnel table changes in a way that invalidates the
     /// existing work connections (bound tunnel appears/disappears).
     generation: RwLock<tokio_util::sync::CancellationToken>,
@@ -360,6 +363,7 @@ impl State {
             ready_notify: tokio::sync::Notify::new(),
             work_notify: tokio::sync::Notify::new(),
             binding: RwLock::new(None),
+            need_work: AtomicU32::new(0),
             generation: RwLock::new(CancellationToken::new()),
             generation_id: AtomicU64::new(0),
             shutdown,
@@ -725,8 +729,7 @@ async fn connect_tunnel(state: &Arc<State>) -> Result<Box<dyn Stream>> {
     let tcp = TcpStream::connect(&state.cfg.server)
         .await
         .map_err(|e| anyhow!("connect {}: {e}", state.cfg.server))?;
-    let _ = tcp.set_nodelay(true);
-    crate::util::set_quickack(&tcp);
+    crate::util::tune_tcp(&tcp);
     if !state.cfg.tls {
         return Ok(Box::new(tcp));
     }
@@ -1006,6 +1009,18 @@ async fn control_once(state: Arc<State>, status: SharedStatus) -> Result<()> {
                         FrameType::NeedWork => {
                             let p: NeedWorkPayload = frame.json_payload()?;
                             tracing::debug!(count = p.count, "NEED_WORK");
+                            // Bound-direct has no frame for `Take`, so the
+                            // server's count is the only refill signal. An
+                            // unbound client sees ATTACH and already refills
+                            // itself; honoring the count there would double it.
+                            if state
+                                .binding
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_some()
+                            {
+                                state.need_work.fetch_add(p.count, Ordering::Relaxed);
+                            }
                             state.work_notify.notify_one();
                         }
                         FrameType::Ping => {
@@ -1095,8 +1110,17 @@ async fn pool_worker_supervisor(state: Arc<State>) {
             .pool_target
             .load(Ordering::Relaxed)
             .min(max.saturating_sub(attached));
-        if slots.len() < target as usize && now_ms() >= retry_at {
-            for _ in 0..(target as usize - slots.len()) {
+        // Bound-direct connections have no frame signal for `Take`, so the
+        // client cannot tell a still-ready socket from one the server already
+        // borrowed. `NEED_WORK{count}` is the server's explicit answer: add
+        // that many on top of the local target, capped by `pool_max`.
+        let asked = state.need_work.swap(0, Ordering::Relaxed) as usize;
+        let want = (target as usize)
+            .saturating_sub(slots.len())
+            .saturating_add(asked);
+        if want > 0 && now_ms() >= retry_at {
+            let room = (max as usize).saturating_sub(slots.len());
+            for _ in 0..want.min(room) {
                 let slot = WorkerSlot::new();
                 slots.push(slot.clone());
                 let st = state.clone();
@@ -1166,7 +1190,8 @@ async fn work_conn_once(state: Arc<State>, slot: WorkerSlot) -> Result<()> {
     slot.ever_idle.store(true, Ordering::Release);
     slot.idle.store(true, Ordering::Release);
 
-    // Idle in the pool: wait for ATTACH (or PING/GOAWAY).
+    // Idle in the pool: wait for ATTACH (or GOAWAY). No application-level
+    // keepalive here: the socket's TCP keepalive keeps the path alive.
     loop {
         let frame = tokio::select! {
             _ = gen_token.cancelled() => return Ok(()),
@@ -1176,7 +1201,6 @@ async fn work_conn_once(state: Arc<State>, slot: WorkerSlot) -> Result<()> {
             },
         };
         match frame.typ {
-            FrameType::Ping => write_frame(&mut wr, &Frame::pong(&frame.payload)).await?,
             FrameType::GoAway => return Ok(()),
             FrameType::Attach => {
                 let p: AttachPayload = match frame.json_payload() {
@@ -1263,8 +1287,7 @@ async fn dial_local(local: &str) -> Option<Box<dyn Stream>> {
         .await
         .ok()?
         .ok()?;
-    let _ = conn.set_nodelay(true);
-    crate::util::set_quickack(&conn);
+    crate::util::tune_tcp(&conn);
     Some(Box::new(conn))
 }
 
@@ -1362,48 +1385,14 @@ async fn direct_relay(
         stats.dial_errors.fetch_add(1, Ordering::Relaxed);
         bail!("dial {local} failed");
     };
+    // Bound direct: `HELLO_OK` is the last frame. From here on both directions
+    // are raw bytes and the relay owns both sockets. A local banner is just
+    // payload; a local close ends the relay and the server sees EOF.
     slot.ever_idle.store(true, Ordering::Release);
     slot.idle.store(true, Ordering::Release);
-
     let (rd, leftover) = reader.into_parts();
-    let mut io = PrefixedStream::new(leftover, rd.unsplit(wr));
-
-    // Phase 1: the connection sits in the ready pool. The server may send PING
-    // frames while it is idle; answer them with PONG. The first non-PING bytes
-    // are the raw payload and switch us to pure byte relay.
-    let mut pre = bytes::BytesMut::with_capacity(256);
-    loop {
-        if !pre.is_empty() && pre[0] != 0x14 {
-            break;
-        }
-        if pre.len() >= 18 {
-            let is_ping =
-                pre[0] == 0x14 && u32::from_be_bytes([pre[6], pre[7], pre[8], pre[9]]) == 8;
-            if is_ping {
-                let payload = bytes::Bytes::copy_from_slice(&pre[10..18]);
-                pre.advance(18);
-                write_frame(&mut io, &Frame::pong(&payload)).await?;
-                continue;
-            }
-            break;
-        }
-        use tokio::io::AsyncReadExt;
-        let n = tokio::select! {
-            _ = gen_token.cancelled() => return Ok(()),
-            r = io.read_buf(&mut pre) => r?,
-        };
-        if n == 0 {
-            bail!("tunnel closed");
-        }
-    }
-
-    slot.idle.store(false, Ordering::Release);
-    state.attached.fetch_add(1, Ordering::Relaxed);
-    slot.attached.store(true, Ordering::Release);
-    state.work_notify.notify_one();
+    let tunnel_io = PrefixedStream::new(leftover, rd.unsplit(wr));
     let local_io = PrefixedStream::boxed(conn);
-    // Bytes read while peeking for PING frames are payload: keep them in front.
-    let tunnel_io = PrefixedStream::new(pre.freeze(), io.into_inner());
     let _ = relay(local_io, tunnel_io, gen_token, stats).await;
     Ok(())
 }

@@ -12,6 +12,7 @@ const PAGE_META: Record<string, { title: string; crumb: string }> = {
   '/tunnels': { title: '隧道', crumb: '路由配置' },
   '/certs': { title: '证书', crumb: 'TLS 证书' },
   '/settings': { title: '设置', crumb: '系统配置' },
+  '/logs': { title: '日志', crumb: '运行输出' },
 };
 
 interface LayoutProps {

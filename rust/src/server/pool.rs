@@ -63,7 +63,6 @@ pub enum WorkCmd {
         proto: String,
         reply: oneshot::Sender<RawWorkConn>,
     },
-    Ping,
     Close,
 }
 

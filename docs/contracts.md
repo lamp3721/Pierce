@@ -73,7 +73,7 @@ pierce-client --config client.toml [--webui-listen 0.0.0.0:8081]
 - 网关：浏览器连接到达 → 取一条就绪 work 连接 → **直接双向转发（splice），零帧、零握手**。
 - 失败（对端已关 / 写错）→ 丢弃该连接，取池中下一条重试一次（仅当首包尚未发出）；无可用则关浏览器连接。
 - 补池：客户端预建 `pool_target` 条并逐条预拨 local；local 不可达则关闭并退避，不进入就绪池。
-- 空闲就绪连接 55s 无活动发 PING 保活、90s 关闭（客户端自动补）。
+- 空闲 work 连接**不发应用层心跳、不设空闲超时**；存活交给传输层：`SO_KEEPALIVE`（30s 空闲开始探测、10s 间隔、3 次重试；非 windows/apple）让 NAT 映射保持、并在约 1 分钟内发现死对端。
 
 **B. 乐观附着（多隧道客户端）**
 - 网关取空闲 work 连接 → 写 `ATTACH{tunnel,mode}` → **不等确认，立刻转发浏览器首包**（不流水线等待）。
@@ -81,7 +81,7 @@ pierce-client --config client.toml [--webui-listen 0.0.0.0:8081]
 - **没有 ATTACH_OK / ATTACH_ERR**（0x31/0x32 保留不用）。
 - 补池：服务端空闲池 < `pool_low`(8) → control 发 `NEED_WORK{count}`（`count = pool_target - idle`，去抖 ≤1 次/秒，`idle+inflight ≤ pool_max`）；客户端本地也保证空闲池 ≥ `pool_target`。
 - 心跳与重连：control 每 `heartbeat_sec`(15s) PING，45s（3×）无 PONG 判死并重连；重连退避 1s→2s→…→30s；同 `client_id` 新 control 登录**抢占**旧连接（旧连接收 `GOAWAY{reason:"replaced"}`）；work 连接数超 `pool_max` 回 `HELLO_ERR{code:"too_many"}`。
-- 空闲 work 连接 55s 无活动 → 服务端 PING 保活；90s 无活动 → 关闭（客户端自动补）。**只适用于未附着连接**；已附着连接不再有帧、不再有 PING。
+- 所有 work 连接（空闲 / 就绪 / 已附着）**都不发应用层心跳、不设空闲超时**；存活由 TCP keepalive（30s 空闲开始探测、10s 间隔、3 次重试）负责。控制连接心跳（`heartbeat_sec` 15s、3× 判死）只用于判定客户端在线/离线，与数据连接无关。
 
 **C. HTTP 复用（仅 `mode=http`）**
 - 网关对该隧道维护「已附着、内网侧 keep-alive 仍有效」的连接池（上限 `http_idle_per_tunnel` 默认 32，空闲 60s 回收）。响应结束且内网侧未关闭（HTTP/1.1 默认长连接或 `Connection: keep-alive`）→ work 连接回该隧道复用池，**下一个请求直接复用，内网 TCP 都不重拨**。
@@ -193,6 +193,14 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 ```
 失败：`{"ok":false,"op":"apply","error":{"code":"...","message":"..."}}`
 
+`apply` 是**同步确认**：Go 写入后等待 `op=apply` 回执（3s 超时），写接口据此返回真实结果，不再“先 200 再丢配置”。规则：
+
+- 数据面离线（控制连接为 nil）：仍不报错（配置已落库），但置脏标记 `needsApply`；
+- 新连接建立时先发 `apply`（全量配置），发成功即视为补发完成并清脏标记；
+- 回执超时（`data plane did not acknowledge apply within 3s`）、回执 `ok:false`（带 `code`/`message`）、或 apply 刚发出连接就断开，都算未确认：置脏标记并向写接口返回错误。
+
+结果对外暴露在 `GET /api/overview` 的 `server.apply`（见 §4）：`{ok,pending,error,port_errors,at}`。
+
 **Rust → Go（主动推送，每 2s）**
 ```json
 {"event":"stats","stats":{ ...StatsSnapshot... }}
@@ -275,8 +283,8 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 | GET | `/api/auth/me` | | `{user:{username}}` |
 | GET | `/api/overview` | | 见下 |
 | GET | `/api/tunnels` | | `{tunnels:[Tunnel]}` |
-| POST | `/api/tunnels` | Tunnel 输入（`mode` 缺省 `https`） | `Tunnel` 201 |
-| PUT | `/api/tunnels/{id}` | Tunnel 输入 | `Tunnel` |
+| POST | `/api/tunnels` | Tunnel 输入（`mode` 缺省 `https`） | `Tunnel` 201（可选 `port_errors`，见下） |
+| PUT | `/api/tunnels/{id}` | Tunnel 输入 | `Tunnel`（可选 `port_errors`） |
 | DELETE | `/api/tunnels/{id}` | | 204 |
 | GET | `/api/clients` | | `{clients:[Client]}` |
 | POST | `/api/clients` | `{name}` | `{client:Client, token:"..."}` 201（token 只此一次返回） |
@@ -293,8 +301,23 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 | GET | `/api/version` | | `{version:VersionStatus}`（自动更新状态） |
 | POST | `/api/version/check` | | 手动立即检查清单：202 `{version:VersionStatus, accepted:boolean}`；自动更新关闭时 409 `update_disabled` |
 | POST | `/api/auth/password` | `{old_password,new_password}` | 204 |
+| GET | `/api/logs` | `?limit=&level=&since=`（limit 默认 200、上限 2000；level = debug\|info\|warn\|error，按「>="过滤；since = Unix 秒） | `{lines:[{ts,level,source,msg}]}`，按时间正序（受保护） |
+| GET | `/api/logs/follow` | `?level=` | SSE，`event: log`（data = 单行 `{ts,level,source,msg}`）：先回放最近 200 行，之后实时推送，20s 一次注释心跳（受保护） |
 | GET | `/api/events` | | SSE，`event: stats`（data = Overview，每 2s）与 `event: version`（data 同 `GET /api/version`，状态变化时推送） |
 | GET | `/api/health` | | `{ok:true}` |
+
+写接口（隧道 / 客户端 / 证书 / 设置的创建、修改、删除）保存后立即 `apply` 并**等数据面确认**：
+
+- 数据面离线：不算失败，仍返回 200/201/204（配置已落库，重连自动补发）；
+- 数据面连上但未回执/回执 `ok:false`：`502` + `{"error":{"code":"apply_failed","message":"配置已保存，但数据面未确认生效：…"}}`；
+- 回执里的 `port_errors` 非空**不算失败**：仍 200/201，隧道写接口响应体额外带 `port_errors:{隧道名:原因}`（其余接口看 `server.apply.port_errors`）。
+
+公开路由（**不带 JWT**，客户端下载更新包用）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/update/manifest.json` | 由 `update_dir` 里的发布包实时生成 manifest（§7.1 schema），不落盘；无包 → 404 |
+| GET | `/update/{path}` | 提供 `update_dir` 内的 `.tar.gz` / `.json` / `.txt`；拒绝 `..`、绝对路径与其它扩展名，越界或不存在的文件 → 404 |
 
 ```ts
 Tunnel = { id:string, name:string, client_id:string, mode:"http"|"https"|"tcp"|"port", bind_port:number|null, domains:string[],
@@ -313,7 +336,10 @@ Client = { id:string, name:string, online:boolean, remote_addr:string, connected
 Cert   = { id:string, domain:string, not_after:number|null, created_at:number }
 Settings = { tunnel_listen:string[], public_listen:string[],
              pool_target:number, pool_low:number, pool_max:number, http_idle_per_tunnel:number,
-             port_range:string, heartbeat_sec:number }
+             port_range:string, heartbeat_sec:number,
+             update_dir:string,        // 自托管更新包目录（绝对路径；相对路径按配置文件目录解析后落库）
+             update_base_url:string,   // 对外基础 URL，可空（空 = 按请求 scheme+Host 推导）
+             update_url:string }       // 清单 URL，可空（空 = 关闭）；非空必须 https
 VersionStatus = { state:"idle"|"checking"|"updating"|"updated"|"failed"|"rolled_back",
                   current_version:string, latest_version:string,
                   last_checked_at:number, last_updated_at:number,
@@ -321,6 +347,8 @@ VersionStatus = { state:"idle"|"checking"|"updating"|"updated"|"failed"|"rolled_
 Overview = { server:{uptime_sec:number,
                      entry:[{addr:string, role:"tunnel"|"public", listening:boolean, error:string}],
                      relay:{splice_enabled:boolean,pipe_capacity:number,splice_conns:number,copy_conns:number},
+                     apply:{ok:boolean, pending:boolean, error:string,
+                            port_errors:{[tunnel_name:string]:string}, at:number},   // 最近一次 apply 的结果（at = Unix 秒，0 = 尚未 apply 过）
                      clients_online:number, clients_total:number, tunnels_total:number,
                      tunnels_enabled:number, active_streams:number, rx_bps:number, tx_bps:number},
              totals:{rx_bytes:number, tx_bytes:number, requests:number, errors:number},
@@ -331,7 +359,7 @@ Overview = { server:{uptime_sec:number,
 静态资源：`GET /` 及非 `/api` 路径返回 `web/dist`（SPA 回退 index.html）。
 
 **配置的唯一入口是控制台**：`pierced.toml` 只放启动所需的最小项（`listen`、`data_dir`、`rust_bin`、`web_dir`、首次启动的 `admin_*`）；
-其余运行参数（`tunnel_listen`、`public_listen`、池参数、`port_range`、`heartbeat_sec`）在控制台「设置」里改，写 SQLite 后立刻 `apply`。
+其余运行参数（`tunnel_listen`、`public_listen`、池参数、`port_range`、`heartbeat_sec`、`update_dir`、`update_base_url`、`update_url`）在控制台「设置」里改，写 SQLite 后立刻 `apply`（`update_*` 三项在下一个请求即生效：`/update` 清单与文件直接读生效值，updater 的本地包判定同步更新）。
 `pierced.toml` 里的同名字段只作为首次启动的默认值（settings 表为空时采用）。
 
 ---
@@ -379,6 +407,8 @@ update_interval_sec = 3600
 update_timeout_sec  = 300
 update_keep_backups = 1
 update_check_insecure = false
+update_dir          = "./update"   # 自托管更新包目录（相对本配置所在目录）；留空 = 关闭自托管
+update_base_url     = ""           # 对外基础 URL；留空按请求 scheme+Host 推导
 ```
 
 ### 从 v2.0 旧入口配置迁移（v2.1 破坏性变更）
@@ -491,8 +521,10 @@ https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json
 | `update_timeout_sec` | `300` | 清单拉取 / 下载 / 校验超时（秒） |
 | `update_keep_backups` | `1` | 保留 `rust_bin + ".bak"` 等历史备份个数；默认保留上一版 `.bak` 用于回滚 |
 | `update_check_insecure` | `false` | 默认校验证书；仅自签内网测试可设 `true` 跳过 TLS 校验 |
+| `update_dir` | `./update` | 自托管更新包目录（相对路径按**配置文件所在目录**解析，不存在不报错）。把 `pierce-client-<版本>-<target>.tar.gz` / `pierce-server-<版本>-<target>.tar.gz` 放进来即由 pierced 自己对外提供；留空 = 关闭自托管 |
+| `update_base_url` | `""` | pierced 对外可达的基础 URL（如 `https://pierce.example.com`），用于拼自托管下载地址；留空按当前请求的 scheme + Host 推导 |
 
-对应环境变量：`PIERCE_UPDATE_URL`（可设为空以关闭）、`PIERCE_UPDATE_INTERVAL_SEC`、`PIERCE_UPDATE_TIMEOUT_SEC`、`PIERCE_UPDATE_KEEP_BACKUPS`、`PIERCE_UPDATE_CHECK_INSECURE`。
+对应环境变量：`PIERCE_UPDATE_URL`（可设为空以关闭）、`PIERCE_UPDATE_INTERVAL_SEC`、`PIERCE_UPDATE_TIMEOUT_SEC`、`PIERCE_UPDATE_KEEP_BACKUPS`、`PIERCE_UPDATE_CHECK_INSECURE`、`PIERCE_UPDATE_DIR`、`PIERCE_UPDATE_BASE_URL`。
 
 ### 7.3 版本比对与更新流程
 
@@ -564,3 +596,21 @@ webhook URL 不写死，只来自仓库 Variables；非 2xx 响应使工作流�
   - `POST /api/clients/update`，body 可选 `{"ids":["a","b"]}`（缺省 = 全部在线客户端）→ 202 `{"version":"v1.5.0","requested":2,"skipped":[{"id":"c","reason":"offline"}]}`；显式 id 不存在时跳过原因 `not_found`，存在则即使离线也保存指令。
   - `DELETE /api/clients/{id}/update` → 204 取消尚未执行的指令（已上报 `updating` 后无法撤销 → 409 `update_in_progress`）。
 - **独立性**：服务端自更新 `pierce-server`（§7.3）与客户端下发是两条独立路径——只共用 manifest 拉取/解析与 `FindTarget`/资产查找，客户端下发不触碰 `rust_bin` 二进制、不改变 `/api/version` 状态机。
+
+### 7.7 自托管更新包（update_dir，不依赖 GitHub）
+
+`update_dir`（默认 `./update`，相对路径按配置文件所在目录解析）是**服务端本地的发布包目录**。运维把发布物原样放进去即可，`pierced` 自己对外提供清单与文件，境内客户端从本机拉：
+
+```text
+<update_dir>/
+├─ pierce-client-v2.2.1-x86_64-unknown-linux-gnu.tar.gz
+├─ pierce-server-v2.2.1-x86_64-unknown-linux-gnu.tar.gz
+└─ pierce-client-v2.2.1-aarch64-unknown-linux-gnu.tar.gz
+```
+
+- **文件命名**：`pierce-client-<version>-<target>.tar.gz` / `pierce-server-<version>-<target>.tar.gz`。`target` 用发布工作流的 Rust triple（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`aarch64-apple-darwin`…）或直接写清单 id（`linux-x86_64`）；每个 target 只宣告**版本最高**的那一份。
+- **清单**：`GET /update/manifest.json` 每次请求实时扫描 `update_dir`、现算 `sha256` 与 `size`（按 文件大小+mtime 缓存，换包自动重算），按 §7.1 schema 输出，**不落盘**。`version` 取所有 target 里的最高版本，`url_base` = `<update_base_url 或请求推导>/update`。目录为空或不存在 → 404。
+- **下载**：`GET /update/<name>`（公开、免 JWT）只允许 `.tar.gz` / `.json` / `.txt`，拒绝 `..` 与绝对路径，越界或不存在一律 404。
+- **base URL**：优先 `update_base_url`（如 `https://pierce.example.com`）；留空时按当前请求的 scheme + Host 推导（`X-Forwarded-Proto` 优先），清单与客户端指令用同一个 base，保证客户端能直接下载。
+- **客户端下发优先本地**：构造指令时先查 `update_dir` 是否含本 target 的 client 包——有就直接用（url = `<base>/update/<name>`，sha/size 本地算），**完全不发 HTTP 请求**；本地没有该 target 的包时才回落到 `update_url` 拉清单，原有 GitHub 流程不变。`update_url` 留空即只用本地。
+- **服务端自更新不受影响**：§7.3 的 `pierce-server` 自更新仍只看 `update_url`；自托管目录只服务「客户端下发」与对外清单。

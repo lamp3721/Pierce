@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
-import { HeartPulse, KeyRound, Layers, Network, Plus, RotateCcw, Save, Server, ShieldAlert, Trash2 } from 'lucide-react';
+import { Download, HeartPulse, KeyRound, Layers, Network, Plus, RotateCcw, Save, Server, ShieldAlert, Trash2 } from 'lucide-react';
 import { Card } from '../components/Card';
 import { ErrorBanner } from '../components/State';
 import { StatusDot } from '../components/StatusDot';
@@ -125,7 +125,36 @@ const HEARTBEAT_FIELDS: FieldDef[] = [
   },
 ];
 
-const ALL_FIELDS: FieldDef[] = [...POOL_FIELDS, ...LIMIT_FIELDS, ...HEARTBEAT_FIELDS];
+const optionalUrlErr = (v: string) => {
+  if (!v) return '';
+  if (!/^https?:\/\/[^\s]+$/i.test(v)) return '格式应为 http(s)://… 的地址，留空表示不使用';
+  return '';
+};
+
+const UPDATE_FIELDS: FieldDef[] = [
+  {
+    key: 'update_dir',
+    kind: 'text',
+    example: './update（留空 = 关闭本机更新包）',
+    hint: '放更新包的本地目录：把发布包 tar.gz 放进去，客户端就从本机拉，不用走 GitHub；留空 = 关闭本机更新包',
+  },
+  {
+    key: 'update_base_url',
+    kind: 'text',
+    example: 'https://pierce.example.com/update（留空 = 按请求自动推导）',
+    hint: '更新资源对外基础 URL；留空则按当前访问地址自动推导',
+    validate: optionalUrlErr,
+  },
+  {
+    key: 'update_url',
+    kind: 'text',
+    example: 'https://…/manifest.json（留空 = 只用本机更新包）',
+    hint: '版本清单地址；留空 = 只用本机更新包，不走 GitHub',
+    validate: optionalUrlErr,
+  },
+];
+
+const ALL_FIELDS: FieldDef[] = [...POOL_FIELDS, ...LIMIT_FIELDS, ...HEARTBEAT_FIELDS, ...UPDATE_FIELDS];
 
 const TUNNEL_QUICK = ['5000'];
 const PUBLIC_QUICK = ['80', '443'];
@@ -138,6 +167,9 @@ const toDraft = (s: Settings): Draft => ({
     http_idle_per_tunnel: String(s.http_idle_per_tunnel),
     port_range: s.port_range,
     heartbeat_sec: String(s.heartbeat_sec),
+    update_dir: s.update_dir ?? '',
+    update_base_url: s.update_base_url ?? '',
+    update_url: s.update_url ?? '',
   },
   tunnels: [...(s.tunnel_listen ?? [])],
   publics: [...(s.public_listen ?? [])],
@@ -451,6 +483,28 @@ export function SettingsPage() {
         onAdd={() => addEntry('publics')}
         onQuick={(port) => addQuickEntry('publics', port)}
       />
+
+      <Card
+        title="更新"
+        subtitle="客户端更新包的来源：本机目录或版本清单"
+        actions={
+          <span className="stat-icon" style={{ width: 30, height: 30 }}>
+            <Download size={16} />
+          </span>
+        }
+      >
+        <div className="setting-list">
+          {UPDATE_FIELDS.map((f) => (
+            <SettingRow
+              key={f.key}
+              field={f}
+              value={draft?.fields[f.key] ?? ''}
+              error={fieldError(f.key)}
+              onChange={(v) => onChange(f.key, v)}
+            />
+          ))}
+        </div>
+      </Card>
 
       <Card
         title="连接池"

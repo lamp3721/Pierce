@@ -35,6 +35,8 @@ public_listen = ["127.0.0.1:18091"]
 	t.Setenv("PIERCE_UPDATE_TIMEOUT_SEC", "90")
 	t.Setenv("PIERCE_UPDATE_KEEP_BACKUPS", "2")
 	t.Setenv("PIERCE_UPDATE_CHECK_INSECURE", "true")
+	t.Setenv("PIERCE_UPDATE_DIR", "releases")
+	t.Setenv("PIERCE_UPDATE_BASE_URL", "https://pierce.example.com/")
 
 	cfg, err := config.Load(path)
 	if err != nil {
@@ -71,6 +73,12 @@ public_listen = ["127.0.0.1:18091"]
 	if cfg.PortRange != "10000-20000" {
 		t.Fatalf("env port_range override = %q", cfg.PortRange)
 	}
+	if want := filepath.Join(dir, "releases"); cfg.UpdateDir != want {
+		t.Fatalf("update_dir = %q, want %q (anchored to the config dir)", cfg.UpdateDir, want)
+	}
+	if cfg.UpdateBaseURL != "https://pierce.example.com" {
+		t.Fatalf("update_base_url = %q, want trailing slash trimmed", cfg.UpdateBaseURL)
+	}
 	if cfg.UpdateURL != "https://example.com/manifest.json" || cfg.UpdateIntervalSec != 120 ||
 		cfg.UpdateTimeoutSec != 90 || cfg.UpdateKeepBackups != 2 || !cfg.UpdateCheckInsecure {
 		t.Fatalf("env update overrides = %q/%d/%d/%d/%v",
@@ -106,6 +114,12 @@ func TestLoadMissingFileUsesDefaults(t *testing.T) {
 	if cfg.UpdateURL != config.DefaultUpdateURL || cfg.UpdateIntervalSec != 3600 ||
 		cfg.UpdateTimeoutSec != 300 || cfg.UpdateKeepBackups != 1 || cfg.UpdateCheckInsecure {
 		t.Fatalf("unexpected update defaults: %+v", cfg)
+	}
+	if !strings.HasSuffix(cfg.UpdateDir, "update") {
+		t.Fatalf("default update_dir = %q, want .../update", cfg.UpdateDir)
+	}
+	if cfg.UpdateBaseURL != "" {
+		t.Fatalf("default update_base_url = %q, want empty (derived per request)", cfg.UpdateBaseURL)
 	}
 }
 
@@ -298,7 +312,7 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 		t.Fatalf("read generated config: %v", err)
 	}
 	text := string(data)
-	for _, want := range []string{"# pierced", "listen = ", "tunnel_listen = ", "public_listen = ", "update_url = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
+	for _, want := range []string{"# pierced", "listen = ", "tunnel_listen = ", "public_listen = ", "update_url = ", "update_dir = ", "update_base_url = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("generated config missing %q:\n%s", want, text)
 		}
@@ -318,6 +332,7 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 	want.DataDir = filepath.Join(cfgDir, "./data")
 	want.RustBin = filepath.Join(cfgDir, "./pierce-server")
 	want.WebDir = filepath.Join(cfgDir, "./web")
+	want.UpdateDir = filepath.Join(cfgDir, "./update")
 	if cfg.Listen != want.Listen || cfg.DataDir != want.DataDir || cfg.RustBin != want.RustBin ||
 		!reflect.DeepEqual(cfg.TunnelListen, want.TunnelListen) ||
 		!reflect.DeepEqual(cfg.PublicListen, want.PublicListen) ||
@@ -328,7 +343,8 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 		cfg.HeartbeatSec != want.HeartbeatSec || cfg.WebDir != want.WebDir ||
 		cfg.UpdateURL != want.UpdateURL || cfg.UpdateIntervalSec != want.UpdateIntervalSec ||
 		cfg.UpdateTimeoutSec != want.UpdateTimeoutSec || cfg.UpdateKeepBackups != want.UpdateKeepBackups ||
-		cfg.UpdateCheckInsecure != want.UpdateCheckInsecure {
+		cfg.UpdateCheckInsecure != want.UpdateCheckInsecure || cfg.UpdateDir != want.UpdateDir ||
+		cfg.UpdateBaseURL != want.UpdateBaseURL {
 		t.Fatalf("generated config does not match Default:\n got=%+v\nwant=%+v", cfg, want)
 	}
 }

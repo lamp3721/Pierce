@@ -18,6 +18,7 @@ import (
 	"pierce/pierced/internal/api"
 	"pierce/pierced/internal/auth"
 	"pierce/pierced/internal/config"
+	"pierce/pierced/internal/logstore"
 	"pierce/pierced/internal/store"
 	"pierce/pierced/internal/supervisor"
 	"pierce/pierced/internal/updater"
@@ -35,7 +36,13 @@ func run() error {
 	configPath := flag.String("config", "pierced.toml", "path to pierced TOML config")
 	flag.Parse()
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	// One handler writes to stdout and into the ring buffer the console reads
+	// (GET /api/logs). The supervisor shares this logger, so the data plane's
+	// stdout/stderr ends up in the same buffer with source "rust.stdout" /
+	// "rust.stderr".
+	ring := logstore.New(logstore.DefaultSize)
+	logger := slog.New(logstore.NewHandler(ring, "pierced",
+		slog.HandlerOptions{Level: slog.LevelInfo}, os.Stdout))
 	slog.SetDefault(logger)
 
 	// Every default path is anchored to the pierced binary's directory, never
@@ -61,6 +68,17 @@ func run() error {
 	}
 	if !filepath.IsAbs(cfg.DataDir) {
 		return fmt.Errorf("data_dir 必须是绝对路径或配置目录下的相对路径（当前为 %q）", cfg.DataDir)
+	}
+	// Self-hosted update packages live in update_dir. It is created on demand
+	// so operators can simply drop archives in; a failure is not fatal (the
+	// server keeps running, updates just fall back to update_url).
+	if dir := cfg.UpdateDir; dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			logger.Warn("create update_dir failed", "dir", dir, "err", err)
+		} else {
+			logger.Info("self-hosted updates", "update_dir", dir,
+				"base_url", cfg.UpdateBaseURL)
+		}
 	}
 
 	st, err := store.Open(cfg.DataDir)
@@ -123,12 +141,14 @@ func run() error {
 		Supervisor:     sup,
 		HealthTimeout:  30 * time.Second,
 		Logger:         logger,
+		UpdateDir:      cfg.UpdateDir,
 	})
 	up.Start(rootCtx)
 
 	apiSrv := api.New(cfg, st, authMgr, sup, logger)
 	apiSrv.SetUpdater(up)
 	apiSrv.SetClientUpdates(clientUpdates)
+	apiSrv.SetLogs(ring)
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           apiSrv.Handler(),

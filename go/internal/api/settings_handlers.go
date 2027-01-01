@@ -1,8 +1,12 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -11,7 +15,8 @@ import (
 )
 
 // SettingsDTO matches the contract Settings type. TunnelListen only accepts
-// Pierce clients; PublicListen only accepts browser/public traffic.
+// Pierce clients; PublicListen only accepts browser/public traffic. The three
+// update_* fields are the self-hosted update sources.
 type SettingsDTO struct {
 	TunnelListen      []string `json:"tunnel_listen"`
 	PublicListen      []string `json:"public_listen"`
@@ -21,6 +26,9 @@ type SettingsDTO struct {
 	HTTPIdlePerTunnel int      `json:"http_idle_per_tunnel"`
 	PortRange         string   `json:"port_range"`
 	HeartbeatSec      int      `json:"heartbeat_sec"`
+	UpdateDir         string   `json:"update_dir"`
+	UpdateBaseURL     string   `json:"update_base_url"`
+	UpdateURL         string   `json:"update_url"`
 }
 
 type settingsPatch struct {
@@ -32,6 +40,9 @@ type settingsPatch struct {
 	HTTPIdlePerTunnel *int      `json:"http_idle_per_tunnel"`
 	PortRange         *string   `json:"port_range"`
 	HeartbeatSec      *int      `json:"heartbeat_sec"`
+	UpdateDir         *string   `json:"update_dir"`
+	UpdateBaseURL     *string   `json:"update_base_url"`
+	UpdateURL         *string   `json:"update_url"`
 }
 
 func entryListOrEmpty(list []string) []string {
@@ -52,6 +63,9 @@ func settingsDTO(rs store.RuntimeSettings) SettingsDTO {
 		HTTPIdlePerTunnel: rs.HTTPIdlePerTunnel,
 		PortRange:         rs.PortRange,
 		HeartbeatSec:      rs.HeartbeatSec,
+		UpdateDir:         rs.UpdateDir,
+		UpdateBaseURL:     rs.UpdateBaseURL,
+		UpdateURL:         rs.UpdateURL,
 	}
 }
 
@@ -70,6 +84,9 @@ func (s *Server) settingsDefaults() store.RuntimeSettings {
 		HTTPIdlePerTunnel: cfg.HTTPIdlePerTunnel,
 		PortRange:         cfg.PortRange,
 		HeartbeatSec:      cfg.HeartbeatSec,
+		UpdateDir:         strings.TrimSpace(cfg.UpdateDir),
+		UpdateBaseURL:     strings.TrimSpace(cfg.UpdateBaseURL),
+		UpdateURL:         strings.TrimSpace(cfg.UpdateURL),
 	}
 	if len(rs.TunnelListen) == 0 {
 		rs.TunnelListen = append([]string(nil), config.DefaultTunnelListen...)
@@ -204,6 +221,38 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		cur.HeartbeatSec = *patch.HeartbeatSec
 		updates[store.SettingHeartbeatSec] = strconv.Itoa(cur.HeartbeatSec)
 	}
+	if patch.UpdateDir != nil {
+		dir, err := s.resolveUpdateDir(*patch.UpdateDir)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		cur.UpdateDir = dir
+		updates[store.SettingUpdateDir] = dir
+		// Create it so operators can drop archives in right away; a failure to
+		// create is not fatal (the manifest endpoint just reports no packages).
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			s.log.Warn("create update_dir failed", "dir", dir, "err", err)
+		}
+	}
+	if patch.UpdateBaseURL != nil {
+		v := strings.TrimRight(strings.TrimSpace(*patch.UpdateBaseURL), "/")
+		if err := validateUpdateBaseURL(v); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		cur.UpdateBaseURL = v
+		updates[store.SettingUpdateBaseURL] = v
+	}
+	if patch.UpdateURL != nil {
+		v := strings.TrimSpace(*patch.UpdateURL)
+		if err := validateUpdateURL(v); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		cur.UpdateURL = v
+		updates[store.SettingUpdateURL] = v
+	}
 
 	if err := validateRuntimeSettings(cur, s.consoleListen()); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -214,8 +263,14 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to save settings")
 		return
 	}
+	// Self-hosted update sources are read from the effective settings, so a new
+	// update_dir / update_base_url is live on the next request; the updater keeps
+	// its own copy for local-first client packages.
+	s.syncUpdateSources()
 	// Hot-apply the new settings to the rust data plane immediately.
-	s.applyConfig()
+	if !s.applyOrFail(w) {
+		return
+	}
 
 	writeJSON(w, http.StatusOK, struct {
 		Settings SettingsDTO `json:"settings"`
@@ -254,4 +309,78 @@ func validateRuntimeSettings(rs store.RuntimeSettings, consoleListen string) err
 		}
 	}
 	return nil
+}
+
+// configDir is the anchor for relative paths entered at runtime: the directory
+// of the config file pierced was started with.
+func (s *Server) configDir() string {
+	if s.cfg == nil {
+		return ""
+	}
+	return strings.TrimSpace(s.cfg.ConfigDir)
+}
+
+// resolveUpdateDir makes update_dir absolute so the stored value has exactly one
+// meaning. A relative path is anchored to the config file's directory (falling
+// back to the working directory when there is no config file).
+func (s *Server) resolveUpdateDir(raw string) (string, error) {
+	dir := strings.TrimSpace(raw)
+	if dir == "" {
+		return "", errors.New("update_dir must not be empty")
+	}
+	if filepath.IsAbs(dir) {
+		return filepath.Clean(dir), nil
+	}
+	base := s.configDir()
+	if base == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("update_dir: %w", err)
+		}
+		base = wd
+	}
+	return filepath.Clean(filepath.Join(base, dir)), nil
+}
+
+// validateUpdateBaseURL accepts an empty value (derive per request) or an
+// absolute http(s) URL.
+func validateUpdateBaseURL(raw string) error {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return nil
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return errors.New("update_base_url must be a valid http(s) URL (or empty to derive it per request)")
+	}
+	return nil
+}
+
+// validateUpdateURL accepts an empty value (disabled) or an absolute https URL,
+// matching config.Config.Validate.
+func validateUpdateURL(raw string) error {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return nil
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return errors.New("update_url must be a valid https URL (or empty to disable)")
+	}
+	return nil
+}
+
+// syncUpdateSources pushes the effective update settings into the updater so its
+// local-first client packages and manifest URL follow the console.
+func (s *Server) syncUpdateSources() {
+	if s.updater == nil {
+		return
+	}
+	rs, err := s.effectiveSettings()
+	if err != nil {
+		s.log.Warn("load settings for update sources failed", "err", err)
+		return
+	}
+	s.updater.SetUpdateDir(rs.UpdateDir)
+	s.updater.SetUpdateURL(rs.UpdateURL)
 }

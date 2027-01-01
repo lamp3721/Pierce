@@ -45,7 +45,20 @@ func newTestEnv(t *testing.T) *testEnv {
 	return newTestEnvWith(t, nil)
 }
 
-func newTestEnvWith(t *testing.T, mutate func(*config.Config)) *testEnv {
+type envOptions struct {
+	sup api.Supervisor
+}
+
+// envOption tweaks the test environment, e.g. to substitute a fake data plane.
+type envOption func(*envOptions)
+
+// withSupervisor replaces the real supervisor with a fake data plane so apply
+// failures and custom snapshots can be exercised.
+func withSupervisor(sup api.Supervisor) envOption {
+	return func(o *envOptions) { o.sup = sup }
+}
+
+func newTestEnvWith(t *testing.T, mutate func(*config.Config), opts ...envOption) *testEnv {
 	t.Helper()
 	dataDir := t.TempDir()
 	webDir := t.TempDir()
@@ -65,6 +78,10 @@ func newTestEnvWith(t *testing.T, mutate func(*config.Config)) *testEnv {
 	cfg := config.Default()
 	cfg.DataDir = dataDir
 	cfg.WebDir = webDir
+	// No self-hosted update packages by default: tests that need them set
+	// UpdateDir explicitly. Otherwise a ./update directory in the working tree
+	// would silently shadow the manifest-based fixtures.
+	cfg.UpdateDir = ""
 	// Point rust_bin at a path that does not exist: the API must keep working
 	// while the data plane is offline.
 	cfg.RustBin = filepath.Join(t.TempDir(), "missing-pierce-server")
@@ -100,7 +117,15 @@ func newTestEnvWith(t *testing.T, mutate func(*config.Config)) *testEnv {
 	ctx, cancel := context.WithCancel(context.Background())
 	sup.Start(ctx)
 
-	apiSrv := api.New(cfg, st, authMgr, sup, logger)
+	var eo envOptions
+	for _, opt := range opts {
+		opt(&eo)
+	}
+	var supArg api.Supervisor = sup
+	if eo.sup != nil {
+		supArg = eo.sup
+	}
+	apiSrv := api.New(cfg, st, authMgr, supArg, logger)
 	apiSrv.SetClientUpdates(clientUpdates)
 	srv := httptest.NewServer(apiSrv.Handler())
 
@@ -881,6 +906,9 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 		PublicListen: []string{"0.0.0.0:80", "0.0.0.0:443"},
 		PoolTarget:   32, PoolLow: 8, PoolMax: 128,
 		HTTPIdlePerTunnel: 32, PortRange: "", HeartbeatSec: 15,
+		// update_url falls back to the TOML default; the self-hosted pair is
+		// empty in the test env.
+		UpdateURL: config.DefaultUpdateURL,
 	}
 	if !reflect.DeepEqual(envelope.Settings, want) {
 		t.Fatalf("GET settings = %+v, want %+v", envelope.Settings, want)
