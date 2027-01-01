@@ -46,6 +46,44 @@ func TestParseManifestDualVersions(t *testing.T) {
 	}
 }
 
+// TestParseManifestSchema1DualFields covers the backward-compatible envelope:
+// schema 1 carrying both dedicated version fields next to `version`.
+func TestParseManifestSchema1DualFields(t *testing.T) {
+	base := `"published_at":"","min_supported":"","notes":"","url_base":"https://example.com/download/v9.0.0","targets":[{"id":"linux-x86_64"}]`
+
+	// Dedicated fields win over `version` (which mirrors the server version).
+	m, err := ParseManifest([]byte(`{"schema":1,"version":"v9.0.0","server_version":"v9.0.0","client_version":"v7.7.0",` + base + `}`))
+	if err != nil {
+		t.Fatalf("ParseManifest schema 1 dual fields: %v", err)
+	}
+	if m.ServerVersion != "v9.0.0" || m.ClientVersion != "v7.7.0" {
+		t.Fatalf("schema 1 dual versions = %q/%q, want v9.0.0/v7.7.0", m.ServerVersion, m.ClientVersion)
+	}
+
+	// A dedicated server_version beats a stale `version`.
+	m, err = ParseManifest([]byte(`{"schema":1,"version":"v1.0.0","server_version":"v9.0.0","client_version":"v7.7.0",` + base + `}`))
+	if err != nil {
+		t.Fatalf("ParseManifest stale version: %v", err)
+	}
+	if m.ServerVersion != "v9.0.0" || m.ClientVersion != "v7.7.0" {
+		t.Fatalf("dedicated fields did not win: %q/%q", m.ServerVersion, m.ClientVersion)
+	}
+
+	// Missing `version` is fine as long as server_version is present.
+	m, err = ParseManifest([]byte(`{"schema":1,"server_version":"v9.0.0",` + base + `}`))
+	if err != nil {
+		t.Fatalf("ParseManifest without version: %v", err)
+	}
+	if m.ServerVersion != "v9.0.0" || m.ClientVersion != "" {
+		t.Fatalf("version-less schema 1 = %q/%q", m.ServerVersion, m.ClientVersion)
+	}
+
+	// Schema 1 with neither version nor server_version is still rejected.
+	if _, err := ParseManifest([]byte(`{"schema":1,` + base + `}`)); err == nil {
+		t.Fatalf("schema 1 without any version should fail")
+	}
+}
+
 func TestLocalIndexKeepsIndependentVersions(t *testing.T) {
 	dir := t.TempDir()
 	// A release that bumps only the server: the client package stays behind.
@@ -67,7 +105,8 @@ func TestLocalIndexKeepsIndependentVersions(t *testing.T) {
 	}
 
 	m := idx.Manifest("https://pierce.example.com")
-	if m.Schema != 2 || m.ServerVersion != "v9.9.9" || m.ClientVersion != "v7.7.7" {
+	if m.Schema != 2 || m.Version != "" || m.ServerVersion != "v9.9.9" ||
+		m.ClientVersion != "v7.7.7" {
 		t.Fatalf("manifest = %+v", m)
 	}
 	// The manifest must round-trip through the shared parser.

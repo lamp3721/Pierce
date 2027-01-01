@@ -23,6 +23,7 @@ check() { # check <描述> <期望子串> <实际>
 }
 
 cleanup() {
+  pkill -f "$BIN/pierce-init" 2>/dev/null
   pkill -f "$BIN/pierced" 2>/dev/null
   pkill -f "pierce-server --control unix:$WORK/data/control.sock" 2>/dev/null
   pkill -f "pierce-client --config $WORK/client.toml" 2>/dev/null
@@ -37,12 +38,12 @@ echo '<h1>WEB1-OK</h1>' > "$WORK/www1/index.html"
 echo '<h1>WEB2-OK</h1>' > "$WORK/www2/index.html"
 
 say "0. 构建"
-( cd "$ROOT/go" && go build -o "$BIN/pierced" ./cmd/pierced ) || { echo "go build failed"; exit 1; }
+( cd "$ROOT/go" && go build -o "$BIN/pierced" ./cmd/pierced && go build -o "$BIN/pierce-init" ./cmd/pierce-init ) || { echo "go build failed"; exit 1; }
 [ -x "$ROOT/rust/target/release/pierce-server" ] && [ -x "$ROOT/rust/target/release/pierce-client" ] || ( cd "$ROOT/rust" && cargo build --release ) || exit 1
 [ -f "$ROOT/web/dist/index.html" ] || ( cd "$ROOT/web" && npm run build ) || exit 1
 cp "$ROOT/rust/target/release/pierce-server" "$BIN/pierce-server"
 chmod +x "$BIN/pierce-server"
-echo "  pierced / pierce-server / pierce-client / web dist 就绪"
+echo "  pierced / pierce-init / pierce-server / pierce-client / web dist 就绪"
 
 say "1. 生成自签证书（app.example.com + *.example.com；ssh.example.com 给透传用）"
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=app.example.com" \
@@ -73,6 +74,9 @@ curl -sf http://127.0.0.1:19002/ | grep -q WEB2-OK && echo "  19002 ok" || echo 
 say "2b. 准备本地假版本清单（自动更新演练）"
 mkdir -p "$WORK/update/download/v99.0.0" "$WORK/update/certs" "$WORK/update/pkg/pierce-server-v99.0.0-linux-x86_64"
 cp "$BIN/pierce-server" "$WORK/update/pkg/pierce-server-v99.0.0-linux-x86_64/pierce-server"
+# 假包内的控制面是真实构建的 pierced（注入 v99.0.0，健康标记后 /api/version 才会显示新版本）
+( cd "$ROOT/go" && go build -trimpath -ldflags "-X pierce/pierced/internal/version.Version=v99.0.0" \
+  -o "$WORK/update/pkg/pierce-server-v99.0.0-linux-x86_64/pierced" ./cmd/pierced ) || { echo "go build fake pierced failed"; exit 1; }
 UPKG="$WORK/update/download/v99.0.0/pierce-server-v99.0.0-linux-x86_64.tar.gz"
 tar -czf "$UPKG" -C "$WORK/update/pkg" "pierce-server-v99.0.0-linux-x86_64"
 USHA=$(sha256sum "$UPKG" | awk '{print $1}')
@@ -81,7 +85,8 @@ USIZE=$(stat -c %s "$UPKG")
 cp "$UPKG" "$WORK/update/download/v99.0.0/pierce-client-v77.0.0-linux-x86_64.tar.gz"
 CSHA=$(sha256sum "$WORK/update/download/v99.0.0/pierce-client-v77.0.0-linux-x86_64.tar.gz" | awk '{print $1}')
 CSIZE=$(stat -c %s "$WORK/update/download/v99.0.0/pierce-client-v77.0.0-linux-x86_64.tar.gz")
-cat > "$WORK/update/manifest.json" <<EOF
+# 先写成 manifest.v2.json，等 4a 记录旧 PID/版本后再发布为 manifest.json，避免启动即更新造成竞态。
+cat > "$WORK/update/manifest.v2.json" <<EOF
 {
   "schema": 2,
   "server_version": "v99.0.0",
@@ -93,7 +98,6 @@ cat > "$WORK/update/manifest.json" <<EOF
   "targets": [{
     "id": "linux-x86_64",
     "server": {"name": "pierce-server-v99.0.0-linux-x86_64.tar.gz", "sha256": "$USHA", "size": $USIZE},
-    "pierced": {"name": "pierced-v99.0.0-linux-x86_64.tar.gz", "sha256": "$USHA", "size": $USIZE},
     "client": {"name": "pierce-client-v77.0.0-linux-x86_64.tar.gz", "sha256": "$CSHA", "size": $CSIZE},
     "docker": {"server_image": "ghcr.io/lamp3721/pierce-server", "client_image": "ghcr.io/lamp3721/pierce-client", "tag": "v99.0.0"}
   }]
@@ -117,9 +121,9 @@ for i in $(seq 1 20); do
   curl -skf --max-time 1 "https://127.0.0.1:18092/manifest.json" >/dev/null 2>&1 && break
   sleep 0.1
 done
-curl -sk --max-time 2 "https://127.0.0.1:18092/manifest.json" | grep -q "v99.0.0" && echo "  update manifest ok" || echo "  update manifest FAIL"
+curl -sk --max-time 2 "https://127.0.0.1:18092/manifest.v2.json" | grep -q "v99.0.0" && echo "  update manifest ok" || echo "  update manifest FAIL"
 
-say "3. 写配置并启动 pierced"
+say "3. 写配置并通过 pierce-init 启动 pierced"
 cat > "$WORK/pierced.toml" <<EOF
 listen          = "127.0.0.1:18080"
 data_dir        = "$WORK/data"
@@ -140,9 +144,18 @@ update_timeout_sec  = 60
 update_keep_backups = 1
 update_check_insecure = true
 EOF
-"$BIN/pierced" --config "$WORK/pierced.toml" > "$WORK/pierced.log" 2>&1 &
+"$BIN/pierce-init" --config "$WORK/pierced.toml" > "$WORK/pierced.log" 2>&1 &
+LAUNCHER_PID=$!
 for i in $(seq 1 50); do curl -sf "$API/api/health" >/dev/null 2>&1 && break; sleep 0.2; done
 curl -sf "$API/api/health" && echo "  health ok"
+OLD_PID=""
+for i in $(seq 1 40); do
+  OLD_PID=$(pgrep -P "$LAUNCHER_PID" | head -n1 || true)
+  [ -n "$OLD_PID" ] && break
+  sleep 0.05
+done
+OLD_PIERCE_SHA=$(sha256sum "$BIN/pierced" | awk '{print $1}')
+echo "  launcher=$LAUNCHER_PID pierced=$OLD_PID"
 
 say "4. 登录 → 建客户端 → 传证书 → 建四条隧道"
 TOKEN=$(curl -s -X POST "$API/api/auth/login" -H 'Content-Type: application/json' \
@@ -150,10 +163,19 @@ TOKEN=$(curl -s -X POST "$API/api/auth/login" -H 'Content-Type: application/json
 [ -n "$TOKEN" ] && ok "登录拿到 JWT" || bad "登录失败"
 AUTH="Authorization: Bearer $TOKEN"
 
-say "4a. 服务端自动更新（本地假清单）"
+say "4a. 服务端自动更新（本地假清单；含控制面替换与启动器重启）"
+OLD_VER=$(curl -s "$API/api/version" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["version"]["current_version"])')
+OLD_PID=$(pgrep -P "$LAUNCHER_PID" | head -n1 || true)
+cp "$WORK/update/manifest.v2.json" "$WORK/update/manifest.json"
+R=$(curl -s -o "$WORK/check_update.out" -w '%{http_code}' -X POST "$API/api/version/check" -H "$AUTH")
+if [ "$R" = "202" ]; then
+  ok "触发自动更新检查（202，旧版本 $OLD_VER，旧 PID $OLD_PID）"
+else
+  bad "触发自动更新检查失败，实际 $R $(cat "$WORK/check_update.out")"
+fi
 VER_OK=0; STATE=""; VER=""
-for i in $(seq 1 80); do
-  VER=$(curl -s "$API/api/version" -H "$AUTH")
+for i in $(seq 1 120); do
+  VER=$(curl -s "$API/api/version" -H "$AUTH" 2>/dev/null || true)
   STATE=$(python3 -c 'import sys,json;print(json.load(sys.stdin)["version"]["state"])' <<<"$VER" 2>/dev/null || true)
   if [ "$STATE" = "updated" ] || [ "$STATE" = "rolled_back" ] || [ "$STATE" = "failed" ]; then VER_OK=1; break; fi
   sleep 0.5
@@ -162,18 +184,45 @@ if [ "$VER_OK" = "1" ] && python3 - "$VER" <<'PY'
 import json,sys
 st=json.loads(sys.argv[1])["version"]
 state=st["state"]; cur=st["current_version"]
-if state == "updated":
-    # 服务端自更新只看 server_version（v99.0.0），不是 client_version（v77.0.0）
-    sys.exit(0 if cur == "v99.0.0" and st.get("latest_version") == "v99.0.0" else 1)
-if state == "rolled_back":
-    sys.exit(0 if cur != "v99.0.0" else 1)
-sys.exit(1)
+# 服务端自更新只看 server_version（v99.0.0），不是 client_version（v77.0.0）
+sys.exit(0 if state == "updated" and cur == "v99.0.0" and st.get("latest_version") == "v99.0.0" else 1)
 PY
 then
   ok "自动更新完成：state=$STATE current_version=$(python3 -c 'import sys,json;print(json.load(sys.stdin)["version"]["current_version"])' <<<"$VER")"
 else
   bad "自动更新未成功（state=$STATE）: $VER"
 fi
+NEW_PID=$(pgrep -P "$LAUNCHER_PID" | head -n1 || true)
+if [ -n "$NEW_PID" ] && [ "$NEW_PID" != "$OLD_PID" ]; then
+  ok "新版落地后 pierced PID 变化（$OLD_PID → $NEW_PID）"
+else
+  bad "新版落地后 pierced PID 未变化（$OLD_PID → ${NEW_PID:-none}）"
+fi
+if curl -sf "$API/api/health" >/dev/null; then ok "更新后 /api/health 可用"; else bad "更新后 /api/health 不可用"; fi
+if [ "$(curl -s -o /dev/null -w '%{http_code}' "$API/")" = "200" ]; then
+  ok "更新后 listen 端口 18080 仍可访问（控制台 200）"
+else
+  bad "更新后 listen 端口 18080 不可访问"
+fi
+NEW_PIERCE_SHA=$(sha256sum "$BIN/pierced" | awk '{print $1}')
+if [ "$NEW_PIERCE_SHA" != "$OLD_PIERCE_SHA" ]; then
+  ok "pierced 文件已被替换（sha256 变化）"
+else
+  bad "pierced 文件未被替换（sha256 未变）"
+fi
+BAK="$BIN/pierced.bak-$OLD_VER"
+if [ -f "$BAK" ] && [ "$(sha256sum "$BAK" | awk '{print $1}')" = "$OLD_PIERCE_SHA" ]; then
+  ok "旧控制面备份存在且内容一致：$(basename "$BAK")"
+else
+  bad "缺少旧控制面备份 $BAK 或内容不一致"
+fi
+MARKER_GONE=0
+for i in $(seq 1 40); do
+  [ ! -e "$WORK/data/update_pending.json" ] && { MARKER_GONE=1; break; }
+  sleep 0.1
+done
+if [ "$MARKER_GONE" = "1" ]; then ok "更新 marker 已清理（update_pending.json 不存在）"; else bad "更新 marker 未清理"; fi
+if kill -0 "$LAUNCHER_PID" 2>/dev/null; then ok "pierce-init 启动器仍在运行（PID $LAUNCHER_PID）"; else bad "pierce-init 启动器已退出"; fi
 # 双版本号分流：latest_client_version 应是 client_version（v77.0.0），不是发布 tag（v99.0.0）
 if python3 - "$VER" <<'PY'
 import json,sys
@@ -185,7 +234,12 @@ then
 else
   bad "latest_client_version 不是 v77.0.0: $VER"
 fi
-if pgrep -f "$BIN/pierce-server --control unix:$WORK/data/control.sock" >/dev/null; then
+PS_OK=0
+for i in $(seq 1 50); do
+  if pgrep -f "$BIN/pierce-server --control unix:$WORK/data/control.sock" >/dev/null; then PS_OK=1; break; fi
+  sleep 0.1
+done
+if [ "$PS_OK" = "1" ]; then
   ok "更新/重启后 pierce-server 进程仍在运行"
 else
   bad "更新/重启后 pierce-server 进程不存在"
@@ -357,6 +411,49 @@ if [ "$SCHEMA1_OK" = "1" ]; then
   ok "schema 1 旧清单仍可解析（v98.0.0 < v99.0.0 → idle，不误更新、不报错）"
 else
   bad "schema 1 旧清单兼容失败（HTTP $R）: ${S1:-}"
+fi
+
+say "5c. 清单 schema 1 双字段（信封兼容，专用字段优先）"
+cat > "$WORK/update/manifest.json" <<EOF
+{
+  "schema": 1,
+  "version": "v99.0.0",
+  "server_version": "v99.0.0",
+  "client_version": "v77.0.0",
+  "published_at": "2027-01-01T00:00:00Z",
+  "min_supported": "v0.1.0",
+  "notes": "schema 1 dual-field envelope",
+  "url_base": "https://127.0.0.1:18092/download/v99.0.0",
+  "targets": [{
+    "id": "linux-x86_64",
+    "server": {"name": "pierce-server-v99.0.0-linux-x86_64.tar.gz", "sha256": "$USHA", "size": $USIZE},
+    "client": {"name": "pierce-client-v77.0.0-linux-x86_64.tar.gz", "sha256": "$CSHA", "size": $CSIZE}
+  }]
+}
+EOF
+BEFORE_TS=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["version"]["last_checked_at"])' "$(curl -s "$API/api/version" -H "$AUTH")")
+while [ "$(date +%s)" -le "$BEFORE_TS" ]; do sleep 0.05; done
+R=$(curl -s -o "$WORK/check_s1dual.out" -w '%{http_code}' -X POST "$API/api/version/check" -H "$AUTH")
+SCHEMA1_DUAL_OK=0
+for i in $(seq 1 40); do
+  sleep 0.25
+  S1D=$(curl -s "$API/api/version" -H "$AUTH")
+  if python3 - "$BEFORE_TS" "$S1D" <<'PY'
+import json,sys
+st=json.loads(sys.argv[2])["version"]
+# schema 1 信封：server_version 与 version 相同（v99.0.0，已装）→ idle 不重启；
+# latest_client_version 必须取专用字段 client_version=v77.0.0，而不是 version/server_version 的 v99.0.0。
+ok = (st["state"] == "idle" and st["last_checked_at"] > int(sys.argv[1])
+      and st["last_error"] == "" and st["current_version"] == "v99.0.0"
+      and st["latest_client_version"] == "v77.0.0")
+sys.exit(0 if ok else 1)
+PY
+  then SCHEMA1_DUAL_OK=1; break; fi
+done
+if [ "$SCHEMA1_DUAL_OK" = "1" ]; then
+  ok "schema 1 双字段：latest_client_version=v77.0.0（专用字段优先，不落 v99.0.0）"
+else
+  bad "schema 1 双字段解析失败（HTTP $R）: ${S1D:-}"
 fi
 
 say "6. 公网入口（public_listen）：四档模式 + 明文 Host"
@@ -793,6 +890,96 @@ R=$(curl -sk --max-time 5 --resolve "app.example.com:18444:127.0.0.1" "https://a
 check "ALPN 隧道入口：客户端连 15000 上线后 https 模式仍通 → WEB1" "WEB1-OK" "$R"
 R=$(curl -s --max-time 5 "http://127.0.0.1:$PORT_TUNNEL/")
 check "ALPN 隧道入口：port 模式仍通 → WEB1" "WEB1-OK" "$R"
+
+say "13. 回滚演练（假包内 pierced 立即 panic → launcher 自动还原 .bak）"
+PRE_PID=$(pgrep -P "$LAUNCHER_PID" | head -n1 || true)
+PRE_SHA=$(sha256sum "$BIN/pierced" | awk '{print $1}')
+mkdir -p "$WORK/update/pkg/pierce-server-v100.0.0-linux-x86_64" "$WORK/update/download/v100.0.0" "$WORK/panicpierced"
+cp "$BIN/pierce-server" "$WORK/update/pkg/pierce-server-v100.0.0-linux-x86_64/pierce-server"
+cat > "$WORK/panicpierced/main.go" <<'GO'
+package main
+
+func main() { panic("simulated broken control plane") }
+GO
+if ( cd "$WORK/panicpierced" && go mod init panicpierced >/dev/null 2>&1 && go build -o "$WORK/update/pkg/pierce-server-v100.0.0-linux-x86_64/pierced" . ); then
+  RPATH="$WORK/update/pkg/pierce-server-v100.0.0-linux-x86_64"
+else
+  bad "构建 panic pierced 失败"
+  RPATH=""
+fi
+RPKG="$WORK/update/download/v100.0.0/pierce-server-v100.0.0-linux-x86_64.tar.gz"
+if [ -n "$RPATH" ]; then
+  tar -czf "$RPKG" -C "$WORK/update/pkg" "pierce-server-v100.0.0-linux-x86_64"
+fi
+RSHA=$(sha256sum "$RPKG" 2>/dev/null | awk '{print $1}')
+RSIZE=$(stat -c %s "$RPKG" 2>/dev/null || echo 0)
+cat > "$WORK/update/manifest.json" <<EOF
+{
+  "schema": 2,
+  "server_version": "v100.0.0",
+  "client_version": "v77.0.0",
+  "published_at": "2027-01-01T00:00:00Z",
+  "min_supported": "v0.1.0",
+  "notes": "rollback drill",
+  "url_base": "https://127.0.0.1:18092/download/v100.0.0",
+  "targets": [{
+    "id": "linux-x86_64",
+    "server": {"name": "pierce-server-v100.0.0-linux-x86_64.tar.gz", "sha256": "$RSHA", "size": $RSIZE}
+  }]
+}
+EOF
+R=$(curl -s -o "$WORK/check_rollback.out" -w '%{http_code}' -X POST "$API/api/version/check" -H "$AUTH")
+ROLLBACK_OK=0; RB_VER=""
+for i in $(seq 1 120); do
+  sleep 0.5
+  RB_VER=$(curl -s "$API/api/version" -H "$AUTH" 2>/dev/null || true)
+  if python3 - "$RB_VER" <<'PY'
+import json,sys
+try:
+    st=json.loads(sys.argv[1])["version"]
+except Exception:
+    sys.exit(1)
+ok = (st.get("state")=="rolled_back" and st.get("current_version")=="v99.0.0"
+      and bool(st.get("last_error","").strip()))
+sys.exit(0 if ok else 1)
+PY
+  then ROLLBACK_OK=1; break; fi
+done
+if [ "$ROLLBACK_OK" = "1" ]; then
+  ok "回滚演练：/api/version state=rolled_back 且 last_error 非空（current_version=v99.0.0）"
+else
+  bad "回滚演练失败（HTTP $R）: ${RB_VER:-<no response>}"
+fi
+RB_PID=""
+for i in $(seq 1 40); do
+  RB_PID=$(pgrep -P "$LAUNCHER_PID" | head -n1 || true)
+  [ -n "$RB_PID" ] && [ "$RB_PID" != "$PRE_PID" ] && break
+  sleep 0.1
+done
+if [ -n "$RB_PID" ] && [ "$RB_PID" != "$PRE_PID" ]; then
+  ok "回滚后旧版 pierced 重新拉起（PID $PRE_PID → $RB_PID）"
+else
+  bad "回滚后 pierced PID 未变化（$PRE_PID → ${RB_PID:-none}）"
+fi
+RB_SHA=$(sha256sum "$BIN/pierced" | awk '{print $1}')
+if [ "$RB_SHA" = "$PRE_SHA" ]; then
+  ok "回滚自动还原了旧版 pierced 二进制"
+else
+  bad "回滚后 pierced 二进制与旧版不一致（$PRE_SHA → $RB_SHA）"
+fi
+if curl -sf "$API/api/health" >/dev/null; then ok "回滚后 /api/health 可用"; else bad "回滚后 /api/health 不可用"; fi
+if kill -0 "$LAUNCHER_PID" 2>/dev/null; then ok "回滚后 pierce-init 启动器仍在运行"; else bad "回滚后 pierce-init 启动器已退出"; fi
+if [ ! -e "$WORK/data/update_pending.json" ]; then ok "回滚 marker 已清理"; else bad "回滚 marker 仍存在"; fi
+RB_PS_OK=0
+for i in $(seq 1 50); do
+  if pgrep -f "$BIN/pierce-server --control unix:$WORK/data/control.sock" >/dev/null; then RB_PS_OK=1; break; fi
+  sleep 0.1
+done
+if [ "$RB_PS_OK" = "1" ]; then
+  ok "回滚后 pierce-server 仍在运行"
+else
+  bad "回滚后 pierce-server 不存在"
+fi
 
 say "结果"
 echo "  PASS=$PASS FAIL=$FAIL"

@@ -303,7 +303,40 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func extractServerBinary(pkgPath, destDir string) (string, error) {
+// archiveHasBinary reports whether the release archive carries a regular file
+// named name (matched by base name).
+func archiveHasBinary(pkgPath, name string) (bool, error) {
+	f, err := os.Open(pkgPath)
+	if err != nil {
+		return false, fmt.Errorf("open archive: %w", err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return false, fmt.Errorf("open gzip archive: %w", err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("read tar archive: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			continue
+		}
+		if path.Base(strings.TrimSuffix(hdr.Name, "/")) == name {
+			return true, nil
+		}
+	}
+}
+
+// extractBinary extracts the named binary (pierce-server / pierced) from the
+// release archive into destDir.
+func extractBinary(pkgPath, destDir, name string) (string, error) {
 	f, err := os.Open(pkgPath)
 	if err != nil {
 		return "", fmt.Errorf("open archive: %w", err)
@@ -315,7 +348,7 @@ func extractServerBinary(pkgPath, destDir string) (string, error) {
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
-	outPath := filepath.Join(destDir, "pierce-server")
+	outPath := filepath.Join(destDir, name)
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -327,7 +360,7 @@ func extractServerBinary(pkgPath, destDir string) (string, error) {
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			continue
 		}
-		if path.Base(strings.TrimSuffix(hdr.Name, "/")) != "pierce-server" {
+		if path.Base(strings.TrimSuffix(hdr.Name, "/")) != name {
 			continue
 		}
 		mode := os.FileMode(0o755)
@@ -344,7 +377,7 @@ func extractServerBinary(pkgPath, destDir string) (string, error) {
 		closeErr := out.Close()
 		if copyErr != nil {
 			_ = os.Remove(outPath)
-			return "", fmt.Errorf("extract pierce-server: %w", copyErr)
+			return "", fmt.Errorf("extract %s: %w", name, copyErr)
 		}
 		if chmodErr != nil {
 			_ = os.Remove(outPath)
@@ -360,7 +393,7 @@ func extractServerBinary(pkgPath, destDir string) (string, error) {
 		}
 		return outPath, nil
 	}
-	return "", fmt.Errorf("archive does not contain pierce-server")
+	return "", fmt.Errorf("archive does not contain %s", name)
 }
 
 // installNewBinary atomically replaces binPath with newBinPath, keeping the

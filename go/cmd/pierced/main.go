@@ -142,7 +142,9 @@ func run() error {
 		HealthTimeout:  30 * time.Second,
 		Logger:         logger,
 		UpdateDir:      cfg.UpdateDir,
+		DataDir:        cfg.DataDir,
 	})
+	up.WatchUpdateMarker(rootCtx)
 	up.Start(rootCtx)
 
 	apiSrv := api.New(cfg, st, authMgr, sup, logger)

@@ -49,14 +49,14 @@
 
 ### 自动更新（v1.4 / v1.5）
 
-- **双版本号**：服务端版本 = 发布 tag（`v*`，驱动 `pierce-server` 自更新）；客户端版本 = `go/internal/version.ClientVersion`（只有客户端代码变化才 bump，驱动客户端下发指令）。清单为 schema 2（`server_version` / `client_version`），两条升级路径各看自己的字段；`/api/version` 的 `current_version` 是服务端版本，`latest_client_version` 是当前可下发的客户端版本。
-- **服务端**：`pierced` 定时检查更新，**优先用 `update_dir` 里的 `pierce-server-<版本>-<target>.tar.gz`（直接读磁盘，离线可用）**，没有才拉 release 的 `manifest.json`；有新版时替换 `pierce-server`（sha256 校验、保留 `.bak`、重启失败自动回滚）。远程下载支持 `Range` 断点续传 + 3 次重试。`pierced` 自身**不会自更新**，需要手动替换。
+- **双版本号**：服务端版本 = 发布 tag（`v*`，驱动 `pierce-server` 自更新）；客户端版本 = `go/internal/version.ClientVersion`（只有客户端代码变化才 bump，驱动客户端下发指令）。清单为 **schema 2**（`server_version` / `client_version`；解析端兼容 schema 1 仅 `version` 与 schema 1 双字段，便于回滚/读旧清单），两条升级路径各看自己的字段；`/api/version` 的 `current_version` 是服务端版本，`latest_client_version` 是当前可下发的客户端版本。
+- **服务端**：`pierce-init` 常驻启动器拉起 `pierced`，`pierced` 定时检查更新，**优先用 `update_dir` 里的 `pierce-server-<版本>-<target>.tar.gz`（直接读磁盘，离线可用）**，没有才拉 release 的 `manifest.json`；有新版时先替换 `pierce-server`（sha256 校验、保留 `.bak`、重启失败自动回滚），再原子替换同目录的 `pierced`（备份 `pierced.bak-<旧版本>`）并退出码 76 交给 `pierce-init` 立即重启；启动器轮询 `/api/health`，新控制面不健康会自动还原 `.bak` 并写 `rolled_back` 标记，健康则记 `updated` 并清理多余备份。目录只读（如只读挂载）时只更新 `pierce-server`，`note` 提示控制面需重建镜像/手动替换。远程下载支持 `Range` 断点续传 + 3 次重试。
 - **客户端**：服务端可经 `CONFIG.update` 主动下发客户端更新（客户端页「更新」/「全部更新」），客户端下载 → 校验 sha256 → 原子替换 → 重启存活判定 → 失败回滚，并用 `STATS.update` 回报状态；客户端自检定时兜底。
 - 完整配置项（`update_*`）、接口、状态机与失败语义以 **`docs/contracts.md` §7** 为准（本文不重复）。
 
 #### 自托管更新包（不依赖 GitHub）
 
-release 的服务端包解压后 `update/` 里**已经带了当前 `client_version` 的客户端包**（`pierce-client-<client_version>-<target>.tar.gz`；服务端版本与客户端版本可以不同），直接 `./pierced` 就能把客户端更新从本机提供，控制台直接点「更新」即可，完全不碰 GitHub。也可以自己往 `update_dir`（默认 `./update`，相对配置目录）里补包，`pierced` 就自己对外提供清单与文件，境内客户端从本机拉：
+release 的服务端包解压后 `update/` 里**已经带了当前 `client_version` 的客户端包**（`pierce-client-<client_version>-<target>.tar.gz`；服务端版本与客户端版本可以不同），直接 `./pierce-init` 就能把客户端更新从本机提供，控制台直接点「更新」即可，完全不碰 GitHub。也可以自己往 `update_dir`（默认 `./update`，相对配置目录）里补包，`pierced` 就自己对外提供清单与文件，境内客户端从本机拉：
 
 ```bash
 cp pierce-client-v2.2.1-x86_64-unknown-linux-gnu.tar.gz update/   # 发布包已自带，可替换为新版本
@@ -65,8 +65,8 @@ curl -s http://127.0.0.1:8080/update/manifest.json | head -c 300   # 实时生�
 
 - 下发客户端更新时**优先用本地包**（url = `<base>/update/<name>`，sha256/大小本地算），本地没有该 target 才回落 `update_url`；`update_url = ""` 即纯本地。
 - `update_base_url` 留空按请求 Host 推导；**客户端在别的机器时请把它设成客户端可达的公网地址**（如 `http://<公网IP或域名>:8080`）并放行该端口。若推导/配置出的是回环地址（`127.0.0.1` / `localhost` / `0.0.0.0` / `::1`），清单与客户端下发会直接返回 409 `update_base_unreachable`，而不是下发一个客户端永远连不上的地址。
-- **服务端也能离线自更新**：把新版服务端包原样放进 `update/`（例如 `cp pierce-server-v2.3.1-x86_64-unknown-linux-gnu.tar.gz update/`），`pierced` 会直接从磁盘读取并替换 `pierce-server`（`/api/version` 的 `check_url` 显示为 `local:<update_dir>`），全程不联网；也可以把包里解压出的 `pierce-server` 收进自己的发布流程。
-- `pierced`（控制面）**不会自更新**：升级 `pierced` 需要手动替换二进制并重启进程，这一步只能人工完成。
+- **服务端也能离线自更新（含控制面）**：把新版服务端包原样放进 `update/`（例如 `cp pierce-server-v2.4.0-x86_64-unknown-linux-gnu.tar.gz update/`），`pierced` 会直接从磁盘读取并同时替换 `pierce-server` 与同目录的 `pierced`（`/api/version` 的 `check_url` 显示为 `local:<update_dir>`），全程不联网；`pierced` 换盘后以退出码 76 退出，常驻启动器 `pierce-init` 立即重启并做健康检查，失败自动回滚到 `pierced.bak-<旧版本>` 并把 `/api/version` 记为 `rolled_back` + `last_error`。
+- **启动链路与一次性迁移**：服务端进程链是 `pierce-init → pierced → pierce-server`；`pierced` 只能作为 `pierce-init` 的子进程运行。已有部署把启动命令从 `./pierced --config ...` 改成 `./pierce-init --config ...`（systemd 示例见 `deploy/pierce.service`，容器镜像 ENTRYPOINT 已是 `pierce-init`），只需迁移这一次；之后 `pierced` 与 `pierce-server` 都由启动器自动升级/重启/回滚。
 
 ### 日志页
 
@@ -99,10 +99,10 @@ make clean    # 清理 bin/ 与 tmp-e2e/
 # 1) 构建
 cd web && npm ci && npm run build && cd ..
 cd rust && cargo build --release && cd ..          # → rust/target/release/pierce-server + pierce-client
-cd go && go build -o ../bin/pierced ./cmd/pierced && cd ..
+cd go && go build -o ../bin/pierced ./cmd/pierced && go build -o ../bin/pierce-init ./cmd/pierce-init && cd ..
 
-# 2) 起控制面（在 go/ 下执行，配置里的相对路径以它为基准）
-cd go && ../bin/pierced --config pierced.toml      # 控制台 http://127.0.0.1:8080，admin / admin123
+# 2) 起控制面（常驻启动器 pierce-init 拉起 pierced；旧部署把 ../bin/pierced 换成 ../bin/pierce-init 即可）
+cd go && ../bin/pierce-init --config pierced.toml # 控制台 http://127.0.0.1:8080，admin / admin123
 #    打开浏览器进控制台，在「设置 / 隧道 / 客户端 / 证书」里点点点配完即可——不用手改 TOML
 
 # 3) 起客户端：没有配置文件也能启动，打开 http://127.0.0.1:8081 在 WebUI 里填服务器 / 客户端 ID / Token
@@ -148,7 +148,7 @@ docker build -f Dockerfile.client -t pierce-client:local .
 
 > Portainer 里没有 shell 的 `$PWD`，请把 `-v` 左边写成宿主机绝对路径（如 `/opt/pierce-server/data:/data`、`/opt/pierce-client:/etc/pierce`），或改用命名卷。
 
-服务端镜像里：`/usr/local/bin/pierced`、`/usr/local/bin/pierce-server`、`/app/web`（控制台产物），配置 `/etc/pierce/pierced.toml`，数据卷 `/data`。
+服务端镜像里：`/usr/local/bin/pierce-init`（ENTRYPOINT，拉起并守护 `pierced`）、`/usr/local/bin/pierced`、`/usr/local/bin/pierce-server`、`/app/web`（控制台产物），配置 `/etc/pierce/pierced.toml`，数据卷 `/data`。
 端口：`80` + `443` 公网入口（public_listen）/ `5000` 客户端接入（tunnel_listen）/ `8080` 控制台 / 客户端 `8081` 本地配置 WebUI；`mode=port` 的独占端口按需再映射（如 `-p 2222:2222`）。
 
 ### 二进制发布版（两个包）
@@ -157,13 +157,13 @@ docker build -f Dockerfile.client -t pierce-client:local .
 
 | 包 | 内含 | 给谁 |
 |---|---|---|
-| `pierce-server-<version>-x86_64-unknown-linux-gnu.tar.gz` | `pierced`、`pierce-server`、`web/`、`pierced.toml.example`、`README.md` | 公网服务器 |
+| `pierce-server-<version>-x86_64-unknown-linux-gnu.tar.gz` | `pierce-init`、`pierced`、`pierce-server`、`web/`、`pierced.toml.example`、`README.md` | 公网服务器 |
 | `pierce-client-<version>-x86_64-unknown-linux-gnu.tar.gz` | `pierce-client`、`client.toml.example`、`README.md` | 内网机器 |
 
 ```bash
-# 服务端
+# 服务端（常驻启动器 pierce-init 拉起 pierced；旧部署把 ./pierced 换成 ./pierce-init 迁移一次）
 tar xzf pierce-server-v1.1.0-x86_64-unknown-linux-gnu.tar.gz && cd pierce-server-v1.1.0-x86_64-unknown-linux-gnu
-./pierced --config pierced.toml.example       # 控制台 http://127.0.0.1:8080
+./pierce-init --config pierced.toml.example   # 控制台 http://127.0.0.1:8080
 
 # 客户端（内网机器）：无配置也能起，浏览器打开 http://<host>:8081 配置，保存即生成 client.toml 并热生效
 # 默认 client.toml 生成在 pierce-client 同目录（解压目录内），与当前工作目录无关
@@ -177,7 +177,7 @@ tar xzf pierce-client-v1.1.0-x86_64-unknown-linux-gnu.tar.gz && cd pierce-client
 |---|---|---|
 | `.github/workflows/ci.yml` | push main / PR | 只调 `make check`：Go（gofmt + build + vet + test）、Rust（fmt --check + clippy -D warnings + test）、Web（tsc + build），与本地完全同一套命令 |
 | `.github/workflows/docker.yml` | push main / tag / 改到相关路径 | 构建并推两个镜像：`ghcr.io/lamp3721/pierce-server`、`ghcr.io/lamp3721/pierce-client`（`latest`、`main`、`sha-xxxx`、版本 tag） |
-| `.github/workflows/release.yml` | 推 `v*` 标签 | 编译 `pierce-server` / `pierce-client` / `pierced`，打服务端包 + 客户端包 + SHA256SUMS |
+| `.github/workflows/release.yml` | 推 `v*` 标签 | 编译 `pierce-server` / `pierce-client` / `pierced` / `pierce-init`，打服务端包 + 客户端包 + SHA256SUMS |
 
 ## 最小配置
 

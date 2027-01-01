@@ -170,9 +170,9 @@ func TestUpdateManifestAndStaticFiles(t *testing.T) {
 	if m.Schema != 2 || m.ServerVersion != "v2.2.1" || m.ClientVersion != "v2.2.1" {
 		t.Fatalf("manifest schema/versions = %d/%q/%q", m.Schema, m.ServerVersion, m.ClientVersion)
 	}
-	// Schema 2 must not carry the legacy single version field.
+	// A schema 2 envelope must not carry the legacy single version field.
 	if m.Version != "" {
-		t.Fatalf("schema 2 manifest still has version=%q", m.Version)
+		t.Fatalf("schema 2 manifest version = %q, want empty", m.Version)
 	}
 	if m.URLBase != "https://pierce.example.com/update" {
 		t.Fatalf("url_base = %q", m.URLBase)

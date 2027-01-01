@@ -327,7 +327,10 @@ func targetIDFromSuffix(suffix string) (string, bool) {
 // the public root pierced is reachable at; downloads resolve to
 // <baseURL>/update/<name>. The two advertised versions are the highest local
 // server / client package versions, so a release that leaves the client
-// untouched keeps its previous client_version.
+// untouched keeps its previous client_version. The envelope stays schema 2:
+// emitting schema 1 would let a pre-dual-version binary install only
+// pierce-server and leave it with a mismatched control plane, which is worse
+// than a clear "unsupported schema" error.
 func (i *LocalIndex) Manifest(baseURL string) *Manifest {
 	m := &Manifest{
 		Schema:        2,

@@ -6,11 +6,15 @@
 //! restarts itself in place. Nothing here touches the data plane: the loop
 //! runs as an independent background task.
 //!
-//! The manifest schema is shared with the server and the console:
+//! The manifest schema is shared with the server and the console: schema 1
+//! carries both release versions, and the client only ever compares
+//! `client_version` (`version` is the server's release and is only used as a
+//! schema 1 fallback):
 //!
 //! ```json
 //! {
-//!   "schema": 2,
+//!   "schema": 1,
+//!   "version": "v2.4.0",
 //!   "server_version": "v2.4.0",
 //!   "client_version": "v2.4.0",
 //!   "published_at": "2027-01-01T00:00:00Z",
@@ -29,8 +33,9 @@
 //! }
 //! ```
 //!
-//! Schema 1 (`"version": "vX.Y.Z"`) is still accepted for old manifests and
-//! rollbacks; it fills both `server_version` and `client_version`.
+//! Schema 1 `version` is still accepted as a fallback for old manifests and
+//! rollbacks; `server_version` / `client_version` win when present. Schema 2
+//! remains supported (both version fields required).
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -177,19 +182,34 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 /// Parse a manifest document, accept schema 1 or 2, and normalize the version
 /// fields the client compares against.
 ///
-/// * schema 1: `server_version = client_version = version` (old manifests and
-///   rollbacks keep working);
+/// * schema 1: each of `server_version` / `client_version` prefers the
+///   manifest's own field and falls back to `version` when it is absent; an
+///   empty `version` is fine when both version fields are present. Old
+///   single-`version` manifests and rollbacks keep working.
 /// * schema 2: `server_version` and `client_version` are both required;
 /// * anything else: error.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
     let mut manifest: Manifest = serde_json::from_slice(bytes).context("parse version manifest")?;
+    let fallback = |field: &str, version: &str| -> String {
+        if !field.trim().is_empty() {
+            field.trim().to_string()
+        } else {
+            version.trim().to_string()
+        }
+    };
     match manifest.schema {
         MANIFEST_SCHEMA_V1 => {
-            if manifest.version.trim().is_empty() {
+            // All three may be present; `version` alone (legacy) is enough.
+            if manifest.version.trim().is_empty()
+                && manifest.client_version.trim().is_empty()
+                && manifest.server_version.trim().is_empty()
+            {
                 bail!("manifest has no version");
             }
-            manifest.server_version = manifest.version.clone();
-            manifest.client_version = manifest.version.clone();
+            manifest.client_version =
+                fallback(&manifest.client_version, &manifest.version);
+            manifest.server_version =
+                fallback(&manifest.server_version, &manifest.version);
         }
         MANIFEST_SCHEMA => {
             if manifest.server_version.trim().is_empty() {
@@ -1261,6 +1281,55 @@ mod tests {
         assert_eq!(m.server_version, "v1.2.3");
         assert_eq!(m.client_version, "v1.2.3");
         assert_eq!(m.version, "v1.2.3");
+    }
+
+    #[test]
+    fn schema1_dual_fields_compare_the_client_version_only() {
+        // A schema 1 manifest may carry the server release in `version` while
+        // naming the client release in `client_version`. The update decision
+        // must follow `client_version` (here: the running client), not the
+        // much newer server release.
+        let body = format!(
+            r#"{{"schema":1,"version":"v9.9.9","server_version":"v9.9.9","client_version":"{ver}","targets":[]}}"#,
+            ver = CLIENT_VERSION
+        );
+        let m = parse_manifest(body.as_bytes()).expect("dual-field schema 1 must parse");
+        assert_eq!(m.server_version, "v9.9.9");
+        assert_eq!(m.client_version, CLIENT_VERSION);
+        assert!(
+            !is_newer(&m.client_version, CLIENT_VERSION),
+            "already running that client release: no update"
+        );
+        // Comparing the server release would have triggered an update.
+        assert!(
+            is_newer("v9.9.9", CLIENT_VERSION),
+            "the server release is newer, so the client decision must not use it"
+        );
+    }
+
+    #[test]
+    fn schema1_accepts_an_empty_version_when_both_fields_are_present() {
+        let body = r#"{"schema":1,"version":"","server_version":"v2.4.0","client_version":"v2.4.1","targets":[]}"#;
+        let m = parse_manifest(body.as_bytes()).expect("empty version is fine with both fields");
+        assert_eq!(m.server_version, "v2.4.0");
+        assert_eq!(m.client_version, "v2.4.1");
+    }
+
+    #[test]
+    fn schema1_falls_back_to_version_when_a_field_is_absent() {
+        // Only `version` (legacy): both fields inherit it.
+        let m = parse_manifest(MANIFEST_JSON.as_bytes()).unwrap();
+        assert_eq!(m.client_version, "v1.2.3");
+        assert_eq!(m.server_version, "v1.2.3");
+        // Only `client_version`: the server falls back to `version`.
+        let body = r#"{"schema":1,"version":"v2.0.0","client_version":"v2.0.1","targets":[]}"#;
+        let m = parse_manifest(body.as_bytes()).unwrap();
+        assert_eq!(m.client_version, "v2.0.1");
+        assert_eq!(m.server_version, "v2.0.0");
+        // Nothing at all: rejected.
+        let err =
+            parse_manifest(br#"{"schema":1,"targets":[]}"#).expect_err("a version is required");
+        assert!(err.to_string().contains("no version"), "{err}");
     }
 
     #[test]

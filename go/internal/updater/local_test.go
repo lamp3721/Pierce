@@ -51,8 +51,8 @@ func TestScanLocalFindsPackagesAndBuildsManifest(t *testing.T) {
 	}
 
 	m := idx.Manifest("https://pierce.example.com")
-	if m.Schema != 2 || m.ServerVersion != "v2.2.1" || m.ClientVersion != "v2.2.1" ||
-		m.URLBase != "https://pierce.example.com/update" {
+	if m.Schema != 2 || m.Version != "" || m.ServerVersion != "v2.2.1" ||
+		m.ClientVersion != "v2.2.1" || m.URLBase != "https://pierce.example.com/update" {
 		t.Fatalf("manifest = %+v", m)
 	}
 	tgt, ok := FindTarget(m, "linux-x86_64")

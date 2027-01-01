@@ -45,6 +45,10 @@ func (f *fakeSupervisor) Calls() int {
 	return f.calls
 }
 
+func (f *fakeSupervisor) Stop(ctx context.Context) error {
+	return nil
+}
+
 type releaseServer struct {
 	srv       *httptest.Server
 	version   string

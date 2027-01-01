@@ -18,4 +18,4 @@ var Version = "v2.4.0"
 // only changes when client code changes — independently of the release tag that
 // names the server. .github/workflows/release.yml parses this value and injects
 // it into the Rust client build (PIERCE_CLIENT_VERSION).
-var ClientVersion = "v2.4.0"
+var ClientVersion = "v2.4.1"

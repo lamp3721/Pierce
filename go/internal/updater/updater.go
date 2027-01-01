@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -28,6 +29,9 @@ const (
 // Supervisor is the subset of supervisor.Supervisor required by the updater.
 type Supervisor interface {
 	Restart(ctx context.Context, timeout time.Duration) error
+	// Stop gracefully stops the data plane before a control-plane self-update
+	// exits with code 76 (os.Exit skips the normal shutdown path).
+	Stop(ctx context.Context) error
 }
 
 // downloadAttempts bounds how many times one archive download is retried
@@ -51,6 +55,13 @@ type Options struct {
 	// UpdateDir holds self-hosted release archives; empty disables the local
 	// update source (the updater then only uses URL).
 	UpdateDir string
+	// SelfPath is the running pierced binary replaced during a control-plane
+	// self-update (defaults to os.Executable()).
+	SelfPath string
+	// DataDir hosts update_pending.json shared with the launcher.
+	DataDir string
+	// ExitFunc terminates the process after a control-plane swap (default os.Exit).
+	ExitFunc func(int)
 }
 
 // Status is the auto-update status exposed by /api/version and SSE.
@@ -101,6 +112,13 @@ type Updater struct {
 	subs       map[chan Status]struct{}
 	failStreak int
 	trigger    chan struct{}
+	// failedVersion records a version the launcher rolled back so the updater
+	// does not immediately retry it in a loop.
+	failedVersion    string
+	failedVersionErr string
+	// selfUpdatedVersion records the version installed by this process's own
+	// self-update (healthy marker applied) so CheckOnce keeps state=updated.
+	selfUpdatedVersion string
 
 	runMu  sync.Mutex
 	cancel context.CancelFunc
@@ -138,6 +156,22 @@ func New(opts Options) *Updater {
 	}
 	opts.URL = strings.TrimSpace(opts.URL)
 	opts.UpdateDir = strings.TrimSpace(opts.UpdateDir)
+	if opts.SelfPath == "" {
+		if exe, err := os.Executable(); err == nil {
+			if real, err := filepath.EvalSymlinks(exe); err == nil {
+				exe = real
+			}
+			opts.SelfPath = exe
+		}
+	}
+	if opts.SelfPath != "" {
+		if abs, err := filepath.Abs(opts.SelfPath); err == nil {
+			opts.SelfPath = abs
+		}
+	}
+	if opts.ExitFunc == nil {
+		opts.ExitFunc = os.Exit
+	}
 	return &Updater{
 		opts:        opts,
 		client:      newHTTPClient(opts.Insecure),
@@ -492,10 +526,35 @@ func (u *Updater) CheckOnce(ctx context.Context) {
 	if curVer == "" {
 		curVer = u.opts.CurrentVersion
 	}
+	u.mu.Lock()
+	failedVersion, failedErr := u.failedVersion, u.failedVersionErr
+	selfUpdated := u.selfUpdatedVersion
+	u.mu.Unlock()
+	if failedVersion != "" && CompareVersions(manifest.ServerVersion, failedVersion) == 0 {
+		u.log.Warn("version was rolled back by the launcher; skipping retry", "version", manifest.ServerVersion, "err", failedErr)
+		u.updateStatus(func(s *Status) {
+			s.State = StateRolledBack
+			s.LatestVersion = manifest.ServerVersion
+			s.LastCheckedAt = time.Now().Unix()
+			s.LastError = failedErr
+			s.Note = fmt.Sprintf("rolled back to %s", curVer)
+		})
+		return
+	}
 	cmp := CompareVersions(manifest.ServerVersion, curVer)
 	switch {
 	case cmp == 0:
 		u.failStreak = 0
+		if selfUpdated != "" && CompareVersions(selfUpdated, manifest.ServerVersion) == 0 && prev.State == StateUpdated {
+			u.updateStatus(func(s *Status) {
+				s.State = StateUpdated
+				s.LatestVersion = manifest.ServerVersion
+				s.LastCheckedAt = time.Now().Unix()
+				s.LastError = ""
+			})
+			u.log.Info("already up to date", "version", curVer, "source", checkURL)
+			return
+		}
 		u.updateStatus(func(s *Status) {
 			s.State = StateIdle
 			s.LatestVersion = manifest.ServerVersion
@@ -555,6 +614,7 @@ func (u *Updater) updateServer(ctx context.Context, manifest *Manifest, target *
 	start := time.Now()
 	var (
 		backupPath string
+		newSelf    string
 		lastErr    error
 	)
 	// Allow one retry for transient download/verify/install failures within
@@ -564,9 +624,10 @@ func (u *Updater) updateServer(ctx context.Context, manifest *Manifest, target *
 			lastErr = ctx.Err()
 			break
 		}
-		bp, err := u.installAttempt(ctx, manifest, target.Server, localDir)
+		bp, ns, err := u.installAttempt(ctx, manifest, target.Server, localDir)
 		if err == nil {
 			backupPath = bp
+			newSelf = ns
 			lastErr = nil
 			break
 		}
@@ -575,6 +636,9 @@ func (u *Updater) updateServer(ctx context.Context, manifest *Manifest, target *
 		if ctx.Err() != nil {
 			break
 		}
+	}
+	if newSelf != "" {
+		defer os.Remove(newSelf)
 	}
 	if backupPath == "" {
 		u.failStreak++
@@ -610,6 +674,24 @@ func (u *Updater) updateServer(ctx context.Context, manifest *Manifest, target *
 			s.Note = note
 		})
 		u.log.Info("pierce-server updated", "from", oldVersion, "to", manifest.ServerVersion, "elapsed", elapsed.String())
+		if newSelf != "" {
+			if err := u.selfReplace(newSelf, oldVersion, manifest.ServerVersion); err != nil {
+				if errors.Is(err, ErrSelfReadOnly) {
+					note += "; 控制面需重建镜像/手动替换"
+					u.updateStatus(func(s *Status) { s.Note = note })
+					u.log.Warn("control-plane directory is read-only; only pierce-server was updated",
+						"self", u.opts.SelfPath, "err", err)
+					return
+				}
+				u.updateStatus(func(s *Status) {
+					s.State = StateFailed
+					s.LastError = err.Error()
+					s.Note = note + "; pierce-server updated but control-plane replace failed"
+				})
+				u.log.Error("control-plane self-update failed", "err", err)
+				return
+			}
+		}
 		return
 	}
 
@@ -657,30 +739,76 @@ func (u *Updater) failUpdate(latestVersion string, err error) {
 	u.log.Error("update failed", "err", err)
 }
 
-func (u *Updater) installAttempt(ctx context.Context, manifest *Manifest, asset *Asset, localDir string) (string, error) {
+func (u *Updater) installAttempt(ctx context.Context, manifest *Manifest, asset *Asset, localDir string) (string, string, error) {
 	binDir := filepath.Dir(u.opts.BinaryPath)
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		return "", fmt.Errorf("create binary dir: %w", err)
+		return "", "", fmt.Errorf("create binary dir: %w", err)
 	}
 	tmpDir, err := os.MkdirTemp(binDir, ".pierce-update-*")
 	if err != nil {
-		return "", fmt.Errorf("create update temp dir: %w", err)
+		return "", "", fmt.Errorf("create update temp dir: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
 	pkgPath := filepath.Join(tmpDir, "package.tar.gz")
 	if err := u.downloadAsset(ctx, manifest, asset, pkgPath, localDir); err != nil {
-		return "", err
+		return "", "", err
 	}
-	extracted, err := extractServerBinary(pkgPath, tmpDir)
+	extracted, err := extractBinary(pkgPath, tmpDir, "pierce-server")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	backupPath, err := installNewBinary(extracted, u.opts.BinaryPath, u.opts.KeepBackups)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return backupPath, nil
+	newSelf := ""
+	hasSelf, err := archiveHasBinary(pkgPath, "pierced")
+	if err != nil {
+		return "", "", err
+	}
+	if hasSelf {
+		selfBin, err := extractBinary(pkgPath, tmpDir, "pierced")
+		if err != nil {
+			return "", "", err
+		}
+		tmpSelf, err := os.CreateTemp(binDir, ".pierce-self-new-*")
+		if err != nil {
+			return "", "", fmt.Errorf("create control-plane temp file: %w", err)
+		}
+		tmpName := tmpSelf.Name()
+		cleanup := true
+		defer func() {
+			if cleanup {
+				_ = os.Remove(tmpName)
+			}
+		}()
+		in, err := os.Open(selfBin)
+		if err != nil {
+			_ = tmpSelf.Close()
+			return "", "", err
+		}
+		_, copyErr := io.Copy(tmpSelf, in)
+		_ = in.Close()
+		chmodErr := tmpSelf.Chmod(0o755)
+		syncErr := tmpSelf.Sync()
+		closeErr := tmpSelf.Close()
+		if copyErr != nil {
+			return "", "", fmt.Errorf("stage control-plane binary: %w", copyErr)
+		}
+		if chmodErr != nil {
+			return "", "", chmodErr
+		}
+		if syncErr != nil {
+			return "", "", syncErr
+		}
+		if closeErr != nil {
+			return "", "", closeErr
+		}
+		newSelf = tmpName
+		cleanup = false
+	}
+	return backupPath, newSelf, nil
 }
 
 func (u *Updater) rollback(backupPath, latestVersion, oldVersion string, newErr error) error {

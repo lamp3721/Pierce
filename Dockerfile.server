@@ -42,7 +42,8 @@ RUN set -eux; \
     if [ -n "${VERSION:-}" ] && [ "${VERSION#v}" != "$VERSION" ]; then \
       LDFLAGS="${LDFLAGS} -X pierce/pierced/internal/version.Version=${VERSION}"; \
     fi; \
-    CGO_ENABLED=0 go build -trimpath -ldflags "${LDFLAGS}" -o /out/pierced ./cmd/pierced
+    CGO_ENABLED=0 go build -trimpath -ldflags "${LDFLAGS}" -o /out/pierced ./cmd/pierced; \
+    CGO_ENABLED=0 go build -trimpath -ldflags "${LDFLAGS}" -o /out/pierce-init ./cmd/pierce-init
 
 # ---------- 4. 运行镜像 ----------
 FROM debian:bookworm-slim
@@ -51,6 +52,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+COPY --from=go   /out/pierce-init                      /usr/local/bin/pierce-init
 COPY --from=go   /out/pierced                          /usr/local/bin/pierced
 COPY --from=rust /src/rust/target/release/pierce-server /usr/local/bin/pierce-server
 COPY --from=web  /src/web/dist                         /app/web
@@ -63,5 +65,6 @@ VOLUME ["/data"]
 # 8080 控制台/API · 5000 客户端接入（tunnel_listen）· 80/443 公网入口（public_listen）
 EXPOSE 80 443 5000 8080
 
-ENTRYPOINT ["/usr/local/bin/pierced"]
+# 常驻启动器 pierce-init 拉起 pierced，并在自更新后负责重启/健康检查/回滚。
+ENTRYPOINT ["/usr/local/bin/pierce-init"]
 CMD ["--config", "/etc/pierce/pierced.toml"]

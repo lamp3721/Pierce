@@ -128,6 +128,7 @@ jobs:
           echo "pierced build server=${VERSION:-<default>} client=${CLIENT_VERSION:-<default>}"
           mkdir -p dist
           ( cd go && go build -trimpath -ldflags "${LDFLAGS}" -o "$GITHUB_WORKSPACE/dist/pierced${{ matrix.ext }}" ./cmd/pierced )
+          ( cd go && go build -trimpath -ldflags "${LDFLAGS}" -o "$GITHUB_WORKSPACE/dist/pierce-init${{ matrix.ext }}" ./cmd/pierce-init )
           cp "rust/target/${{ matrix.target }}/release/pierce-server${{ matrix.ext }}" "dist/pierce-server${{ matrix.ext }}"
           cp "rust/target/${{ matrix.target }}/release/pierce-client${{ matrix.ext }}" "dist/pierce-client${{ matrix.ext }}"
           ls -la dist
@@ -175,19 +176,19 @@ jobs:
             cp deploy/client.toml.example "$cli/client.toml.example"
             chmod 0755 "$cli/pierce-client"
             tar -czf "dist/pierce-client-${CLIENT_VERSION}-${target}.tar.gz" -C out "$(basename "$cli")"
-            # 服务端包：pierced + pierce-server + 控制台产物 + 服务端配置 + 当前 client_version 的客户端包。
+            # 服务端包：pierce-init + pierced + pierce-server + 控制台产物 + 服务端配置 + 当前 client_version 的客户端包。
             # update/ 里自带客户端包：解压后 ./pierced 默认 update_dir=./update 即可自托管，
             # 客户端更新直接走本机，不再依赖 GitHub 下载。
             srv="out/pierce-server-${SERVER_VERSION}-${target}"
             mkdir -p "$srv/web" "$srv/update"
-            cp "$d/pierced" "$d/pierce-server" "$srv/"
+            cp "$d/pierce-init" "$d/pierced" "$d/pierce-server" "$srv/"
             cp -r artifacts/web-dist/. "$srv/web/"
             cp README.md "$srv/"
             cp deploy/pierced.toml.example "$srv/pierced.toml.example"
             cp "dist/pierce-client-${CLIENT_VERSION}-${target}.tar.gz" "$srv/update/"
             # upload-artifact/download-artifact 不保留执行位（一律还原成 644），
             # 这里显式补 +x，否则用户解包后还要手动 chmod 才能运行。
-            chmod 0755 "$srv/pierced" "$srv/pierce-server"
+            chmod 0755 "$srv/pierce-init" "$srv/pierced" "$srv/pierce-server"
             tar -czf "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" -C out "$(basename "$srv")"
             # 回归断言：解包后的二进制必须可执行，避免 artifact 再次剥掉权限时静默发布。
             assert_x() {
@@ -215,6 +216,7 @@ jobs:
               fi
               rm -rf "$tmp"
             }
+            assert_x "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierce-init"
             assert_x "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierced"
             assert_x "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierce-server"
             assert_x "dist/pierce-client-${CLIENT_VERSION}-${target}.tar.gz" "客户端包" "$(basename "$cli")/pierce-client"
@@ -256,6 +258,8 @@ jobs:
           PUBLISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           NOTES="Pierce ${SERVER_VERSION} release (client ${CLIENT_VERSION})"
           {
+            # 信封保持 schema 2：旧端（只认 schema 1）会明确报 unsupported，
+            # 而不是只换 pierce-server 造成控制面/数据面版本错配（半更新）。
             printf '{\n'
             printf '  "schema": 2,\n'
             printf '  "server_version": "%s",\n' "${SERVER_VERSION}"

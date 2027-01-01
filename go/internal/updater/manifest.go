@@ -8,13 +8,15 @@ import (
 	"strings"
 )
 
-// Manifest is the release manifest published with each release (schema 2).
+// Manifest is the release manifest published with each release.
 //
-// Schema 2 carries two independent versions: ServerVersion (the release tag,
-// used for pierce-server self-updates) and ClientVersion (used for client
-// update directives). Schema 1 manifests only had a single `version`; they are
-// still parsed and normalised into both fields, so callers never have to look
-// at Schema themselves.
+// The envelope is schema 1 so that pre-dual-version binaries (which reject any
+// other schema number) keep updating: `version` mirrors the server version and
+// the two dedicated fields server_version / client_version travel alongside it
+// (older parsers simply ignore unknown JSON fields). New parsers prefer the
+// dedicated fields; schema 2 (no `version`, both dedicated fields required) is
+// still accepted. ParseManifest always normalises both fields, so callers never
+// have to look at Schema themselves.
 type Manifest struct {
 	Schema        int      `json:"schema"`
 	ServerVersion string   `json:"server_version,omitempty"`
@@ -25,9 +27,9 @@ type Manifest struct {
 	URLBase       string   `json:"url_base"`
 	Targets       []Target `json:"targets"`
 
-	// Version is the schema 1 single version field. It is only decoded from
-	// legacy manifests and encoded by legacy-shaped fixtures; ParseManifest
-	// copies it into ServerVersion/ClientVersion.
+	// Version is the schema 1 single version field. Generated manifests set it
+	// to the server version for backward compatibility; ParseManifest uses it
+	// only as a fallback when the dedicated fields are absent.
 	Version string `json:"version,omitempty"`
 }
 
@@ -57,9 +59,10 @@ type DockerTarget struct {
 	Tag         string `json:"tag"`
 }
 
-// ParseManifest decodes and validates the manifest envelope. Both schema 2
-// (server_version + client_version) and legacy schema 1 (single version, which
-// fills both) are accepted; the result always carries both versions.
+// ParseManifest decodes and validates the manifest envelope. Schema 1 may carry
+// the dedicated server_version / client_version fields (preferred when present)
+// with `version` as the legacy fallback; schema 2 requires both dedicated
+// fields. The result always carries both versions.
 func ParseManifest(data []byte) (*Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -67,11 +70,19 @@ func ParseManifest(data []byte) (*Manifest, error) {
 	}
 	switch m.Schema {
 	case 1:
-		v := strings.TrimSpace(m.Version)
-		if v == "" {
+		version := strings.TrimSpace(m.Version)
+		server := strings.TrimSpace(m.ServerVersion)
+		client := strings.TrimSpace(m.ClientVersion)
+		if server == "" {
+			server = version
+		}
+		if client == "" {
+			client = version
+		}
+		if server == "" {
 			return nil, fmt.Errorf("manifest version is empty")
 		}
-		m.ServerVersion, m.ClientVersion = v, v
+		m.ServerVersion, m.ClientVersion = server, client
 	case 2:
 		m.ServerVersion = strings.TrimSpace(m.ServerVersion)
 		m.ClientVersion = strings.TrimSpace(m.ClientVersion)

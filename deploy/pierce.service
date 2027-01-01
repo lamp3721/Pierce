@@ -1,0 +1,24 @@
+# Pierce 服务端 systemd 示例（常驻启动器 pierce-init 拉起 pierced 并负责自更新重启/回滚）。
+# 一次性迁移：把下面 ExecStart 从旧的 `/opt/pierce/pierced --config ...`
+# 改成 `/opt/pierce/pierce-init --config ...`（pierce-init 默认拉起同目录的 pierced），
+# 然后 `systemctl daemon-reload && systemctl restart pierce`。
+# 注意：`pierced` 只应作为 pierce-init 的子进程运行，不要单独作为 systemd 主进程启动。
+[Unit]
+Description=Pierce server (pierce-init -> pierced -> pierce-server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/pierce
+ExecStart=/opt/pierce/pierce-init --config /opt/pierce/pierced.toml
+# launcher 自己管理子进程崩溃退避；只有 launcher 异常退出时才让 systemd 拉起。
+Restart=on-failure
+RestartSec=5
+# SIGTERM 交给 pierce-init，它转发给 pierced 并在 10s 后 SIGKILL 子进程。
+KillMode=mixed
+TimeoutStopSec=20
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
