@@ -1,15 +1,15 @@
-//! Tunnel listener (:7000): HELLO handshake, control connections and work
-//! connections (raw 1:1 relay over the shared [`crate::server::pool::Pool`]).
+//! Tunnel protocol: HELLO handshake, control connections and work connections
+//! (raw 1:1 relay over the shared [`crate::server::pool::Pool`]). Connections
+//! arrive from a tunnel-role entry listener: plaintext ones classified by their
+//! first byte `0x01`, TLS ones via ALPN `pierce/1`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{ReadHalf, WriteHalf};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
 
 use crate::io::Stream;
 use crate::proto::{
@@ -25,27 +25,6 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Idle work connection: keep-alive PING after 55s, close after 90s (§1.2.5).
 const IDLE_PING_MS: u64 = 55_000;
 const IDLE_MAX_MS: u64 = 90_000;
-pub async fn run_tunnel(listener: TcpListener, state: Arc<ServerState>, cancel: CancellationToken) {
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            res = listener.accept() => match res {
-                Ok((stream, peer)) => {
-                    let st = state.clone();
-                    tokio::spawn(async move {
-                        handle_conn(stream, peer, st).await;
-                    });
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "tunnel accept failed");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-        }
-    }
-    tracing::debug!("tunnel listener stopped");
-}
-
 async fn reject<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, code: &str, message: &str) {
     let frame = Frame::json(
         FrameType::HelloErr,
@@ -60,14 +39,8 @@ async fn reject<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, code: &str, messag
     }
 }
 
-async fn handle_conn(stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
-    let _ = stream.set_nodelay(true);
-    crate::util::set_quickack(&stream);
-    serve_tunnel(Box::new(stream), peer, state).await;
-}
-
-/// Entry point for both tunnel forms: the plaintext `tunnel_listen` socket and
-/// the gateway port after a TLS handshake that negotiated ALPN `pierce/1`.
+/// Entry point for both tunnel forms: a plaintext connection on a tunnel entry
+/// address and a TLS connection that negotiated ALPN `pierce/1`.
 pub async fn serve_tunnel(io: Box<dyn Stream>, peer: SocketAddr, state: Arc<ServerState>) {
     let (rd, mut wr) = tokio::io::split(io);
     let mut reader: FrameReader<ReadHalf<Box<dyn Stream>>> = FrameReader::new(rd);

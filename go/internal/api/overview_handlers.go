@@ -6,10 +6,23 @@ import (
 	"pierce/pierced/internal/supervisor"
 )
 
+// overviewEntries resolves Overview.server.entry. While the data plane is
+// connected its snapshot wins (it knows which addresses actually bound); when
+// it is offline the configured lists are reported with listening=false.
+func (s *Server) overviewEntries(state supervisor.State) []EntryDTO {
+	if state.Connected && len(state.Stats.Entry) > 0 {
+		entries := make([]EntryDTO, 0, len(state.Stats.Entry))
+		for _, e := range state.Stats.Entry {
+			entries = append(entries, EntryDTO{Addr: e.Addr, Role: e.Role, Listening: e.Listening, Error: e.Error})
+		}
+		return entries
+	}
+	return s.configuredEntries()
+}
+
 func (s *Server) buildOverview() (Overview, error) {
 	state := s.supervisorState()
 	stats := state.Stats
-	rs, rsErr := s.effectiveSettings()
 
 	clients, err := s.store.ListClients()
 	if err != nil {
@@ -44,46 +57,6 @@ func (s *Server) buildOverview() (Overview, error) {
 		tunnelDTOs = append(tunnelDTOs, tunnelDTO(t, stats.Tunnels))
 	}
 
-	gatewayListen := stats.GatewayListen
-	tunnelListen := stats.TunnelListen
-	if !state.Connected || gatewayListen == "" || tunnelListen == "" {
-		if rsErr == nil {
-			if !state.Connected || gatewayListen == "" {
-				gatewayListen = rs.GatewayListen
-			}
-			if !state.Connected || tunnelListen == "" {
-				tunnelListen = rs.TunnelListen
-			}
-		} else if s.cfg != nil {
-			if gatewayListen == "" {
-				gatewayListen = s.cfg.GatewayListen
-			}
-			if tunnelListen == "" {
-				tunnelListen = s.cfg.TunnelListen
-			}
-		}
-	}
-
-	ingressEnabled := true
-	if rsErr == nil {
-		ingressEnabled = rs.IngressEnabled
-	} else if s.cfg != nil {
-		ingressEnabled = s.cfg.IngressEnabled
-	}
-	ingress := IngressDTO{
-		Enabled: ingressEnabled,
-		HTTP: IngressListenerDTO{
-			Addr:      stats.Ingress.HTTP.Addr,
-			Listening: stats.Ingress.HTTP.Listening,
-			Error:     stats.Ingress.HTTP.Error,
-		},
-		HTTPS: IngressListenerDTO{
-			Addr:      stats.Ingress.HTTPS.Addr,
-			Listening: stats.Ingress.HTTPS.Listening,
-			Error:     stats.Ingress.HTTPS.Error,
-		},
-	}
-
 	series := state.Series
 	if series == nil {
 		series = make([]supervisor.SeriesPoint, 0)
@@ -91,16 +64,14 @@ func (s *Server) buildOverview() (Overview, error) {
 
 	return Overview{
 		Server: ServerOverview{
-			UptimeSec:     stats.UptimeSec,
-			GatewayListen: gatewayListen,
-			TunnelListen:  tunnelListen,
+			UptimeSec: stats.UptimeSec,
+			Entry:     s.overviewEntries(state),
 			Relay: RelayDTO{
 				SpliceEnabled: stats.Relay.SpliceEnabled,
 				PipeCapacity:  stats.Relay.PipeCapacity,
 				SpliceConns:   stats.Relay.SpliceConns,
 				CopyConns:     stats.Relay.CopyConns,
 			},
-			Ingress:        ingress,
 			ClientsOnline:  clientsOnline,
 			ClientsTotal:   len(clients),
 			TunnelsTotal:   len(tunnels),

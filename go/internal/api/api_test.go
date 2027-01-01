@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -92,8 +93,6 @@ func newTestEnvWith(t *testing.T, mutate func(*config.Config)) *testEnv {
 	sup := supervisor.New(supervisor.Options{
 		DataDir:       cfg.DataDir,
 		RustBin:       cfg.RustBin,
-		GatewayListen: cfg.GatewayListen,
-		TunnelListen:  cfg.TunnelListen,
 		Provider:      provider,
 		ClientUpdates: clientUpdates,
 		Logger:        logger,
@@ -477,8 +476,19 @@ func TestOverviewWithoutRustProcess(t *testing.T) {
 	if err := json.Unmarshal(body, &ov); err != nil {
 		t.Fatalf("decode overview: %v", err)
 	}
-	if ov.Server.GatewayListen != e.cfg.GatewayListen || ov.Server.TunnelListen != e.cfg.TunnelListen {
-		t.Fatalf("overview listen addresses: %+v", ov.Server)
+	if len(ov.Server.Entry) != 3 {
+		t.Fatalf("overview entry list = %+v", ov.Server.Entry)
+	}
+	if ov.Server.Entry[0].Role != "tunnel" || ov.Server.Entry[0].Addr != e.cfg.TunnelListen[0] {
+		t.Fatalf("overview tunnel entry = %+v", ov.Server.Entry[0])
+	}
+	if ov.Server.Entry[1].Role != "public" || ov.Server.Entry[2].Role != "public" {
+		t.Fatalf("overview public entries = %+v", ov.Server.Entry[1:])
+	}
+	for _, en := range ov.Server.Entry {
+		if en.Listening {
+			t.Fatalf("offline data plane must report listening=false: %+v", en)
+		}
 	}
 	if ov.Server.ClientsTotal != 1 || ov.Server.ClientsOnline != 0 {
 		t.Fatalf("overview client counters: %+v", ov.Server)
@@ -497,7 +507,7 @@ func TestOverviewWithoutRustProcess(t *testing.T) {
 	}
 	// Ensure snake_case wire names.
 	for _, key := range []string{
-		`"uptime_sec"`, `"gateway_listen"`, `"tunnel_listen"`, `"clients_online"`,
+		`"uptime_sec"`, `"entry"`, `"role"`, `"clients_online"`,
 		`"tunnels_enabled"`, `"active_streams"`, `"rx_bps"`, `"tx_bps"`, `"rx_bytes"`,
 		`"relay"`, `"splice_enabled"`, `"pipe_capacity"`, `"splice_conns"`, `"copy_conns"`,
 	} {
@@ -867,12 +877,12 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 		t.Fatalf("decode settings: %v", err)
 	}
 	want := api.SettingsDTO{
-		GatewayListen: "0.0.0.0:8443", TunnelListen: "0.0.0.0:7000",
-		IngressEnabled: true, IngressHTTPListen: "0.0.0.0:80", IngressHTTPSListen: "0.0.0.0:443",
-		PoolTarget: 32, PoolLow: 8, PoolMax: 128,
+		TunnelListen: []string{"0.0.0.0:5000"},
+		PublicListen: []string{"0.0.0.0:80", "0.0.0.0:443"},
+		PoolTarget:   32, PoolLow: 8, PoolMax: 128,
 		HTTPIdlePerTunnel: 32, PortRange: "", HeartbeatSec: 15,
 	}
-	if envelope.Settings != want {
+	if !reflect.DeepEqual(envelope.Settings, want) {
 		t.Fatalf("GET settings = %+v, want %+v", envelope.Settings, want)
 	}
 
@@ -893,8 +903,8 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 		envelope.Settings.PortRange != "10000-20000" || envelope.Settings.HeartbeatSec != 20 {
 		t.Fatalf("PUT response not updated: %+v", envelope.Settings)
 	}
-	if envelope.Settings.GatewayListen != "0.0.0.0:8443" ||
-		envelope.Settings.TunnelListen != "0.0.0.0:7000" ||
+	if !reflect.DeepEqual(envelope.Settings.TunnelListen, []string{"0.0.0.0:5000"}) ||
+		!reflect.DeepEqual(envelope.Settings.PublicListen, []string{"0.0.0.0:80", "0.0.0.0:443"}) ||
 		envelope.Settings.PoolMax != 128 ||
 		envelope.Settings.HTTPIdlePerTunnel != 32 {
 		t.Fatalf("PUT changed unspecified fields: %+v", envelope.Settings)
@@ -926,23 +936,24 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 		t.Fatalf("apply config not updated from settings: %+v", sc)
 	}
 
-	// Change listen addresses and other fields; overview should show them too.
+	// Change entry lists and other fields; apply and overview must follow.
 	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
-		"gateway_listen":       "127.0.0.1:9443",
-		"tunnel_listen":        "127.0.0.1:17000",
+		"tunnel_listen":        []string{"127.0.0.1:15000"},
+		"public_listen":        []string{"127.0.0.1:18091", "127.0.0.1:18444"},
 		"pool_max":             96,
 		"http_idle_per_tunnel": 48,
 	}, token)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT settings listen: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("PUT settings entry lists: status %d body %s", resp.StatusCode, body)
 	}
 	sc, err = supervisor.BuildConfig(e.st, e.cfg)
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	if sc.GatewayListen != "127.0.0.1:9443" || sc.TunnelListen != "127.0.0.1:17000" ||
+	if !reflect.DeepEqual(sc.TunnelListen, []string{"127.0.0.1:15000"}) ||
+		!reflect.DeepEqual(sc.PublicListen, []string{"127.0.0.1:18091", "127.0.0.1:18444"}) ||
 		sc.PoolMax != 96 || sc.HTTPIdlePerTunnel != 48 {
-		t.Fatalf("apply config listen/pool fields not updated: %+v", sc)
+		t.Fatalf("apply config entry/pool fields not updated: %+v", sc)
 	}
 	resp, body = e.do(http.MethodGet, "/api/overview", nil, token)
 	if resp.StatusCode != http.StatusOK {
@@ -952,8 +963,10 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	if err := json.Unmarshal(body, &ov); err != nil {
 		t.Fatalf("decode overview: %v", err)
 	}
-	if ov.Server.GatewayListen != "127.0.0.1:9443" || ov.Server.TunnelListen != "127.0.0.1:17000" {
-		t.Fatalf("overview listen not from settings: %+v", ov.Server)
+	if len(ov.Server.Entry) != 3 || ov.Server.Entry[0].Role != "tunnel" ||
+		ov.Server.Entry[0].Addr != "127.0.0.1:15000" ||
+		ov.Server.Entry[1].Role != "public" || ov.Server.Entry[2].Role != "public" {
+		t.Fatalf("overview entry not from settings: %+v", ov.Server.Entry)
 	}
 }
 
@@ -962,8 +975,12 @@ func TestSettingsValidationRejected(t *testing.T) {
 	token := e.login("admin", "admin123")
 
 	cases := []map[string]any{
-		{"gateway_listen": "not-host-port"},
-		{"tunnel_listen": "0.0.0.0"},
+		{"tunnel_listen": []string{"not-host-port"}},
+		{"tunnel_listen": []string{}},
+		{"tunnel_listen": []string{"0.0.0.0:5000", "0.0.0.0:5000"}},
+		{"tunnel_listen": []string{"0.0.0.0:5000"}, "public_listen": []string{"0.0.0.0:5000"}},
+		{"tunnel_listen": []string{"0.0.0.0:8080"}}, // console port
+		{"public_listen": []string{"not-host-port"}},
 		{"pool_target": 0},
 		{"pool_low": 0},
 		{"pool_max": 16}, // less than default pool_target=32
@@ -971,8 +988,6 @@ func TestSettingsValidationRejected(t *testing.T) {
 		{"heartbeat_sec": -1},
 		{"port_range": "bad"},
 		{"pool_target": 200}, // greater than default pool_max=128
-		{"ingress_http_listen": "not-host-port"},
-		{"ingress_https_listen": "0.0.0.0"},
 	}
 	for _, patch := range cases {
 		resp, body := e.do(http.MethodPut, "/api/settings", patch, token)
@@ -1008,90 +1023,59 @@ func TestSettingsValidationRejected(t *testing.T) {
 	}
 }
 
-func TestIngressSettingsAndReservedPorts(t *testing.T) {
+func TestEntryListsAndReservedPorts(t *testing.T) {
 	e := newTestEnvWith(t, func(c *config.Config) {
-		c.IngressHTTPListen = "127.0.0.1:18091"
-		c.IngressHTTPSListen = "127.0.0.1:18444"
+		c.TunnelListen = []string{"127.0.0.1:15000"}
+		c.PublicListen = []string{"127.0.0.1:18091", "127.0.0.1:18444"}
 	})
 	token := e.login("admin", "admin123")
 
-	// Enabled: ingress ports are reserved for port mode.
-	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name": "p-http", "client_id": "home", "mode": "port",
-		"bind_port": 18091, "local": "127.0.0.1:8080", "enabled": true,
-	}, token)
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"port_reserved"`) {
-		t.Fatalf("reserved ingress port: status %d body %s", resp.StatusCode, body)
-	}
-	if strings.Contains(string(body), "80/443") {
-		t.Fatalf("port_reserved message must not hardcode 80/443: %s", body)
-	}
-
-	// Disable ingress: saved addresses must be preserved, apply sends empty.
-	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
-		"ingress_enabled": false,
-	}, token)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("disable ingress: status %d body %s", resp.StatusCode, body)
-	}
-	var envelope struct {
-		Settings api.SettingsDTO `json:"settings"`
-	}
-	if err := json.Unmarshal(body, &envelope); err != nil {
-		t.Fatalf("decode settings: %v", err)
-	}
-	if envelope.Settings.IngressEnabled || envelope.Settings.IngressHTTPListen != "127.0.0.1:18091" ||
-		envelope.Settings.IngressHTTPSListen != "127.0.0.1:18444" {
-		t.Fatalf("disable ingress cleared addresses or wrong state: %+v", envelope.Settings)
-	}
-	sc, err := supervisor.BuildConfig(e.st, e.cfg)
-	if err != nil {
-		t.Fatalf("build config: %v", err)
-	}
-	if sc.IngressHTTPListen != "" || sc.IngressHTTPSListen != "" {
-		t.Fatalf("disabled ingress must apply empty addresses: %q/%q", sc.IngressHTTPListen, sc.IngressHTTPSListen)
+	// Both lists are reserved for port mode.
+	for _, port := range []int{15000, 18091, 18444} {
+		resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
+			"name": "p-reserved", "client_id": "home", "mode": "port",
+			"bind_port": port, "local": "127.0.0.1:8080", "enabled": true,
+		}, token)
+		if resp.StatusCode != http.StatusBadRequest ||
+			!strings.Contains(string(body), "port_reserved") {
+			t.Fatalf("entry port %d should be reserved: status %d body %s", port, resp.StatusCode, body)
+		}
 	}
 
-	// Overview reflects enabled=false and data-plane ingress shape.
-	resp, body = e.do(http.MethodGet, "/api/overview", nil, token)
+	// Overview reports both lists with their roles while the data plane is off.
+	resp, body := e.do(http.MethodGet, "/api/overview", nil, token)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("overview: status %d", resp.StatusCode)
 	}
-	var raw map[string]any
-	if err := json.Unmarshal(body, &raw); err != nil {
+	var ov api.Overview
+	if err := json.Unmarshal(body, &ov); err != nil {
 		t.Fatalf("decode overview: %v", err)
 	}
-	server, _ := raw["server"].(map[string]any)
-	ingress, ok := server["ingress"].(map[string]any)
-	if !ok {
-		t.Fatalf("overview server missing ingress: %s", body)
+	if len(ov.Server.Entry) != 3 {
+		t.Fatalf("overview entry = %+v", ov.Server.Entry)
 	}
-	if ingress["enabled"] != false {
-		t.Fatalf("overview ingress.enabled = %v, want false", ingress["enabled"])
+	if ov.Server.Entry[0].Role != "tunnel" || ov.Server.Entry[0].Addr != "127.0.0.1:15000" {
+		t.Fatalf("tunnel entry = %+v", ov.Server.Entry[0])
 	}
-	for _, key := range []string{"http", "https"} {
-		entry, ok := ingress[key].(map[string]any)
-		if !ok {
-			t.Fatalf("overview ingress.%s missing: %s", key, body)
-		}
-		if _, ok := entry["addr"]; !ok {
-			t.Fatalf("overview ingress.%s missing addr: %s", key, body)
-		}
-		if _, ok := entry["listening"]; !ok {
-			t.Fatalf("overview ingress.%s missing listening: %s", key, body)
-		}
-		if _, ok := entry["error"]; !ok {
-			t.Fatalf("overview ingress.%s missing error: %s", key, body)
+	for _, en := range ov.Server.Entry[1:] {
+		if en.Role != "public" {
+			t.Fatalf("public entry role = %+v", en)
 		}
 	}
 
-	// Disabled: port tunnel may take the former ingress port.
+	// Removing an address from public_listen releases its port.
+	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
+		"public_listen": []string{"127.0.0.1:18444"},
+	}, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT public_listen: status %d body %s", resp.StatusCode, body)
+	}
 	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name": "p-http", "client_id": "home", "mode": "port",
+		"name": "p-freed", "client_id": "home", "mode": "port",
 		"bind_port": 18091, "local": "127.0.0.1:8080", "enabled": true,
 	}, token)
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("port tunnel on disabled ingress port: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("freed public port should be usable: status %d body %s", resp.StatusCode, body)
 	}
 	var created struct {
 		ID string `json:"id"`
@@ -1104,41 +1088,29 @@ func TestIngressSettingsAndReservedPorts(t *testing.T) {
 		t.Fatalf("delete tunnel: status %d", resp.StatusCode)
 	}
 
-	// Re-enable: saved addresses restored in apply and port reserved again.
-	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
-		"ingress_enabled": true,
-	}, token)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("enable ingress: status %d body %s", resp.StatusCode, body)
-	}
-	sc, err = supervisor.BuildConfig(e.st, e.cfg)
-	if err != nil {
-		t.Fatalf("build config: %v", err)
-	}
-	if sc.IngressHTTPListen != "127.0.0.1:18091" || sc.IngressHTTPSListen != "127.0.0.1:18444" {
-		t.Fatalf("re-enabled ingress addresses = %q/%q", sc.IngressHTTPListen, sc.IngressHTTPSListen)
-	}
+	// A tunnel_listen address is still reserved.
 	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"name": "p-http", "client_id": "home", "mode": "port",
-		"bind_port": 18091, "local": "127.0.0.1:8080", "enabled": true,
+		"name": "p-tunnel", "client_id": "home", "mode": "port",
+		"bind_port": 15000, "local": "127.0.0.1:8080", "enabled": true,
 	}, token)
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"port_reserved"`) {
-		t.Fatalf("re-enabled ingress port should be reserved: status %d body %s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusBadRequest ||
+		!strings.Contains(string(body), "port_reserved") {
+		t.Fatalf("tunnel port must stay reserved: status %d body %s", resp.StatusCode, body)
 	}
 
-	// Enabled + empty stored address -> default 0.0.0.0:80/443 sent in apply.
+	// public_listen may be emptied entirely (tunnel-only server).
 	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
-		"ingress_http_listen": "",
+		"public_listen": []string{},
 	}, token)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("clear ingress http addr: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("PUT empty public_listen: status %d body %s", resp.StatusCode, body)
 	}
-	sc, err = supervisor.BuildConfig(e.st, e.cfg)
+	sc, err := supervisor.BuildConfig(e.st, e.cfg)
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	if sc.IngressHTTPListen != "0.0.0.0:80" || sc.IngressHTTPSListen != "127.0.0.1:18444" {
-		t.Fatalf("empty enabled ingress addr should default: %q/%q", sc.IngressHTTPListen, sc.IngressHTTPSListen)
+	if len(sc.PublicListen) != 0 {
+		t.Fatalf("public_listen should be empty: %v", sc.PublicListen)
 	}
 }
 

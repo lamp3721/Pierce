@@ -4,22 +4,17 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub fn default_gateway_listen() -> String {
-    "0.0.0.0:8443".to_string()
+/// Default client entry address: the tunnel listener accepts only pierce
+/// clients (plaintext `0x01` frames or TLS with ALPN `pierce/1`). A single
+/// entry by default; the list still allows several tunnel addresses.
+pub fn default_tunnel_listen() -> Vec<String> {
+    vec!["0.0.0.0:5000".to_string()]
 }
 
-pub fn default_tunnel_listen() -> String {
-    "0.0.0.0:7000".to_string()
-}
-
-/// Ingress entry for plain HTTP (domain routing by Host). Empty disables it.
-pub fn default_ingress_http_listen() -> String {
-    "0.0.0.0:80".to_string()
-}
-
-/// Ingress entry for HTTPS (domain routing by SNI). Empty disables it.
-pub fn default_ingress_https_listen() -> String {
-    "0.0.0.0:443".to_string()
+/// Default public entry addresses: browser traffic only (TLS/HTTP routing,
+/// never a tunnel client).
+pub fn default_public_listen() -> Vec<String> {
+    vec!["0.0.0.0:80".to_string(), "0.0.0.0:443".to_string()]
 }
 
 pub fn default_heartbeat_sec() -> u64 {
@@ -150,16 +145,14 @@ pub fn default_http_idle_per_tunnel() -> u32 {
 /// The full `ServerConfig` sent by the control plane.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerConfig {
-    #[serde(default = "default_gateway_listen")]
-    pub gateway_listen: String,
+    /// Client-only entry addresses: accept plaintext `0x01` tunnel frames or
+    /// TLS with ALPN `pierce/1`; everything else is disconnected.
     #[serde(default = "default_tunnel_listen")]
-    pub tunnel_listen: String,
-    /// Ingress entry for plain HTTP (`:80`). Empty = not bound.
-    #[serde(default = "default_ingress_http_listen")]
-    pub ingress_http_listen: String,
-    /// Ingress entry for HTTPS (`:443`). Empty = not bound.
-    #[serde(default = "default_ingress_https_listen")]
-    pub ingress_https_listen: String,
+    pub tunnel_listen: Vec<String>,
+    /// Public-only entry addresses: browser traffic (TLS/SNI routing and
+    /// plaintext HTTP). TLS with ALPN `pierce/1` is disconnected.
+    #[serde(default = "default_public_listen")]
+    pub public_listen: Vec<String>,
     /// Idle work connections a client pre-builds and keeps warm.
     #[serde(default = "default_pool_target")]
     pub pool_target: u32,
@@ -190,10 +183,8 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         ServerConfig {
-            gateway_listen: default_gateway_listen(),
             tunnel_listen: default_tunnel_listen(),
-            ingress_http_listen: default_ingress_http_listen(),
-            ingress_https_listen: default_ingress_https_listen(),
+            public_listen: default_public_listen(),
             pool_target: default_pool_target(),
             pool_low: default_pool_low(),
             pool_max: default_pool_max(),
@@ -280,22 +271,34 @@ pub struct RelaySnapshot {
     pub copy_conns: u64,
 }
 
-/// One ingress entry (`:80` plain HTTP / `:443` TLS) as reported in stats.
-///
-/// `addr` is the address actually in use; empty means the entry is switched
-/// off (the control plane turns it off by sending an empty address).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct IngressEntry {
-    pub addr: String,
-    pub listening: bool,
-    pub error: String,
+/// Which protocol boundary an entry address enforces.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryRole {
+    #[default]
+    Tunnel,
+    Public,
 }
 
-/// `StatsSnapshot.ingress`: always present, both entries always serialized.
+impl EntryRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EntryRole::Tunnel => "tunnel",
+            EntryRole::Public => "public",
+        }
+    }
+}
+
+/// One entry address as reported in `StatsSnapshot.entry`.
+///
+/// `listening` is false when the bind failed and `error` then carries
+/// `bind_failed: …`; a healthy entry has `error: ""`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct IngressSnapshot {
-    pub http: IngressEntry,
-    pub https: IngressEntry,
+pub struct EntrySnapshot {
+    pub addr: String,
+    pub role: EntryRole,
+    pub listening: bool,
+    pub error: String,
 }
 
 /// Port part of a `host:port` listen address (`None` when empty/invalid).
@@ -311,16 +314,11 @@ pub fn listen_port(addr: &str) -> Option<u16> {
         .filter(|p| *p != 0)
 }
 
-/// Ports a `mode=port` tunnel may never claim: the gateway port plus every
-/// ingress address that is actually switched on. An empty ingress address
-/// means "no listener", so its port stays available.
+/// Ports a `mode=port` tunnel may never claim: every configured entry address,
+/// tunnel and public alike. An empty/invalid address contributes no port.
 pub fn reserved_ports(cfg: &ServerConfig) -> std::collections::BTreeSet<u16> {
     let mut out = std::collections::BTreeSet::new();
-    for addr in [
-        cfg.gateway_listen.as_str(),
-        cfg.ingress_http_listen.as_str(),
-        cfg.ingress_https_listen.as_str(),
-    ] {
+    for addr in cfg.tunnel_listen.iter().chain(cfg.public_listen.iter()) {
         if let Some(p) = listen_port(addr) {
             out.insert(p);
         }
@@ -336,13 +334,12 @@ pub fn reserved_ports(cfg: &ServerConfig) -> std::collections::BTreeSet<u16> {
 pub struct StatsSnapshot {
     pub ts: u64,
     pub uptime_sec: u64,
-    pub gateway_listen: String,
-    pub tunnel_listen: String,
+    /// Entry addresses in sorted order with bound/error state.
+    pub entry: Vec<EntrySnapshot>,
     pub active_streams: u32,
     pub relay: RelaySnapshot,
     pub clients: BTreeMap<String, ClientSnapshot>,
     pub tunnels: BTreeMap<String, TunnelSnapshot>,
-    pub ingress: IngressSnapshot,
 }
 
 #[cfg(test)]
@@ -352,8 +349,8 @@ mod tests {
     #[test]
     fn parses_contract_server_config() {
         let raw = r#"{
-          "gateway_listen": "0.0.0.0:8443",
-          "tunnel_listen": "0.0.0.0:7000",
+          "tunnel_listen": ["0.0.0.0:5000"],
+          "public_listen": ["0.0.0.0:80", "0.0.0.0:443"],
           "heartbeat_sec": 15,
           "default_cert": {"cert_file":"/abs/a.crt","key_file":"/abs/a.key"},
           "certs": [{"domain":"app.example.com","cert_file":"/abs/a.crt","key_file":"/abs/a.key"}],
@@ -366,7 +363,8 @@ mod tests {
           ]
         }"#;
         let cfg: ServerConfig = serde_json::from_str(raw).unwrap();
-        assert_eq!(cfg.gateway_listen, "0.0.0.0:8443");
+        assert_eq!(cfg.tunnel_listen, vec!["0.0.0.0:5000"]);
+        assert_eq!(cfg.public_listen, vec!["0.0.0.0:80", "0.0.0.0:443"]);
         assert_eq!(cfg.tunnels.len(), 2);
         assert!(cfg.tunnels[0].is_http());
         assert!(cfg.tunnels[1].is_tcp());
@@ -407,10 +405,16 @@ mod tests {
     #[test]
     fn missing_optional_fields_use_defaults() {
         let cfg: ServerConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(cfg.gateway_listen, "0.0.0.0:8443");
-        assert_eq!(cfg.tunnel_listen, "0.0.0.0:7000");
-        assert_eq!(cfg.ingress_http_listen, "0.0.0.0:80");
-        assert_eq!(cfg.ingress_https_listen, "0.0.0.0:443");
+        assert_eq!(
+            cfg.tunnel_listen,
+            vec!["0.0.0.0:5000"],
+            "missing tunnel_listen falls back to the single default tunnel entry"
+        );
+        assert_eq!(
+            cfg.public_listen,
+            vec!["0.0.0.0:80", "0.0.0.0:443"],
+            "missing public_listen falls back to the default public entries"
+        );
         assert_eq!(cfg.pool_target, 32);
         assert_eq!(cfg.pool_low, 8);
         assert_eq!(cfg.pool_max, 128);
@@ -423,45 +427,61 @@ mod tests {
     }
 
     #[test]
-    fn ingress_keys_parse_and_default_independently() {
-        let cfg: ServerConfig = serde_json::from_str(
-            r#"{"ingress_http_listen":"0.0.0.0:8080","ingress_https_listen":""}"#,
-        )
-        .unwrap();
-        assert_eq!(cfg.ingress_http_listen, "0.0.0.0:8080");
-        assert_eq!(cfg.ingress_https_listen, "");
+    fn default_tunnel_listen_is_a_single_entry_on_5000() {
+        let defaults = ServerConfig::default();
+        assert_eq!(defaults.tunnel_listen, vec!["0.0.0.0:5000"]);
+        assert_eq!(defaults.public_listen, vec!["0.0.0.0:80", "0.0.0.0:443"]);
+        assert!(
+            !defaults
+                .tunnel_listen
+                .iter()
+                .any(|a| a.contains("8443") || a.contains("7000")),
+            "8443/7000 must not appear in defaults: {:?}",
+            defaults.tunnel_listen
+        );
+        assert!(
+            !defaults
+                .public_listen
+                .iter()
+                .any(|a| a.contains("8443") || a.contains("7000")),
+            "8443/7000 must not appear in defaults: {:?}",
+            defaults.public_listen
+        );
     }
 
     #[test]
-    fn reserved_ports_follow_enabled_ingress_addresses() {
-        // Both ingress entries switched off: neither 80 nor 443 is reserved.
+    fn tunnel_and_public_lists_parse_as_given() {
+        let cfg: ServerConfig = serde_json::from_str(
+            r#"{"tunnel_listen":["127.0.0.1:8080","0.0.0.0:9443"],"public_listen":["127.0.0.1:8081"]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.tunnel_listen, vec!["127.0.0.1:8080", "0.0.0.0:9443"]);
+        assert_eq!(cfg.public_listen, vec!["127.0.0.1:8081"]);
+    }
+
+    #[test]
+    fn reserved_ports_are_derived_from_both_lists() {
+        // No entry addresses: nothing is reserved.
         let cfg = ServerConfig {
-            ingress_http_listen: String::new(),
-            ingress_https_listen: String::new(),
+            tunnel_listen: Vec::new(),
+            public_listen: Vec::new(),
             ..ServerConfig::default()
         };
         let ports = reserved_ports(&cfg);
-        assert!(!ports.contains(&80), "{ports:?}");
-        assert!(!ports.contains(&443), "{ports:?}");
-        assert!(
-            ports.contains(&8443),
-            "gateway port must stay reserved: {ports:?}"
-        );
+        assert!(ports.is_empty(), "{ports:?}");
 
-        // Default config: 80 + 443 + 8443 are all reserved.
+        // Default config: 5000 (tunnel) and 80/443 (public) are reserved.
         let ports = reserved_ports(&ServerConfig::default());
-        assert!(ports.contains(&80), "{ports:?}");
-        assert!(ports.contains(&443), "{ports:?}");
-        assert!(ports.contains(&8443), "{ports:?}");
+        assert_eq!(ports.into_iter().collect::<Vec<_>>(), vec![80, 443, 5000]);
 
-        // Only the https ingress switched off: 80 stays, 443 frees up.
+        // Public-list ports count too, and empty/invalid ones add nothing.
         let cfg = ServerConfig {
-            ingress_https_listen: String::new(),
+            tunnel_listen: vec!["127.0.0.1:9000".into(), "".into(), "nonsense".into()],
+            public_listen: vec!["0.0.0.0:8443".into(), "".into()],
             ..ServerConfig::default()
         };
         let ports = reserved_ports(&cfg);
-        assert!(ports.contains(&80), "{ports:?}");
-        assert!(!ports.contains(&443), "{ports:?}");
+        assert_eq!(ports.into_iter().collect::<Vec<_>>(), vec![8443, 9000]);
     }
 
     #[test]
@@ -498,8 +518,20 @@ mod tests {
         let snap = StatsSnapshot {
             ts: 1767225600,
             uptime_sec: 1234,
-            gateway_listen: "0.0.0.0:8443".into(),
-            tunnel_listen: "0.0.0.0:7000".into(),
+            entry: vec![
+                EntrySnapshot {
+                    addr: "0.0.0.0:443".into(),
+                    role: EntryRole::Public,
+                    listening: true,
+                    error: String::new(),
+                },
+                EntrySnapshot {
+                    addr: "0.0.0.0:5000".into(),
+                    role: EntryRole::Tunnel,
+                    listening: false,
+                    error: "bind_failed: address in use".into(),
+                },
+            ],
             active_streams: 3,
             clients: BTreeMap::from([(
                 "home".to_string(),
@@ -542,18 +574,6 @@ mod tests {
                 splice_conns: 0,
                 copy_conns: 1234,
             },
-            ingress: IngressSnapshot {
-                http: IngressEntry {
-                    addr: "0.0.0.0:80".into(),
-                    listening: true,
-                    error: String::new(),
-                },
-                https: IngressEntry {
-                    addr: String::new(),
-                    listening: false,
-                    error: "bind_failed: address in use".into(),
-                },
-            },
         };
         let v = serde_json::to_value(&snap).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(|s| s.as_str()).collect();
@@ -564,26 +584,23 @@ mod tests {
             vec![
                 "active_streams",
                 "clients",
-                "gateway_listen",
-                "ingress",
+                "entry",
                 "relay",
                 "ts",
-                "tunnel_listen",
                 "tunnels",
                 "uptime_sec"
             ]
         );
-        // Shape mirror: ingress.http.addr / listening / error, always present.
-        assert_eq!(v["ingress"]["http"]["addr"], "0.0.0.0:80");
-        assert_eq!(v["ingress"]["http"]["listening"], true);
-        assert_eq!(v["ingress"]["http"]["error"], "");
-        assert_eq!(v["ingress"]["https"]["addr"], "");
-        assert_eq!(v["ingress"]["https"]["listening"], false);
-        assert_eq!(
-            v["ingress"]["https"]["error"],
-            "bind_failed: address in use"
-        );
-        assert_eq!(v["ingress"]["http"].as_object().unwrap().len(), 3);
+        // Shape mirror: entry[].addr / role / listening / error.
+        assert_eq!(v["entry"][0]["addr"], "0.0.0.0:443");
+        assert_eq!(v["entry"][0]["role"], "public");
+        assert_eq!(v["entry"][0]["listening"], true);
+        assert_eq!(v["entry"][0]["error"], "");
+        assert_eq!(v["entry"][1]["addr"], "0.0.0.0:5000");
+        assert_eq!(v["entry"][1]["role"], "tunnel");
+        assert_eq!(v["entry"][1]["listening"], false);
+        assert_eq!(v["entry"][1]["error"], "bind_failed: address in use");
+        assert_eq!(v["entry"][0].as_object().unwrap().len(), 4);
         let c = &v["clients"]["home"];
         assert_eq!(c["online"], true);
         assert_eq!(c["remote_addr"], "1.2.3.4:5555");

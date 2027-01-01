@@ -282,10 +282,8 @@ impl Stack {
             let tun = free_port();
             let resp = stack
                 .call(json!({"op":"apply","config": {
-                    "gateway_listen": format!("127.0.0.1:{gw}"),
-                    "tunnel_listen": format!("127.0.0.1:{tun}"),
-                    "ingress_http_listen": "",
-                    "ingress_https_listen": "",
+                    "tunnel_listen": [format!("127.0.0.1:{tun}")],
+                    "public_listen": [format!("127.0.0.1:{gw}")],
                     "heartbeat_sec": 1,
                     "clients": [{"id":"upd","token":"t"}],
                     "tunnels": []
@@ -456,10 +454,8 @@ async fn config_directive_is_acknowledged_over_stats_without_restarting() {
     let same = format!("v{}", pierce_core::VERSION);
     stack
         .apply(json!({
-            "gateway_listen": format!("127.0.0.1:{}", stack.gateway_port),
-            "tunnel_listen": format!("127.0.0.1:{}", stack.tunnel_port),
-            "ingress_http_listen": "",
-            "ingress_https_listen": "",
+            "tunnel_listen": [format!("127.0.0.1:{}", stack.tunnel_port)],
+            "public_listen": [format!("127.0.0.1:{}", stack.gateway_port)],
             "heartbeat_sec": 1,
             "clients": [{
                 "id": "upd",
@@ -548,10 +544,8 @@ async fn config_directive_replaces_the_binary_and_restarts_the_process() {
 
     stack
         .apply(json!({
-            "gateway_listen": format!("127.0.0.1:{}", stack.gateway_port),
-            "tunnel_listen": format!("127.0.0.1:{}", stack.tunnel_port),
-            "ingress_http_listen": "",
-            "ingress_https_listen": "",
+            "tunnel_listen": [format!("127.0.0.1:{}", stack.tunnel_port)],
+            "public_listen": [format!("127.0.0.1:{}", stack.gateway_port)],
             "heartbeat_sec": 1,
             "clients": [{
                 "id": "upd",

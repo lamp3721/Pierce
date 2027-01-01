@@ -3,21 +3,23 @@
 package supervisor
 
 // ServerConfig is the full configuration pushed with the `apply` op.
+//
+// TunnelListen only accepts Pierce clients (plaintext frames or TLS with ALPN
+// pierce/1); PublicListen only accepts browser/public traffic. The two lists are
+// disjoint by contract.
 type ServerConfig struct {
-	GatewayListen      string       `json:"gateway_listen"`
-	TunnelListen       string       `json:"tunnel_listen"`
-	IngressHTTPListen  string       `json:"ingress_http_listen"`
-	IngressHTTPSListen string       `json:"ingress_https_listen"`
-	PoolTarget         int          `json:"pool_target"`
-	PoolLow            int          `json:"pool_low"`
-	PoolMax            int          `json:"pool_max"`
-	HTTPIdlePerTunnel  int          `json:"http_idle_per_tunnel"`
-	PortRange          string       `json:"port_range"`
-	HeartbeatSec       int          `json:"heartbeat_sec"`
-	DefaultCert        *CertConfig  `json:"default_cert"`
-	Certs              []CertConfig `json:"certs"`
-	Clients            []ClientCred `json:"clients"`
-	Tunnels            []TunnelCfg  `json:"tunnels"`
+	TunnelListen      []string     `json:"tunnel_listen"`
+	PublicListen      []string     `json:"public_listen"`
+	PoolTarget        int          `json:"pool_target"`
+	PoolLow           int          `json:"pool_low"`
+	PoolMax           int          `json:"pool_max"`
+	HTTPIdlePerTunnel int          `json:"http_idle_per_tunnel"`
+	PortRange         string       `json:"port_range"`
+	HeartbeatSec      int          `json:"heartbeat_sec"`
+	DefaultCert       *CertConfig  `json:"default_cert"`
+	Certs             []CertConfig `json:"certs"`
+	Clients           []ClientCred `json:"clients"`
+	Tunnels           []TunnelCfg  `json:"tunnels"`
 }
 
 // CertConfig points at PEM files on disk.
@@ -78,14 +80,21 @@ type TunnelCfg struct {
 	Enabled    bool     `json:"enabled"`
 }
 
+// EntryStatus is one entry listener's runtime state. Role is "tunnel" or
+// "public" and tells which contract the address follows.
+type EntryStatus struct {
+	Addr      string `json:"addr"`
+	Role      string `json:"role"`
+	Listening bool   `json:"listening"`
+	Error     string `json:"error"`
+}
+
 // StatsSnapshot matches the control-protocol stats payload.
 type StatsSnapshot struct {
 	Ts            int64                  `json:"ts"`
 	UptimeSec     int64                  `json:"uptime_sec"`
-	GatewayListen string                 `json:"gateway_listen"`
-	TunnelListen  string                 `json:"tunnel_listen"`
+	Entry         []EntryStatus          `json:"entry"`
 	Relay         RelayStats             `json:"relay"`
-	Ingress       IngressStats           `json:"ingress"`
 	ActiveStreams int64                  `json:"active_streams"`
 	Clients       map[string]ClientStats `json:"clients"`
 	Tunnels       map[string]TunnelStats `json:"tunnels"`
@@ -97,19 +106,6 @@ type RelayStats struct {
 	PipeCapacity  int   `json:"pipe_capacity"`
 	SpliceConns   int64 `json:"splice_conns"`
 	CopyConns     int64 `json:"copy_conns"`
-}
-
-// IngressStats is the data-plane ingress (80/443 domain routing) runtime state.
-type IngressStats struct {
-	HTTP  IngressListenerStats `json:"http"`
-	HTTPS IngressListenerStats `json:"https"`
-}
-
-// IngressListenerStats is one ingress listener's runtime state.
-type IngressListenerStats struct {
-	Addr      string `json:"addr"`
-	Listening bool   `json:"listening"`
-	Error     string `json:"error"`
 }
 
 // ClientStats is per-client runtime information.

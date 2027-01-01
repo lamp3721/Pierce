@@ -16,18 +16,16 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 	bindPort := 15000
 	provider := func() (ServerConfig, error) {
 		return ServerConfig{
-			GatewayListen:      "0.0.0.0:8443",
-			TunnelListen:       "0.0.0.0:7000",
-			IngressHTTPListen:  "0.0.0.0:80",
-			IngressHTTPSListen: "0.0.0.0:443",
-			PoolTarget:         32,
-			PoolLow:            8,
-			PoolMax:            128,
-			HTTPIdlePerTunnel:  32,
-			PortRange:          "10000-20000",
-			HeartbeatSec:       15,
-			Certs:              []CertConfig{},
-			Clients:            []ClientCred{{ID: "home", Token: "tok"}},
+			TunnelListen:      []string{"0.0.0.0:5000"},
+			PublicListen:      []string{"0.0.0.0:80", "0.0.0.0:443"},
+			PoolTarget:        32,
+			PoolLow:           8,
+			PoolMax:           128,
+			HTTPIdlePerTunnel: 32,
+			PortRange:         "10000-20000",
+			HeartbeatSec:      15,
+			Certs:             []CertConfig{},
+			Clients:           []ClientCred{{ID: "home", Token: "tok"}},
 			Tunnels: []TunnelCfg{
 				{
 					Name: "web1", ClientID: "home", Mode: "https",
@@ -43,12 +41,10 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 		}, nil
 	}
 	s := New(Options{
-		DataDir:       t.TempDir(),
-		RustBin:       "unused",
-		GatewayListen: "0.0.0.0:8443",
-		TunnelListen:  "0.0.0.0:7000",
-		Provider:      provider,
-		Logger:        logger,
+		DataDir:  t.TempDir(),
+		RustBin:  "unused",
+		Provider: provider,
+		Logger:   logger,
 	})
 
 	client, server := net.Pipe()
@@ -96,11 +92,17 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 	if !ok {
 		t.Fatalf("apply missing config: %v", apply)
 	}
-	if cfg["gateway_listen"] != "0.0.0.0:8443" || cfg["tunnel_listen"] != "0.0.0.0:7000" {
-		t.Fatalf("apply config listen: %v", cfg)
+	if tl, ok := cfg["tunnel_listen"].([]any); !ok || len(tl) != 1 || tl[0] != "0.0.0.0:5000" {
+		t.Fatalf("apply config tunnel_listen: %v", cfg["tunnel_listen"])
 	}
-	if cfg["ingress_http_listen"] != "0.0.0.0:80" || cfg["ingress_https_listen"] != "0.0.0.0:443" {
-		t.Fatalf("apply config ingress fields: %v", cfg)
+	if pl, ok := cfg["public_listen"].([]any); !ok || len(pl) != 2 || pl[0] != "0.0.0.0:80" || pl[1] != "0.0.0.0:443" {
+		t.Fatalf("apply config public_listen: %v", cfg["public_listen"])
+	}
+	if _, ok := cfg["entry_listen"]; ok {
+		t.Fatalf("apply config must not contain entry_listen: %v", cfg)
+	}
+	if _, ok := cfg["gateway_listen"]; ok {
+		t.Fatalf("apply config must not contain gateway_listen: %v", cfg)
 	}
 	if _, ok := cfg["vhost_http_listen"]; ok {
 		t.Fatalf("apply config must not contain vhost_http_listen: %v", cfg)
@@ -157,12 +159,13 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 	}
 	snap := func(ts, rx, tx, req int64) StatsSnapshot {
 		return StatsSnapshot{
-			Ts: ts, UptimeSec: 42, GatewayListen: "0.0.0.0:8443", TunnelListen: "0.0.0.0:7000",
-			Relay: RelayStats{SpliceEnabled: false, PipeCapacity: 8192, SpliceConns: 2, CopyConns: 1234},
-			Ingress: IngressStats{
-				HTTP:  IngressListenerStats{Addr: "0.0.0.0:80", Listening: true},
-				HTTPS: IngressListenerStats{Addr: "0.0.0.0:443", Listening: false, Error: "bind_failed: address in use"},
+			Ts: ts, UptimeSec: 42,
+			Entry: []EntryStatus{
+				{Addr: "0.0.0.0:5000", Role: "tunnel", Listening: true},
+				{Addr: "0.0.0.0:80", Role: "public", Listening: true},
+				{Addr: "0.0.0.0:443", Role: "public", Listening: false, Error: "bind_failed: address in use"},
 			},
+			Relay:         RelayStats{SpliceEnabled: false, PipeCapacity: 8192, SpliceConns: 2, CopyConns: 1234},
 			ActiveStreams: 3,
 			Clients: map[string]ClientStats{"home": {
 				Online: true, RemoteAddr: "1.2.3.4:5555", ConnectedAt: 100, WorkConns: 4, IdleConns: 3,
@@ -210,9 +213,10 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 	if th.ReuseHits != 199 || th.ReuseMisses != 1 || th.SpliceConns != 2 || th.CopyConns != 12 {
 		t.Fatalf("tunnel C5 stats not parsed: %+v", th)
 	}
-	if !st.Stats.Ingress.HTTP.Listening || st.Stats.Ingress.HTTP.Addr != "0.0.0.0:80" ||
-		st.Stats.Ingress.HTTPS.Listening || st.Stats.Ingress.HTTPS.Error != "bind_failed: address in use" {
-		t.Fatalf("ingress stats not parsed: %+v", st.Stats.Ingress)
+	if len(st.Stats.Entry) != 3 || st.Stats.Entry[0].Role != "tunnel" || !st.Stats.Entry[0].Listening ||
+		st.Stats.Entry[1].Role != "public" || !st.Stats.Entry[1].Listening ||
+		st.Stats.Entry[2].Listening || st.Stats.Entry[2].Error != "bind_failed: address in use" {
+		t.Fatalf("entry stats not parsed: %+v", st.Stats.Entry)
 	}
 
 	// apply response port_errors -> tunnel runtime error, online=false.
@@ -278,27 +282,23 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 func TestApplySendsLatestProviderConfig(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	current := ServerConfig{
-		GatewayListen:      "0.0.0.0:8443",
-		TunnelListen:       "0.0.0.0:7000",
-		IngressHTTPListen:  "0.0.0.0:80",
-		IngressHTTPSListen: "0.0.0.0:443",
-		PoolTarget:         32,
-		PoolLow:            8,
-		PoolMax:            128,
-		HTTPIdlePerTunnel:  32,
-		HeartbeatSec:       15,
-		Certs:              []CertConfig{},
-		Clients:            []ClientCred{},
-		Tunnels:            []TunnelCfg{},
+		TunnelListen:      []string{"0.0.0.0:5000"},
+		PublicListen:      []string{"0.0.0.0:80", "0.0.0.0:443"},
+		PoolTarget:        32,
+		PoolLow:           8,
+		PoolMax:           128,
+		HTTPIdlePerTunnel: 32,
+		HeartbeatSec:      15,
+		Certs:             []CertConfig{},
+		Clients:           []ClientCred{},
+		Tunnels:           []TunnelCfg{},
 	}
 	provider := func() (ServerConfig, error) { return current, nil }
 	s := New(Options{
-		DataDir:       t.TempDir(),
-		RustBin:       "unused",
-		GatewayListen: "0.0.0.0:8443",
-		TunnelListen:  "0.0.0.0:7000",
-		Provider:      provider,
-		Logger:        logger,
+		DataDir:  t.TempDir(),
+		RustBin:  "unused",
+		Provider: provider,
+		Logger:   logger,
 	})
 	client, server := net.Pipe()
 	defer client.Close()
@@ -342,9 +342,8 @@ func TestApplySendsLatestProviderConfig(t *testing.T) {
 	}
 
 	// Settings changed in SQLite -> provider returns new values -> Apply pushes them.
-	current.GatewayListen = "127.0.0.1:9443"
-	current.IngressHTTPListen = "127.0.0.1:18091"
-	current.IngressHTTPSListen = "127.0.0.1:18444"
+	current.TunnelListen = []string{"127.0.0.1:15000"}
+	current.PublicListen = []string{"127.0.0.1:18091", "127.0.0.1:18444"}
 	current.PoolTarget = 64
 	current.PoolLow = 16
 	current.PoolMax = 192
@@ -361,10 +360,12 @@ func TestApplySendsLatestProviderConfig(t *testing.T) {
 	if !ok {
 		t.Fatalf("apply missing config: %v", line)
 	}
-	if cfg["gateway_listen"] != "127.0.0.1:9443" || cfg["pool_target"] != float64(64) ||
+	tl, _ := cfg["tunnel_listen"].([]any)
+	pl, _ := cfg["public_listen"].([]any)
+	if len(tl) != 1 || tl[0] != "127.0.0.1:15000" || len(pl) != 2 ||
+		cfg["pool_target"] != float64(64) ||
 		cfg["pool_low"] != float64(16) || cfg["pool_max"] != float64(192) ||
-		cfg["http_idle_per_tunnel"] != float64(48) || cfg["heartbeat_sec"] != float64(20) ||
-		cfg["ingress_http_listen"] != "127.0.0.1:18091" || cfg["ingress_https_listen"] != "127.0.0.1:18444" {
+		cfg["http_idle_per_tunnel"] != float64(48) || cfg["heartbeat_sec"] != float64(20) {
 		t.Fatalf("apply config did not pick up new settings: %v", cfg)
 	}
 }

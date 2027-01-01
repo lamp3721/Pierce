@@ -2,7 +2,6 @@ package api
 
 import (
 	"fmt"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,48 +10,48 @@ import (
 	"pierce/pierced/internal/store"
 )
 
-// SettingsDTO matches the contract Settings type.
+// SettingsDTO matches the contract Settings type. TunnelListen only accepts
+// Pierce clients; PublicListen only accepts browser/public traffic.
 type SettingsDTO struct {
-	GatewayListen      string `json:"gateway_listen"`
-	TunnelListen       string `json:"tunnel_listen"`
-	IngressEnabled     bool   `json:"ingress_enabled"`
-	IngressHTTPListen  string `json:"ingress_http_listen"`
-	IngressHTTPSListen string `json:"ingress_https_listen"`
-	PoolTarget         int    `json:"pool_target"`
-	PoolLow            int    `json:"pool_low"`
-	PoolMax            int    `json:"pool_max"`
-	HTTPIdlePerTunnel  int    `json:"http_idle_per_tunnel"`
-	PortRange          string `json:"port_range"`
-	HeartbeatSec       int    `json:"heartbeat_sec"`
+	TunnelListen      []string `json:"tunnel_listen"`
+	PublicListen      []string `json:"public_listen"`
+	PoolTarget        int      `json:"pool_target"`
+	PoolLow           int      `json:"pool_low"`
+	PoolMax           int      `json:"pool_max"`
+	HTTPIdlePerTunnel int      `json:"http_idle_per_tunnel"`
+	PortRange         string   `json:"port_range"`
+	HeartbeatSec      int      `json:"heartbeat_sec"`
 }
 
 type settingsPatch struct {
-	GatewayListen      *string `json:"gateway_listen"`
-	TunnelListen       *string `json:"tunnel_listen"`
-	IngressEnabled     *bool   `json:"ingress_enabled"`
-	IngressHTTPListen  *string `json:"ingress_http_listen"`
-	IngressHTTPSListen *string `json:"ingress_https_listen"`
-	PoolTarget         *int    `json:"pool_target"`
-	PoolLow            *int    `json:"pool_low"`
-	PoolMax            *int    `json:"pool_max"`
-	HTTPIdlePerTunnel  *int    `json:"http_idle_per_tunnel"`
-	PortRange          *string `json:"port_range"`
-	HeartbeatSec       *int    `json:"heartbeat_sec"`
+	TunnelListen      *[]string `json:"tunnel_listen"`
+	PublicListen      *[]string `json:"public_listen"`
+	PoolTarget        *int      `json:"pool_target"`
+	PoolLow           *int      `json:"pool_low"`
+	PoolMax           *int      `json:"pool_max"`
+	HTTPIdlePerTunnel *int      `json:"http_idle_per_tunnel"`
+	PortRange         *string   `json:"port_range"`
+	HeartbeatSec      *int      `json:"heartbeat_sec"`
+}
+
+func entryListOrEmpty(list []string) []string {
+	entries := config.NormalizeEntryList(list)
+	if entries == nil {
+		return []string{}
+	}
+	return entries
 }
 
 func settingsDTO(rs store.RuntimeSettings) SettingsDTO {
 	return SettingsDTO{
-		GatewayListen:      rs.GatewayListen,
-		TunnelListen:       rs.TunnelListen,
-		IngressEnabled:     rs.IngressEnabled,
-		IngressHTTPListen:  rs.IngressHTTPListen,
-		IngressHTTPSListen: rs.IngressHTTPSListen,
-		PoolTarget:         rs.PoolTarget,
-		PoolLow:            rs.PoolLow,
-		PoolMax:            rs.PoolMax,
-		HTTPIdlePerTunnel:  rs.HTTPIdlePerTunnel,
-		PortRange:          rs.PortRange,
-		HeartbeatSec:       rs.HeartbeatSec,
+		TunnelListen:      entryListOrEmpty(rs.TunnelListen),
+		PublicListen:      entryListOrEmpty(rs.PublicListen),
+		PoolTarget:        rs.PoolTarget,
+		PoolLow:           rs.PoolLow,
+		PoolMax:           rs.PoolMax,
+		HTTPIdlePerTunnel: rs.HTTPIdlePerTunnel,
+		PortRange:         rs.PortRange,
+		HeartbeatSec:      rs.HeartbeatSec,
 	}
 }
 
@@ -63,29 +62,17 @@ func (s *Server) settingsDefaults() store.RuntimeSettings {
 		cfg = s.cfg
 	}
 	rs := store.RuntimeSettings{
-		GatewayListen:      cfg.GatewayListen,
-		TunnelListen:       cfg.TunnelListen,
-		IngressEnabled:     cfg.IngressEnabled,
-		IngressHTTPListen:  cfg.IngressHTTPListen,
-		IngressHTTPSListen: cfg.IngressHTTPSListen,
-		PoolTarget:         cfg.PoolTarget,
-		PoolLow:            cfg.PoolLow,
-		PoolMax:            cfg.PoolMax,
-		HTTPIdlePerTunnel:  cfg.HTTPIdlePerTunnel,
-		PortRange:          cfg.PortRange,
-		HeartbeatSec:       cfg.HeartbeatSec,
+		TunnelListen:      config.NormalizeEntryList(cfg.TunnelListen),
+		PublicListen:      config.NormalizeEntryList(cfg.PublicListen),
+		PoolTarget:        cfg.PoolTarget,
+		PoolLow:           cfg.PoolLow,
+		PoolMax:           cfg.PoolMax,
+		HTTPIdlePerTunnel: cfg.HTTPIdlePerTunnel,
+		PortRange:         cfg.PortRange,
+		HeartbeatSec:      cfg.HeartbeatSec,
 	}
-	if rs.GatewayListen == "" {
-		rs.GatewayListen = def.GatewayListen
-	}
-	if rs.TunnelListen == "" {
-		rs.TunnelListen = def.TunnelListen
-	}
-	if rs.IngressHTTPListen == "" {
-		rs.IngressHTTPListen = def.IngressHTTPListen
-	}
-	if rs.IngressHTTPSListen == "" {
-		rs.IngressHTTPSListen = def.IngressHTTPSListen
+	if len(rs.TunnelListen) == 0 {
+		rs.TunnelListen = append([]string(nil), config.DefaultTunnelListen...)
 	}
 	if rs.PoolTarget <= 0 {
 		rs.PoolTarget = def.PoolTarget
@@ -103,6 +90,54 @@ func (s *Server) settingsDefaults() store.RuntimeSettings {
 		rs.HeartbeatSec = def.HeartbeatSec
 	}
 	return rs
+}
+
+// configuredEntries returns the effective entry addresses with their roles,
+// used when the data plane cannot report its own snapshot.
+func (s *Server) configuredEntries() []EntryDTO {
+	tunnel := config.NormalizeEntryList(s.settingsTunnelListen())
+	public := config.NormalizeEntryList(s.settingsPublicListen())
+	out := make([]EntryDTO, 0, len(tunnel)+len(public))
+	for _, addr := range tunnel {
+		out = append(out, EntryDTO{Addr: addr, Role: config.RoleTunnel, Listening: false})
+	}
+	for _, addr := range public {
+		out = append(out, EntryDTO{Addr: addr, Role: config.RolePublic, Listening: false})
+	}
+	return out
+}
+
+func (s *Server) settingsTunnelListen() []string {
+	if rs, err := s.effectiveSettings(); err == nil {
+		if entries := config.NormalizeEntryList(rs.TunnelListen); len(entries) > 0 {
+			return entries
+		}
+	}
+	if s.cfg != nil {
+		if entries := config.NormalizeEntryList(s.cfg.TunnelListen); len(entries) > 0 {
+			return entries
+		}
+	}
+	return append([]string(nil), config.DefaultTunnelListen...)
+}
+
+func (s *Server) settingsPublicListen() []string {
+	if rs, err := s.effectiveSettings(); err == nil {
+		return config.NormalizeEntryList(rs.PublicListen)
+	}
+	if s.cfg != nil {
+		return config.NormalizeEntryList(s.cfg.PublicListen)
+	}
+	return append([]string(nil), config.DefaultPublicListen...)
+}
+
+// consoleListen returns the control-plane console/API address, whose port is
+// reserved alongside every entry address.
+func (s *Server) consoleListen() string {
+	if s.cfg != nil {
+		return s.cfg.Listen
+	}
+	return config.Default().Listen
 }
 
 func (s *Server) effectiveSettings() (store.RuntimeSettings, error) {
@@ -135,29 +170,15 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	updates := make(map[string]string)
-	if patch.GatewayListen != nil {
-		cur.GatewayListen = strings.TrimSpace(*patch.GatewayListen)
-		updates[store.SettingGatewayListen] = cur.GatewayListen
-	}
 	if patch.TunnelListen != nil {
-		cur.TunnelListen = strings.TrimSpace(*patch.TunnelListen)
-		updates[store.SettingTunnelListen] = cur.TunnelListen
+		entries := config.NormalizeEntryList(*patch.TunnelListen)
+		cur.TunnelListen = entries
+		updates[store.SettingTunnelListen] = store.JoinEntryList(entries)
 	}
-	if patch.IngressEnabled != nil {
-		cur.IngressEnabled = *patch.IngressEnabled
-		if cur.IngressEnabled {
-			updates[store.SettingIngressEnabled] = "1"
-		} else {
-			updates[store.SettingIngressEnabled] = "0"
-		}
-	}
-	if patch.IngressHTTPListen != nil {
-		cur.IngressHTTPListen = strings.TrimSpace(*patch.IngressHTTPListen)
-		updates[store.SettingIngressHTTPListen] = cur.IngressHTTPListen
-	}
-	if patch.IngressHTTPSListen != nil {
-		cur.IngressHTTPSListen = strings.TrimSpace(*patch.IngressHTTPSListen)
-		updates[store.SettingIngressHTTPSListen] = cur.IngressHTTPSListen
+	if patch.PublicListen != nil {
+		entries := config.NormalizeEntryList(*patch.PublicListen)
+		cur.PublicListen = entries
+		updates[store.SettingPublicListen] = store.JoinEntryList(entries)
 	}
 	if patch.PoolTarget != nil {
 		cur.PoolTarget = *patch.PoolTarget
@@ -184,7 +205,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		updates[store.SettingHeartbeatSec] = strconv.Itoa(cur.HeartbeatSec)
 	}
 
-	if err := validateRuntimeSettings(cur); err != nil {
+	if err := validateRuntimeSettings(cur, s.consoleListen()); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
@@ -201,20 +222,13 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	}{Settings: settingsDTO(cur)})
 }
 
-func validateRuntimeSettings(rs store.RuntimeSettings) error {
-	if err := validateListenAddr("gateway_listen", rs.GatewayListen); err != nil {
+func validateRuntimeSettings(rs store.RuntimeSettings, consoleListen string) error {
+	if err := config.ValidateEntryLists(
+		config.NormalizeEntryList(rs.TunnelListen),
+		config.NormalizeEntryList(rs.PublicListen),
+		consoleListen,
+	); err != nil {
 		return err
-	}
-	if err := validateListenAddr("tunnel_listen", rs.TunnelListen); err != nil {
-		return err
-	}
-	if rs.IngressEnabled {
-		if err := validateOptionalListenAddr("ingress_http_listen", rs.IngressHTTPListen); err != nil {
-			return err
-		}
-		if err := validateOptionalListenAddr("ingress_https_listen", rs.IngressHTTPSListen); err != nil {
-			return err
-		}
 	}
 	if rs.PoolTarget <= 0 {
 		return fmt.Errorf("pool_target must be > 0")
@@ -238,33 +252,6 @@ func validateRuntimeSettings(rs store.RuntimeSettings) error {
 		if _, err := config.ParsePortRanges(rs.PortRange); err != nil {
 			return fmt.Errorf("port_range: %w", err)
 		}
-	}
-	return nil
-}
-
-// validateOptionalListenAddr accepts an empty address (listener disabled).
-func validateOptionalListenAddr(field, addr string) error {
-	if strings.TrimSpace(addr) == "" {
-		return nil
-	}
-	return validateListenAddr(field, addr)
-}
-
-func validateListenAddr(field, addr string) error {
-	addr = strings.TrimSpace(addr)
-	if addr == "" {
-		return fmt.Errorf("%s must not be empty", field)
-	}
-	host, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Errorf("%s must be in host:port format", field)
-	}
-	if strings.ContainsAny(host, " \t") {
-		return fmt.Errorf("%s has an invalid host", field)
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("%s must have a port between 1 and 65535", field)
 	}
 	return nil
 }

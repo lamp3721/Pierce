@@ -31,7 +31,7 @@ export function Clients() {
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState('');
   const [issued, setIssued] = useState<{ client: Client; token: string } | null>(null);
-  const [connect, setConnect] = useState({ server: `${window.location.hostname}:7000` });
+  const [connect, setConnect] = useState({ server: `${window.location.hostname}:5000` });
 
   const [pendingDelete, setPendingDelete] = useState<Client | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -177,9 +177,10 @@ export function Clients() {
       // 尽量用真实设置拼出可直接复制的 client.toml
       try {
         const { settings } = await api.settings();
-        const [host, port] = settings.tunnel_listen.split(':');
+        const first = settings.tunnel_listen?.[0] ?? `${window.location.hostname}:5000`;
+        const [host, port] = first.split(':');
         const serverHost = !host || host === '0.0.0.0' || host === '::' ? window.location.hostname : host;
-        setConnect({ server: `${serverHost}:${port || '7000'}` });
+        setConnect({ server: `${serverHost}:${port || '5000'}` });
       } catch {
         /* 设置读不到就用默认值 */
       }

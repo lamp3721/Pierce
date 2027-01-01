@@ -2,9 +2,7 @@ package api
 
 import (
 	"log/slog"
-	"net"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"pierce/pierced/internal/auth"
@@ -138,32 +136,37 @@ func (s *Server) portAllowed(port int) bool {
 	return config.PortRangeAllows(s.effectivePortRange(), port)
 }
 
-// portReserved reports whether port is owned by the gateway or by an enabled
-// ingress (domain-routing) listener. `mode=port` tunnels can never bind them;
-// when ingress is disabled its ports are not reserved.
-func (s *Server) portReserved(port int) bool {
-	var rs store.RuntimeSettings
-	if eff, err := s.effectiveSettings(); err == nil {
-		rs = eff
+// reservedPorts returns the ports `mode=port` tunnels may never bind: every
+// tunnel_listen and public_listen address plus the console listen port. It is
+// derived from the effective settings, so adding or removing an entry releases
+// or reserves its port without any extra switch.
+func (s *Server) reservedPorts() map[int]bool {
+	entries := make([]string, 0, 8)
+	consoleListen := ""
+	if rs, err := s.effectiveSettings(); err == nil {
+		entries = append(entries, rs.TunnelListen...)
+		entries = append(entries, rs.PublicListen...)
 	} else if s.cfg != nil {
-		rs = store.RuntimeSettings{
-			GatewayListen:      s.cfg.GatewayListen,
-			IngressEnabled:     s.cfg.IngressEnabled,
-			IngressHTTPListen:  s.cfg.IngressHTTPListen,
-			IngressHTTPSListen: s.cfg.IngressHTTPSListen,
+		entries = append(entries, s.cfg.TunnelListen...)
+		entries = append(entries, s.cfg.PublicListen...)
+	}
+	if s.cfg != nil {
+		consoleListen = s.cfg.Listen
+	}
+	out := make(map[int]bool, len(entries)+1)
+	for _, addr := range entries {
+		if p := config.ListenPort(addr); p > 0 {
+			out[p] = true
 		}
 	}
-	ingressHTTP, ingressHTTPS := config.ResolveIngressAddrs(rs.IngressEnabled, rs.IngressHTTPListen, rs.IngressHTTPSListen)
-	addrs := []string{rs.GatewayListen, ingressHTTP, ingressHTTPS}
-	want := strconv.Itoa(port)
-	for _, a := range addrs {
-		a = strings.TrimSpace(a)
-		if a == "" {
-			continue
-		}
-		if _, p, err := net.SplitHostPort(a); err == nil && p == want {
-			return true
-		}
+	if p := config.ListenPort(consoleListen); p > 0 {
+		out[p] = true
 	}
-	return false
+	return out
+}
+
+// portReserved reports whether port is owned by an entry listener or by the
+// console listener.
+func (s *Server) portReserved(port int) bool {
+	return s.reservedPorts()[port]
 }

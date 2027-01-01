@@ -102,6 +102,10 @@ export function Overview() {
 
   const { server, totals, series, tunnels } = overview;
   const onlineTunnels = tunnels.filter((t) => t.stats?.online).length;
+  const entries = server.entry ?? [];
+  const tunnelEntries = entries.filter((e) => e.role === 'tunnel');
+  const publicEntries = entries.filter((e) => e.role === 'public');
+  const entryAddr = (tunnelEntries.find((e) => e.listening) ?? tunnelEntries[0])?.addr ?? '';
 
   const showOnboarding = server.clients_total === 0 || server.tunnels_total === 0;
 
@@ -114,7 +118,7 @@ export function Overview() {
           clientsTotal={server.clients_total}
           clientsOnline={server.clients_online}
           tunnelsTotal={server.tunnels_total}
-          tunnelListen={server.tunnel_listen}
+          entryAddr={entryAddr}
         />
       )}
 
@@ -189,11 +193,39 @@ export function Overview() {
           <span className="kv">
             运行时长 <b>{formatDuration(server.uptime_sec)}</b>
           </span>
-          <span className="kv">
-            网关 <b>{server.gateway_listen}</b>
+          <span className="kv kv-entry-group" title="只给内网 pierce-client 连进来用">
+            客户端接入
+            {tunnelEntries.length === 0 ? (
+              <b>—</b>
+            ) : (
+              tunnelEntries.map((e) => (
+                <span
+                  key={e.addr}
+                  className={`entry-inline${e.error ? ' is-err' : ''}`}
+                  title={e.error ? `${e.addr}：${e.error}` : `${e.addr} ${e.listening ? '监听中' : '未监听'}`}
+                >
+                  <StatusDot state={e.error ? 'err' : e.listening ? 'on' : 'warn'} />
+                  <b>{e.addr}</b>
+                </span>
+              ))
+            )}
           </span>
-          <span className="kv">
-            隧道入口 <b>{server.tunnel_listen}</b>
+          <span className="kv kv-entry-group" title="只给浏览器和外部访问用">
+            公网访问
+            {publicEntries.length === 0 ? (
+              <b>—</b>
+            ) : (
+              publicEntries.map((e) => (
+                <span
+                  key={e.addr}
+                  className={`entry-inline${e.error ? ' is-err' : ''}`}
+                  title={e.error ? `${e.addr}：${e.error}` : `${e.addr} ${e.listening ? '监听中' : '未监听'}`}
+                >
+                  <StatusDot state={e.error ? 'err' : e.listening ? 'on' : 'warn'} />
+                  <b>{e.addr}</b>
+                </span>
+              ))
+            )}
           </span>
           <span className="kv">
             转发路径{' '}

@@ -92,8 +92,6 @@ func run() error {
 	sup := supervisor.New(supervisor.Options{
 		DataDir:       cfg.DataDir,
 		RustBin:       cfg.RustBin,
-		GatewayListen: cfg.GatewayListen,
-		TunnelListen:  cfg.TunnelListen,
 		Provider:      provider,
 		ClientUpdates: clientUpdates,
 		Logger:        logger,

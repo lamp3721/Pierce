@@ -1,6 +1,6 @@
 # Pierce 客户端配置（示例；通常不用手写：启动 pierce-client 后打开 http://<host>:8081 在 WebUI 里配置，保存即生成此文件并热生效）
 # 不带 --config 启动也会自动生成默认 client.toml（./client.toml）；已存在的文件不会被覆盖。
-server    = "1.2.3.4:7000"     # 服务端隧道端口；也可写网关端口 + tls = true 走 ALPN pierce/1
+server    = "1.2.3.4:5000"     # 服务端 tunnel_listen 端口（默认 5000）；tls = true 时走 TLS + ALPN pierce/1
 client_id = "home"              # 控制台「客户端」里新建后得到的 id
 token     = "在控制台里生成的一次性 token"
 tls       = false               # true 时用 TLS 连接 server（ALPN pierce/1）

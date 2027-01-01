@@ -1,10 +1,14 @@
-//! The single public port: sniff → route → move bytes.
+//! Entry listeners: two disjoint protocol boundaries, one per port role.
 //!
-//! The edge never parses HTTP unless the matched tunnel is `mode=http`. For
-//! `mode=tcp` the ClientHello is passed through untouched, for `mode=https` it
-//! is terminated (ALPN `http/1.1` only) and the plaintext bytes are relayed,
-//! and a ClientHello offering ALPN `pierce/1` is a tunnel entry for the client
-//! itself (same port, §1 frames inside TLS).
+//! * **Tunnel ports** ([`run_tunnel_entry`]) accept pierce clients only: a
+//!   plaintext `0x01` HELLO frame, or a TLS ClientHello that offers ALPN
+//!   `pierce/1`. Anything else (normal HTTPS, other first bytes) is dropped
+//!   without a response.
+//! * **Public ports** ([`run_public_entry`]) accept browsers only: TLS whose
+//!   ClientHello does *not* offer `pierce/1` (routed by SNI: tcp passthrough /
+//!   https terminate+pass bytes / http terminate+L7 / unknown SNI with the
+//!   default cert), or plaintext HTTP routed by `Host`. A TLS ClientHello
+//!   offering `pierce/1` is dropped, and `0x01` is treated as invalid HTTP.
 
 pub mod forward;
 pub mod sniff;
@@ -24,7 +28,12 @@ use crate::relay::relay;
 use crate::server::routing::RouteEntry;
 use crate::server::ServerState;
 
-pub async fn run_gateway(
+/// How long a fresh connection may stay silent before its first byte before we
+/// give up on it (keeps idle sockets from pinning a task).
+const FIRST_BYTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Accept loop for one tunnel-only entry address.
+pub async fn run_tunnel_entry(
     listener: TcpListener,
     state: Arc<ServerState>,
     cancel: CancellationToken,
@@ -36,55 +45,136 @@ pub async fn run_gateway(
                 Ok((stream, peer)) => {
                     let st = state.clone();
                     tokio::spawn(async move {
-                        handle_gateway_conn(stream, peer, st).await;
+                        handle_tunnel_entry_conn(stream, peer, st).await;
                     });
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "gateway accept failed");
+                    tracing::warn!(error = %e, "tunnel entry accept failed");
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
             }
         }
     }
-    tracing::debug!("gateway listener stopped");
+    tracing::debug!("tunnel entry listener stopped");
 }
 
-async fn handle_gateway_conn(stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
+/// Accept loop for one public-only entry address.
+pub async fn run_public_entry(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    cancel: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            res = listener.accept() => match res {
+                Ok((stream, peer)) => {
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        handle_public_entry_conn(stream, peer, st).await;
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "public entry accept failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+    tracing::debug!("public entry listener stopped");
+}
+
+async fn peek_first_byte(stream: &TcpStream) -> Option<u8> {
+    let mut first = [0u8; 1];
+    match tokio::time::timeout(FIRST_BYTE_TIMEOUT, stream.peek(&mut first)).await {
+        Ok(Ok(1)) => Some(first[0]),
+        _ => None,
+    }
+}
+
+/// Tunnel port: `0x01` plaintext tunnel frames, or `0x16` TLS that must offer
+/// ALPN `pierce/1`. Everything else is disconnected.
+pub async fn handle_tunnel_entry_conn(
+    stream: TcpStream,
+    peer: SocketAddr,
+    state: Arc<ServerState>,
+) {
     let _ = stream.set_nodelay(true);
     crate::util::set_quickack(&stream);
-    let mut first = [0u8; 1];
-    match stream.peek(&mut first).await {
-        Ok(1) => {}
-        _ => return,
-    }
-    if first[0] == 0x16 {
-        handle_tls(stream, peer, state).await;
-    } else {
-        handle_plain(stream, peer, state).await;
+    let Some(first) = peek_first_byte(&stream).await else {
+        return;
+    };
+    match first {
+        // Frame type 0x01 = HELLO: plaintext tunnel protocol.
+        0x01 => crate::server::tunnel::serve_tunnel(Box::new(stream), peer, state).await,
+        0x16 => handle_tunnel_tls(stream, peer, state).await,
+        _ => {
+            tracing::debug!(%peer, first, "tunnel entry dropped non-tunnel first byte");
+        }
     }
 }
 
-async fn handle_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
+/// Tunnel-port TLS: only a ClientHello offering ALPN `pierce/1` may enter the
+/// tunnel. Normal HTTPS is disconnected without a handshake or HTTP reply.
+async fn handle_tunnel_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
     let active = state.active();
     let (buf, info) = match sniff::read_client_hello(&mut stream).await {
         Some(v) => v,
         None => return,
     };
-    let sni = info.sni.clone().unwrap_or_default();
-
-    // 0. Same-port tunnel entry: ALPN `pierce/1` takes priority over everything.
-    if info.wants_tunnel() {
-        let Some(pair) = active.certs.tunnel_profile(&sni) else {
-            return;
-        };
-        let public = PrefixedStream::new(buf.freeze(), Box::new(stream));
-        if let Some(tls_stream) = tls::accept(public, pair.tunnel).await {
-            tracing::debug!(%peer, "tunnel entry via ALPN {ALPN_TUNNEL}");
-            let boxed: Box<dyn Stream> = Box::new(tls_stream);
-            crate::server::tunnel::serve_tunnel(boxed, peer, state).await;
-        }
+    if !info.wants_tunnel() {
+        tracing::debug!(%peer, "tunnel entry rejected TLS without ALPN {ALPN_TUNNEL}");
         return;
     }
+    let sni = info.sni.clone().unwrap_or_default();
+    let Some(pair) = active.certs.tunnel_profile(&sni) else {
+        return;
+    };
+    let public = PrefixedStream::new(buf.freeze(), Box::new(stream));
+    if let Some(tls_stream) = tls::accept(public, pair.tunnel).await {
+        tracing::debug!(%peer, "tunnel entry via ALPN {ALPN_TUNNEL}");
+        let boxed: Box<dyn Stream> = Box::new(tls_stream);
+        crate::server::tunnel::serve_tunnel(boxed, peer, state).await;
+    }
+}
+
+/// Public port: `0x16` TLS (never `pierce/1`), anything else plaintext HTTP.
+/// `0x01` tunnel frames are handled as malformed HTTP (400) and never reach
+/// the tunnel protocol.
+pub async fn handle_public_entry_conn(
+    stream: TcpStream,
+    peer: SocketAddr,
+    state: Arc<ServerState>,
+) {
+    let _ = stream.set_nodelay(true);
+    crate::util::set_quickack(&stream);
+    let Some(first) = peek_first_byte(&stream).await else {
+        return;
+    };
+    if first == 0x16 {
+        handle_public_tls(stream, peer, state).await;
+    } else if first.is_ascii_alphabetic() {
+        handle_plain(stream, peer, state).await;
+    } else {
+        // A tunnel frame (`0x01`) or any non-HTTP start: reject as bad HTTP.
+        let mut stream = stream;
+        sniff::write_simple_response(&mut stream, "400 Bad Request", "bad request\n").await;
+    }
+}
+
+/// Public-port TLS: a ClientHello offering ALPN `pierce/1` is dropped (public
+/// ports are browser-only); otherwise route by SNI across the four cases.
+async fn handle_public_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
+    let active = state.active();
+    let (buf, info) = match sniff::read_client_hello(&mut stream).await {
+        Some(v) => v,
+        None => return,
+    };
+    if info.wants_tunnel() {
+        tracing::debug!(%peer, "public entry rejected ALPN {ALPN_TUNNEL}");
+        return;
+    }
+    let sni = info.sni.clone().unwrap_or_default();
 
     let entries = active.routes.entries_for_host(&sni);
     let tcp_entry = entries.iter().find(|e| e.is_tcp()).map(|e| (*e).clone());

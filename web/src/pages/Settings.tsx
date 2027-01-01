@@ -1,21 +1,54 @@
 import { useEffect, useMemo, useState } from 'react';
-import { HeartPulse, KeyRound, Layers, Network, RotateCcw, Save, Server, ShieldAlert } from 'lucide-react';
+import type { ReactNode } from 'react';
+import { HeartPulse, KeyRound, Layers, Network, Plus, RotateCcw, Save, Server, ShieldAlert, Trash2 } from 'lucide-react';
 import { Card } from '../components/Card';
 import { ErrorBanner } from '../components/State';
 import { StatusDot } from '../components/StatusDot';
-import { Switch } from '../components/Switch';
 import { useToast } from '../components/Toast';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
 import { useEvents } from '../lib/events';
-import type { IngressEntry, IngressStatus, Settings } from '../lib/types';
+import type { EntryStatus, Settings } from '../lib/types';
 import { useLoader } from '../lib/useLoader';
 
-/** 走底部保存条的字段（ingress_enabled 由卡片开关立即生效，不进 draft） */
-type DraftKey = Exclude<keyof Settings, 'ingress_enabled'>;
+/** 走底部保存条的普通字段（两个地址列表单独存放在 draft 中） */
+type FieldKey = Exclude<keyof Settings, 'tunnel_listen' | 'public_listen'>;
+
+interface Draft {
+  fields: Record<FieldKey, string>;
+  tunnels: string[];
+  publics: string[];
+}
+
+/** 控制台自身监听端口（不在地址列表里）；本页直接由它访问时才能拿到 */
+const CONSOLE_PORT = (() => {
+  try {
+    return window.location.port || '';
+  } catch {
+    return '';
+  }
+})();
+
+const ADDR_RE = /^([^\s:]+):(\d{1,5})$/;
+
+/** 校验单个地址；peers 是另一张卡的地址，用于跨卡重复检查 */
+function addrErr(raw: string, index: number, list: string[], peers: string[], peerLabel: string): string {
+  const v = raw.trim();
+  if (!v) return '地址不能为空';
+  const m = ADDR_RE.exec(v);
+  if (!m) return '格式应为 host:port，例如 0.0.0.0:7000';
+  const port = Number(m[2]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return '端口必须在 1–65535';
+  if (CONSOLE_PORT && m[2] === CONSOLE_PORT) return `端口 ${m[2]} 是控制台自己在用，不能写进列表`;
+  const key = v.toLowerCase();
+  const first = list.findIndex((x) => x.trim().toLowerCase() === key);
+  if (first !== -1 && first !== index) return `与第 ${first + 1} 行重复`;
+  if (peers.some((x) => x.trim().toLowerCase() === key)) return `该地址已在${peerLabel}里`;
+  return '';
+}
 
 interface FieldDef {
-  key: DraftKey;
+  key: FieldKey;
   hint: string;
   example: string;
   kind: 'text' | 'number';
@@ -30,16 +63,6 @@ const intRange = (min: number, max: number) => (v: string) => {
   return '';
 };
 
-const listenErr = (v: string) => {
-  if (!v) return '不能为空';
-  if (!/^[^\s:]+:\d{1,5}$/.test(v)) return '格式应为 host:port，例如 0.0.0.0:8443';
-  const port = Number(v.split(':').pop());
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return '端口必须是 1–65535';
-  return '';
-};
-
-const optionalListenErr = (v: string) => (v ? listenErr(v) : '');
-
 const portRangeErr = (v: string) => {
   if (!v) return '';
   const m = /^(\d{1,5})-(\d{1,5})$/.exec(v);
@@ -50,42 +73,6 @@ const portRangeErr = (v: string) => {
   if (a > b) return '起始端口不能大于结束端口';
   return '';
 };
-
-/** 卡 A：域名分流入口的两个地址 */
-const INGRESS_FIELDS: FieldDef[] = [
-  {
-    key: 'ingress_http_listen',
-    kind: 'text',
-    example: '0.0.0.0:80',
-    hint: '明文 HTTP 入口：按访问的域名找到对应隧道后转发；留空 = 该入口不监听',
-    validate: optionalListenErr,
-  },
-  {
-    key: 'ingress_https_listen',
-    kind: 'text',
-    example: '0.0.0.0:443',
-    hint: 'HTTPS 入口：按访问的域名找到对应隧道后转发；留空 = 该入口不监听',
-    validate: optionalListenErr,
-  },
-];
-
-/** 卡 B：隧道接入（8443 公网入口 + 7000 客户端接入） */
-const ACCESS_FIELDS: FieldDef[] = [
-  {
-    key: 'gateway_listen',
-    kind: 'text',
-    example: '0.0.0.0:8443',
-    hint: '公网入口：访问和客户端接入都走这一个端口。HTTPS 在这解密并按域名分流，纯 HTTP 也走这里，客户端设 tls=true 时也用它接入',
-    validate: listenErr,
-  },
-  {
-    key: 'tunnel_listen',
-    kind: 'text',
-    example: '0.0.0.0:7000',
-    hint: '客户端接入端口，client.toml 里的 server 填它',
-    validate: listenErr,
-  },
-];
 
 const POOL_FIELDS: FieldDef[] = [
   {
@@ -138,19 +125,22 @@ const HEARTBEAT_FIELDS: FieldDef[] = [
   },
 ];
 
-const ALL_FIELDS: FieldDef[] = [...INGRESS_FIELDS, ...ACCESS_FIELDS, ...POOL_FIELDS, ...LIMIT_FIELDS, ...HEARTBEAT_FIELDS];
+const ALL_FIELDS: FieldDef[] = [...POOL_FIELDS, ...LIMIT_FIELDS, ...HEARTBEAT_FIELDS];
 
-const toDraft = (s: Settings): Record<DraftKey, string> => ({
-  gateway_listen: s.gateway_listen,
-  tunnel_listen: s.tunnel_listen,
-  ingress_http_listen: s.ingress_http_listen,
-  ingress_https_listen: s.ingress_https_listen,
-  pool_target: String(s.pool_target),
-  pool_low: String(s.pool_low),
-  pool_max: String(s.pool_max),
-  http_idle_per_tunnel: String(s.http_idle_per_tunnel),
-  port_range: s.port_range,
-  heartbeat_sec: String(s.heartbeat_sec),
+const TUNNEL_QUICK = ['5000', '8443'];
+const PUBLIC_QUICK = ['80', '443'];
+
+const toDraft = (s: Settings): Draft => ({
+  fields: {
+    pool_target: String(s.pool_target),
+    pool_low: String(s.pool_low),
+    pool_max: String(s.pool_max),
+    http_idle_per_tunnel: String(s.http_idle_per_tunnel),
+    port_range: s.port_range,
+    heartbeat_sec: String(s.heartbeat_sec),
+  },
+  tunnels: [...(s.tunnel_listen ?? [])],
+  publics: [...(s.public_listen ?? [])],
 });
 
 function SettingRow({
@@ -192,31 +182,108 @@ function SettingRow({
   );
 }
 
-/** 单个入口的监听状态行 */
-function IngressEntryRow({ label, entry }: { label: string; entry: IngressEntry }) {
-  const hasAddr = !!entry.addr;
-  const state = entry.error ? 'err' : entry.listening ? 'on' : hasAddr ? 'warn' : 'off';
-  const text = entry.error ? entry.error : entry.listening ? '监听中' : hasAddr ? '未监听' : '未启用';
-  return (
-    <span className={`ingress-entry${entry.error ? ' is-err' : ''}`}>
-      <StatusDot state={state} />
-      <span className="ingress-entry-label">{label}</span>
-      <span className="mono">{entry.addr || '—'}</span>
-      <span className="ingress-entry-state">{text}</span>
-    </span>
-  );
+/** 单个地址的监听状态：监听中 / 未监听 / 绑定失败（悬停看原因） */
+function entryState(addr: string, live: EntryStatus[] | undefined): { state: 'on' | 'off' | 'warn' | 'err'; text: string; title: string } {
+  const hit = live?.find((e) => e.addr === addr.trim());
+  if (!hit) return { state: 'warn', text: '未监听', title: '服务端还没报告这个地址的监听状态' };
+  if (hit.error) return { state: 'err', text: '绑定失败', title: hit.error };
+  if (hit.listening) return { state: 'on', text: '监听中', title: `${hit.addr} 正在监听` };
+  return { state: 'warn', text: '未监听', title: `${hit.addr} 没有监听成功` };
 }
 
-function IngressStatusBadge({ enabled, status }: { enabled: boolean; status: IngressStatus | null }) {
-  if (!enabled) return <span className="pill">已关闭，未占用 80/443</span>;
-  if (!status) return <span className="pill pill--warn">状态获取中</span>;
-  const fail = [status.http, status.https].some((e) => !!e.error);
-  if (fail) return <span className="pill pill--err">绑定失败</span>;
-  const listening = [status.http, status.https].filter((e) => e.listening).length;
-  const configured = [status.http, status.https].filter((e) => !!e.addr).length;
-  if (listening > 0 && listening === configured) return <span className="pill pill--ok">监听中</span>;
-  if (listening > 0) return <span className="pill pill--warn">部分监听</span>;
-  return <span className="pill pill--warn">等待监听</span>;
+/** 一张地址列表卡：客户端接入 / 公网访问共用的编辑器 */
+function EntryListCard({
+  title,
+  subtitle,
+  icon,
+  list,
+  errors,
+  live,
+  quickPorts,
+  placeholder,
+  emptyError,
+  onChange,
+  onRemove,
+  onAdd,
+  onQuick,
+}: {
+  title: string;
+  subtitle: string;
+  icon: ReactNode;
+  list: string[];
+  errors: string[];
+  live: EntryStatus[];
+  quickPorts: string[];
+  placeholder: string;
+  emptyError?: string;
+  onChange: (index: number, v: string) => void;
+  onRemove: (index: number) => void;
+  onAdd: () => void;
+  onQuick: (port: string) => void;
+}) {
+  return (
+    <Card
+      title={title}
+      subtitle={subtitle}
+      actions={
+        <span className="stat-icon" style={{ width: 30, height: 30 }}>
+          {icon}
+        </span>
+      }
+    >
+      <div className="entry-list">
+        {list.map((addr, i) => {
+          const st = entryState(addr, live);
+          const err = errors[i] ?? '';
+          return (
+            <div className="entry-row" key={i}>
+              <StatusDot state={st.state} title={st.title} />
+              <div className="entry-input">
+                <input
+                  className={`input mono${err ? ' invalid' : ''}`}
+                  value={addr}
+                  placeholder={placeholder}
+                  aria-label={`${title} ${i + 1}`}
+                  onChange={(e) => onChange(i, e.target.value)}
+                />
+                {err && <div className="field-error">{err}</div>}
+              </div>
+              <span className={`entry-state${st.state === 'err' ? ' is-err' : ''}`}>{st.text}</span>
+              <button
+                type="button"
+                className="btn btn-icon danger"
+                title="移除这个地址"
+                aria-label={`移除地址 ${addr || i + 1}`}
+                onClick={() => onRemove(i)}
+              >
+                <Trash2 size={15} />
+              </button>
+            </div>
+          );
+        })}
+
+        {list.length === 0 &&
+          (emptyError ? (
+            <div className="field-error entry-empty">{emptyError}</div>
+          ) : (
+            <div className="hint">还没有地址；点下面的「添加地址」或快捷端口加一个，保存后生效。</div>
+          ))}
+      </div>
+
+      <div className="entry-tools">
+        <button type="button" className="btn btn-ghost btn-sm" onClick={onAdd}>
+          <Plus size={14} />
+          添加地址
+        </button>
+        <span className="entry-quick-label">快捷端口</span>
+        {quickPorts.map((port) => (
+          <button key={port} type="button" className="chip entry-chip" onClick={() => onQuick(port)} title={`添加 0.0.0.0:${port}`}>
+            :{port}
+          </button>
+        ))}
+      </div>
+    </Card>
+  );
 }
 
 export function SettingsPage() {
@@ -225,61 +292,60 @@ export function SettingsPage() {
   const { data, loading, error, reload, setData } = useLoader(api.settings, '加载设置失败');
   const saved = data?.settings ?? null;
 
-  const [draft, setDraft] = useState<Record<DraftKey, string> | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [serverFieldError, setServerFieldError] = useState<{ key: string; message: string } | null>(null);
 
-  const [toggling, setToggling] = useState(false);
-  const [toggleError, setToggleError] = useState('');
-  /** 开关刚切换后先用接口返回的状态，随后由 SSE 覆盖 */
-  const [pokedIngress, setPokedIngress] = useState<IngressStatus | null>(null);
-
-  // 只在首次拿到设置时填充草稿；开关切换不会重置未保存的改动
+  // 只在首次拿到设置时填充草稿；之后保存成功再同步
   useEffect(() => {
     if (saved && !draft) setDraft(toDraft(saved));
   }, [saved, draft]);
 
-  const ingressOn = saved?.ingress_enabled ?? false;
-  const liveIngress = overview?.server.ingress ?? null;
-  // 开关切换后返回的快照只用于过渡；SSE 一推送就交回实时状态，
-  // 否则绑定失败（后发生的）永远盖不住切换瞬间的「监听中」。
-  useEffect(() => {
-    if (!liveIngress) return;
-    setPokedIngress(null);
-  }, [liveIngress]);
-  const ingressStatus = pokedIngress ?? liveIngress;
+  const liveEntries = overview?.server.entry ?? [];
+  const liveTunnels = liveEntries.filter((e) => e.role === 'tunnel');
+  const livePublics = liveEntries.filter((e) => e.role === 'public');
 
   const errors = useMemo(() => {
     const out: Record<string, string> = {};
     if (!draft) return out;
     for (const f of ALL_FIELDS) {
-      // 入口关闭时地址不生效，不做校验，也不阻塞保存
-      if (!ingressOn && (f.key === 'ingress_http_listen' || f.key === 'ingress_https_listen')) continue;
-      const e = f.validate?.(draft[f.key].trim()) ?? '';
+      const e = f.validate?.(draft.fields[f.key].trim()) ?? '';
       if (e) out[f.key] = e;
     }
-    if (!out.pool_low && Number(draft.pool_low) > Number(draft.pool_target)) out.pool_low = 'pool_low 不能大于 pool_target';
-    if (!out.pool_max && Number(draft.pool_max) < Number(draft.pool_target)) out.pool_max = 'pool_max 不能小于 pool_target';
-    if (!out.gateway_listen && !out.tunnel_listen && draft.gateway_listen.trim() === draft.tunnel_listen.trim()) {
-      out.tunnel_listen = '不能与 gateway_listen 相同';
-    }
+    if (!out.pool_low && Number(draft.fields.pool_low) > Number(draft.fields.pool_target)) out.pool_low = 'pool_low 不能大于 pool_target';
+    if (!out.pool_max && Number(draft.fields.pool_max) < Number(draft.fields.pool_target)) out.pool_max = 'pool_max 不能小于 pool_target';
     return out;
-  }, [draft, ingressOn]);
+  }, [draft]);
+
+  const entryErrors = useMemo(() => {
+    if (!draft) return { tunnels: [], publics: [] };
+    return {
+      tunnels: draft.tunnels.map((v, i) => addrErr(v, i, draft.tunnels, draft.publics, '公网访问列表')),
+      publics: draft.publics.map((v, i) => addrErr(v, i, draft.publics, draft.tunnels, '客户端接入列表')),
+    };
+  }, [draft]);
+  const entriesInvalid = entryErrors.tunnels.some(Boolean) || entryErrors.publics.some(Boolean) || draft?.tunnels.length === 0;
 
   const patch = useMemo(() => {
     const out: Partial<Settings> = {};
     if (!saved || !draft) return out;
     for (const f of ALL_FIELDS) {
-      const raw = draft[f.key].trim();
+      const raw = draft.fields[f.key].trim();
       if (raw === String(saved[f.key])) continue;
       (out as Record<string, unknown>)[f.key] = f.kind === 'number' ? Number(raw) : raw;
     }
+    const prevTunnels = saved.tunnel_listen ?? [];
+    const nextTunnels = draft.tunnels.map((v) => v.trim());
+    if (nextTunnels.length !== prevTunnels.length || nextTunnels.some((v, i) => v !== prevTunnels[i])) out.tunnel_listen = nextTunnels;
+    const prevPublics = saved.public_listen ?? [];
+    const nextPublics = draft.publics.map((v) => v.trim());
+    if (nextPublics.length !== prevPublics.length || nextPublics.some((v, i) => v !== prevPublics[i])) out.public_listen = nextPublics;
     return out;
   }, [draft, saved]);
 
   const dirtyKeys = Object.keys(patch);
-  const hasErrors = Object.keys(errors).length > 0;
+  const hasErrors = Object.keys(errors).length > 0 || entriesInvalid;
   const canSave = dirtyKeys.length > 0 && !hasErrors && !saving;
 
   const reset = () => {
@@ -308,39 +374,35 @@ export function SettingsPage() {
     }
   };
 
-  const toggleIngress = async (next: boolean) => {
-    setToggling(true);
-    setToggleError('');
-    try {
-      const res = await api.updateSettings({ ingress_enabled: next });
-      // 只更新已保存值，保留底部保存条里未提交的改动
-      setData({ settings: res.settings });
-      setPokedIngress(null);
-      try {
-        const o = await api.overview();
-        setPokedIngress(o.server.ingress);
-      } catch {
-        /* 状态由 SSE 兜底 */
-      }
-      toast.success(next ? '已热生效：域名分流入口已打开' : '已热生效：域名分流入口已关闭，:80/:443 已释放');
-    } catch (e) {
-      setToggleError(e instanceof ApiError ? e.message : '切换失败');
-    } finally {
-      setToggling(false);
-    }
-  };
+  const fieldError = (key: FieldKey) => errors[key] ?? (serverFieldError?.key === key ? serverFieldError.message : undefined);
 
-  const fieldError = (key: DraftKey) => errors[key] ?? (serverFieldError?.key === key ? serverFieldError.message : undefined);
-
-  const onChange = (key: DraftKey, v: string) => {
-    setDraft((prev) => (prev ? { ...prev, [key]: v } : prev));
+  const onChange = (key: FieldKey, v: string) => {
+    setDraft((prev) => (prev ? { ...prev, fields: { ...prev.fields, [key]: v } } : prev));
     setSaveError('');
     if (serverFieldError?.key === key) setServerFieldError(null);
   };
 
-  const ingressErrors = [ingressStatus?.http, ingressStatus?.https]
-    .filter((e): e is IngressEntry => !!e && !!e.error)
-    .map((e) => `${e.addr || '入口'}: ${e.error}`);
+  const patchList = (which: 'tunnels' | 'publics', fn: (list: string[]) => string[]) => {
+    setDraft((prev) => (prev ? { ...prev, [which]: fn(prev[which]) } : prev));
+    setSaveError('');
+  };
+
+  const addEntry = (which: 'tunnels' | 'publics') => {
+    patchList(which, (list) => [...list, '']);
+  };
+
+  const addQuickEntry = (which: 'tunnels' | 'publics', port: string) => {
+    const addr = `0.0.0.0:${port}`;
+    patchList(which, (list) => (list.some((v) => v.trim().toLowerCase() === addr) ? list : [...list, addr]));
+  };
+
+  const changeEntry = (which: 'tunnels' | 'publics', index: number, v: string) => {
+    patchList(which, (list) => list.map((x, i) => (i === index ? v : x)));
+  };
+
+  const removeEntry = (which: 'tunnels' | 'publics', index: number) => {
+    patchList(which, (list) => list.filter((_, i) => i !== index));
+  };
 
   return (
     <>
@@ -359,92 +421,36 @@ export function SettingsPage() {
         </Card>
       )}
 
-      <Card
-        title="域名分流入口"
-        subtitle="打开即独占 :80 / :443，按访问的域名把公网流量分到各客户端的隧道"
-        actions={
-          <span className="stat-icon" style={{ width: 30, height: 30 }}>
-            <Network size={16} />
-          </span>
-        }
-      >
-        <div className="form-stack">
-          <div className={`ingress-head${ingressOn ? ' is-on' : ''}`}>
-            <div className="ingress-head-main">
-              <div className="ingress-title">启用 80 / 443 域名分流</div>
-              <div className="ingress-desc">
-                {ingressOn
-                  ? '正在占用 :80 / :443，按域名把请求转到对应隧道'
-                  : '关闭时不占用任何端口，:80 / :443 可被 port 模式的隧道独占'}
-              </div>
-            </div>
-            <div className="ingress-status">
-              <IngressStatusBadge enabled={ingressOn} status={ingressStatus} />
-              <Switch
-                checked={ingressOn}
-                disabled={!saved || toggling}
-                label="启用域名分流入口"
-                onChange={(next) => void toggleIngress(next)}
-              />
-            </div>
-          </div>
+      <EntryListCard
+        title="客户端接入地址"
+        subtitle="默认只开 5000 一个端口给内网 pierce-client 接入，浏览器访问不会走它；需要第二个入口再添加"
+        icon={<Server size={16} />}
+        list={draft?.tunnels ?? []}
+        errors={entryErrors.tunnels}
+        live={liveTunnels}
+        quickPorts={TUNNEL_QUICK}
+        placeholder="0.0.0.0:5000"
+        emptyError={draft && draft.tunnels.length === 0 ? '客户端接入至少保留一个地址' : undefined}
+        onChange={(i, v) => changeEntry('tunnels', i, v)}
+        onRemove={(i) => removeEntry('tunnels', i)}
+        onAdd={() => addEntry('tunnels')}
+        onQuick={(port) => addQuickEntry('tunnels', port)}
+      />
 
-          {ingressOn && ingressStatus && (
-            <div className="ingress-entries">
-              <IngressEntryRow label="HTTP" entry={ingressStatus.http} />
-              <IngressEntryRow label="HTTPS" entry={ingressStatus.https} />
-            </div>
-          )}
-
-          {ingressOn && ingressErrors.length > 0 && (
-            <div className="ingress-error">
-              绑定失败：{ingressErrors.join('；')}。请检查端口是否被其它服务占用，或改下面的监听地址。
-            </div>
-          )}
-
-          {toggleError && <div className="error-text">{toggleError}</div>}
-
-          <div className="setting-list">
-            {INGRESS_FIELDS.map((f) => (
-              <SettingRow
-                key={f.key}
-                field={f}
-                value={draft?.[f.key] ?? ''}
-                error={ingressOn ? fieldError(f.key) : undefined}
-                disabled={!ingressOn}
-                onChange={(v) => onChange(f.key, v)}
-              />
-            ))}
-          </div>
-
-          <div className="ingress-rules">
-            <b>路由规则</b> 按访问的域名匹配隧道里填的域名：精确域名优先于 <code>*.example.com</code> 通配；
-            同一域名有多条隧道时，取最长 <code>path_prefix</code> 的那条（仅 http 模式按路径区分）。
-          </div>
-        </div>
-      </Card>
-
-      <Card
-        title="隧道接入"
-        subtitle="公网入口与客户端接入端口：8443 给访问和客户端接入共用，7000 是原来的客户端接入端口"
-        actions={
-          <span className="stat-icon" style={{ width: 30, height: 30 }}>
-            <Server size={16} />
-          </span>
-        }
-      >
-        <div className="setting-list">
-          {ACCESS_FIELDS.map((f) => (
-            <SettingRow
-              key={f.key}
-              field={f}
-              value={draft?.[f.key] ?? ''}
-              error={fieldError(f.key)}
-              onChange={(v) => onChange(f.key, v)}
-            />
-          ))}
-        </div>
-      </Card>
+      <EntryListCard
+        title="公网访问地址"
+        subtitle="只给浏览器和外部访问用，按域名分到你配的隧道；不想要 80/443 就把它们删掉"
+        icon={<Network size={16} />}
+        list={draft?.publics ?? []}
+        errors={entryErrors.publics}
+        live={livePublics}
+        quickPorts={PUBLIC_QUICK}
+        placeholder="0.0.0.0:80"
+        onChange={(i, v) => changeEntry('publics', i, v)}
+        onRemove={(i) => removeEntry('publics', i)}
+        onAdd={() => addEntry('publics')}
+        onQuick={(port) => addQuickEntry('publics', port)}
+      />
 
       <Card
         title="连接池"
@@ -460,7 +466,7 @@ export function SettingsPage() {
             <SettingRow
               key={f.key}
               field={f}
-              value={draft?.[f.key] ?? ''}
+              value={draft?.fields[f.key] ?? ''}
               error={fieldError(f.key)}
               onChange={(v) => onChange(f.key, v)}
             />
@@ -482,7 +488,7 @@ export function SettingsPage() {
             <SettingRow
               key={f.key}
               field={f}
-              value={draft?.[f.key] ?? ''}
+              value={draft?.fields[f.key] ?? ''}
               error={fieldError(f.key)}
               onChange={(v) => onChange(f.key, v)}
             />
@@ -504,7 +510,7 @@ export function SettingsPage() {
             <SettingRow
               key={f.key}
               field={f}
-              value={draft?.[f.key] ?? ''}
+              value={draft?.fields[f.key] ?? ''}
               error={fieldError(f.key)}
               onChange={(v) => onChange(f.key, v)}
             />
@@ -523,7 +529,9 @@ export function SettingsPage() {
               ) : hasErrors ? (
                 <span className="error-text">有字段校验未通过，修正后才能保存</span>
               ) : dirtyKeys.length > 0 ? (
-                `有 ${dirtyKeys.length} 项未保存的改动：${dirtyKeys.join('、')}`
+                `有 ${dirtyKeys.length} 项未保存的改动：${dirtyKeys
+                  .map((k) => (k === 'tunnel_listen' ? '客户端接入地址' : k === 'public_listen' ? '公网访问地址' : k))
+                  .join('、')}`
               ) : (
                 '当前没有未保存的改动'
               )}

@@ -7,17 +7,17 @@ interface OnboardingProps {
   clientsTotal: number;
   clientsOnline: number;
   tunnelsTotal: number;
-  tunnelListen: string;
+  entryAddr: string;
 }
 
-function guessServer(tunnelListen: string): string {
-  const [host, port] = tunnelListen.split(':');
+function guessServer(entryAddr: string): string {
+  const [host, port] = entryAddr.split(':');
   const h = !host || host === '0.0.0.0' || host === '::' ? window.location.hostname : host;
-  return `${h}:${port || '7000'}`;
+  return `${h}:${port || '8443'}`;
 }
 
 /** 首次使用引导：建客户端 → 建隧道 → 启动客户端 */
-export function Onboarding({ clientsTotal, clientsOnline, tunnelsTotal, tunnelListen }: OnboardingProps) {
+export function Onboarding({ clientsTotal, clientsOnline, tunnelsTotal, entryAddr }: OnboardingProps) {
   const steps = [
     {
       done: clientsTotal > 0,
@@ -61,7 +61,7 @@ export function Onboarding({ clientsTotal, clientsOnline, tunnelsTotal, tunnelLi
             <div className="onboard-desc">{step.desc}</div>
             {step.code && (
               <CodeBlock
-                title={`server = ${guessServer(tunnelListen)}`}
+                title={`server = ${guessServer(entryAddr)}`}
                 code={step.code}
                 copiedText="启动命令已复制"
               />

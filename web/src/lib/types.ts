@@ -119,14 +119,10 @@ export interface Cert {
 }
 
 export interface Settings {
-  gateway_listen: string;
-  tunnel_listen: string;
-  /** 是否打开 80/443 域名分流入口（打开即独占这两个端口，关闭完全不占用） */
-  ingress_enabled: boolean;
-  /** 明文 HTTP 入口（按 Host 路由），默认 0.0.0.0:80，空串 = 不启用 */
-  ingress_http_listen: string;
-  /** HTTPS 入口（按 SNI 路由），默认 0.0.0.0:443，空串 = 不启用 */
-  ingress_https_listen: string;
+  /** 客户端接入地址列表：只给内网 pierce-client 连进来用 */
+  tunnel_listen: string[];
+  /** 公网访问地址列表：只给浏览器和外部访问用 */
+  public_listen: string[];
   pool_target: number;
   pool_low: number;
   pool_max: number;
@@ -135,19 +131,14 @@ export interface Settings {
   heartbeat_sec: number;
 }
 
-/** 单个分流入口的监听状态 */
-export interface IngressEntry {
+/** 单个入口地址的监听状态（Overview.server.entry[]） */
+export interface EntryStatus {
   addr: string;
+  /** tunnel = 只给客户端接入；public = 只给浏览器/公网访问 */
+  role: 'tunnel' | 'public';
   listening: boolean;
   /** 非空表示绑定失败原因，例如 "address in use" */
   error: string;
-}
-
-/** 80/443 域名分流入口的整体状态（Overview.server.ingress） */
-export interface IngressStatus {
-  enabled: boolean;
-  http: IngressEntry;
-  https: IngressEntry;
 }
 
 /** 转发路径（数据面 C5 指标） */
@@ -164,9 +155,7 @@ export interface RelayStats {
 
 export interface OverviewServer {
   uptime_sec: number;
-  gateway_listen: string;
-  tunnel_listen: string;
-  ingress: IngressStatus;
+  entry: EntryStatus[];
   relay: RelayStats;
   clients_online: number;
   clients_total: number;

@@ -7,12 +7,12 @@ services:
     container_name: pierce-server
     restart: unless-stopped
     ports:
-      - "80:80"       # 域名分流入口（明文 HTTP 按 Host）
-      - "443:443"     # 域名分流入口（HTTPS 按 SNI）
+      - "80:80"       # 公网访问：明文 HTTP 按 Host 路由
+      - "443:443"     # 公网访问：HTTPS 按 SNI 路由（四档）
+      - "5000:5000"   # 客户端接入：只接受 pierce-client（明文帧或 TLS + ALPN pierce/1）
       - "8080:8080"   # 控制台 + REST API
-      - "8443:8443"   # 公开网关（SNI/Host 路由；也可作 ALPN pierce/1 隧道入口）
-      - "7000:7000"   # 客户端接入
       # mode=port 的独占端口按需再映射，例如 "2222:2222"
+      # 公网访问／客户端接入的端口列表都可在控制台「设置 → 入口地址」里改
     volumes:
       - ./data:/data  # SQLite、证书、JWT 密钥、控制口 socket
     environment:

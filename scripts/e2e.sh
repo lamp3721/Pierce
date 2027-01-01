@@ -9,8 +9,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$ROOT/tmp-e2e"
 BIN="$WORK/bin"
 API="http://127.0.0.1:18080"
-GW="127.0.0.1:18443"
-TUNNEL="127.0.0.1:17000"
+TUNNEL="127.0.0.1:15000"
+PUBLIC_HTTPS="127.0.0.1:18444"
+PUBLIC_HTTP="127.0.0.1:18091"
 PORT_TUNNEL=18081
 PASS=0; FAIL=0
 
@@ -109,11 +110,8 @@ cat > "$WORK/pierced.toml" <<EOF
 listen          = "127.0.0.1:18080"
 data_dir        = "$WORK/data"
 rust_bin        = "$BIN/pierce-server"
-gateway_listen  = "$GW"
-tunnel_listen   = "$TUNNEL"
-ingress_enabled      = true
-ingress_http_listen  = "127.0.0.1:18091"
-ingress_https_listen = "127.0.0.1:18444"
+tunnel_listen   = ["127.0.0.1:15000"]
+public_listen   = ["127.0.0.1:18091", "127.0.0.1:18444"]
 admin_user      = "admin"
 admin_password  = "admin123"
 pool_target     = 32
@@ -296,34 +294,117 @@ else
   bad "批量下发后 DELETE 指令应返回 204/409，实际 $DEL $(cat "$WORK/upd_del2.out")"
 fi
 
-say "6. 四档模式验证（同一个网关端口 18443）"
-R=$(curl -sk --max-time 5 --resolve "app.example.com:18443:127.0.0.1" "https://app.example.com:18443/")
-check "https 模式：TLS 终止 + 直通 → WEB1" "WEB1-OK" "$R"
+say "6. 公网入口（public_listen）：四档模式 + 明文 Host"
+R=$(curl -sk --max-time 5 --resolve "app.example.com:18444:127.0.0.1" "https://app.example.com:18444/")
+check "https 模式（18444）：TLS 终止 + 直通 → WEB1" "WEB1-OK" "$R"
 
-R=$(curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18443/")
-check "http 模式：明文 Host 路由 + L7 转发 → WEB2" "WEB2-OK" "$R"
+R=$(curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18091/")
+check "http 模式（明文 Host，18091）：L7 转发 → WEB2" "WEB2-OK" "$R"
 
-R=$(curl -sk --max-time 5 --resolve "ssh.example.com:18443:127.0.0.1" "https://ssh.example.com:18443/" | head -c 200)
+R=$(curl -sk --max-time 5 --resolve "api.example.com:18444:127.0.0.1" "https://api.example.com:18444/")
+check "http 模式（TLS，18444）：→ WEB2" "WEB2-OK" "$R"
+
+R=$(curl -sk --max-time 5 --resolve "ssh.example.com:18444:127.0.0.1" "https://ssh.example.com:18444/" | head -c 200)
 check "tcp 模式：SNI 透传（TLS 由内网 s_server 终止）" "s_server" "$R"
 
 R=$(curl -s --max-time 5 "http://127.0.0.1:$PORT_TUNNEL/")
 check "port 模式：独占端口直达 → WEB1" "WEB1-OK" "$R"
 
-R=$(curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18091/")
-check "ingress http 入口（18091）：明文 HTTP 按 Host 分流 → WEB2" "WEB2-OK" "$R"
-
-R=$(curl -sk --max-time 5 --resolve "app.example.com:18444:127.0.0.1" "https://app.example.com:18444/")
-check "ingress https 入口（18444）：HTTPS 按 SNI 分流 → WEB1" "WEB1-OK" "$R"
-
-R=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H 'Host: unknown.example.com' "http://127.0.0.1:18443/")
+R=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H 'Host: unknown.example.com' "http://127.0.0.1:18091/")
 [ "$R" = "404" ] && ok "未知域名明文 HTTP 回 404" || bad "未知域名应回 404，实际 $R"
 
-R=$(curl -s -o "$WORK/reserved.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"name\":\"p-ingress\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":18091,\"local\":\"127.0.0.1:19001\",\"enabled\":true}")
-if [ "$R" = "400" ] && grep -q "port_reserved" "$WORK/reserved.out"; then ok "port 模式不能占用已启用的 ingress 入口端口（port_reserved）"; else bad "port 模式占用 ingress 端口应被拒绝，实际 $R $(cat "$WORK/reserved.out")"; fi
+# 快照：1 条 tunnel + 2 条 public，listening 全 true
+ENTRY_OK=0
+for i in $(seq 1 20); do
+  if curl -s "$API/api/overview" -H "$AUTH" | python3 -c '
+import sys,json
+entries=json.load(sys.stdin)["server"]["entry"]
+tun=[e for e in entries if e.get("role")=="tunnel"]
+pub=[e for e in entries if e.get("role")=="public"]
+sys.exit(0 if len(tun)==1 and len(pub)==2 and all(e.get("listening") for e in entries) else 1)
+'; then ENTRY_OK=1; break; fi
+  sleep 0.3
+done
+if [ "$ENTRY_OK" = "1" ]; then
+  ok "server.entry：1 条 tunnel + 2 条 public，listening 全 true"
+else
+  bad "server.entry 形状/监听状态不对: $(curl -s "$API/api/overview" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["server"]["entry"])' 2>/dev/null)"
+fi
+
+# 保留端口：两个列表的地址都不能被 port 模式占用
+for P in 15000 18091 18444; do
+  R=$(curl -s -o "$WORK/reserved.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
+    -d "{\"name\":\"p-entry\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":$P,\"local\":\"127.0.0.1:19001\",\"enabled\":true}")
+  if [ "$R" = "400" ] && grep -q "port_reserved" "$WORK/reserved.out"; then
+    ok "port 模式不能占用入口端口 $P（port_reserved）"
+  else
+    bad "入口端口 $P 应返回 400 port_reserved，实际 $R $(cat "$WORK/reserved.out")"
+  fi
+done
+
+say "6b. 两类入口互斥：tunnel 只收客户端，public 只收公网"
+# ① pierce 客户端用 TLS + ALPN pierce/1 连 public 口 → 必须连不上（保持离线）
+NEG_JSON=$(curl -s -X POST "$API/api/clients" -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"neg"}')
+NEG_ID=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["client"]["id"])' "$NEG_JSON")
+NEG_TOKEN=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["token"])' "$NEG_JSON")
+cat > "$WORK/neg.toml" <<EOF
+server    = "127.0.0.1:18444"
+tls       = true
+client_id = "$NEG_ID"
+token     = "$NEG_TOKEN"
+EOF
+"$ROOT/rust/target/release/pierce-client" --config "$WORK/neg.toml" > "$WORK/neg.log" 2>&1 &
+NEG_PID=$!
+sleep 2
+if curl -s "$API/api/clients" -H "$AUTH" | python3 -c '
+import sys,json
+cid=sys.argv[1]
+for c in json.load(sys.stdin)["clients"]:
+    if c["id"]==cid:
+        sys.exit(0 if not c.get("online") else 1)
+sys.exit(1)
+' "$NEG_ID"; then
+  ok "互斥①：pierce 客户端 TLS+ALPN pierce/1 连 public 口 18444 → 拒绝（未上线）"
+else
+  bad "互斥①：客户端不应能通过 public 口 18444 接入"
+fi
+kill $NEG_PID 2>/dev/null; wait $NEG_PID 2>/dev/null || true
+
+# ② 明文帧首字节 0x01 连 public 口 → 不得进入隧道
+if python3 - 127.0.0.1 18091 <<'PY'
+import socket,sys
+host,port=sys.argv[1],int(sys.argv[2])
+s=socket.create_connection((host,port),timeout=3)
+s.sendall(b"\x01"+b"\x00"*9)
+s.settimeout(3)
+data=b""
+try:
+    while True:
+        chunk=s.recv(4096)
+        if not chunk: break
+        data+=chunk
+        if len(data)>65536: break
+except Exception:
+    pass
+s.close()
+sys.exit(0 if b"WEB" not in data else 1)
+PY
+then
+  ok "互斥②：明文帧 0x01 连 public 口 18091 → 未进入隧道"
+else
+  bad "互斥②：明文帧 0x01 不应在 public 口进入隧道"
+fi
+
+# ③ 普通 HTTPS（ALPN 非 pierce/1）连 tunnel 口 → 不得按四档路由
+R=$(curl -sk --max-time 5 --resolve "app.example.com:15000:127.0.0.1" "https://app.example.com:15000/" 2>/dev/null | head -c 200)
+if [ -z "$R" ] || ! printf '%s' "$R" | grep -q "WEB1-OK"; then
+  ok "互斥③：普通 HTTPS 连 tunnel 口 15000 → 不返回隧道内容"
+else
+  bad "互斥③：tunnel 口 15000 不应返回四档路由内容"
+fi
 
 say "7. 连接复用与统计"
-for i in 1 2 3; do curl -sk --max-time 5 --resolve "app.example.com:18443:127.0.0.1" "https://app.example.com:18443/" >/dev/null; done
+for i in 1 2 3; do curl -sk --max-time 5 --resolve "app.example.com:18444:127.0.0.1" "https://app.example.com:18444/" >/dev/null; done
 sleep 3   # 等 stats 事件（2s 一次）
 curl -s "$API/api/overview" -H "$AUTH" | python3 -c '
 import sys,json
@@ -403,7 +484,8 @@ start_auto_pierced() {
     PIERCE_DATA_DIR="$AUTO/data" \
     PIERCE_RUST_BIN="$AUTO/missing-pierce-server" \
     PIERCE_WEB_DIR="$ROOT/web/dist" \
-    PIERCE_INGRESS_ENABLED=false \
+    PIERCE_TUNNEL_LISTEN="127.0.0.1:18191" \
+    PIERCE_PUBLIC_LISTEN="127.0.0.1:18190" \
     PIERCE_UPDATE_URL="" \
     "$BIN/pierced" > "$1" 2>&1 &
   echo $!
@@ -470,64 +552,58 @@ R=$(curl -s -o "$WORK/push-bad.out" -w '%{http_code}' -X PUT "$API/api/clients/$
   -d '{"pool_target":100,"pool_max":10,"direct":null}')
 if [ "$R" = "400" ] && grep -q "pool_max must be" "$WORK/push-bad.out"; then ok "下发配置校验：pool_max < pool_target 被拒（400）"; else bad "非法下发配置应被拒，实际 $R $(cat "$WORK/push-bad.out")"; fi
 
-say "9c. 域名分流入口开关（Ingress）"
-# (a) 关闭 ingress_enabled：overview 里 enabled=false，两个 ingress listener 都不再监听
-R=$(curl -s -o "$WORK/ingress-off.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' -d '{"ingress_enabled":false}')
-if [ "$R" = "200" ]; then ok "关闭 ingress_enabled"; else bad "关闭 ingress_enabled 失败，实际 $R $(cat "$WORK/ingress-off.out")"; fi
-ING_OK=0
-for i in $(seq 1 12); do
-  sleep 0.5
+say "9c. 入口热生效：改 public_listen 增删地址"
+R=$(curl -s -o "$WORK/entry-add.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"public_listen":["127.0.0.1:18091","127.0.0.1:18444","127.0.0.1:18445"]}')
+if [ "$R" = "200" ]; then ok "PUT /api/settings 新增 public 地址 18445"; else bad "新增 public 地址失败：$R $(cat "$WORK/entry-add.out")"; fi
+R2=""
+for i in $(seq 1 20); do
+  sleep 0.3
+  R2=$(curl -sk --max-time 3 --resolve "app.example.com:18445:127.0.0.1" "https://app.example.com:18445/" 2>/dev/null)
+  printf '%s' "$R2" | grep -q "WEB1-OK" && break
+done
+check "新 public 地址 18445 生效（https → WEB1）" "WEB1-OK" "$R2"
+GROW_OK=0
+for i in $(seq 1 20); do
   if curl -s "$API/api/overview" -H "$AUTH" | python3 -c '
 import sys,json
-ing=json.load(sys.stdin)["server"]["ingress"]
-sys.exit(0 if ing["enabled"] is False and ing["http"]["listening"] is False and ing["https"]["listening"] is False else 1)
-'; then ING_OK=1; break; fi
+entries=json.load(sys.stdin)["server"]["entry"]
+pub=[e for e in entries if e.get("role")=="public"]
+sys.exit(0 if len(pub)==3 and all(e.get("listening") for e in pub) else 1)
+'; then GROW_OK=1; break; fi
+  sleep 0.3
 done
-if [ "$ING_OK" = "1" ]; then
-  ok "(a) ingress 关闭：overview server.ingress.enabled=false 且 http/https listening=false"
+if [ "$GROW_OK" = "1" ]; then
+  ok "快照 server.entry：public 增至 3 条且全部 listening"
 else
-  bad "(a) ingress 关闭状态未生效: $(curl -s "$API/api/overview" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["server"]["ingress"])' 2>/dev/null)"
+  bad "新增地址后快照不对: $(curl -s "$API/api/overview" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["server"]["entry"])' 2>/dev/null)"
 fi
 
-# (b) 关闭状态下创建 mode=port、bind_port=18091 应被接受（绑定失败只体现在 port_errors，不算失败），随后删除
-R=$(curl -s -o "$WORK/ingress-port.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"name\":\"ingress-port\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":18091,\"local\":\"127.0.0.1:19001\",\"enabled\":true}")
-if [ "$R" = "201" ]; then
-  ok "(b) ingress 关闭时 port 模式可占用 18091（不再返回 port_reserved）"
-  TID=$(python3 -c 'import sys,json;print(json.load(open(sys.argv[1]))["id"])' "$WORK/ingress-port.out")
-  R2=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$API/api/tunnels/$TID" -H "$AUTH")
-  if [ "$R2" = "204" ]; then ok "清理 18091 临时 port 隧道"; else bad "清理 18091 临时 port 隧道失败，实际 $R2"; fi
-else
-  bad "(b) ingress 关闭时 18091 应可被 port 模式占用，实际 $R $(cat "$WORK/ingress-port.out")"
-fi
-
-# (c) 重新打开：overview 里 http.listening 恢复 true，且再占用 18091 返回 400 port_reserved
-R=$(curl -s -o "$WORK/ingress-on.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' -d '{"ingress_enabled":true}')
-if [ "$R" = "200" ]; then ok "重新打开 ingress_enabled"; else bad "重新打开 ingress_enabled 失败，实际 $R $(cat "$WORK/ingress-on.out")"; fi
-ING_OK=0
-for i in $(seq 1 12); do
-  sleep 0.5
+R=$(curl -s -o "$WORK/entry-del.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"public_listen":["127.0.0.1:18091","127.0.0.1:18444"]}')
+if [ "$R" = "200" ]; then ok "PUT /api/settings 移除 public 地址 18445"; else bad "移除 public 地址失败：$R $(cat "$WORK/entry-del.out")"; fi
+GONE=0
+for i in $(seq 1 20); do
+  sleep 0.3
+  if ! (exec 3<>/dev/tcp/127.0.0.1/18445) 2>/dev/null; then GONE=1; break; fi
+done
+[ "$GONE" = "1" ] && ok "移除后 18445 停止监听" || bad "移除后 18445 仍在监听"
+R=$(curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18091/")
+check "移除 18445 后其余 public 地址不受影响（18091 → WEB2）" "WEB2-OK" "$R"
+SHRINK_OK=0
+for i in $(seq 1 20); do
   if curl -s "$API/api/overview" -H "$AUTH" | python3 -c '
 import sys,json
-ing=json.load(sys.stdin)["server"]["ingress"]
-sys.exit(0 if ing["enabled"] is True and ing["http"]["listening"] is True else 1)
-'; then ING_OK=1; break; fi
+entries=json.load(sys.stdin)["server"]["entry"]
+pub=[e for e in entries if e.get("role")=="public"]
+sys.exit(0 if len(pub)==2 and all(e.get("listening") for e in pub) else 1)
+'; then SHRINK_OK=1; break; fi
+  sleep 0.3
 done
-if [ "$ING_OK" = "1" ]; then
-  ok "(c) 重新打开 ingress：overview http.listening 恢复 true"
+if [ "$SHRINK_OK" = "1" ]; then
+  ok "快照 server.entry：public 回到 2 条且 listening 全 true"
 else
-  bad "(c) 重新打开 ingress 后 http.listening 未恢复: $(curl -s "$API/api/overview" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["server"]["ingress"])' 2>/dev/null)"
-fi
-R=$(curl -s -o "$WORK/ingress-reserved.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"name\":\"ingress-reserved\",\"client_id\":\"$CID\",\"mode\":\"port\",\"bind_port\":18091,\"local\":\"127.0.0.1:19001\",\"enabled\":true}")
-if [ "$R" = "400" ] && grep -q "port_reserved" "$WORK/ingress-reserved.out"; then
-  ok "(c) 重新打开后占用 18091 返回 400 port_reserved"
-else
-  bad "(c) 重新打开后占用 18091 应返回 400 port_reserved，实际 $R $(cat "$WORK/ingress-reserved.out")"
-  if [ "$R" = "201" ]; then
-    TID=$(python3 -c 'import sys,json;print(json.load(open(sys.argv[1]))["id"])' "$WORK/ingress-reserved.out")
-    curl -s -o /dev/null -X DELETE "$API/api/tunnels/$TID" -H "$AUTH"
-  fi
+  bad "移除地址后快照不对: $(curl -s "$API/api/overview" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["server"]["entry"])' 2>/dev/null)"
 fi
 
 say "10. 端口占用 → port_errors 只影响该隧道"
@@ -541,15 +617,15 @@ for t in json.load(sys.stdin)["tunnels"]:
         s=t.get("stats") or {}
         print("  clash online=%s error=%r"%(s.get("online"), s.get("error","")))
 '
-curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18443/" | grep -q WEB2-OK && ok "冲突隧道不影响其它隧道（api 仍 200）" || bad "冲突影响了其它隧道"
+curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18444/" | grep -q WEB2-OK && ok "冲突隧道不影响其它隧道（api 仍 200）" || bad "冲突影响了其它隧道"
 
 say "12. 性能（环回，仅供参考）"
 dd if=/dev/zero of="$WORK/www1/big.bin" bs=1M count=200 2>/dev/null
 B0=$(curl -s -o /dev/null -w '%{speed_download}' "http://127.0.0.1:19001/big.bin")
 B1=$(curl -s -o /dev/null -w '%{speed_download}' "http://127.0.0.1:$PORT_TUNNEL/big.bin")
-B2=$(curl -sk -o /dev/null -w '%{speed_download}' --resolve "app.example.com:18443:127.0.0.1" "https://app.example.com:18443/big.bin")
+B2=$(curl -sk -o /dev/null -w '%{speed_download}' --resolve "app.example.com:18444:127.0.0.1" "https://app.example.com:18444/big.bin")
 for i in $(seq 1 100); do
-  curl -sk -o /dev/null -w '%{time_starttransfer}\n' --resolve "app.example.com:18443:127.0.0.1" "https://app.example.com:18443/"
+  curl -sk -o /dev/null -w '%{time_starttransfer}\n' --resolve "app.example.com:18444:127.0.0.1" "https://app.example.com:18444/"
 done > "$WORK/lat.txt"
 python3 - "$B0" "$B1" "$B2" "$WORK/lat.txt" <<'PYEOF'
 import sys
@@ -560,10 +636,10 @@ print("  吞吐: 直连 %.0f MB/s | port 模式 %.0f MB/s (%.0f%%) | https 模�
 print("  延迟(https, 小响应): p50 %.2f ms  p99 %.2f ms  (n=%d)"%(lat[len(lat)//2],lat[int(len(lat)*0.99)-1],len(lat)))
 PYEOF
 
-say "11. 同端口隧道入口：只开 18443（TLS + ALPN pierce/1）"
+say "11. 客户端改走 TLS + ALPN pierce/1（同一 tunnel 口 15000）"
 kill $CLIENT_PID 2>/dev/null; sleep 0.5
 cat > "$WORK/client.toml" <<EOF
-server    = "127.0.0.1:18443"
+server    = "127.0.0.1:15000"
 tls       = true
 client_id = "$CID"
 token     = "$CTOKEN"
@@ -573,11 +649,11 @@ EOF
 "$ROOT/rust/target/release/pierce-client" --config "$WORK/client.toml" > "$WORK/client-alpn.log" 2>&1 &
 CLIENT_PID=$!
 sleep 3
-curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;c=json.load(sys.stdin)["clients"][0];print("  client(ALPN 18443) online=%s work_conns=%s idle=%s"%(c["online"],c["work_conns"],c["idle_conns"]))'
-R=$(curl -sk --max-time 5 --resolve "app.example.com:18443:127.0.0.1" "https://app.example.com:18443/")
-check "ALPN 入口：客户端连 18443 上线后 https 模式仍通 → WEB1" "WEB1-OK" "$R"
+curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;c=json.load(sys.stdin)["clients"][0];print("  client(ALPN 15000) online=%s work_conns=%s idle=%s"%(c["online"],c["work_conns"],c["idle_conns"]))'
+R=$(curl -sk --max-time 5 --resolve "app.example.com:18444:127.0.0.1" "https://app.example.com:18444/")
+check "ALPN 隧道入口：客户端连 15000 上线后 https 模式仍通 → WEB1" "WEB1-OK" "$R"
 R=$(curl -s --max-time 5 "http://127.0.0.1:$PORT_TUNNEL/")
-check "ALPN 入口：port 模式仍通 → WEB1" "WEB1-OK" "$R"
+check "ALPN 隧道入口：port 模式仍通 → WEB1" "WEB1-OK" "$R"
 
 say "结果"
 echo "  PASS=$PASS FAIL=$FAIL"

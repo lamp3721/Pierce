@@ -1,8 +1,8 @@
 # Pierce v1 接口契约（四方共同遵守，改动必须由 lead 更新本文件）
 
-Pierce = 单端口网关式内网穿透。
-公开侧**只暴露一个端口**（默认 `:8443`，也支持纯 HTTP `:8080`），按 **Host / SNI** 把请求路由到内网服务；
-客户端出站连接服务端（默认 `:7000`）建立多路复用隧道。
+Pierce = 域名式内网穿透。
+服务端有两类入口，**互不相通**：`tunnel_listen`（默认 `:5000`）只接受 Pierce 客户端；
+`public_listen`（默认 `:80` / `:443`）只接受浏览器/公网流量，按 **Host / SNI** 路由到内网服务。
 
 技术栈：Rust 数据面（**两个独立二进制**：服务端 `pierce-server`、客户端 `pierce-client`，参考 frps / frpc）、Go 控制面 `pierced`、React 控制台 `pierce-console`。
 
@@ -15,7 +15,7 @@ Pierce = 单端口网关式内网穿透。
 | 进程 | 语言 | 职责 | 监听 | 归属 |
 |---|---|---|---|---|
 | `pierced` | Go | 控制面：REST+JWT、SQLite、托管 React 产物、拉起并监督 `pierce-server` | 控制台/API `:8080` | 服务端 |
-| `pierce-server` | Rust | 数据面服务端：公开网关（SNI/Host 路由）、隧道接入、连接池 | 网关 `:8443`、隧道 `:7000`、控制口 unix socket | 服务端 |
+| `pierce-server` | Rust | 数据面服务端：公网入口（SNI/Host 路由）、客户端入口、连接池 | `tunnel_listen` `:5000`、`public_listen` `:80/:443`、控制口 unix socket | 服务端 |
 | `pierce-client` | Rust | 数据面客户端：本地配置 WebUI（主配置入口）+ 出站连服务端，按隧道表拨本地目标；无配置文件也能启动 | 本地 WebUI `:8081`（`--webui-listen` 可改） | 客户端 |
 
 `pierced` 启动 `pierce-server`：
@@ -31,14 +31,17 @@ pierce-client --config client.toml [--webui-listen 0.0.0.0:8081]
 
 ---
 
-## 1. 隧道线协议（TCP，隧道端口 :7000）
+## 1. 隧道线协议（TCP，客户端入口 :5000）
 
 数据面只有一种：**pool（用了就补的连接池）**——一条 work 连接承载一条连接，无分帧、无跨连接队头阻塞、可 `splice` 零拷贝、内核公平调度。
 （v1.1 起 **mux 传输已移除**，帧 0x10–0x13 保留不用；`transport` / `stream_window` 字段一并删除。）
 
-隧道入口两种形态，协议相同：
-- **明文入口** `tunnel_listen`（默认 `:7000`）；
-- **同端口入口**：网关端口 TLS 握手时 ALPN 含 `pierce/1` → 该连接走 §1 协议（TLS 之内）。
+客户端入口 `tunnel_listen`（默认 `0.0.0.0:5000`）按首字节分流，**只服务 Pierce 客户端**：
+- 首字节 `0x01` → 明文 pierce 帧协议（HELLO 首帧）；
+- 首字节 `0x16` → TLS，**必须** ALPN 含 `pierce/1`，否则断开；
+- 其它 → 断开。
+
+`tunnel_listen` 上的连接**永远不按 Host/SNI 路由公网流量**；公网入口见 §2。
 
 ### 1.1 帧格式（大端）
 ```
@@ -95,7 +98,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 
 ---
 
-## 2. 网关（服务端 :8443 单端口）
+## 2. 公网入口（public_listen，默认 :80 / :443）
 
 原则：**边缘只做「嗅探 → 路由 → 搬字节」**，默认**不解析 HTTP**。终止 TLS 是可选项，L7 解析只在 `mode=http` 时启用。
 
@@ -136,23 +139,28 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 ### `mode=port`（端口直达，独占端口）
 
 - 服务端为该隧道**独占绑定**一个公开端口 `bind_port`（1–65535，缺省监听 `0.0.0.0`，可用 `bind_addr` 指定某个地址）。**不嗅探、不解析、不路由**：accept 到连接 → 借一条 work 连接 → 双向裸字节转发（splice）。这是全系统最快的一条路径。
-- `port` 隧道**不参与**域名分流入口的 SNI/Host 路由；`bind_port` 与 `tunnel_listen` / 其它隧道端口冲突时，该隧道 `bind_failed`，**不影响**其它隧道。
-- **保留端口**：当前生效的 `gateway_listen` 端口，以及 `ingress_enabled=true` 时两个非空 ingress 入口（`ingress_http_listen` / `ingress_https_listen`，启用且地址为空时按默认 `80`/`443` 下发）的端口保留给入口，`mode=port` 不能占用——API 创建/修改直接 `400 port_reserved`；关闭 `ingress_enabled` 后这两个 ingress 端口不再保留（可被 `port` 隧道占用）。若绕过 API 下发，`port_errors` 回报 `port_reserved: <port> 是已启用的入口端口（gateway/ingress 保留），port 模式不能占用`。
+- `port` 隧道**不参与**公网入口的 SNI/Host 路由；`bind_port` 与入口地址 / 其它隧道端口冲突时，该隧道 `bind_failed`，**不影响**其它隧道。
+- **保留端口**：`tunnel_listen` 与 `public_listen` 里的**所有**地址端口 + 控制台 `listen` 端口，自动推导；`mode=port` 不能占用——API 创建/修改直接 `400 port_reserved`。从列表里删掉某地址，它的端口立刻释放。若绕过 API 下发，`port_errors` 回报 `port_reserved: <port> 是入口地址或控制台端口（tunnel_listen/public_listen/listen 保留），port 模式不能占用`。
 - `local` 是客户端拨号目标（如 `127.0.0.1:80`、`127.0.0.1:443`、`127.0.0.1:22`）。
 - `apply` 热生效：新增/删除隧道或改 `bind_port` → 关旧监听、开新监听，**在途连接不断**。
 - 绑定失败（端口占用 / 无权限 <1024 / 非法端口）→ `apply` 仍返回 `ok:true`，但在 `port_errors` 里回报；该隧道统计 `online:false, error:"bind_failed: ..."`（见 §3）。
 - 统计：字节、并发连接数；`requests` 记 0。
 - 可选限制：`ServerConfig.port_range`（如 `"10000-20000"`）非空时，`bind_port` 必须落在范围内，否则 `port_errors` 回报 `port_not_allowed`。
 
-### 域名分流入口（80 / 443，Ingress）
+### 两类入口（tunnel_listen / public_listen）
 
-- `ingress_enabled`（默认 `true`）：Ingress 总开关，存 SQLite `settings` 表（`"1"`/`"0"`），TOML 也可设默认值。
-  - 开：`ingress_http_listen` / `ingress_https_listen` 地址为空时，向数据面下发默认 `0.0.0.0:80` / `0.0.0.0:443`；非空则按配置下发。
-  - 关：向数据面下发的两个地址都发空字符串 `""`（库里保存的地址保留，再打开即恢复）；开关只影响下发，不改库里的地址值。
-- `ingress_http_listen`（默认 `0.0.0.0:80`）：明文 HTTP 入口，按 `Host` 查路由表（`http` 模式走 L7 转发，`https` 模式直通字节，其它模式同网关）。
-- `ingress_https_listen`（默认 `0.0.0.0:443`）：TLS 入口，按 SNI 查路由表（`https` 终止直通 / `http` 终止后 L7 / `tcp` SNI 透传；也接受 ALPN `pierce/1` 作为隧道入口）。
-- 两者与 `gateway_listen`（默认 `0.0.0.0:8443`，同端口同时接 HTTP/HTTPS + ALPN 隧道入口）共用同一套路由表与处理逻辑；每个入口单独监听、可单独留空（`""` = 使用默认地址/不单独指定）。
-- **绑定是尽力而为（best-effort）**：ingress 入口绑定失败（如 80/443 被别的服务占用）不阻断 `apply`，记一条 `warn` 日志事件，并通过快照 `ingress.{http,https}.listening/error` 在控制台显示原因；其余配置照常生效；`gateway_listen` / `tunnel_listen` 绑定失败仍使 `apply` 返回 `bind_failed`。
+入口是**两个地址列表**，用途严格分开：
+
+| 列表 | 默认 | 只接受 | 行为 |
+|---|---|---|---|
+| `tunnel_listen` | `["0.0.0.0:5000"]` | Pierce 客户端 | 首字节 `0x01` → 明文 pierce 帧；`0x16` → TLS 且 ALPN 必须含 `pierce/1`；其它断开。**不路由任何公网流量。** |
+| `public_listen` | `["0.0.0.0:80","0.0.0.0:443"]` | 浏览器/公网 | `0x16` → 按 SNI 路由四档（ALPN 只宣告 h2/http1.1，**拒绝 `pierce/1`**）；其它 → 按明文 HTTP 的 `Host` 路由；不匹配 `404`。 |
+
+- 每个列表内的地址行为一致；**同一地址不得同时出现在两个列表**（校验直接报错）。
+- `tunnel_listen` 不能为空；`public_listen` 可以为空 `[]`（纯隧道服务器，不占 80/443）。
+- 任何地址都不得与控制台 `listen` 端口冲突。
+- **绑定是尽力而为（best-effort）**：单地址绑定失败不阻断 `apply`，错误进快照 `server.entry[].error` 并在控制台可见；全部失败也不阻断（控制台仍可改配置）。
+- `8443` / `7000` 不再是默认端口，也不再有任何特殊含义：需要就自己加进对应列表。
 
 ### 快路径硬要求（“用尽一切办法加快传输速度”）
 1. **零握手**：绑定直连 = 0 帧直通；多隧道 = 乐观 ATTACH，不等确认即转发首包。
@@ -193,10 +201,8 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 ### ServerConfig
 ```json
 {
-  "gateway_listen": "0.0.0.0:8443",
-  "tunnel_listen": "0.0.0.0:7000",
-  "ingress_http_listen": "0.0.0.0:80",
-  "ingress_https_listen": "0.0.0.0:443",
+  "tunnel_listen": ["0.0.0.0:5000"],
+  "public_listen": ["0.0.0.0:80", "0.0.0.0:443"],
   "pool_target": 32,
   "pool_low": 8,
   "pool_max": 128,
@@ -220,24 +226,23 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
   "port_range": ""
 }
 ```
-`clients[]` 可选 `pool_target` / `pool_max`（`number|null`，`null` = 继承全局）与 `direct`（`bool|null`，`null` = 自动判定，`true/false` = 强制开/关绑定直连；控制台「客户端」页管理）。`tunnels[]` 可选 `bind_addr`（仅 `mode=port` 使用；缺省 `0.0.0.0`）。`clients[].update` 可选：仅当该客户端有一条尚未完成的服务端下发更新指令（`requested`/`updating`）时出现，字段固定为 `version`/`url`/`sha256`/`size`/`timeout_sec`；客户端完成（版本等于 `version`）、上报失败或超时后该字段不再下发。`default_cert` / `certs` / `port_range` 可为 `null` 或缺省。`mode=port` 的隧道必须带 `bind_port`。`apply` 必须**热生效**：新增/删除/改端口、域名、证书都无需重启进程。`ingress_http_listen` / `ingress_https_listen` 由 Go 按 `ingress_enabled` 解析后下发：关闭时两者都为 `""`，开启且配置为空时下发默认 `0.0.0.0:80` / `0.0.0.0:443`。
+`tunnel_listen` / `public_listen` 是两个地址数组（见 §2），Go 直接按 settings 下发，不再做 ingress 开关解析。`clients[]` 可选 `pool_target` / `pool_max`（`number|null`，`null` = 继承全局）与 `direct`（`bool|null`，`null` = 自动判定，`true/false` = 强制开/关绑定直连；控制台「客户端」页管理）。`tunnels[]` 可选 `bind_addr`（仅 `mode=port` 使用；缺省 `0.0.0.0`）。`clients[].update` 可选：仅当该客户端有一条尚未完成的服务端下发更新指令（`requested`/`updating`）时出现，字段固定为 `version`/`url`/`sha256`/`size`/`timeout_sec`；客户端完成（版本等于 `version`）、上报失败或超时后该字段不再下发。`default_cert` / `certs` / `port_range` 可为 `null` 或缺省。`mode=port` 的隧道必须带 `bind_port`。`apply` 必须**热生效**：新增/删除/改入口地址、端口、域名、证书都无需重启进程。
 
 ### StatsSnapshot
 ```json
 {
   "ts": 1767225600,
   "uptime_sec": 1234,
-  "gateway_listen": "0.0.0.0:8443",
-  "tunnel_listen": "0.0.0.0:7000",
+  "entry": [
+    {"addr": "0.0.0.0:5000", "role": "tunnel", "listening": true,  "error": ""},
+    {"addr": "0.0.0.0:80",   "role": "public", "listening": true,  "error": ""},
+    {"addr": "0.0.0.0:443",  "role": "public", "listening": false, "error": "bind_failed: address in use"}
+  ],
   "relay": {
     "splice_enabled": false,
     "pipe_capacity": 8192,
     "splice_conns": 0,
     "copy_conns": 1234
-  },
-  "ingress": {
-    "http": {"addr": "0.0.0.0:80", "listening": true, "error": ""},
-    "https": {"addr": "0.0.0.0:443", "listening": false, "error": "bind_failed: address in use"}
   },
   "active_streams": 3,
   "clients": {
@@ -304,19 +309,16 @@ Client = { id:string, name:string, online:boolean, remote_addr:string, connected
                     target_version:string, error:string,
                     requested_at:number, updated_at:number} }   // 服务端下发更新指令状态（无记录时省略）
 Cert   = { id:string, domain:string, not_after:number|null, created_at:number }
-Settings = { gateway_listen:string, tunnel_listen:string, ingress_enabled:boolean,
-             ingress_http_listen:string, ingress_https_listen:string,
+Settings = { tunnel_listen:string[], public_listen:string[],
              pool_target:number, pool_low:number, pool_max:number, http_idle_per_tunnel:number,
              port_range:string, heartbeat_sec:number }
 VersionStatus = { state:"idle"|"checking"|"updating"|"updated"|"failed"|"rolled_back",
                   current_version:string, latest_version:string,
                   last_checked_at:number, last_updated_at:number,
                   last_error:string, note:string, check_url:string }
-Overview = { server:{uptime_sec:number, gateway_listen:string, tunnel_listen:string,
+Overview = { server:{uptime_sec:number,
+                     entry:[{addr:string, role:"tunnel"|"public", listening:boolean, error:string}],
                      relay:{splice_enabled:boolean,pipe_capacity:number,splice_conns:number,copy_conns:number},
-                     ingress:{enabled:boolean,
-                              http:{addr:string,listening:boolean,error:string},
-                              https:{addr:string,listening:boolean,error:string}},
                      clients_online:number, clients_total:number, tunnels_total:number,
                      tunnels_enabled:number, active_streams:number, rx_bps:number, tx_bps:number},
              totals:{rx_bytes:number, tx_bytes:number, requests:number, errors:number},
@@ -327,7 +329,7 @@ Overview = { server:{uptime_sec:number, gateway_listen:string, tunnel_listen:str
 静态资源：`GET /` 及非 `/api` 路径返回 `web/dist`（SPA 回退 index.html）。
 
 **配置的唯一入口是控制台**：`pierced.toml` 只放启动所需的最小项（`listen`、`data_dir`、`rust_bin`、`web_dir`、首次启动的 `admin_*`）；
-其余运行参数（`gateway_listen`、`tunnel_listen`、`ingress_enabled`、`ingress_http_listen`、`ingress_https_listen`、池参数、`port_range`、`heartbeat_sec`）在控制台「设置」里改，写 SQLite 后立刻 `apply`。
+其余运行参数（`tunnel_listen`、`public_listen`、池参数、`port_range`、`heartbeat_sec`）在控制台「设置」里改，写 SQLite 后立刻 `apply`。
 `pierced.toml` 里的同名字段只作为首次启动的默认值（settings 表为空时采用）。
 
 ---
@@ -341,11 +343,8 @@ Overview = { server:{uptime_sec:number, gateway_listen:string, tunnel_listen:str
 listen          = "0.0.0.0:8080"   # 控制台 + API
 data_dir        = "./data"          # SQLite、证书、控制口 socket
 rust_bin        = "../rust/target/release/pierce-server"
-gateway_listen  = "0.0.0.0:8443"
-tunnel_listen   = "0.0.0.0:7000"
-ingress_enabled = true
-ingress_http_listen  = "0.0.0.0:80"
-ingress_https_listen = "0.0.0.0:443"
+tunnel_listen   = ["0.0.0.0:5000"]              # 客户端接入（只收 pierce 客户端）
+public_listen   = ["0.0.0.0:80", "0.0.0.0:443"]  # 公网访问（按 Host/SNI 路由；留空 [] = 纯隧道）
 admin_user      = "admin"
 admin_password  = "admin123"        # 首次启动写入 SQLite（bcrypt），之后改密码走 API
 pool_target     = 32
@@ -362,11 +361,23 @@ update_keep_backups = 1
 update_check_insecure = false
 ```
 
+### 从 v2.0 旧入口配置迁移（v2.1 破坏性变更）
+
+旧字段 `gateway_listen` / `ingress_enabled` / `ingress_http_listen` / `ingress_https_listen` 与旧的**字符串** `tunnel_listen` 已删除。升级时 `pierced` 会自动迁移一次（TOML / `PIERCE_*` / SQLite settings 三处同规则、幂等、迁完删旧键），并打 `warn`：
+
+| 旧值 | 迁移后 |
+|---|---|
+| 旧 `tunnel_listen`（如 `0.0.0.0:7000`） | **不沿用**，换成新默认 `["0.0.0.0:5000"]`；warn 提示把客户端 `server` 改成 `<host>:5000` |
+| `gateway_listen`（如 `0.0.0.0:8443`） | 并入 `public_listen`；warn 提示「若仍有客户端用 `tls=true` 连该端口，请把它加入 `tunnel_listen` 或把客户端改到 5000」 |
+| `ingress_enabled=true` 时的 `ingress_http_listen` / `ingress_https_listen` | 并入 `public_listen`；`ingress_enabled=false` 时不并入 |
+
+迁移后**旧键不再生效**；新风格数组若已存在则优先，旧键只被删除。
+
 ### `pierce-client` 的 TOML（接入信息 + 服务端下发的运行配置）
 - **接入信息（bootstrap，本地 WebUI 唯一编辑的部分）**：`server`、`client_id`、`token`、`tls`、`ca_file`；自检更新兜底 `update_url` / `update_interval_sec` / `update_timeout_sec` / `update_keep_backups`（`update_url` 留空 = 关闭自检，默认空）。
 - **运行配置（服务端所有、下发并写回）**：`[[tunnels]]`、`pool`、`pool_max`、`direct`——客户端收到 `CONFIG` 后热生效，并原子写回本文件；断线/重启时用文件里上次下发的值兜底。本地 WebUI 不再编辑这些字段（只读展示）。
 ```toml
-server    = "127.0.0.1:7000"   # 明文隧道入口；也可填网关端口 + tls = true 走 ALPN pierce/1
+server    = "127.0.0.1:5000"   # 服务端 tunnel_listen 端口；tls = true 时走 TLS + ALPN pierce/1
 client_id = "home"
 token     = "..."
 tls       = false        # true 时用 TLS 连接 server，ALPN 声明 pierce/1

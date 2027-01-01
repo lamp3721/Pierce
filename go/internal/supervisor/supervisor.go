@@ -31,8 +31,6 @@ var errProcessExited = errors.New("rust process exited")
 type Options struct {
 	DataDir       string
 	RustBin       string
-	GatewayListen string
-	TunnelListen  string
 	Provider      ConfigProvider
 	ClientUpdates *ClientUpdateStore
 	Logger        *slog.Logger
@@ -42,8 +40,6 @@ type Options struct {
 type Supervisor struct {
 	rustBin       string
 	sockPath      string
-	gatewayListen string
-	tunnelListen  string
 	provider      ConfigProvider
 	clientUpdates *ClientUpdateStore
 	log           *slog.Logger
@@ -93,15 +89,11 @@ func New(opts Options) *Supervisor {
 	return &Supervisor{
 		rustBin:       rustBin,
 		sockPath:      filepath.Join(dataDir, "control.sock"),
-		gatewayListen: opts.GatewayListen,
-		tunnelListen:  opts.TunnelListen,
 		provider:      opts.Provider,
 		clientUpdates: opts.ClientUpdates,
 		log:           log,
 		snapshot: StatsSnapshot{
-			Ts:            time.Now().Unix(),
-			GatewayListen: opts.GatewayListen,
-			TunnelListen:  opts.TunnelListen,
+			Ts: time.Now().Unix(),
 		},
 		series: make([]SeriesPoint, 0, seriesSize),
 	}
@@ -512,13 +504,6 @@ func (s *Supervisor) offlineLocked() {
 	s.portErrors = nil
 	snap.ActiveStreams = 0
 	snap.UptimeSec = 0
-	snap.Ingress = IngressStats{}
-	if snap.GatewayListen == "" {
-		snap.GatewayListen = s.gatewayListen
-	}
-	if snap.TunnelListen == "" {
-		snap.TunnelListen = s.tunnelListen
-	}
 	s.snapshot = snap
 }
 
@@ -743,12 +728,6 @@ func (s *Supervisor) handleStats(stats StatsSnapshot) {
 
 	if stats.Ts == 0 {
 		stats.Ts = time.Now().Unix()
-	}
-	if stats.GatewayListen == "" {
-		stats.GatewayListen = s.gatewayListen
-	}
-	if stats.TunnelListen == "" {
-		stats.TunnelListen = s.tunnelListen
 	}
 
 	var rx, tx, reqs int64

@@ -76,7 +76,8 @@ fn main() -> Result<()> {
         tracing::info!(control = %path.display(), "pierce-server starting");
 
         let state = ServerState::new();
-        // Best-effort default listeners (8443/7000); `apply` rebinds as needed.
+        // Best-effort default listeners (tunnel 5000, public 80/443); `apply`
+        // rebinds as needed.
         state.start().await;
 
         let cancel = state.shutdown.clone();

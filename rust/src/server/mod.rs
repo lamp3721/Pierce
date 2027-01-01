@@ -21,8 +21,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    reserved_ports, IngressEntry, IngressSnapshot, RelaySnapshot, ServerConfig, StatsSnapshot,
-    TunnelCfg,
+    reserved_ports, EntryRole, EntrySnapshot, RelaySnapshot, ServerConfig, StatsSnapshot, TunnelCfg,
 };
 use crate::error::PierceError;
 use crate::proto::{ConfigPayload, ConfigTunnel, Frame, FrameType, NeedWorkPayload};
@@ -137,21 +136,32 @@ impl ActiveConfig {
     }
 }
 
-struct ListenerTask {
-    addr: String,
+/// Accept loops serving one entry address in one role (tunnel or public).
+struct EntryListener {
     cancel: CancellationToken,
     handles: Vec<JoinHandle<()>>,
 }
 
 #[derive(Default)]
 struct Listeners {
-    gateway: Option<ListenerTask>,
-    tunnel: Option<ListenerTask>,
-    /// `:80`-style ingress entry (plain HTTP, Host routing). Best-effort bind.
-    ingress_http: Option<ListenerTask>,
-    /// `:443`-style ingress entry (TLS, SNI routing). Best-effort bind.
-    ingress_https: Option<ListenerTask>,
+    /// Tunnel-only entry listeners keyed by their listen address.
+    tunnels: HashMap<String, EntryListener>,
+    /// Public-only entry listeners keyed by their listen address.
+    publics: HashMap<String, EntryListener>,
+    /// `mode=port` exclusive listeners keyed by tunnel name.
     ports: HashMap<String, PortListener>,
+}
+
+/// Trim, sort and dedupe a configured address list.
+fn normalize_addrs(list: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = list
+        .iter()
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Number of accept loops (SO_REUSEPORT fans connections out across them).
@@ -180,48 +190,6 @@ fn bind_listeners(addr: &str, n: usize) -> std::io::Result<Vec<TcpListener>> {
     Ok(out)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ListenerKind {
-    Gateway,
-    Tunnel,
-    IngressHttp,
-    IngressHttps,
-}
-
-/// What this `apply` decided for one ingress entry.
-enum IngressBind {
-    /// Same address as before and the listener still runs: leave it alone.
-    Unchanged,
-    /// Empty address: the entry is switched off.
-    Disabled,
-    /// Freshly bound listeners, ready to be served.
-    Bound(Vec<TcpListener>),
-    /// Binding failed; carries the operator-facing reason.
-    Failed(String),
-}
-
-impl IngressBind {
-    /// Stats entry for this outcome (`addr` is the address we tried to use).
-    fn entry(&self, addr: &str) -> IngressEntry {
-        match self {
-            // Switched off: no address, no listener, no error.
-            IngressBind::Disabled => IngressEntry::default(),
-            IngressBind::Unchanged | IngressBind::Bound(_) => IngressEntry {
-                addr: addr.to_string(),
-                listening: true,
-                error: String::new(),
-            },
-            // Same `bind_failed:` prefix as the per-tunnel error field, so the
-            // control plane renders both with one formatter.
-            IngressBind::Failed(e) => IngressEntry {
-                addr: addr.to_string(),
-                listening: false,
-                error: format!("bind_failed: {e}"),
-            },
-        }
-    }
-}
-
 pub struct ServerState {
     pub started_at: u64,
     active: RwLock<Arc<ActiveConfig>>,
@@ -229,8 +197,8 @@ pub struct ServerState {
     pub stats: Arc<StatsStore>,
     listeners: Mutex<Listeners>,
     port_errors: Mutex<HashMap<String, String>>,
-    /// Last known state of the two ingress entries, published in `stats`.
-    ingress: Mutex<IngressSnapshot>,
+    /// Last known state of every entry address, published in `stats`.
+    entry_state: Mutex<Vec<EntrySnapshot>>,
     /// Last self-update report each client pushed over `STATS`, merged into
     /// that client's snapshot so the console can show it.
     client_updates: Mutex<HashMap<String, crate::proto::ClientUpdateReport>>,
@@ -268,7 +236,7 @@ impl ServerState {
             stats: Arc::new(StatsStore::default()),
             listeners: Mutex::new(Listeners::default()),
             port_errors: Mutex::new(HashMap::new()),
-            ingress: Mutex::new(IngressSnapshot::default()),
+            entry_state: Mutex::new(Vec::new()),
             client_updates: Mutex::new(HashMap::new()),
             control_conns: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
@@ -283,8 +251,8 @@ impl ServerState {
             .clone()
     }
 
-    /// Bind the default listeners (8443 / 7000). Failures are non-fatal: the
-    /// control plane's `apply` will bind the real addresses.
+    /// Bind the default entry addresses (tunnel 5000, public 80/443). Failures
+    /// are non-fatal: the control plane's `apply` will bind the real addresses.
     pub async fn start(self: &Arc<Self>) {
         if let Err(e) = self.apply(ServerConfig::default()).await {
             tracing::warn!(code = %e.code, message = %e.message, "initial listener bind failed");
@@ -319,61 +287,10 @@ impl ServerState {
             .collect();
         let client_ids: Vec<String> = cfg.clients.iter().map(|c| c.id.clone()).collect();
 
-        // --- bind changed listeners first (so failure leaves us untouched) --
-        let (cur_gw, cur_tl, cur_ingress_http, cur_ingress_https) = {
-            let l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                l.gateway.as_ref().map(|t| t.addr.clone()),
-                l.tunnel.as_ref().map(|t| t.addr.clone()),
-                l.ingress_http.as_ref().map(|t| t.addr.clone()),
-                l.ingress_https.as_ref().map(|t| t.addr.clone()),
-            )
-        };
-        let ingress_http_addr = cfg.ingress_http_listen.trim().to_string();
-        let ingress_https_addr = cfg.ingress_https_listen.trim().to_string();
-        let new_gw = if cur_gw.as_deref() != Some(cfg.gateway_listen.as_str()) {
-            Some(
-                bind_listeners(&cfg.gateway_listen, accept_loops()).map_err(|e| {
-                    ApplyError::new(
-                        "bind_failed",
-                        format!("gateway {}: {e}", cfg.gateway_listen),
-                    )
-                })?,
-            )
-        } else {
-            None
-        };
-        let new_tl = if cur_tl.as_deref() != Some(cfg.tunnel_listen.as_str()) {
-            Some(
-                bind_listeners(&cfg.tunnel_listen, accept_loops()).map_err(|e| {
-                    ApplyError::new("bind_failed", format!("tunnel {}: {e}", cfg.tunnel_listen))
-                })?,
-            )
-        } else {
-            None
-        };
-        // Ingress entries (`:80` / `:443`): an empty address means "switched
-        // off"; anything else is a best-effort bind. A port already taken by
-        // another web server must not block the rest of the config.
-        let prepare_ingress = |addr: &str, running: Option<&str>| -> IngressBind {
-            if addr.is_empty() {
-                return IngressBind::Disabled;
-            }
-            if running == Some(addr) {
-                return IngressBind::Unchanged;
-            }
-            match bind_listeners(addr, accept_loops()) {
-                Ok(l) => IngressBind::Bound(l),
-                Err(e) => IngressBind::Failed(e.to_string()),
-            }
-        };
-        let ingress_http_bind = prepare_ingress(&ingress_http_addr, cur_ingress_http.as_deref());
-        let ingress_https_bind = prepare_ingress(&ingress_https_addr, cur_ingress_https.as_deref());
         let port_range = ports::parse_port_range(&cfg.port_range)
             .map_err(|e| ApplyError::new("invalid_config", e))?;
 
-        // Ports a `mode=port` tunnel may never claim: the gateway port plus
-        // every ingress address that is actually switched on.
+        // Ports a `mode=port` tunnel may never claim: every entry address.
         let reserved = reserved_ports(&cfg);
 
         let active = Arc::new(ActiveConfig {
@@ -425,7 +342,7 @@ impl ServerState {
                 port_errors.insert(
                     t.name.clone(),
                     format!(
-                        "port_reserved: {port} 是网关或 ingress 入口占用的端口，port 模式不能占用"
+                        "port_reserved: {port} 是入口（entry）地址占用的端口，port 模式不能占用"
                     ),
                 );
                 continue;
@@ -535,78 +452,58 @@ impl ServerState {
         // that has no listener behind it into `active`.
         *self.active.write().unwrap_or_else(|e| e.into_inner()) = active.clone();
 
-        // --- listeners ----------------------------------------------------
-        if let Some(l) = new_gw {
-            self.replace_listener(ListenerKind::Gateway, l, cfg.gateway_listen.clone())
-                .await;
+        // --- entry listeners (best-effort, per address, per role) ----------
+        // Tunnel and public addresses are separate protocol boundaries. Each
+        // group does its own "bind new before stopping old" diff; one address
+        // failing to bind only lands in the snapshot, the rest still applies.
+        let tunnel_addrs = normalize_addrs(&cfg.tunnel_listen);
+        let mut public_addrs = normalize_addrs(&cfg.public_listen);
+        // Same address in both lists: the tunnel group (declared first) wins.
+        let tunnel_set: std::collections::HashSet<&String> = tunnel_addrs.iter().collect();
+        let mut duplicates = Vec::new();
+        public_addrs.retain(|addr| {
+            if tunnel_set.contains(addr) {
+                duplicates.push(addr.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for addr in duplicates {
+            tracing::warn!(
+                listen = %addr,
+                "address appears in both tunnel_listen and public_listen; using tunnel role"
+            );
             self.log_event(
-                "info",
-                &format!("gateway listening on {}", cfg.gateway_listen),
+                "warn",
+                &format!("entry {addr} listed in both roles; using tunnel"),
             );
         }
-        if let Some(l) = new_tl {
-            self.replace_listener(ListenerKind::Tunnel, l, cfg.tunnel_listen.clone())
-                .await;
-            self.log_event(
-                "info",
-                &format!("tunnel listening on {}", cfg.tunnel_listen),
-            );
-        }
-        // Ingress: apply the decisions recorded above, then publish the
-        // resulting state so the control plane can show it.
-        let ingress_snapshot = IngressSnapshot {
-            http: ingress_http_bind.entry(&ingress_http_addr),
-            https: ingress_https_bind.entry(&ingress_https_addr),
+
+        let (old_tunnels, old_publics) = {
+            let mut l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                std::mem::take(&mut l.tunnels),
+                std::mem::take(&mut l.publics),
+            )
         };
-        match ingress_http_bind {
-            IngressBind::Unchanged => {}
-            IngressBind::Disabled => {
-                if cur_ingress_http.is_some() {
-                    self.replace_listener(ListenerKind::IngressHttp, Vec::new(), String::new())
-                        .await;
-                    self.log_event("info", "ingress http disabled");
-                }
-            }
-            IngressBind::Bound(l) => {
-                self.replace_listener(ListenerKind::IngressHttp, l, ingress_http_addr.clone())
-                    .await;
-                self.log_event(
-                    "info",
-                    &format!("ingress http listening on {ingress_http_addr}"),
-                );
-            }
-            IngressBind::Failed(e) => {
-                self.replace_listener(ListenerKind::IngressHttp, Vec::new(), String::new())
-                    .await;
-                tracing::warn!(listen = %ingress_http_addr, error = %e, "ingress listener bind failed");
-                self.log_event("warn", &format!("ingress http {ingress_http_addr}: {e}"));
-            }
+        let (tunnels, mut entry_snapshot) = self
+            .sync_entry_group(EntryRole::Tunnel, old_tunnels, &tunnel_addrs)
+            .await;
+        let (publics, public_snapshot) = self
+            .sync_entry_group(EntryRole::Public, old_publics, &public_addrs)
+            .await;
+        entry_snapshot.extend(public_snapshot);
+        // Snapshot ordering contract: by role, then by address.
+        entry_snapshot.sort_by(|a, b| {
+            (a.role.as_str(), a.addr.as_str()).cmp(&(b.role.as_str(), b.addr.as_str()))
+        });
+        {
+            let mut l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+            l.tunnels = tunnels;
+            l.publics = publics;
         }
-        match ingress_https_bind {
-            IngressBind::Unchanged => {}
-            IngressBind::Disabled => {
-                if cur_ingress_https.is_some() {
-                    self.replace_listener(ListenerKind::IngressHttps, Vec::new(), String::new())
-                        .await;
-                    self.log_event("info", "ingress https disabled");
-                }
-            }
-            IngressBind::Bound(l) => {
-                self.replace_listener(ListenerKind::IngressHttps, l, ingress_https_addr.clone())
-                    .await;
-                self.log_event(
-                    "info",
-                    &format!("ingress https listening on {ingress_https_addr}"),
-                );
-            }
-            IngressBind::Failed(e) => {
-                self.replace_listener(ListenerKind::IngressHttps, Vec::new(), String::new())
-                    .await;
-                tracing::warn!(listen = %ingress_https_addr, error = %e, "ingress listener bind failed");
-                self.log_event("warn", &format!("ingress https {ingress_https_addr}: {e}"));
-            }
-        }
-        *self.ingress.lock().unwrap_or_else(|e| e.into_inner()) = ingress_snapshot;
+        *self.entry_state.lock().unwrap_or_else(|e| e.into_inner()) = entry_snapshot;
 
         // --- nudge clients to rebuild their idle pools --------------------
         for id in &client_ids {
@@ -644,56 +541,97 @@ impl ServerState {
         }
     }
 
-    async fn replace_listener(
+    /// Diff one role's entry listeners: bind new addresses first, then stop
+    /// addresses that are no longer wanted. A bind failure is recorded in the
+    /// returned snapshot and does not prevent the group from applying.
+    async fn sync_entry_group(
         self: &Arc<Self>,
-        kind: ListenerKind,
+        role: EntryRole,
+        old: HashMap<String, EntryListener>,
+        wanted: &[String],
+    ) -> (HashMap<String, EntryListener>, Vec<EntrySnapshot>) {
+        let mut current = old;
+        let mut errors: HashMap<String, String> = HashMap::new();
+        for addr in wanted {
+            if current.contains_key(addr) {
+                continue;
+            }
+            match bind_listeners(addr, accept_loops()) {
+                Ok(listeners) => {
+                    current.insert(addr.clone(), self.spawn_entry(listeners, role));
+                    tracing::info!(listen = %addr, role = role.as_str(), "entry listening");
+                    self.log_event(
+                        "info",
+                        &format!("entry listening on {addr} ({})", role.as_str()),
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        listen = %addr,
+                        role = role.as_str(),
+                        error = %e,
+                        "entry listener bind failed"
+                    );
+                    self.log_event("warn", &format!("entry {addr}: {e}"));
+                    errors.insert(addr.clone(), format!("bind_failed: {e}"));
+                }
+            }
+        }
+        // Addresses dropped from this role stop only after new ones are up.
+        let stale: Vec<String> = current
+            .keys()
+            .filter(|addr| !wanted.contains(addr))
+            .cloned()
+            .collect();
+        for addr in stale {
+            if let Some(old) = current.remove(&addr) {
+                old.cancel.cancel();
+                for h in old.handles {
+                    let _ = h.await;
+                }
+                tracing::info!(listen = %addr, role = role.as_str(), "entry stopped");
+                self.log_event("info", &format!("entry stopped {addr} ({})", role.as_str()));
+            }
+        }
+        let snapshots = wanted
+            .iter()
+            .map(|addr| match errors.get(addr) {
+                Some(err) => EntrySnapshot {
+                    addr: addr.clone(),
+                    role,
+                    listening: false,
+                    error: err.clone(),
+                },
+                None => EntrySnapshot {
+                    addr: addr.clone(),
+                    role,
+                    listening: current.contains_key(addr),
+                    error: String::new(),
+                },
+            })
+            .collect();
+        (current, snapshots)
+    }
+
+    /// Spawn the accept loops for one entry address in the given role.
+    fn spawn_entry(
+        self: &Arc<Self>,
         listeners: Vec<TcpListener>,
-        addr: String,
-    ) {
+        role: EntryRole,
+    ) -> EntryListener {
         let cancel = CancellationToken::new();
         let mut handles = Vec::new();
-        let is_gateway = matches!(
-            kind,
-            ListenerKind::Gateway | ListenerKind::IngressHttp | ListenerKind::IngressHttps
-        );
         for listener in listeners {
             let st = self.clone();
-            let c2 = cancel.clone();
-            let h = if is_gateway {
-                tokio::spawn(async move {
-                    gateway::run_gateway(listener, st, c2).await;
-                })
-            } else {
-                tokio::spawn(async move {
-                    tunnel::run_tunnel(listener, st, c2).await;
-                })
-            };
-            handles.push(h);
+            let c = cancel.clone();
+            handles.push(tokio::spawn(async move {
+                match role {
+                    EntryRole::Tunnel => gateway::run_tunnel_entry(listener, st, c).await,
+                    EntryRole::Public => gateway::run_public_entry(listener, st, c).await,
+                }
+            }));
         }
-        let old = {
-            let mut l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = match kind {
-                ListenerKind::Gateway => &mut l.gateway,
-                ListenerKind::Tunnel => &mut l.tunnel,
-                ListenerKind::IngressHttp => &mut l.ingress_http,
-                ListenerKind::IngressHttps => &mut l.ingress_https,
-            };
-            if handles.is_empty() {
-                slot.take()
-            } else {
-                slot.replace(ListenerTask {
-                    addr,
-                    cancel,
-                    handles,
-                })
-            }
-        };
-        if let Some(old) = old {
-            old.cancel.cancel();
-            for h in old.handles {
-                let _ = h.await;
-            }
-        }
+        EntryListener { cancel, handles }
     }
 
     /// Borrow one work connection for a passthrough path, waiting for the
@@ -884,17 +822,15 @@ impl ServerState {
         StatsSnapshot {
             ts: now,
             uptime_sec: now.saturating_sub(self.started_at),
-            gateway_listen: active.cfg.gateway_listen.clone(),
-            tunnel_listen: active.cfg.tunnel_listen.clone(),
+            entry: self
+                .entry_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             active_streams,
             relay,
             clients,
             tunnels,
-            ingress: self
-                .ingress
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
         }
     }
 

@@ -32,11 +32,8 @@ function seedSeries(): SeriesPoint[] {
 }
 
 const DEFAULT_SETTINGS: Settings = {
-  gateway_listen: '0.0.0.0:8443',
-  tunnel_listen: '0.0.0.0:7000',
-  ingress_enabled: true,
-  ingress_http_listen: '0.0.0.0:80',
-  ingress_https_listen: '0.0.0.0:443',
+  tunnel_listen: ['0.0.0.0:5000'],
+  public_listen: ['0.0.0.0:80', '0.0.0.0:443'],
   pool_target: 32,
   pool_low: 8,
   pool_max: 128,
@@ -352,21 +349,22 @@ export function mockOverview(): Overview {
   return {
     server: {
       uptime_sec: now() - state.startedAt,
-      gateway_listen: state.settings.gateway_listen,
-      tunnel_listen: state.settings.tunnel_listen,
-      ingress: {
-        enabled: state.settings.ingress_enabled,
-        http: {
-          addr: state.settings.ingress_http_listen,
-          listening: state.settings.ingress_enabled && state.settings.ingress_http_listen !== '',
+      // 演示：443 固定模拟「端口被占用 → 绑定失败」，其余地址正常监听
+      entry: [
+        ...state.settings.tunnel_listen.map((addr) => ({
+          addr,
+          role: 'tunnel' as const,
+          listening: true,
           error: '',
-        },
-        https: {
-          addr: state.settings.ingress_https_listen,
-          listening: state.settings.ingress_enabled && state.settings.ingress_https_listen !== '',
-          error: '',
-        },
-      },
+        })),
+        ...state.settings.public_listen.map((addr) => {
+          const port = addr.split(':').pop() ?? '';
+          if (port === '443') {
+            return { addr, role: 'public' as const, listening: false, error: 'bind_failed: address already in use' };
+          }
+          return { addr, role: 'public' as const, listening: true, error: '' };
+        }),
+      ],
       relay: {
         // 本机内核/环境不满足 splice，统一走用户态 copy；pipe 容量 8 KiB
         splice_enabled: false,
@@ -473,13 +471,17 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
   }
 
   if (path === '/api/settings') {
-    if (m === 'GET') return { settings: { ...state.settings } } as T;
+    if (m === 'GET') return { settings: clone(state.settings) } as T;
     if (m === 'PUT') {
       const b = body<Partial<Settings>>(input);
       const next: Record<string, unknown> = { ...state.settings };
       for (const key of Object.keys(state.settings) as (keyof Settings)[]) {
         const v = (b as Record<string, unknown>)[key];
         if (v === undefined) continue;
+        if (key === 'tunnel_listen' || key === 'public_listen') {
+          if (Array.isArray(v)) next[key] = v.map((x) => String(x).trim()).filter(Boolean);
+          continue;
+        }
         if (typeof state.settings[key] === 'boolean') {
           next[key] = Boolean(v);
         } else if (typeof state.settings[key] === 'number') {
@@ -491,7 +493,7 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
         }
       }
       state.settings = next as unknown as Settings;
-      return { settings: { ...state.settings } } as T;
+      return { settings: clone(state.settings) } as T;
     }
   }
 

@@ -79,10 +79,8 @@ type CertDTO struct {
 // ServerOverview is the Overview.server object.
 type ServerOverview struct {
 	UptimeSec      int64      `json:"uptime_sec"`
-	GatewayListen  string     `json:"gateway_listen"`
-	TunnelListen   string     `json:"tunnel_listen"`
+	Entry          []EntryDTO `json:"entry"`
 	Relay          RelayDTO   `json:"relay"`
-	Ingress        IngressDTO `json:"ingress"`
 	ClientsOnline  int        `json:"clients_online"`
 	ClientsTotal   int        `json:"clients_total"`
 	TunnelsTotal   int        `json:"tunnels_total"`
@@ -100,16 +98,11 @@ type RelayDTO struct {
 	CopyConns     int64 `json:"copy_conns"`
 }
 
-// IngressDTO is Overview.server.ingress.
-type IngressDTO struct {
-	Enabled bool               `json:"enabled"`
-	HTTP    IngressListenerDTO `json:"http"`
-	HTTPS   IngressListenerDTO `json:"https"`
-}
-
-// IngressListenerDTO is one ingress listener state in the overview.
-type IngressListenerDTO struct {
+// EntryDTO is one entry listener state in Overview.server.entry. Role is
+// "tunnel" (Pierce clients only) or "public" (browser/public traffic only).
+type EntryDTO struct {
 	Addr      string `json:"addr"`
+	Role      string `json:"role"`
 	Listening bool   `json:"listening"`
 	Error     string `json:"error"`
 }

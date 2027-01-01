@@ -3,7 +3,9 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -16,30 +18,57 @@ import (
 // DefaultUpdateURL is the stable latest-release manifest endpoint.
 const DefaultUpdateURL = "https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json"
 
+// Entry roles reported in the stats snapshot (`server.entry[].role`).
+const (
+	RoleTunnel = "tunnel"
+	RolePublic = "public"
+)
+
+// Default entry lists. tunnel_listen only accepts Pierce clients (default one
+// entry, port 5000); public_listen only accepts browser/public traffic.
+var (
+	DefaultTunnelListen = []string{"0.0.0.0:5000"}
+	DefaultPublicListen = []string{"0.0.0.0:80", "0.0.0.0:443"}
+)
+
+// Pre-2.1 entry addresses. They are only used to migrate old configs into the
+// two lists and are no longer read from the TOML file otherwise.
+const (
+	LegacyDefaultGatewayListen = "0.0.0.0:8443"
+	LegacyDefaultTunnelListen  = "0.0.0.0:7000"
+	LegacyDefaultIngressHTTP   = "0.0.0.0:80"
+	LegacyDefaultIngressHTTPS  = "0.0.0.0:443"
+)
+
+// Removed pre-2.1 TOML keys that are migrated into the two entry lists.
+var legacyEntryKeys = []string{
+	"gateway_listen",
+	"ingress_enabled",
+	"ingress_http_listen",
+	"ingress_https_listen",
+}
+
 // Config is the pierced control-plane configuration (go/pierced.toml).
 type Config struct {
-	Listen              string `toml:"listen"`
-	DataDir             string `toml:"data_dir"`
-	RustBin             string `toml:"rust_bin"`
-	GatewayListen       string `toml:"gateway_listen"`
-	TunnelListen        string `toml:"tunnel_listen"`
-	IngressEnabled      bool   `toml:"ingress_enabled"`
-	IngressHTTPListen   string `toml:"ingress_http_listen"`
-	IngressHTTPSListen  string `toml:"ingress_https_listen"`
-	AdminUser           string `toml:"admin_user"`
-	AdminPassword       string `toml:"admin_password"`
-	PoolTarget          int    `toml:"pool_target"`
-	PoolLow             int    `toml:"pool_low"`
-	PoolMax             int    `toml:"pool_max"`
-	HTTPIdlePerTunnel   int    `toml:"http_idle_per_tunnel"`
-	PortRange           string `toml:"port_range"`
-	HeartbeatSec        int    `toml:"heartbeat_sec"`
-	WebDir              string `toml:"web_dir"`
-	UpdateURL           string `toml:"update_url"`
-	UpdateIntervalSec   int    `toml:"update_interval_sec"`
-	UpdateTimeoutSec    int    `toml:"update_timeout_sec"`
-	UpdateKeepBackups   int    `toml:"update_keep_backups"`
-	UpdateCheckInsecure bool   `toml:"update_check_insecure"`
+	Listen              string   `toml:"listen"`
+	DataDir             string   `toml:"data_dir"`
+	RustBin             string   `toml:"rust_bin"`
+	TunnelListen        []string `toml:"tunnel_listen"`
+	PublicListen        []string `toml:"public_listen"`
+	AdminUser           string   `toml:"admin_user"`
+	AdminPassword       string   `toml:"admin_password"`
+	PoolTarget          int      `toml:"pool_target"`
+	PoolLow             int      `toml:"pool_low"`
+	PoolMax             int      `toml:"pool_max"`
+	HTTPIdlePerTunnel   int      `toml:"http_idle_per_tunnel"`
+	PortRange           string   `toml:"port_range"`
+	HeartbeatSec        int      `toml:"heartbeat_sec"`
+	WebDir              string   `toml:"web_dir"`
+	UpdateURL           string   `toml:"update_url"`
+	UpdateIntervalSec   int      `toml:"update_interval_sec"`
+	UpdateTimeoutSec    int      `toml:"update_timeout_sec"`
+	UpdateKeepBackups   int      `toml:"update_keep_backups"`
+	UpdateCheckInsecure bool     `toml:"update_check_insecure"`
 }
 
 // Default returns the contract defaults.
@@ -48,11 +77,8 @@ func Default() *Config {
 		Listen:              "0.0.0.0:8080",
 		DataDir:             "./data",
 		RustBin:             "../rust/target/release/pierce-server",
-		GatewayListen:       "0.0.0.0:8443",
-		TunnelListen:        "0.0.0.0:7000",
-		IngressEnabled:      true,
-		IngressHTTPListen:   "0.0.0.0:80",
-		IngressHTTPSListen:  "0.0.0.0:443",
+		TunnelListen:        append([]string(nil), DefaultTunnelListen...),
+		PublicListen:        append([]string(nil), DefaultPublicListen...),
 		AdminUser:           "admin",
 		AdminPassword:       "admin123",
 		PoolTarget:          32,
@@ -70,13 +96,102 @@ func Default() *Config {
 	}
 }
 
-// Load reads TOML from path (missing file keeps defaults), then applies
-// PIERCE_* environment overrides.
+// MergeLegacyEntry turns the removed pre-2.1 entry fields into the two lists.
+//
+//	old tunnel_listen  -> dropped (it was a plaintext client port); the new
+//	                     default 0.0.0.0:5000 takes over
+//	gateway_listen     -> public_listen (it served browser/public traffic)
+//	ingress_enabled ? ingress_http_listen / ingress_https_listen : (none) -> public list
+//
+// Callers warn about the abandoned tunnel port and the gateway re-home.
+func MergeLegacyEntry(oldTunnel, gateway, ingressHTTP, ingressHTTPS string, ingressEnabled bool) (tunnel, public []string) {
+	tunnel = append([]string(nil), DefaultTunnelListen...)
+	add := func(dst *[]string, addr string) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			return
+		}
+		for _, existing := range *dst {
+			if existing == addr {
+				return
+			}
+		}
+		*dst = append(*dst, addr)
+	}
+	add(&public, firstNonEmpty(gateway, LegacyDefaultGatewayListen))
+	if ingressEnabled {
+		add(&public, firstNonEmpty(ingressHTTP, LegacyDefaultIngressHTTP))
+		add(&public, firstNonEmpty(ingressHTTPS, LegacyDefaultIngressHTTPS))
+	}
+	return tunnel, public
+}
+
+func firstNonEmpty(v, fallback string) string {
+	if strings.TrimSpace(v) != "" {
+		return v
+	}
+	return fallback
+}
+
+// SplitEntryList parses a comma-separated address list (env var / stored
+// form), trimming blanks and duplicates.
+func SplitEntryList(raw string) []string {
+	out := make([]string, 0, 4)
+	add := func(addr string) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			return
+		}
+		for _, existing := range out {
+			if existing == addr {
+				return
+			}
+		}
+		out = append(out, addr)
+	}
+	for _, part := range strings.Split(raw, ",") {
+		add(part)
+	}
+	return out
+}
+
+// NormalizeEntryList trims blanks. Duplicates are intentionally kept so
+// validation can reject them with a clear error.
+func NormalizeEntryList(list []string) []string {
+	out := make([]string, 0, len(list))
+	for _, addr := range list {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			continue
+		}
+		out = append(out, addr)
+	}
+	return out
+}
+
+// Load reads TOML from path (missing file keeps defaults), migrates the removed
+// pre-2.1 entry keys into tunnel_listen/public_listen, then applies PIERCE_*
+// environment overrides.
 func Load(path string) (*Config, error) {
 	cfg := Default()
 	if path != "" {
 		if _, err := os.Stat(path); err == nil {
-			if _, err := toml.DecodeFile(path, cfg); err != nil {
+			raw := map[string]any{}
+			if _, err := toml.DecodeFile(path, &raw); err != nil {
+				return nil, fmt.Errorf("parse config %s: %w", path, err)
+			}
+			if migrated, oldTunnel, gatewayMerged := sanitizeLegacyEntryKeys(raw); migrated {
+				slog.Default().Warn("migrated removed entry keys into tunnel_listen/public_listen; please update the config", "path", path)
+				if oldTunnel != "" {
+					slog.Default().Warn("旧 tunnel_listen 已废弃，新默认 0.0.0.0:5000，请把客户端 server 改成 <host>:5000",
+						"old_tunnel_listen", oldTunnel, "path", path)
+				}
+				if gatewayMerged {
+					slog.Default().Warn("gateway_listen 已并入 public_listen；若仍有客户端用 tls=true 连该端口，请把它加入 tunnel_listen 或把客户端改到 5000",
+						"path", path)
+				}
+			}
+			if err := decodeMap(raw, cfg); err != nil {
 				return nil, fmt.Errorf("parse config %s: %w", path, err)
 			}
 		} else if !os.IsNotExist(err) {
@@ -86,11 +201,78 @@ func Load(path string) (*Config, error) {
 	if err := applyEnv(cfg); err != nil {
 		return nil, err
 	}
+	cfg.TunnelListen = NormalizeEntryList(cfg.TunnelListen)
+	cfg.PublicListen = NormalizeEntryList(cfg.PublicListen)
 	cfg.UpdateURL = strings.TrimSpace(cfg.UpdateURL)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// decodeMap re-encodes the sanitized TOML map and decodes it into cfg. The
+// indirection exists because the removed `tunnel_listen` string and the new
+// `tunnel_listen` array share a key name and cannot be decoded together.
+func decodeMap(raw map[string]any, cfg *Config) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(raw); err != nil {
+		return err
+	}
+	if _, err := toml.Decode(buf.String(), cfg); err != nil {
+		return err
+	}
+	return nil
+}
+
+// sanitizeLegacyEntryKeys migrates the removed keys in place. The old
+// tunnel_listen is abandoned in favour of the new 0.0.0.0:5000 default;
+// gateway_listen and (when ingress was enabled) the ingress pair become
+// public_listen. New-style arrays always win; leftover legacy keys are dropped.
+func sanitizeLegacyEntryKeys(raw map[string]any) (migrated bool, oldTunnel string, gatewayMerged bool) {
+	gateway, _ := raw["gateway_listen"].(string)
+	_, hasGatewayKey := raw["gateway_listen"]
+	ingressEnabledRaw, hasIngressEnabled := raw["ingress_enabled"]
+	ingressHTTP, hasIngressHTTP := raw["ingress_http_listen"].(string)
+	ingressHTTPS, hasIngressHTTPS := raw["ingress_https_listen"].(string)
+	oldTunnel, hasOldTunnel := raw["tunnel_listen"].(string)
+
+	if !hasGatewayKey && !hasIngressEnabled && !hasIngressHTTP && !hasIngressHTTPS && !hasOldTunnel {
+		return false, "", false
+	}
+
+	ingressEnabled := true
+	if hasIngressEnabled {
+		switch v := ingressEnabledRaw.(type) {
+		case bool:
+			ingressEnabled = v
+		case string:
+			lower := strings.ToLower(strings.TrimSpace(v))
+			ingressEnabled = !(lower == "0" || lower == "false" || lower == "off" || lower == "no")
+		}
+	}
+	tunnel, public := MergeLegacyEntry(oldTunnel, gateway, ingressHTTP, ingressHTTPS, ingressEnabled)
+
+	_, tunnelIsList := raw["tunnel_listen"].([]any)
+	_, publicIsList := raw["public_listen"].([]any)
+
+	for _, key := range legacyEntryKeys {
+		delete(raw, key)
+	}
+	// The old tunnel_listen is a plain string and must never survive; the new
+	// list either comes from an explicit array or the new default.
+	if hasOldTunnel {
+		delete(raw, "tunnel_listen")
+	}
+	if !tunnelIsList {
+		raw["tunnel_listen"] = tunnel
+	}
+	if !publicIsList {
+		raw["public_listen"] = public
+	}
+	return true, oldTunnel, hasGatewayKey
 }
 
 func applyEnv(cfg *Config) error {
@@ -123,10 +305,6 @@ func applyEnv(cfg *Config) error {
 	str("PIERCE_LISTEN", &cfg.Listen)
 	str("PIERCE_DATA_DIR", &cfg.DataDir)
 	str("PIERCE_RUST_BIN", &cfg.RustBin)
-	str("PIERCE_GATEWAY_LISTEN", &cfg.GatewayListen)
-	str("PIERCE_TUNNEL_LISTEN", &cfg.TunnelListen)
-	str("PIERCE_INGRESS_HTTP_LISTEN", &cfg.IngressHTTPListen)
-	str("PIERCE_INGRESS_HTTPS_LISTEN", &cfg.IngressHTTPSListen)
 	str("PIERCE_ADMIN_USER", &cfg.AdminUser)
 	str("PIERCE_ADMIN_PASSWORD", &cfg.AdminPassword)
 	str("PIERCE_PORT_RANGE", &cfg.PortRange)
@@ -134,9 +312,20 @@ func applyEnv(cfg *Config) error {
 	if v, ok := os.LookupEnv("PIERCE_UPDATE_URL"); ok {
 		cfg.UpdateURL = strings.TrimSpace(v)
 	}
-	if err := boolVal("PIERCE_INGRESS_ENABLED", &cfg.IngressEnabled); err != nil {
+
+	tunnelSet, publicSet := false, false
+	if v, ok := os.LookupEnv("PIERCE_TUNNEL_LISTEN"); ok && strings.TrimSpace(v) != "" {
+		cfg.TunnelListen = SplitEntryList(v)
+		tunnelSet = true
+	}
+	if v, ok := os.LookupEnv("PIERCE_PUBLIC_LISTEN"); ok && strings.TrimSpace(v) != "" {
+		cfg.PublicListen = SplitEntryList(v)
+		publicSet = true
+	}
+	if err := migrateLegacyEntryEnv(cfg, tunnelSet, publicSet); err != nil {
 		return err
 	}
+
 	if err := boolVal("PIERCE_UPDATE_CHECK_INSECURE", &cfg.UpdateCheckInsecure); err != nil {
 		return err
 	}
@@ -167,47 +356,131 @@ func applyEnv(cfg *Config) error {
 	return nil
 }
 
-// validateOptionalListen accepts an empty address (listener disabled) or host:port.
-func validateOptionalListen(field, addr string) error {
-	addr = strings.TrimSpace(addr)
-	if addr == "" {
+// migrateLegacyEntryEnv folds the removed PIERCE_GATEWAY_LISTEN /
+// PIERCE_INGRESS_* variables into public_listen. Explicit
+// PIERCE_TUNNEL_LISTEN / PIERCE_PUBLIC_LISTEN always win.
+func migrateLegacyEntryEnv(cfg *Config, tunnelSet, publicSet bool) error {
+	gateway, hasGateway := os.LookupEnv("PIERCE_GATEWAY_LISTEN")
+	ingressEnabledRaw, hasIngressEnabled := os.LookupEnv("PIERCE_INGRESS_ENABLED")
+	ingressHTTP, hasIngressHTTP := os.LookupEnv("PIERCE_INGRESS_HTTP_LISTEN")
+	ingressHTTPS, hasIngressHTTPS := os.LookupEnv("PIERCE_INGRESS_HTTPS_LISTEN")
+	if !hasGateway && !hasIngressEnabled && !hasIngressHTTP && !hasIngressHTTPS {
 		return nil
 	}
-	host, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Errorf("%s must be in host:port format (or empty to disable)", field)
+
+	ingressEnabled := true
+	if hasIngressEnabled {
+		trimmed := strings.TrimSpace(ingressEnabledRaw)
+		if trimmed != "" {
+			enabled, err := strconv.ParseBool(trimmed)
+			if err != nil {
+				return fmt.Errorf("invalid PIERCE_INGRESS_ENABLED: %w", err)
+			}
+			ingressEnabled = enabled
+		}
 	}
-	if strings.ContainsAny(host, " \t") {
-		return fmt.Errorf("%s has an invalid host", field)
+	tunnel, public := MergeLegacyEntry("", gateway, ingressHTTP, ingressHTTPS, ingressEnabled)
+	if !tunnelSet {
+		cfg.TunnelListen = tunnel
+	}
+	if !publicSet {
+		cfg.PublicListen = public
+	}
+	slog.Default().Warn("migrated removed PIERCE_GATEWAY_LISTEN/PIERCE_INGRESS_* into PIERCE_PUBLIC_LISTEN; please update the environment",
+		"tunnel_listen", cfg.TunnelListen, "public_listen", cfg.PublicListen)
+	if hasGateway {
+		slog.Default().Warn("PIERCE_GATEWAY_LISTEN 已并入 public_listen；若仍有客户端用 tls=true 连该端口，请把它加入 PIERCE_TUNNEL_LISTEN 或把客户端改到 5000")
+	}
+	return nil
+}
+
+// ListenPort returns the port of a host:port address, or 0 when unparsable.
+func ListenPort(addr string) int {
+	_, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return 0
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("%s must have a port between 1 and 65535", field)
+		return 0
+	}
+	return port
+}
+
+// ValidateListenAddr checks a single host:port entry address.
+func ValidateListenAddr(field, addr string) error {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return fmt.Errorf("%s must not be empty", field)
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("%s must be in host:port format (%q)", field, addr)
+	}
+	if strings.ContainsAny(host, " \t") {
+		return fmt.Errorf("%s has an invalid host (%q)", field, addr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("%s must have a port between 1 and 65535 (%q)", field, addr)
+	}
+	return nil
+}
+
+// ValidateEntryLists checks both entry lists: tunnel_listen must not be empty,
+// every item must be host:port, each list must be duplicate-free, no address
+// may appear in both lists, and no port may clash with the console listener.
+func ValidateEntryLists(tunnelListen, publicListen []string, consoleListen string) error {
+	if len(tunnelListen) == 0 {
+		return fmt.Errorf("tunnel_listen must not be empty")
+	}
+	seen := make(map[string]string, len(tunnelListen)+len(publicListen))
+	check := func(field string, list []string) error {
+		for i, addr := range list {
+			if err := ValidateListenAddr(fmt.Sprintf("%s[%d]", field, i), addr); err != nil {
+				return err
+			}
+			key := strings.TrimSpace(addr)
+			if prev, dup := seen[key]; dup {
+				if prev == field {
+					return fmt.Errorf("%s contains duplicate address %q", field, key)
+				}
+				return fmt.Errorf("%s must not contain %q (already in %s)", field, key, prev)
+			}
+			seen[key] = field
+		}
+		return nil
+	}
+	if err := check("tunnel_listen", tunnelListen); err != nil {
+		return err
+	}
+	if err := check("public_listen", publicListen); err != nil {
+		return err
+	}
+	consolePort := ListenPort(consoleListen)
+	if consolePort == 0 {
+		return nil
+	}
+	for field, list := range map[string][]string{"tunnel_listen": tunnelListen, "public_listen": publicListen} {
+		for _, addr := range list {
+			if ListenPort(addr) == consolePort {
+				return fmt.Errorf("%s %q clashes with the console listen port %d", field, addr, consolePort)
+			}
+		}
 	}
 	return nil
 }
 
 // Validate checks the invariants required by the data plane.
 func (c *Config) Validate() error {
-	if c.Listen == "" {
-		return fmt.Errorf("listen must not be empty")
+	if err := ValidateListenAddr("listen", c.Listen); err != nil {
+		return err
 	}
 	if c.DataDir == "" {
 		return fmt.Errorf("data_dir must not be empty")
 	}
-	if c.GatewayListen == "" {
-		return fmt.Errorf("gateway_listen must not be empty")
-	}
-	if c.TunnelListen == "" {
-		return fmt.Errorf("tunnel_listen must not be empty")
-	}
-	if c.IngressEnabled {
-		if err := validateOptionalListen("ingress_http_listen", c.IngressHTTPListen); err != nil {
-			return err
-		}
-		if err := validateOptionalListen("ingress_https_listen", c.IngressHTTPSListen); err != nil {
-			return err
-		}
+	if err := ValidateEntryLists(c.TunnelListen, c.PublicListen, c.Listen); err != nil {
+		return err
 	}
 	if c.PoolTarget <= 0 {
 		return fmt.Errorf("pool_target must be > 0")

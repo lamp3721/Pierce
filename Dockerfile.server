@@ -56,8 +56,8 @@ COPY deploy/pierced.docker.toml                        /etc/pierce/pierced.toml
 ENV PIERCE_DATA_DIR=/data
 VOLUME ["/data"]
 
-# 8080 控制台/API · 8443 公开网关（SNI/Host）· 7000 客户端接入
-EXPOSE 80 443 8080 8443 7000
+# 8080 控制台/API · 5000 客户端接入（tunnel_listen）· 80/443 公网入口（public_listen）
+EXPOSE 80 443 5000 8080
 
 ENTRYPOINT ["/usr/local/bin/pierced"]
 CMD ["--config", "/etc/pierce/pierced.toml"]

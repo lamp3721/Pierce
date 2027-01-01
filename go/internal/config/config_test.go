@@ -3,6 +3,7 @@ package config_test
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -13,9 +14,10 @@ func TestLoadDefaultsTomlAndEnvOverrides(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "pierced.toml")
 	if err := os.WriteFile(path, []byte(`
-listen         = "127.0.0.1:9999"
-data_dir       = "/var/lib/pierce"
-gateway_listen = "127.0.0.1:8443"
+listen        = "127.0.0.1:9999"
+data_dir      = "/var/lib/pierce"
+tunnel_listen = ["127.0.0.1:15000"]
+public_listen = ["127.0.0.1:18091"]
 `), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
@@ -26,9 +28,8 @@ gateway_listen = "127.0.0.1:8443"
 	t.Setenv("PIERCE_POOL_MAX", "32")
 	t.Setenv("PIERCE_HTTP_IDLE_PER_TUNNEL", "16")
 	t.Setenv("PIERCE_PORT_RANGE", "10000-20000")
-	t.Setenv("PIERCE_INGRESS_ENABLED", "false")
-	t.Setenv("PIERCE_INGRESS_HTTP_LISTEN", "127.0.0.1:18091")
-	t.Setenv("PIERCE_INGRESS_HTTPS_LISTEN", "127.0.0.1:18444")
+	t.Setenv("PIERCE_TUNNEL_LISTEN", "127.0.0.1:16000")
+	t.Setenv("PIERCE_PUBLIC_LISTEN", "127.0.0.1:18444,127.0.0.1:18445")
 	t.Setenv("PIERCE_UPDATE_URL", "https://example.com/manifest.json")
 	t.Setenv("PIERCE_UPDATE_INTERVAL_SEC", "120")
 	t.Setenv("PIERCE_UPDATE_TIMEOUT_SEC", "90")
@@ -45,15 +46,14 @@ gateway_listen = "127.0.0.1:8443"
 	if cfg.DataDir != "/var/lib/pierce" {
 		t.Fatalf("toml data_dir = %q", cfg.DataDir)
 	}
-	if cfg.GatewayListen != "127.0.0.1:8443" {
-		t.Fatalf("toml gateway_listen = %q", cfg.GatewayListen)
+	if want := []string{"127.0.0.1:16000"}; !reflect.DeepEqual(cfg.TunnelListen, want) {
+		t.Fatalf("env tunnel_listen = %v, want %v", cfg.TunnelListen, want)
 	}
-	// Defaults for fields absent from TOML.
+	if want := []string{"127.0.0.1:18444", "127.0.0.1:18445"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("env public_listen = %v, want %v", cfg.PublicListen, want)
+	}
 	if cfg.RustBin != "../rust/target/release/pierce-server" {
 		t.Fatalf("default rust_bin = %q", cfg.RustBin)
-	}
-	if cfg.TunnelListen != "0.0.0.0:7000" {
-		t.Fatalf("default tunnel_listen = %q", cfg.TunnelListen)
 	}
 	if cfg.AdminUser != "admin" || cfg.AdminPassword != "admin123" {
 		t.Fatalf("default admin = %q/%q", cfg.AdminUser, cfg.AdminPassword)
@@ -71,10 +71,6 @@ gateway_listen = "127.0.0.1:8443"
 	if cfg.PortRange != "10000-20000" {
 		t.Fatalf("env port_range override = %q", cfg.PortRange)
 	}
-	if cfg.IngressEnabled || cfg.IngressHTTPListen != "127.0.0.1:18091" || cfg.IngressHTTPSListen != "127.0.0.1:18444" {
-		t.Fatalf("env ingress overrides = %v/%q/%q",
-			cfg.IngressEnabled, cfg.IngressHTTPListen, cfg.IngressHTTPSListen)
-	}
 	if cfg.UpdateURL != "https://example.com/manifest.json" || cfg.UpdateIntervalSec != 120 ||
 		cfg.UpdateTimeoutSec != 90 || cfg.UpdateKeepBackups != 2 || !cfg.UpdateCheckInsecure {
 		t.Fatalf("env update overrides = %q/%d/%d/%d/%v",
@@ -90,15 +86,22 @@ func TestLoadMissingFileUsesDefaults(t *testing.T) {
 	if cfg.Listen != "0.0.0.0:8080" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
+	if want := []string{"0.0.0.0:5000"}; !reflect.DeepEqual(cfg.TunnelListen, want) {
+		t.Fatalf("default tunnel_listen = %v, want %v", cfg.TunnelListen, want)
+	}
+	if want := []string{"0.0.0.0:80", "0.0.0.0:443"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("default public_listen = %v, want %v", cfg.PublicListen, want)
+	}
+	for _, addr := range append(cfg.TunnelListen, cfg.PublicListen...) {
+		if strings.Contains(addr, ":8443") || strings.Contains(addr, ":7000") {
+			t.Fatalf("default lists must not contain 8443/7000: %v", addr)
+		}
+	}
 	if cfg.PoolTarget != 32 || cfg.PoolLow != 8 || cfg.PoolMax != 128 || cfg.HTTPIdlePerTunnel != 32 {
 		t.Fatalf("unexpected pool defaults: %+v", cfg)
 	}
 	if cfg.PortRange != "" {
 		t.Fatalf("default port_range = %q", cfg.PortRange)
-	}
-	if !cfg.IngressEnabled || cfg.IngressHTTPListen != "0.0.0.0:80" || cfg.IngressHTTPSListen != "0.0.0.0:443" {
-		t.Fatalf("unexpected ingress defaults: %v/%q/%q",
-			cfg.IngressEnabled, cfg.IngressHTTPListen, cfg.IngressHTTPSListen)
 	}
 	if cfg.UpdateURL != config.DefaultUpdateURL || cfg.UpdateIntervalSec != 3600 ||
 		cfg.UpdateTimeoutSec != 300 || cfg.UpdateKeepBackups != 1 || cfg.UpdateCheckInsecure {
@@ -133,18 +136,143 @@ func TestUpdateConfigValidation(t *testing.T) {
 	}
 }
 
-func TestResolveIngressAddrs(t *testing.T) {
-	h, s := config.ResolveIngressAddrs(true, "", "")
-	if h != "0.0.0.0:80" || s != "0.0.0.0:443" {
-		t.Fatalf("enabled empty addrs = %q/%q", h, s)
+func TestEntryListValidation(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		return p
 	}
-	h, s = config.ResolveIngressAddrs(true, "127.0.0.1:18091", "")
-	if h != "127.0.0.1:18091" || s != "0.0.0.0:443" {
-		t.Fatalf("enabled custom addrs = %q/%q", h, s)
+	cases := map[string]string{
+		"empty.toml":   `tunnel_listen = []`,
+		"bad.toml":     `tunnel_listen = ["not-host-port"]`,
+		"dup.toml":     `tunnel_listen = ["0.0.0.0:5000", "0.0.0.0:5000"]`,
+		"cross.toml":   "tunnel_listen = [\"0.0.0.0:5000\"]\npublic_listen = [\"0.0.0.0:5000\"]",
+		"console.toml": "listen = \"127.0.0.1:8080\"\ntunnel_listen = [\"127.0.0.1:8080\"]",
+		"badport.toml": `tunnel_listen = ["0.0.0.0:99999"]`,
 	}
-	h, s = config.ResolveIngressAddrs(false, "127.0.0.1:18091", "127.0.0.1:18444")
-	if h != "" || s != "" {
-		t.Fatalf("disabled addrs must be empty, got %q/%q", h, s)
+	for name, body := range cases {
+		if _, err := config.Load(write(name, body)); err == nil {
+			t.Fatalf("%s must be rejected", name)
+		}
+	}
+	// public_listen may be empty (tunnel-only server).
+	cfg, err := config.Load(write("tunnel-only.toml", "tunnel_listen = [\"127.0.0.1:15000\"]\npublic_listen = []"))
+	if err != nil {
+		t.Fatalf("tunnel-only server rejected: %v", err)
+	}
+	if len(cfg.PublicListen) != 0 {
+		t.Fatalf("public_listen = %v, want empty", cfg.PublicListen)
+	}
+	// Distinct addresses are accepted.
+	cfg, err = config.Load(write("ok.toml", "tunnel_listen = [\"127.0.0.1:15000\"]\npublic_listen = [\"127.0.0.1:18091\", \"127.0.0.1:18444\"]"))
+	if err != nil {
+		t.Fatalf("valid lists rejected: %v", err)
+	}
+	if want := []string{"127.0.0.1:15000"}; !reflect.DeepEqual(cfg.TunnelListen, want) {
+		t.Fatalf("tunnel_listen = %v, want %v", cfg.TunnelListen, want)
+	}
+	if want := []string{"127.0.0.1:18091", "127.0.0.1:18444"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("public_listen = %v, want %v", cfg.PublicListen, want)
+	}
+}
+
+func TestLoadMigratesLegacyTomlKeys(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "legacy.toml")
+	body := `
+listen          = "127.0.0.1:8080"
+gateway_listen  = "127.0.0.1:18443"
+tunnel_listen   = "127.0.0.1:17000"
+ingress_enabled      = true
+ingress_http_listen  = "127.0.0.1:18091"
+ingress_https_listen = "127.0.0.1:18444"
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load legacy: %v", err)
+	}
+	// Old tunnel_listen is abandoned for the new 5000 default.
+	if want := []string{"0.0.0.0:5000"}; !reflect.DeepEqual(cfg.TunnelListen, want) {
+		t.Fatalf("legacy tunnel_listen should fall back to 5000: %v", cfg.TunnelListen)
+	}
+	// gateway + ingress move to public_listen.
+	want := []string{"127.0.0.1:18443", "127.0.0.1:18091", "127.0.0.1:18444"}
+	if !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("migrated public_listen = %v, want %v", cfg.PublicListen, want)
+	}
+
+	// ingress_enabled = false keeps 80/443 out of public_listen.
+	offPath := filepath.Join(dir, "legacy-off.toml")
+	off := `
+gateway_listen  = "127.0.0.1:18443"
+ingress_enabled = false
+`
+	if err := os.WriteFile(offPath, []byte(off), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err = config.Load(offPath)
+	if err != nil {
+		t.Fatalf("load legacy off: %v", err)
+	}
+	if want := []string{"127.0.0.1:18443"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("ingress-disabled migration = %v, want %v", cfg.PublicListen, want)
+	}
+
+	// An explicit new-style list wins over the removed keys.
+	bothPath := filepath.Join(dir, "both.toml")
+	both := `
+gateway_listen = "127.0.0.1:18443"
+tunnel_listen  = ["127.0.0.1:19443"]
+public_listen  = ["127.0.0.1:18444"]
+`
+	if err := os.WriteFile(bothPath, []byte(both), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err = config.Load(bothPath)
+	if err != nil {
+		t.Fatalf("load both: %v", err)
+	}
+	if want := []string{"127.0.0.1:19443"}; !reflect.DeepEqual(cfg.TunnelListen, want) {
+		t.Fatalf("explicit tunnel_listen overwritten: %v", cfg.TunnelListen)
+	}
+	if want := []string{"127.0.0.1:18444"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("explicit public_listen overwritten: %v", cfg.PublicListen)
+	}
+}
+
+func TestLoadMigratesLegacyEnv(t *testing.T) {
+	clearPierceEnv(t)
+	t.Setenv("PIERCE_GATEWAY_LISTEN", "127.0.0.1:18443")
+	t.Setenv("PIERCE_INGRESS_ENABLED", "false")
+	cfg, err := config.Load(filepath.Join(t.TempDir(), "missing.toml"))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if want := []string{"0.0.0.0:5000"}; !reflect.DeepEqual(cfg.TunnelListen, want) {
+		t.Fatalf("env migrated tunnel_listen = %v, want %v", cfg.TunnelListen, want)
+	}
+	if want := []string{"127.0.0.1:18443"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("env migrated public_listen = %v, want %v", cfg.PublicListen, want)
+	}
+}
+
+func TestMergeLegacyEntry(t *testing.T) {
+	tunnel, public := config.MergeLegacyEntry("0.0.0.0:7000", "0.0.0.0:8443", "0.0.0.0:80", "0.0.0.0:443", true)
+	if want := []string{"0.0.0.0:5000"}; !reflect.DeepEqual(tunnel, want) {
+		t.Fatalf("MergeLegacyEntry tunnel = %v, want %v", tunnel, want)
+	}
+	if want := []string{"0.0.0.0:8443", "0.0.0.0:80", "0.0.0.0:443"}; !reflect.DeepEqual(public, want) {
+		t.Fatalf("MergeLegacyEntry public = %v, want %v", public, want)
+	}
+	_, public = config.MergeLegacyEntry("0.0.0.0:7000", "", "", "", false)
+	if !reflect.DeepEqual(public, []string{"0.0.0.0:8443"}) {
+		t.Fatalf("ingress-disabled legacy should keep only the gateway: %v", public)
 	}
 }
 
@@ -170,9 +298,14 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 		t.Fatalf("read generated config: %v", err)
 	}
 	text := string(data)
-	for _, want := range []string{"# pierced", "listen = ", "ingress_enabled = ", "update_url = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
+	for _, want := range []string{"# pierced", "listen = ", "tunnel_listen = ", "public_listen = ", "update_url = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("generated config missing %q:\n%s", want, text)
+		}
+	}
+	for _, gone := range []string{"gateway_listen", "ingress_enabled", "ingress_http_listen", "ingress_https_listen", "entry_listen"} {
+		if strings.Contains(text, gone) {
+			t.Fatalf("generated config must not contain removed key %q:\n%s", gone, text)
 		}
 	}
 
@@ -182,9 +315,9 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 	}
 	want := config.Default()
 	if cfg.Listen != want.Listen || cfg.DataDir != want.DataDir || cfg.RustBin != want.RustBin ||
-		cfg.GatewayListen != want.GatewayListen || cfg.TunnelListen != want.TunnelListen ||
-		cfg.IngressEnabled != want.IngressEnabled || cfg.IngressHTTPListen != want.IngressHTTPListen ||
-		cfg.IngressHTTPSListen != want.IngressHTTPSListen || cfg.AdminUser != want.AdminUser ||
+		!reflect.DeepEqual(cfg.TunnelListen, want.TunnelListen) ||
+		!reflect.DeepEqual(cfg.PublicListen, want.PublicListen) ||
+		cfg.AdminUser != want.AdminUser ||
 		cfg.AdminPassword != want.AdminPassword || cfg.PoolTarget != want.PoolTarget ||
 		cfg.PoolLow != want.PoolLow || cfg.PoolMax != want.PoolMax ||
 		cfg.HTTPIdlePerTunnel != want.HTTPIdlePerTunnel || cfg.PortRange != want.PortRange ||
@@ -246,6 +379,7 @@ func TestEnsureFileEmptyPath(t *testing.T) {
 func TestEnsureFileAppliesEnvOverrides(t *testing.T) {
 	clearPierceEnv(t)
 	t.Setenv("PIERCE_LISTEN", "127.0.0.1:18080")
+	t.Setenv("PIERCE_TUNNEL_LISTEN", "127.0.0.1:15000")
 	t.Setenv("PIERCE_UPDATE_URL", "")
 	path := filepath.Join(t.TempDir(), "pierced.toml")
 	created, err := config.EnsureFile(path)
@@ -261,6 +395,9 @@ func TestEnsureFileAppliesEnvOverrides(t *testing.T) {
 	}
 	if cfg.Listen != "127.0.0.1:18080" || cfg.UpdateURL != "" {
 		t.Fatalf("env overrides not reflected: %+v", cfg)
+	}
+	if want := []string{"127.0.0.1:15000"}; !reflect.DeepEqual(cfg.TunnelListen, want) {
+		t.Fatalf("tunnel_listen env override = %v, want %v", cfg.TunnelListen, want)
 	}
 }
 

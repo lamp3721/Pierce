@@ -4,36 +4,41 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"pierce/pierced/internal/config"
 )
 
 // Settings keys stored in the settings table.
 const (
-	SettingGatewayListen      = "gateway_listen"
-	SettingTunnelListen       = "tunnel_listen"
-	SettingIngressEnabled     = "ingress_enabled"
-	SettingIngressHTTPListen  = "ingress_http_listen"
-	SettingIngressHTTPSListen = "ingress_https_listen"
-	SettingPoolTarget         = "pool_target"
-	SettingPoolLow            = "pool_low"
-	SettingPoolMax            = "pool_max"
-	SettingHTTPIdlePerTunnel  = "http_idle_per_tunnel"
-	SettingPortRange          = "port_range"
-	SettingHeartbeatSec       = "heartbeat_sec"
+	SettingTunnelListen      = "tunnel_listen"
+	SettingPublicListen      = "public_listen"
+	SettingPoolTarget        = "pool_target"
+	SettingPoolLow           = "pool_low"
+	SettingPoolMax           = "pool_max"
+	SettingHTTPIdlePerTunnel = "http_idle_per_tunnel"
+	SettingPortRange         = "port_range"
+	SettingHeartbeatSec      = "heartbeat_sec"
+)
+
+// Removed pre-2.1 entry keys. They are only read to migrate into
+// SettingTunnelListen/SettingPublicListen and are deleted afterwards.
+const (
+	legacySettingGatewayListen      = "gateway_listen"
+	legacySettingIngressEnabled     = "ingress_enabled"
+	legacySettingIngressHTTPListen  = "ingress_http_listen"
+	legacySettingIngressHTTPSListen = "ingress_https_listen"
 )
 
 // RuntimeSettings are the data-plane settings editable from the console.
 type RuntimeSettings struct {
-	GatewayListen      string
-	TunnelListen       string
-	IngressEnabled     bool
-	IngressHTTPListen  string
-	IngressHTTPSListen string
-	PoolTarget         int
-	PoolLow            int
-	PoolMax            int
-	HTTPIdlePerTunnel  int
-	PortRange          string
-	HeartbeatSec       int
+	TunnelListen      []string
+	PublicListen      []string
+	PoolTarget        int
+	PoolLow           int
+	PoolMax           int
+	HTTPIdlePerTunnel int
+	PortRange         string
+	HeartbeatSec      int
 }
 
 // AllSettings returns every key/value pair in the settings table.
@@ -82,34 +87,108 @@ func (s *Store) SaveSettings(values map[string]string) error {
 	return nil
 }
 
+// DeleteSettings removes the given keys in one transaction.
+func (s *Store) DeleteSettings(keys ...string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin delete settings: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(`DELETE FROM settings WHERE key = ?`)
+	if err != nil {
+		return fmt.Errorf("prepare delete settings: %w", err)
+	}
+	defer stmt.Close()
+	for _, k := range keys {
+		if _, err := stmt.Exec(k); err != nil {
+			return fmt.Errorf("delete setting %q: %w", k, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit delete settings: %w", err)
+	}
+	return nil
+}
+
+// JoinEntryList renders an entry list for storage (comma separated).
+func JoinEntryList(list []string) string { return strings.Join(list, ",") }
+
+// legacyEntrySettings reports whether vals still holds any removed pre-2.1
+// entry key, and synthesizes the equivalent tunnel/public lists from them.
+// The old tunnel_listen is intentionally abandoned: it becomes the new default
+// (0.0.0.0:5000); gateway_listen and the ingress pair become public_listen.
+// A lone `tunnel_listen` key is treated as new-style and left untouched.
+func legacyEntrySettings(vals map[string]string) (tunnel, public []string, present bool, oldTunnel string) {
+	gateway, hasGateway := vals[legacySettingGatewayListen]
+	ingressEnabledRaw, hasIngressEnabled := vals[legacySettingIngressEnabled]
+	ingressHTTP, hasIngressHTTP := vals[legacySettingIngressHTTPListen]
+	ingressHTTPS, hasIngressHTTPS := vals[legacySettingIngressHTTPSListen]
+	legacyTunnel, hasLegacyTunnel := vals[SettingTunnelListen]
+	if !hasGateway && !hasIngressEnabled && !hasIngressHTTP && !hasIngressHTTPS {
+		return nil, nil, false, ""
+	}
+	ingressEnabled := true
+	if hasIngressEnabled {
+		switch strings.ToLower(strings.TrimSpace(ingressEnabledRaw)) {
+		case "0", "false", "off", "no":
+			ingressEnabled = false
+		}
+	}
+	tunnel, public = config.MergeLegacyEntry(legacyTunnel, gateway, ingressHTTP, ingressHTTPS, ingressEnabled)
+	if hasLegacyTunnel {
+		oldTunnel = legacyTunnel
+	}
+	return tunnel, public, true, oldTunnel
+}
+
+// legacySettingKeys are the removed keys dropped after migration. The old
+// tunnel_listen shares the new key name, so it is overwritten (not deleted).
+func legacySettingKeys() []string {
+	return []string{
+		legacySettingGatewayListen,
+		legacySettingIngressEnabled,
+		legacySettingIngressHTTPListen,
+		legacySettingIngressHTTPSListen,
+	}
+}
+
 // EffectiveSettings resolves runtime settings with SQLite settings overriding
-// the provided TOML defaults.
+// the provided TOML defaults. Stored pre-2.1 entry keys are migrated into
+// tunnel_listen/public_listen once (idempotent) so existing deployments keep
+// working.
 func (s *Store) EffectiveSettings(defaults RuntimeSettings) (RuntimeSettings, error) {
 	vals, err := s.AllSettings()
 	if err != nil {
 		return defaults, err
 	}
 	out := defaults
-	if v, ok := vals[SettingGatewayListen]; ok {
-		out.GatewayListen = v
+	_, hasTunnelKey := vals[SettingTunnelListen]
+	_, hasPublicKey := vals[SettingPublicListen]
+	if hasTunnelKey {
+		out.TunnelListen = config.SplitEntryList(vals[SettingTunnelListen])
 	}
-	if v, ok := vals[SettingTunnelListen]; ok {
-		out.TunnelListen = v
+	if hasPublicKey {
+		out.PublicListen = config.SplitEntryList(vals[SettingPublicListen])
 	}
-	if v, ok := vals[SettingIngressEnabled]; ok {
-		switch strings.ToLower(strings.TrimSpace(v)) {
-		case "0", "false", "off", "no":
-			out.IngressEnabled = false
-		default:
-			// "1", "true", empty or malformed all mean enabled (default true).
-			out.IngressEnabled = true
+	if tunnel, public, legacy, oldTunnel := legacyEntrySettings(vals); legacy {
+		// Pre-2.1 rows: the stored tunnel_listen is abandoned for the new
+		// 0.0.0.0:5000 default; gateway/ingress become public_listen once.
+		out.TunnelListen = tunnel
+		updates := map[string]string{SettingTunnelListen: JoinEntryList(tunnel)}
+		if !hasPublicKey {
+			out.PublicListen = public
+			updates[SettingPublicListen] = JoinEntryList(public)
 		}
-	}
-	if v, ok := vals[SettingIngressHTTPListen]; ok {
-		out.IngressHTTPListen = v
-	}
-	if v, ok := vals[SettingIngressHTTPSListen]; ok {
-		out.IngressHTTPSListen = v
+		if err := s.SaveSettings(updates); err != nil {
+			return out, fmt.Errorf("migrate entry settings: %w", err)
+		}
+		if err := s.DeleteSettings(legacySettingKeys()...); err != nil {
+			return out, fmt.Errorf("drop legacy entry settings: %w", err)
+		}
+		_ = oldTunnel
 	}
 	if v, ok := vals[SettingPortRange]; ok {
 		out.PortRange = v

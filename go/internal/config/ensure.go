@@ -28,6 +28,8 @@ func EnsureFile(path string) (created bool, err error) {
 	if err := applyEnv(cfg); err != nil {
 		return false, fmt.Errorf("resolve default config: %w", err)
 	}
+	cfg.TunnelListen = NormalizeEntryList(cfg.TunnelListen)
+	cfg.PublicListen = NormalizeEntryList(cfg.PublicListen)
 	cfg.UpdateURL = strings.TrimSpace(cfg.UpdateURL)
 	if err := cfg.Validate(); err != nil {
 		return false, fmt.Errorf("default config is invalid: %w", err)
@@ -52,6 +54,13 @@ func renderDefaultConfig(c *Config) string {
 		return "false"
 	}
 	intv := func(v int) string { return strconv.Itoa(v) }
+	list := func(v []string) string {
+		parts := make([]string, len(v))
+		for i, s := range v {
+			parts[i] = tomlQuote(s)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	}
 
 	var b []byte
 	b = append(b, "# pierced configuration.\n"...)
@@ -61,14 +70,11 @@ func renderDefaultConfig(c *Config) string {
 	lines := []struct {
 		key, value, comment string
 	}{
-		{"listen", str(c.Listen), "控制台 + REST API 监听地址"},
+		{"listen", str(c.Listen), "控制台 + REST API（管理面，独立安全域）"},
 		{"data_dir", str(c.DataDir), "SQLite、证书、JWT 密钥、控制口 socket 的目录"},
 		{"rust_bin", str(c.RustBin), "数据面 pierce-server 二进制路径（自动更新会替换它）"},
-		{"gateway_listen", str(c.GatewayListen), "公开网关端口（SNI/Host 路由 + ALPN pierce/1 隧道入口）"},
-		{"tunnel_listen", str(c.TunnelListen), "明文隧道接入端口"},
-		{"ingress_enabled", bool(c.IngressEnabled), "域名分流入口开关：true 占用 80/443，false 则 80/443 可给 port 模式"},
-		{"ingress_http_listen", str(c.IngressHTTPListen), "明文 HTTP 入口（按 Host 分流），启用且留空时用默认 0.0.0.0:80"},
-		{"ingress_https_listen", str(c.IngressHTTPSListen), "HTTPS 入口（按 SNI 分流），启用且留空时用默认 0.0.0.0:443"},
+		{"tunnel_listen", list(c.TunnelListen), "客户端接入口：只接受 pierce 客户端（明文帧，或 TLS + ALPN pierce/1），不接受任何浏览器流量；默认只开 5000"},
+		{"public_listen", list(c.PublicListen), "公网接入口：只接受浏览器/公网流量（按 Host/SNI 路由到隧道）；不需要公网访问就留空 []"},
 		{"admin_user", str(c.AdminUser), "首次启动写入 SQLite 的管理员用户名，之后改密码走控制台"},
 		{"admin_password", str(c.AdminPassword), "首次启动以 bcrypt 写入 SQLite，之后改密码走 POST /api/auth/password"},
 		{"pool_target", intv(c.PoolTarget), "每个客户端预建 work 连接目标数"},
@@ -77,7 +83,7 @@ func renderDefaultConfig(c *Config) string {
 		{"http_idle_per_tunnel", intv(c.HTTPIdlePerTunnel), "mode=http 每隧道已附着连接复用上限"},
 		{"heartbeat_sec", intv(c.HeartbeatSec), "控制连接心跳间隔（秒）"},
 		{"web_dir", str(c.WebDir), "控制台静态产物目录（SPA 回退 index.html）"},
-		{"port_range", str(c.PortRange), "可选：port 模式 bind_port 允许范围，留空 = 不限（如 10000-20000）"},
+		{"port_range", str(c.PortRange), "可选：port 模式 bind_port 允许范围，留空 = 不限（如 10000-20000）；tunnel/public 入口与控制台端口始终保留"},
 		{"update_url", str(c.UpdateURL), "版本清单 URL；留空 = 关闭自动更新，非空必须是 https"},
 		{"update_interval_sec", intv(c.UpdateIntervalSec), "自动更新检查周期（秒），最小 60"},
 		{"update_timeout_sec", intv(c.UpdateTimeoutSec), "清单拉取/下载/校验超时（秒）"},

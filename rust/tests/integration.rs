@@ -74,6 +74,18 @@ fn free_port() -> u16 {
     panic!("free_port: no free port in 200 attempts");
 }
 
+/// Pick a port below the Linux ephemeral range (32768+) so a concurrent
+/// `127.0.0.1:0` bind in another test cannot steal it between the `free_port`
+/// probe and the server's bind. Still uses the shared [`free_port`] allocator.
+fn stable_port() -> u16 {
+    loop {
+        let p = free_port();
+        if p < 32_768 {
+            return p;
+        }
+    }
+}
+
 /// Re-run an `apply` that lost the port race: `build` runs again with new
 /// ports on every attempt, up to 3 tries. Only `bind_failed` with "Address
 /// already in use" is retryable — any other error is a real failure and is
@@ -110,8 +122,8 @@ where
     let mut gw = 0u16;
     let mut tun = 0u16;
     let resp = apply_retrying(control, || {
-        gw = free_port();
-        tun = free_port();
+        gw = stable_port();
+        tun = stable_port();
         build(gw, tun)
     })
     .await;
@@ -558,8 +570,8 @@ async fn plain_http_routing_and_unknown_host_404() {
 
     let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-                "gateway_listen": format!("127.0.0.1:{gw_port}"),
-                "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+                "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+                "public_listen": [format!("127.0.0.1:{gw_port}")],
                 "pool_target": 4, "pool_low": 2, "pool_max": 16,
                 "clients": [{"id":"home","token":"tok-123"}],
                 "tunnels": [{
@@ -681,8 +693,8 @@ async fn tls_termination_http1_and_h2() {
 
     let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-            "gateway_listen": format!("127.0.0.1:{gw_port}"),
-            "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+            "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+            "public_listen": [format!("127.0.0.1:{gw_port}")],
             "pool_target": 4, "pool_low": 2, "pool_max": 16,
             "certs": [{"domain":"secure.test.example","cert_file":cert_file,"key_file":key_file}],
             "clients": [{"id":"home","token":"tok-tls"}],
@@ -779,8 +791,8 @@ async fn sni_passthrough_tcp() {
 
     let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-                "gateway_listen": format!("127.0.0.1:{gw_port}"),
-                "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+                "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+                "public_listen": [format!("127.0.0.1:{gw_port}")],
                 "pool_target": 2, "pool_low": 1, "pool_max": 8,
                 "clients": [{"id":"home","token":"tok-tcp"}],
                 "tunnels": [{
@@ -875,8 +887,8 @@ async fn unknown_sni_tls_is_dropped_and_default_cert_is_used_when_present() {
 
     let base = |gw_port: u16, tun_port: u16, with_default: bool| {
         let mut c = json!({
-            "gateway_listen": format!("127.0.0.1:{gw_port}"),
-            "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+            "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+            "public_listen": [format!("127.0.0.1:{gw_port}")],
             "pool_target": 2, "pool_low": 1, "pool_max": 8,
             "clients": [{"id":"home","token":"tok-d"}],
             "tunnels": [{
@@ -950,8 +962,8 @@ async fn https_mode_terminates_then_passes_bytes_end_to_end_keepalive() {
 
     let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-                "gateway_listen": format!("127.0.0.1:{gw_port}"),
-                "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+                "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+                "public_listen": [format!("127.0.0.1:{gw_port}")],
                 "pool_target": 4, "pool_low": 2, "pool_max": 16,
                 "certs": [{"domain":"web.test.example","cert_file":cert_file,"key_file":key_file}],
                 "clients": [{"id":"home","token":"tok-https"}],
@@ -1063,8 +1075,7 @@ async fn control_apply_hot_reload_and_stats_growth() {
     for key in [
         "ts",
         "uptime_sec",
-        "gateway_listen",
-        "tunnel_listen",
+        "entry",
         "active_streams",
         "clients",
         "tunnels",
@@ -1074,8 +1085,8 @@ async fn control_apply_hot_reload_and_stats_growth() {
 
     let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-                "gateway_listen": format!("127.0.0.1:{gw_port}"),
-                "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+                "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+                "public_listen": [format!("127.0.0.1:{gw_port}")],
                 "pool_target": 2, "pool_low": 1, "pool_max": 8,
                 "clients": [{"id":"home","token":"tok-ctl"}],
                 "tunnels": [{
@@ -1102,8 +1113,16 @@ async fn control_apply_hot_reload_and_stats_growth() {
     assert_eq!(s["clients"]["home"]["online"], true);
     assert!(s["clients"]["home"]["work_conns"].as_u64().unwrap() >= 1);
     assert_eq!(s["tunnels"]["web1"]["online"], true);
-    assert_eq!(s["gateway_listen"], format!("127.0.0.1:{gw_port}"));
-    assert_eq!(s["tunnel_listen"], format!("127.0.0.1:{tun_port}"));
+    let entries = s["entry"].as_array().expect("entry list in stats");
+    for port in [gw_port, tun_port] {
+        let addr = format!("127.0.0.1:{port}");
+        let e = entries
+            .iter()
+            .find(|e| e["addr"] == addr.as_str())
+            .unwrap_or_else(|| panic!("entry {addr} missing from stats: {s}"));
+        assert_eq!(e["listening"], true, "{s}");
+        assert_eq!(e["error"], "", "{s}");
+    }
 
     let (status, _, body) = plain_http(gw_port, "one.test.example", "/first").await;
     assert_eq!(status, 200);
@@ -1124,8 +1143,8 @@ async fn control_apply_hot_reload_and_stats_growth() {
 
     // --- hot apply: new domain + new tunnel name ---
     let cfg2 = json!({
-        "gateway_listen": format!("127.0.0.1:{gw_port}"),
-        "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+        "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+        "public_listen": [format!("127.0.0.1:{gw_port}")],
         "pool_target": 2, "pool_low": 1, "pool_max": 8,
         "clients": [{"id":"home","token":"tok-ctl"}],
         "tunnels": [{
@@ -1152,15 +1171,15 @@ async fn control_apply_hot_reload_and_stats_growth() {
     let (status, _, _) = plain_http(gw_port, "one.test.example", "/second").await;
     assert_eq!(status, 404);
 
-    // --- hot apply: change gateway_listen ---
-    // The tunnel port is already bound and must stay; only the gateway port
-    // is re-probed, so a lost race retries with a fresh gateway port.
+    // --- hot apply: swap one entry address for another ---
+    // The tunnel entry is already bound and must stay; only the extra entry is
+    // re-probed, so a lost race retries with a fresh port.
     let mut gw_port2 = 0u16;
     apply_retrying(&server.control, || {
-        gw_port2 = free_port();
+        gw_port2 = stable_port();
         json!({
-            "gateway_listen": format!("127.0.0.1:{gw_port2}"),
-            "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+            "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+            "public_listen": [format!("127.0.0.1:{gw_port2}")],
             "pool_target": 2, "pool_low": 1, "pool_max": 8,
             "clients": [{"id":"home","token":"tok-ctl"}],
             "tunnels": [{
@@ -1184,7 +1203,20 @@ async fn control_apply_hot_reload_and_stats_growth() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let s = stats(&server.control).await;
-    assert_eq!(s["gateway_listen"], format!("127.0.0.1:{gw_port2}"));
+    let entries = s["entry"].as_array().unwrap();
+    let want = format!("127.0.0.1:{gw_port2}");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["addr"] == want.as_str() && e["listening"] == true),
+        "new entry {want} not listed as listening: {s}"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e["addr"] == format!("127.0.0.1:{gw_port}").as_str()),
+        "removed entry still listed: {s}"
+    );
 
     // --- periodic stats events on the control port ---
     let stream = UnixStream::connect(&server.control).await.unwrap();
@@ -1232,8 +1264,8 @@ async fn concurrent_requests_replenish_idle_pool() {
 
     let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-                "gateway_listen": format!("127.0.0.1:{gw_port}"),
-                "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+                "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+                "public_listen": [format!("127.0.0.1:{gw_port}")],
                 "pool_target": 4, "pool_low": 2, "pool_max": 16,
                 "clients": [{"id":"home","token":"tok-pool"}],
                 "tunnels": [
@@ -1299,8 +1331,8 @@ async fn port_mode_exclusive_listener_errors_and_hot_reload() {
     let bind1 = free_port();
     let (gw_port, tun_port, resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-                "gateway_listen": format!("127.0.0.1:{gw_port}"),
-                "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+                "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+                "public_listen": [format!("127.0.0.1:{gw_port}")],
                 "pool_target": 2, "pool_low": 1, "pool_max": 8,
                 "clients": [{"id":"home","token":"tok-port"}],
                 "tunnels": [{
@@ -1345,8 +1377,8 @@ async fn port_mode_exclusive_listener_errors_and_hot_reload() {
     // ---- 2) in-flight connection survives a port change ----
     let bind2 = free_port();
     let cfg2 = json!({
-        "gateway_listen": format!("127.0.0.1:{gw_port}"),
-        "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+        "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+        "public_listen": [format!("127.0.0.1:{gw_port}")],
         "pool_target": 2, "pool_low": 1, "pool_max": 8,
         "clients": [{"id":"home","token":"tok-port"}],
         "tunnels": [{
@@ -1398,8 +1430,8 @@ async fn port_mode_exclusive_listener_errors_and_hot_reload() {
     let range_port = free_port();
 
     let cfg3 = json!({
-        "gateway_listen": format!("127.0.0.1:{gw_port}"),
-        "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+        "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+        "public_listen": [format!("127.0.0.1:{gw_port}")],
         "pool_target": 2, "pool_low": 1, "pool_max": 8,
         "clients": [{"id":"home","token":"tok-port"}],
         "tunnels": [
@@ -1426,8 +1458,8 @@ async fn port_mode_exclusive_listener_errors_and_hot_reload() {
 
     // port_range restriction
     let cfg4 = json!({
-        "gateway_listen": format!("127.0.0.1:{gw_port}"),
-        "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+        "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+        "public_listen": [format!("127.0.0.1:{gw_port}")],
         "pool_target": 2, "pool_low": 1, "pool_max": 8,
         "port_range": "1-1023",
         "clients": [{"id":"home","token":"tok-port"}],
@@ -1452,11 +1484,11 @@ async fn port_mode_exclusive_listener_errors_and_hot_reload() {
 }
 
 // ---------------------------------------------------------------------------
-// v1.1: ALPN `pierce/1` same-port tunnel entry, splice, P3
+// v1.1: ALPN `pierce/1` tunnel entry, splice, P3
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn tunnel_entry_via_alpn_pierce1_on_the_gateway_port() {
+async fn tunnel_entry_via_alpn_pierce1_on_the_tunnel_port() {
     pierce_core::server::tls::init_crypto_provider();
     let dir = TempDir::new("alpn");
     let server = start_server(&dir.path).await;
@@ -1465,10 +1497,10 @@ async fn tunnel_entry_via_alpn_pierce1_on_the_gateway_port() {
     let local = format!("127.0.0.1:{echo_port}");
 
     // No certs at all: the server self-signs at startup for the tunnel entry.
-    let (gw_port, _tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
+    let (_gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-                "gateway_listen": format!("127.0.0.1:{gw_port}"),
-                "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+                "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+                "public_listen": [format!("127.0.0.1:{gw_port}")],
                 "pool_target": 2, "pool_low": 1, "pool_max": 8,
                 "clients": [{"id":"home","token":"tok-alpn"}],
                 "tunnels": [{
@@ -1480,9 +1512,9 @@ async fn tunnel_entry_via_alpn_pierce1_on_the_gateway_port() {
     })
     .await;
 
-    // The client connects to the *gateway* port with TLS + ALPN pierce/1.
+    // The client connects to the *tunnel* port with TLS + ALPN pierce/1.
     let toml = format!(
-        "server = \"127.0.0.1:{gw_port}\"\nclient_id = \"home\"\ntoken = \"tok-alpn\"\ntls = true\npool = 2\npool_max = 8\n\n[[tunnels]]\nname = \"nas\"\nmode = \"port\"\nlocal = \"{local}\"\n"
+        "server = \"127.0.0.1:{tun_port}\"\nclient_id = \"home\"\ntoken = \"tok-alpn\"\ntls = true\npool = 2\npool_max = 8\n\n[[tunnels]]\nname = \"nas\"\nmode = \"port\"\nlocal = \"{local}\"\n"
     );
     let path = dir.path.join("client-tls.toml");
     std::fs::write(&path, toml).unwrap();
@@ -1490,7 +1522,7 @@ async fn tunnel_entry_via_alpn_pierce1_on_the_gateway_port() {
     wait_online(&server.control, "home").await;
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    // One public port served both the tunnel entry and (later) browsers.
+    // The port-mode tunnel forwards bytes end-to-end.
     let mut sock = TcpStream::connect(("127.0.0.1", bind_port)).await.unwrap();
     sock.write_all(b"through alpn").await.unwrap();
     let mut got = vec![0u8; 12];
@@ -1516,8 +1548,8 @@ async fn port_mode_splice_moves_a_large_payload_intact() {
 
     let (_gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-                "gateway_listen": format!("127.0.0.1:{gw_port}"),
-                "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+                "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+                "public_listen": [format!("127.0.0.1:{gw_port}")],
                 "pool_target": 2, "pool_low": 1, "pool_max": 8,
                 "clients": [{"id":"home","token":"tok-sp"}],
                 "tunnels": [{
@@ -1585,8 +1617,8 @@ async fn p3_two_sequential_requests_dial_the_backend_once() {
     // Two tunnels -> multi-tunnel client -> optimistic ATTACH path.
     let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-                "gateway_listen": format!("127.0.0.1:{gw_port}"),
-                "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+                "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+                "public_listen": [format!("127.0.0.1:{gw_port}")],
                 "pool_target": 4, "pool_low": 2, "pool_max": 16,
                 "clients": [{"id":"home","token":"tok-p3"}],
                 "tunnels": [
@@ -1643,8 +1675,8 @@ async fn direct_bound_work_conn_gets_zero_frames() {
 
     let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-                "gateway_listen": format!("127.0.0.1:{gw_port}"),
-                "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+                "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+                "public_listen": [format!("127.0.0.1:{gw_port}")],
                 "pool_target": 4, "pool_low": 2, "pool_max": 16,
                 "clients": [{"id":"home","token":"tok-fake"}],
                 "tunnels": [{
@@ -1727,8 +1759,8 @@ async fn optimistic_attach_forwards_first_packet_without_waiting() {
 
     let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-                "gateway_listen": format!("127.0.0.1:{gw_port}"),
-                "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+                "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+                "public_listen": [format!("127.0.0.1:{gw_port}")],
                 "pool_target": 2, "pool_low": 1, "pool_max": 8,
                 "clients": [{"id":"home","token":"tok-fake"}],
                 "tunnels": [
@@ -1813,8 +1845,8 @@ async fn tunnel_hello_errors_and_heartbeat() {
     let server = start_server(&dir.path).await;
     let (_gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-                "gateway_listen": format!("127.0.0.1:{gw_port}"),
-                "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+                "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+                "public_listen": [format!("127.0.0.1:{gw_port}")],
                 "heartbeat_sec": 1,
                 "clients": [{"id":"home","token":"right-token"}],
                 "tunnels": []
@@ -1896,8 +1928,8 @@ async fn wrong_mode_frame_closes_pool_work_connection() {
     let server = start_server(&dir.path).await;
     let (_gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-                "gateway_listen": format!("127.0.0.1:{gw_port}"),
-                "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+                "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+                "public_listen": [format!("127.0.0.1:{gw_port}")],
                 "clients": [{"id":"home","token":"t"}],
                 "tunnels": []
         })
@@ -1960,8 +1992,8 @@ async fn bad_apply_returns_error_and_keeps_running() {
     let resp = control_call(
         &server.control,
         json!({"op":"apply","config": {
-            "gateway_listen": format!("127.0.0.1:{}", free_port()),
-            "tunnel_listen": format!("127.0.0.1:{}", free_port()),
+            "tunnel_listen": [format!("127.0.0.1:{}", free_port())],
+            "public_listen": [],
             "certs": [{"domain":"x.test","cert_file":"/nonexistent.crt","key_file":"/nonexistent.key"}],
             "clients": [], "tunnels": []
         }}),
@@ -1992,8 +2024,8 @@ async fn port_bind_failure_keeps_the_previous_listener_serving() {
 
     let (gw_port, tun_port, _) = apply_with_ports(&server.control, |gw_port, tun_port| {
         json!({
-            "gateway_listen": format!("127.0.0.1:{gw_port}"),
-            "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+            "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+            "public_listen": [format!("127.0.0.1:{gw_port}")],
             "pool_target": 2, "pool_low": 1, "pool_max": 8,
             "clients": [{"id":"home","token":"tok-keep"}],
             "tunnels": [{
@@ -2039,8 +2071,8 @@ async fn port_bind_failure_keeps_the_previous_listener_serving() {
 
     let cfg_to = |port: u16| {
         json!({
-            "gateway_listen": format!("127.0.0.1:{gw_port}"),
-            "tunnel_listen": format!("127.0.0.1:{tun_port}"),
+            "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+            "public_listen": [format!("127.0.0.1:{gw_port}")],
             "pool_target": 2, "pool_low": 1, "pool_max": 8,
             "clients": [{"id":"home","token":"tok-keep"}],
             "tunnels": [{
@@ -2100,4 +2132,650 @@ async fn port_bind_failure_keeps_the_previous_listener_serving() {
     let s = stats(&server.control).await;
     assert_eq!(s["tunnels"]["nas"]["error"], "", "{s}");
     assert_eq!(s["tunnels"]["nas"]["online"], true, "{s}");
+}
+
+// ---------------------------------------------------------------------------
+// Role-separated entry ports: tunnel_listen vs public_listen
+// ---------------------------------------------------------------------------
+
+/// Minimal valid TLS 1.2 ClientHello record with SNI and optional ALPN list.
+fn build_tls_client_hello_alpn(sni: &str, alpn: &[&str]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x22u8; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+    body.push(1);
+    body.push(0);
+    let n = sni.as_bytes();
+    let mut sn = Vec::new();
+    sn.extend_from_slice(&((n.len() + 3) as u16).to_be_bytes());
+    sn.push(0);
+    sn.extend_from_slice(&(n.len() as u16).to_be_bytes());
+    sn.extend_from_slice(n);
+    let mut ext = Vec::new();
+    ext.extend_from_slice(&0x0000u16.to_be_bytes());
+    ext.extend_from_slice(&(sn.len() as u16).to_be_bytes());
+    ext.extend_from_slice(&sn);
+    if !alpn.is_empty() {
+        let mut list = Vec::new();
+        for p in alpn {
+            list.push(p.len() as u8);
+            list.extend_from_slice(p.as_bytes());
+        }
+        let mut al = Vec::new();
+        al.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        al.extend_from_slice(&list);
+        ext.extend_from_slice(&0x0010u16.to_be_bytes());
+        ext.extend_from_slice(&(al.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&al);
+    }
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ext);
+    let mut hs = vec![0x01];
+    let l = body.len();
+    hs.push(((l >> 16) & 0xff) as u8);
+    hs.push(((l >> 8) & 0xff) as u8);
+    hs.push((l & 0xff) as u8);
+    hs.extend_from_slice(&body);
+    let mut rec = vec![0x16, 0x03, 0x01];
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
+}
+
+/// Send raw bytes to a port, then read until EOF (bounded).
+async fn send_and_read_eof(port: u16, bytes: &[u8]) -> Vec<u8> {
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    sock.write_all(bytes).await.unwrap();
+    sock.shutdown().await.unwrap();
+    let mut out = Vec::new();
+    let _ = timeout(Duration::from_secs(3), sock.read_to_end(&mut out)).await;
+    out
+}
+
+#[tokio::test]
+async fn tunnel_port_only_accepts_tunnel_clients() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("tunonly");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let local = format!("127.0.0.1:{}", backend.port);
+    let cert = make_cert(&["tun.test.example"]);
+    let (cert_file, key_file) = write_cert(&dir.path, "tun", &cert);
+    let tun = stable_port();
+
+    apply(
+        &server.control,
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [],
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "certs": [{"domain":"tun.test.example","cert_file":cert_file,"key_file":key_file}],
+            "clients": [
+                {"id":"plain","token":"tok-plain"},
+                {"id":"tls","token":"tok-tls"}
+            ],
+            "tunnels": [
+                {"name":"w1","client_id":"plain","mode":"http","domains":["tun.test.example"],
+                 "path_prefix":"/","local":local,"enabled":true},
+                {"name":"w2","client_id":"tls","mode":"http","domains":["tun2.test.example"],
+                 "path_prefix":"/","local":local,"enabled":true}
+            ]
+        }),
+    )
+    .await;
+
+    // 1) plaintext tunnel client (tls=false) on the tunnel port.
+    let plain_cfg = write_client_cfg(
+        &dir.path,
+        tun,
+        "plain",
+        "tok-plain",
+        2,
+        &[("w1", "http", &local)],
+    );
+    let _plain = spawn_client(&plain_cfg);
+    wait_online(&server.control, "plain").await;
+
+    // 2) TLS tunnel client (ALPN pierce/1) on the same tunnel port.
+    let tls_toml = format!(
+        "server = \"127.0.0.1:{tun}\"\nclient_id = \"tls\"\ntoken = \"tok-tls\"\ntls = true\npool = 2\npool_max = 8\n\n[[tunnels]]\nname = \"w2\"\nmode = \"http\"\nlocal = \"{local}\"\n"
+    );
+    let tls_path = dir.path.join("client-tls.toml");
+    std::fs::write(&tls_path, tls_toml).unwrap();
+    let _tls_client = spawn_client(&tls_path);
+    wait_online(&server.control, "tls").await;
+
+    // 3) Ordinary HTTPS (ALPN http/1.1, or h2+http/1.1) on the tunnel port
+    //    must be disconnected: no handshake, no HTTP response.
+    for alpn in [
+        vec![b"http/1.1".to_vec()],
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+    ] {
+        let res = tls_connect(tun, "tun.test.example", &cert.der, alpn).await;
+        assert!(
+            res.is_err(),
+            "non-pierce ALPN must be rejected on the tunnel port"
+        );
+    }
+
+    // Raw ClientHello with an ordinary ALPN: server closes without sending any
+    // handshake or HTTP bytes.
+    let hello = build_tls_client_hello_alpn("tun.test.example", &["http/1.1"]);
+    let out = send_and_read_eof(tun, &hello).await;
+    assert!(
+        out.is_empty(),
+        "tunnel port must not answer HTTPS: {:?}",
+        String::from_utf8_lossy(&out)
+    );
+}
+
+#[tokio::test]
+async fn public_port_only_accepts_browsers() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("pubonly");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let local = format!("127.0.0.1:{}", backend.port);
+    let cert = make_cert(&["pub.test.example"]);
+    let (cert_file, key_file) = write_cert(&dir.path, "pub", &cert);
+
+    let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
+            "public_listen": [format!("127.0.0.1:{gw_port}")],
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "certs": [{"domain":"pub.test.example","cert_file":cert_file,"key_file":key_file}],
+            "clients": [{"id":"home","token":"tok-pub"}],
+            "tunnels": [{
+                "name":"web1","client_id":"home","mode":"http",
+                "domains":["pub.test.example"],
+                "path_prefix":"/","local":local,"enabled":true
+            }]
+        })
+    })
+    .await;
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-pub",
+        2,
+        &[("web1", "http", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+
+    // Browsers work on the public port: plaintext HTTP and normal TLS.
+    let (status, _, body) = plain_http(gw_port, "pub.test.example", "/plain").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "hello from backend: /plain");
+    let tls = tls_connect(
+        gw_port,
+        "pub.test.example",
+        &cert.der,
+        vec![b"http/1.1".to_vec()],
+    )
+    .await
+    .expect("normal TLS on public port");
+    let (status, _, body) = raw_http_on(tls, "pub.test.example", "/tls").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "hello from backend: /tls");
+
+    // Pierce TLS (ALPN pierce/1) on the public port must be dropped.
+    let res = tls_connect(
+        gw_port,
+        "pub.test.example",
+        &cert.der,
+        vec![b"pierce/1".to_vec()],
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "ALPN pierce/1 must be rejected on the public port"
+    );
+    let hello = build_tls_client_hello_alpn("pub.test.example", &["pierce/1"]);
+    let out = send_and_read_eof(gw_port, &hello).await;
+    assert!(
+        out.is_empty(),
+        "public port must drop pierce/1 ClientHello without a response: {:?}",
+        String::from_utf8_lossy(&out)
+    );
+
+    // A plaintext tunnel frame (0x01) on the public port never enters the
+    // tunnel: it is handled as bad HTTP (400) and the connection closes.
+    let frame = [0x01u8, 0x00, 0x00, 0x00];
+    let out = send_and_read_eof(gw_port, &frame).await;
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.starts_with("HTTP/1.1 400"),
+        "expected 400 for 0x01 on public port, got: {text:?}"
+    );
+}
+
+#[tokio::test]
+async fn multiple_addresses_same_role_are_equivalent() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("rolesmulti");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let local = format!("127.0.0.1:{}", backend.port);
+    let cert = make_cert(&["m.test.example", "m2.test.example"]);
+    let (cert_file, key_file) = write_cert(&dir.path, "m", &cert);
+    let t1 = stable_port();
+    let t2 = stable_port();
+    let p1 = stable_port();
+    let p2 = stable_port();
+
+    apply(
+        &server.control,
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{t1}"), format!("127.0.0.1:{t2}")],
+            "public_listen": [format!("127.0.0.1:{p1}"), format!("127.0.0.1:{p2}")],
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "certs": [{"domain":"m.test.example","cert_file":cert_file,"key_file":key_file}],
+            "clients": [
+                {"id":"home","token":"tok-m1"},
+                {"id":"home2","token":"tok-m2"}
+            ],
+            "tunnels": [
+                {"name":"w1","client_id":"home","mode":"http","domains":["m.test.example"],
+                 "path_prefix":"/","local":local,"enabled":true},
+                {"name":"w2","client_id":"home2","mode":"http","domains":["m2.test.example"],
+                 "path_prefix":"/","local":local,"enabled":true}
+            ]
+        }),
+    )
+    .await;
+    // Both tunnel addresses accept a plaintext tunnel client.
+    let c1 = write_client_cfg(
+        &dir.path,
+        t1,
+        "home",
+        "tok-m1",
+        2,
+        &[("w1", "http", &local)],
+    );
+    let _c1 = spawn_client(&c1);
+    let c2 = write_client_cfg(
+        &dir.path,
+        t2,
+        "home2",
+        "tok-m2",
+        2,
+        &[("w2", "http", &local)],
+    );
+    let _c2 = spawn_client(&c2);
+    wait_online(&server.control, "home").await;
+    wait_online(&server.control, "home2").await;
+
+    // Both public addresses route identically.
+    for p in [p1, p2] {
+        let (status, _, body) = plain_http(p, "m.test.example", "/p").await;
+        assert_eq!(status, 200, "public {p} http");
+        assert_eq!(body, "hello from backend: /p");
+        let (status, _, _) = plain_http(p, "m2.test.example", "/p2").await;
+        assert_eq!(status, 200, "public {p} other tunnel");
+        let (status, _, _) = plain_http(p, "unknown.test.example", "/").await;
+        assert_eq!(status, 404, "public {p} unknown host");
+        let tls = tls_connect(p, "m.test.example", &cert.der, vec![b"http/1.1".to_vec()])
+            .await
+            .unwrap_or_else(|e| panic!("public {p} tls: {e}"));
+        let (status, _, body) = raw_http_on(tls, "m.test.example", "/tls").await;
+        assert_eq!(status, 200, "public {p} tls");
+        assert_eq!(body, "hello from backend: /tls");
+    }
+    // Both tunnel addresses reject ordinary HTTPS.
+    for t in [t1, t2] {
+        let res = tls_connect(t, "m.test.example", &cert.der, vec![b"http/1.1".to_vec()]).await;
+        assert!(res.is_err(), "tunnel {t} must reject non-pierce TLS");
+    }
+
+    let s = stats(&server.control).await;
+    let entries = s["entry"].as_array().unwrap();
+    assert_eq!(entries.len(), 4, "{s}");
+    let role_of = |port: u16| -> String {
+        let addr = format!("127.0.0.1:{port}");
+        entries
+            .iter()
+            .find(|e| e["addr"] == addr.as_str())
+            .unwrap_or_else(|| panic!("entry {addr} missing: {s}"))["role"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(role_of(t1), "tunnel");
+    assert_eq!(role_of(t2), "tunnel");
+    assert_eq!(role_of(p1), "public");
+    assert_eq!(role_of(p2), "public");
+}
+
+#[tokio::test]
+async fn tunnel_and_public_addresses_hot_apply_add_and_remove() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("rolehot");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let local = format!("127.0.0.1:{}", backend.port);
+    let t1 = stable_port();
+    let t2 = stable_port();
+    let p1 = stable_port();
+    let p2 = stable_port();
+
+    let cfg_for = |tunnels: &[u16], publics: &[u16]| {
+        json!({
+            "tunnel_listen": tunnels.iter().map(|p| format!("127.0.0.1:{p}")).collect::<Vec<_>>(),
+            "public_listen": publics.iter().map(|p| format!("127.0.0.1:{p}")).collect::<Vec<_>>(),
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "clients": [
+                {"id":"home","token":"tok-h1"},
+                {"id":"home2","token":"tok-h2"}
+            ],
+            "tunnels": [
+                {"name":"w1","client_id":"home","mode":"http","domains":["h.test.example"],
+                 "path_prefix":"/","local":local,"enabled":true},
+                {"name":"w2","client_id":"home2","mode":"http","domains":["h2.test.example"],
+                 "path_prefix":"/","local":local,"enabled":true}
+            ]
+        })
+    };
+
+    apply(&server.control, cfg_for(&[t1], &[p1])).await;
+    let c1 = write_client_cfg(
+        &dir.path,
+        t1,
+        "home",
+        "tok-h1",
+        2,
+        &[("w1", "http", &local)],
+    );
+    let _c1 = spawn_client(&c1);
+    wait_online(&server.control, "home").await;
+    let (status, _, _) = plain_http(p1, "h.test.example", "/one").await;
+    assert_eq!(status, 200);
+
+    // Hot add one tunnel address and one public address.
+    apply(&server.control, cfg_for(&[t1, t2], &[p1, p2])).await;
+    let (status, _, body) = plain_http(p2, "h.test.example", "/added").await;
+    assert_eq!(status, 200, "{body}");
+    let c2 = write_client_cfg(
+        &dir.path,
+        t2,
+        "home2",
+        "tok-h2",
+        2,
+        &[("w2", "http", &local)],
+    );
+    let _c2 = spawn_client(&c2);
+    wait_online(&server.control, "home2").await;
+    let s = stats(&server.control).await;
+    let entries = s["entry"].as_array().unwrap();
+    assert_eq!(entries.len(), 4, "{s}");
+    assert!(entries.iter().all(|e| e["listening"] == true), "{s}");
+
+    // Hot remove the first tunnel and public addresses.
+    apply(&server.control, cfg_for(&[t2], &[p2])).await;
+    let s = stats(&server.control).await;
+    let entries = s["entry"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{s}");
+    // Sorted by role then addr: public p2 before tunnel t2.
+    assert_eq!(entries[0]["role"], "public", "{s}");
+    assert_eq!(entries[0]["addr"], format!("127.0.0.1:{p2}").as_str());
+    assert_eq!(entries[0]["listening"], true);
+    assert_eq!(entries[1]["role"], "tunnel", "{s}");
+    assert_eq!(entries[1]["addr"], format!("127.0.0.1:{t2}").as_str());
+    assert_eq!(entries[1]["listening"], true);
+
+    // Removed addresses stop listening; the retained ones keep serving.
+    for gone in [t1, p1] {
+        let deadline = tokio::time::Instant::now() + T;
+        loop {
+            match TcpStream::connect(("127.0.0.1", gone)).await {
+                Err(_) => break,
+                Ok(_) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "removed entry {gone} never stopped listening"
+                    );
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            }
+        }
+    }
+    let (status, _, body) = plain_http(p2, "h.test.example", "/after").await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn entry_bind_failure_is_best_effort_and_reported_in_snapshot() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("rolefail");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let local = format!("127.0.0.1:{}", backend.port);
+    let ok_tunnel = stable_port();
+    let ok_public = stable_port();
+    // Occupy an address so its public entry bind fails.
+    let occupied = loop {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        if l.local_addr().unwrap().port() != ok_tunnel
+            && l.local_addr().unwrap().port() != ok_public
+        {
+            break l;
+        }
+    };
+    let bad_public = occupied.local_addr().unwrap().port();
+    let bad_addr = format!("127.0.0.1:{bad_public}");
+    let ok_pub_addr = format!("127.0.0.1:{ok_public}");
+    let ok_tun_addr = format!("127.0.0.1:{ok_tunnel}");
+
+    let cfg = |bad: u16| {
+        json!({
+            "tunnel_listen": [ok_tun_addr.clone()],
+            "public_listen": [ok_pub_addr.clone(), format!("127.0.0.1:{bad}")],
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "clients": [{"id":"home","token":"tok-fail"}],
+            "tunnels": [{
+                "name":"web1","client_id":"home","mode":"http","domains":["f.test.example"],
+                "path_prefix":"/","local":local,"enabled":true
+            }]
+        })
+    };
+
+    // Apply must succeed even though one public address cannot bind.
+    let resp = apply(&server.control, cfg(bad_public)).await;
+    assert_eq!(resp["ok"], true, "{resp}");
+
+    let s = stats(&server.control).await;
+    let entries = s["entry"].as_array().unwrap();
+    assert_eq!(entries.len(), 3, "{s}");
+    let bad = entries
+        .iter()
+        .find(|e| e["addr"] == bad_addr.as_str())
+        .unwrap_or_else(|| panic!("failed entry missing from snapshot: {s}"));
+    assert_eq!(bad["role"], "public", "{s}");
+    assert_eq!(bad["listening"], false, "{s}");
+    assert!(
+        bad["error"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("bind_failed"),
+        "{s}"
+    );
+    let ok_pub = entries
+        .iter()
+        .find(|e| e["addr"] == ok_pub_addr.as_str())
+        .unwrap_or_else(|| panic!("healthy public entry missing: {s}"));
+    assert_eq!(ok_pub["role"], "public", "{s}");
+    assert_eq!(ok_pub["listening"], true, "{s}");
+    assert_eq!(ok_pub["error"], "", "{s}");
+    let ok_tun = entries
+        .iter()
+        .find(|e| e["addr"] == ok_tun_addr.as_str())
+        .unwrap_or_else(|| panic!("healthy tunnel entry missing: {s}"));
+    assert_eq!(ok_tun["role"], "tunnel", "{s}");
+    assert_eq!(ok_tun["listening"], true, "{s}");
+
+    // The healthy entries still accept a client and serve traffic.
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        ok_tunnel,
+        "home",
+        "tok-fail",
+        2,
+        &[("web1", "http", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+    let (status, _, body) = plain_http(ok_public, "f.test.example", "/ok").await;
+    assert_eq!(status, 200, "{body}");
+
+    // Once the port is free again the next apply binds it.
+    drop(occupied);
+    apply(&server.control, cfg(bad_public)).await;
+    let s = stats(&server.control).await;
+    let entries = s["entry"].as_array().unwrap();
+    let bad = entries
+        .iter()
+        .find(|e| e["addr"] == bad_addr.as_str())
+        .unwrap();
+    assert_eq!(bad["listening"], true, "{s}");
+    assert_eq!(bad["error"], "", "{s}");
+    let (status, _, _) = plain_http(bad_public, "f.test.example", "/ok2").await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn port_tunnels_cannot_claim_tunnel_or_public_entry_ports() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("roleports");
+    let server = start_server(&dir.path).await;
+    let tun = stable_port();
+    let pubp = stable_port();
+
+    let resp = apply(
+        &server.control,
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [format!("127.0.0.1:{pubp}")],
+            "clients": [{"id":"home","token":"tok-rp"}],
+            "tunnels": [
+                {"name":"claim-tunnel","client_id":"home","mode":"port",
+                 "bind_port": tun, "bind_addr":"127.0.0.1",
+                 "local":"127.0.0.1:22","enabled":true},
+                {"name":"claim-public","client_id":"home","mode":"port",
+                 "bind_port": pubp, "bind_addr":"127.0.0.1",
+                 "local":"127.0.0.1:22","enabled":true}
+            ]
+        }),
+    )
+    .await;
+    let port_errors = resp["port_errors"]
+        .as_object()
+        .expect("port_errors in response");
+    for name in ["claim-tunnel", "claim-public"] {
+        let err = port_errors
+            .get(name)
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("missing error for {name}: {resp}"));
+        assert!(
+            err.starts_with("port_reserved"),
+            "{name} should be rejected as reserved, got: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_public_listen_is_tunnel_only_and_apply_still_ok() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("nopub");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let local = format!("127.0.0.1:{}", backend.port);
+    let tun = stable_port();
+
+    let resp = apply(
+        &server.control,
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [],
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "clients": [{"id":"home","token":"tok-nopub"}],
+            "tunnels": [{
+                "name":"web1","client_id":"home","mode":"http","domains":["nopub.test.example"],
+                "path_prefix":"/","local":local,"enabled":true
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(resp["ok"], true, "{resp}");
+
+    let s = stats(&server.control).await;
+    let entries = s["entry"].as_array().expect("entry list");
+    assert_eq!(entries.len(), 1, "only the tunnel entry should exist: {s}");
+    assert_eq!(entries[0]["role"], "tunnel", "{s}");
+    assert_eq!(entries[0]["addr"], format!("127.0.0.1:{tun}").as_str());
+    assert_eq!(entries[0]["listening"], true, "{s}");
+    assert!(
+        !entries.iter().any(|e| e["role"] == "public"),
+        "no public entries expected: {s}"
+    );
+
+    // The tunnel client still connects on the pure-tunnel server.
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun,
+        "home",
+        "tok-nopub",
+        2,
+        &[("web1", "http", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+}
+
+#[tokio::test]
+async fn duplicate_address_in_both_lists_uses_tunnel_role() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("dupaddr");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let local = format!("127.0.0.1:{}", backend.port);
+    let shared = stable_port();
+
+    let resp = apply(
+        &server.control,
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{shared}")],
+            "public_listen": [format!("127.0.0.1:{shared}")],
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "clients": [{"id":"home","token":"tok-dup"}],
+            "tunnels": [{
+                "name":"web1","client_id":"home","mode":"http","domains":["dup.test.example"],
+                "path_prefix":"/","local":local,"enabled":true
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(resp["ok"], true, "{resp}");
+
+    let s = stats(&server.control).await;
+    let entries = s["entry"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "duplicate address must appear once: {s}");
+    assert_eq!(entries[0]["role"], "tunnel", "{s}");
+    assert_eq!(entries[0]["addr"], format!("127.0.0.1:{shared}").as_str());
+    assert_eq!(entries[0]["listening"], true, "{s}");
+
+    // The address behaves as a tunnel port: a plaintext client connects.
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        shared,
+        "home",
+        "tok-dup",
+        2,
+        &[("web1", "http", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
 }

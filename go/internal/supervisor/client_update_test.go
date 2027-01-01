@@ -174,16 +174,14 @@ func TestSupervisorApplyMergesAndClearsClientUpdate(t *testing.T) {
 	store.Request("home", testDirective())
 	provider := func() (ServerConfig, error) {
 		return ServerConfig{
-			GatewayListen: "0.0.0.0:8443", TunnelListen: "0.0.0.0:7000",
-			Clients: []ClientCred{{ID: "home", Token: "tok"}},
-			Tunnels: []TunnelCfg{},
+			TunnelListen: []string{"0.0.0.0:5000"},
+			Clients:      []ClientCred{{ID: "home", Token: "tok"}},
+			Tunnels:      []TunnelCfg{},
 		}, nil
 	}
 	s := New(Options{
 		DataDir:       t.TempDir(),
 		RustBin:       "unused",
-		GatewayListen: "0.0.0.0:8443",
-		TunnelListen:  "0.0.0.0:7000",
 		Provider:      provider,
 		ClientUpdates: store,
 		Logger:        logger,

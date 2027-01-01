@@ -283,7 +283,7 @@ func (s *Server) rejectReservedPort(w http.ResponseWriter, port int) bool {
 		return false
 	}
 	writeError(w, http.StatusBadRequest, "port_reserved",
-		fmt.Sprintf("bind_port %d 是已启用的入口端口（gateway/ingress 保留），port 模式不能占用", port))
+		fmt.Sprintf("bind_port %d 是入口地址或控制台端口（tunnel_listen/public_listen/listen 保留），port 模式不能占用", port))
 	return true
 }
 

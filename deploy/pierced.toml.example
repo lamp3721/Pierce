@@ -1,12 +1,16 @@
 # Pierce 服务端最小配置（其余运行参数在控制台「设置」里改）
-listen          = "0.0.0.0:8080"   # 控制台 + REST API
+listen          = "0.0.0.0:8080"   # 控制台 + REST API（管理面）
 data_dir        = "./data"          # SQLite、证书、JWT 密钥、控制口 socket
-rust_bin        = "./pierce-server"  # 数据面服务端二进制
-gateway_listen  = "0.0.0.0:8443"   # 公开网关端口（按 SNI/Host 路由）
-tunnel_listen   = "0.0.0.0:7000"   # 客户端接入端口（也可用 8443 + ALPN pierce/1）
-ingress_enabled     = true          # 域名分流入口开关：打开即自动占用 80/443 做域名分流
-ingress_http_listen = "0.0.0.0:80"   # 明文 HTTP 入口，按 Host（启用且留空时用默认 0.0.0.0:80）
-ingress_https_listen = "0.0.0.0:443" # HTTPS 入口，按 SNI（启用且留空时用默认 0.0.0.0:443）
+rust_bin        = "./pierce-server" # 数据面服务端二进制
+
+# 客户端接入口：只接受 Pierce 客户端（明文 pierce 帧，或 TLS + ALPN pierce/1）。
+# 默认只开 5000；客户端的 server 就填 <公网IP>:5000。
+tunnel_listen   = ["0.0.0.0:5000"]
+
+# 公网接入口：只接受浏览器/公网流量，按 Host/SNI 路由到隧道。
+# 不需要公网访问就留空：public_listen = []
+public_listen   = ["0.0.0.0:80", "0.0.0.0:443"]
+
 admin_user      = "admin"
 admin_password  = "admin123"        # 首次启动写入 SQLite，登录后请在控制台改密码
 web_dir         = "./web"           # 控制台静态产物

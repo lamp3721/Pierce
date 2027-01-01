@@ -38,52 +38,44 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	if heartbeat <= 0 {
 		heartbeat = 15
 	}
+	tunnelListen := config.NormalizeEntryList(cfg.TunnelListen)
+	if len(tunnelListen) == 0 {
+		tunnelListen = append([]string(nil), config.DefaultTunnelListen...)
+	}
+	publicListen := config.NormalizeEntryList(cfg.PublicListen)
 	defaults := store.RuntimeSettings{
-		GatewayListen:      cfg.GatewayListen,
-		TunnelListen:       cfg.TunnelListen,
-		IngressEnabled:     cfg.IngressEnabled,
-		IngressHTTPListen:  cfg.IngressHTTPListen,
-		IngressHTTPSListen: cfg.IngressHTTPSListen,
-		PoolTarget:         poolTarget,
-		PoolLow:            poolLow,
-		PoolMax:            poolMax,
-		HTTPIdlePerTunnel:  httpIdle,
-		PortRange:          cfg.PortRange,
-		HeartbeatSec:       heartbeat,
-	}
-	if defaults.GatewayListen == "" {
-		defaults.GatewayListen = "0.0.0.0:8443"
-	}
-	if defaults.TunnelListen == "" {
-		defaults.TunnelListen = "0.0.0.0:7000"
-	}
-	if defaults.IngressHTTPListen == "" {
-		defaults.IngressHTTPListen = config.DefaultIngressHTTPListen
-	}
-	if defaults.IngressHTTPSListen == "" {
-		defaults.IngressHTTPSListen = config.DefaultIngressHTTPSListen
+		TunnelListen:      tunnelListen,
+		PublicListen:      publicListen,
+		PoolTarget:        poolTarget,
+		PoolLow:           poolLow,
+		PoolMax:           poolMax,
+		HTTPIdlePerTunnel: httpIdle,
+		PortRange:         cfg.PortRange,
+		HeartbeatSec:      heartbeat,
 	}
 	rs, err := st.EffectiveSettings(defaults)
 	if err != nil {
 		return ServerConfig{}, fmt.Errorf("resolve settings: %w", err)
 	}
-	ingressHTTP, ingressHTTPS := config.ResolveIngressAddrs(rs.IngressEnabled, rs.IngressHTTPListen, rs.IngressHTTPSListen)
+	tunnelEntries := config.NormalizeEntryList(rs.TunnelListen)
+	if len(tunnelEntries) == 0 {
+		tunnelEntries = append([]string(nil), config.DefaultTunnelListen...)
+	}
+	publicEntries := config.NormalizeEntryList(rs.PublicListen)
 
 	sc := ServerConfig{
-		GatewayListen:      rs.GatewayListen,
-		TunnelListen:       rs.TunnelListen,
-		IngressHTTPListen:  ingressHTTP,
-		IngressHTTPSListen: ingressHTTPS,
-		PoolTarget:         rs.PoolTarget,
-		PoolLow:            rs.PoolLow,
-		PoolMax:            rs.PoolMax,
-		HTTPIdlePerTunnel:  rs.HTTPIdlePerTunnel,
-		PortRange:          rs.PortRange,
-		HeartbeatSec:       rs.HeartbeatSec,
-		DefaultCert:        nil,
-		Certs:              make([]CertConfig, 0),
-		Clients:            make([]ClientCred, 0),
-		Tunnels:            make([]TunnelCfg, 0),
+		TunnelListen:      tunnelEntries,
+		PublicListen:      publicEntries,
+		PoolTarget:        rs.PoolTarget,
+		PoolLow:           rs.PoolLow,
+		PoolMax:           rs.PoolMax,
+		HTTPIdlePerTunnel: rs.HTTPIdlePerTunnel,
+		PortRange:         rs.PortRange,
+		HeartbeatSec:      rs.HeartbeatSec,
+		DefaultCert:       nil,
+		Certs:             make([]CertConfig, 0),
+		Clients:           make([]ClientCred, 0),
+		Tunnels:           make([]TunnelCfg, 0),
 	}
 
 	certRecs, err := st.ListCerts()
