@@ -49,17 +49,21 @@ type LocalAsset struct {
 
 // LocalIndex is the result of scanning update_dir.
 type LocalIndex struct {
-	// targets maps target id -> (version -> assets). Only the newest version per
-	// target is kept, which is what a manifest advertises.
+	// byTarget maps target id -> the newest archive of each kind. Only the
+	// newest version per kind per target is kept, which is what a manifest
+	// advertises.
 	byTarget map[string]*localTarget
-	// version is the highest version found across all targets.
+	// version is the highest version found across all kinds and targets.
 	version string
+	// serverVersion / clientVersion are the highest versions found per kind;
+	// the two are independent (a release tag may ship an unchanged client).
+	serverVersion string
+	clientVersion string
 }
 
 type localTarget struct {
-	version string
-	server  *LocalAsset
-	client  *LocalAsset
+	server *LocalAsset
+	client *LocalAsset
 }
 
 // dirHashCache caches digests per absolute path. Keyed by name+size+mtime so a
@@ -108,12 +112,31 @@ func (i *LocalIndex) Empty() bool {
 	return i == nil || i.byTarget == nil || len(i.byTarget) == 0
 }
 
-// Version returns the highest version advertised by the index.
+// Version returns the highest version advertised by the index, across both
+// kinds and all targets.
 func (i *LocalIndex) Version() string {
 	if i == nil {
 		return ""
 	}
 	return i.version
+}
+
+// ServerVersion returns the highest pierce-server package version in the index
+// (empty when no server archive was found).
+func (i *LocalIndex) ServerVersion() string {
+	if i == nil {
+		return ""
+	}
+	return i.serverVersion
+}
+
+// ClientVersion returns the highest pierce-client package version in the index
+// (empty when no client archive was found).
+func (i *LocalIndex) ClientVersion() string {
+	if i == nil {
+		return ""
+	}
+	return i.clientVersion
 }
 
 // Client returns the client archive for targetID, if present.
@@ -205,23 +228,27 @@ func ScanLocal(dir string) (*LocalIndex, error) {
 		}
 		t, ok := idx.byTarget[targetID]
 		if !ok {
-			t = &localTarget{version: version}
+			t = &localTarget{}
 			idx.byTarget[targetID] = t
 		}
-		// Only the newest version per target is advertised.
-		if cmp := CompareVersions(version, t.version); cmp > 0 {
-			t.version = version
-			t.server = nil
-			t.client = nil
-		} else if cmp < 0 {
+		// Only the newest version per kind is advertised: server and client
+		// versions move independently, so they must not evict each other.
+		slot := &t.client
+		if kind == "server" {
+			slot = &t.server
+		}
+		if *slot != nil && CompareVersions(version, (*slot).Version) <= 0 {
 			continue
 		}
-		if kind == "client" {
-			t.client = asset
-		} else {
-			t.server = asset
+		*slot = asset
+		if kind == "server" {
+			if idx.serverVersion == "" || CompareVersions(version, idx.serverVersion) > 0 {
+				idx.serverVersion = version
+			}
+		} else if idx.clientVersion == "" || CompareVersions(version, idx.clientVersion) > 0 {
+			idx.clientVersion = version
 		}
-		if cmp := CompareVersions(version, idx.version); idx.version == "" || cmp > 0 {
+		if idx.version == "" || CompareVersions(version, idx.version) > 0 {
 			idx.version = version
 		}
 	}
@@ -298,14 +325,17 @@ func targetIDFromSuffix(suffix string) (string, bool) {
 
 // Manifest builds the contract §7.1 manifest from the local archives. baseURL is
 // the public root pierced is reachable at; downloads resolve to
-// <baseURL>/update/<name>.
+// <baseURL>/update/<name>. The two advertised versions are the highest local
+// server / client package versions, so a release that leaves the client
+// untouched keeps its previous client_version.
 func (i *LocalIndex) Manifest(baseURL string) *Manifest {
 	m := &Manifest{
-		Schema:  1,
-		Version: i.Version(),
-		URLBase: joinUpdateBase(baseURL),
-		Targets: make([]Target, 0, 4),
-		Notes:   "self-hosted release (update_dir)",
+		Schema:        2,
+		ServerVersion: i.ServerVersion(),
+		ClientVersion: i.ClientVersion(),
+		URLBase:       joinUpdateBase(baseURL),
+		Targets:       make([]Target, 0, 4),
+		Notes:         "self-hosted release (update_dir)",
 	}
 	for _, id := range i.TargetIDs() {
 		t := i.byTarget[id]

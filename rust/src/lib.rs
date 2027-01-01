@@ -20,15 +20,54 @@ pub mod client;
 pub mod client_update;
 pub mod client_webui;
 
-/// Version reported to the control plane (`StatsSnapshot.clients.*.version`),
-/// printed in the local WebUI, and compared against the release manifest by the
-/// self-update loop.
-///
-/// A release build injects the published tag (`PIERCE_VERSION=v1.4.0`) so the
-/// binary reports the version it was actually released as instead of the
-/// workspace crate version; without it this falls back to `Cargo.toml`, which
-/// keeps plain `cargo build` / `cargo test` working.
-pub const VERSION: &str = match option_env!("PIERCE_VERSION") {
+/// Server release version: `PIERCE_SERVER_VERSION` → legacy `PIERCE_VERSION`
+/// → workspace crate version. A release build injects the published tag so the
+/// binary reports the version it was actually released as.
+pub const SERVER_VERSION: &str = match option_env!("PIERCE_SERVER_VERSION") {
     Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
+    None => match option_env!("PIERCE_VERSION") {
+        Some(v) => v,
+        None => env!("CARGO_PKG_VERSION"),
+    },
 };
+
+/// Client release version: `PIERCE_CLIENT_VERSION` → legacy `PIERCE_VERSION`
+/// → workspace crate version. Reported to the control plane
+/// (`StatsSnapshot.clients.*.version`), shown in the local WebUI, and compared
+/// against the manifest's `client_version` by the self-update loop.
+pub const CLIENT_VERSION: &str = match option_env!("PIERCE_CLIENT_VERSION") {
+    Some(v) => v,
+    None => match option_env!("PIERCE_VERSION") {
+        Some(v) => v,
+        None => env!("CARGO_PKG_VERSION"),
+    },
+};
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn client_version_prefers_its_own_env_then_legacy_then_crate() {
+        // Compile-time fallback chain: PIERCE_CLIENT_VERSION first, then the
+        // legacy PIERCE_VERSION, then CARGO_PKG_VERSION.
+        match option_env!("PIERCE_CLIENT_VERSION") {
+            Some(v) => assert_eq!(CLIENT_VERSION, v, "PIERCE_CLIENT_VERSION wins"),
+            None => match option_env!("PIERCE_VERSION") {
+                Some(v) => assert_eq!(CLIENT_VERSION, v, "legacy PIERCE_VERSION"),
+                None => assert_eq!(CLIENT_VERSION, env!("CARGO_PKG_VERSION")),
+            },
+        }
+    }
+
+    #[test]
+    fn server_version_prefers_its_own_env_then_legacy_then_crate() {
+        match option_env!("PIERCE_SERVER_VERSION") {
+            Some(v) => assert_eq!(SERVER_VERSION, v, "PIERCE_SERVER_VERSION wins"),
+            None => match option_env!("PIERCE_VERSION") {
+                Some(v) => assert_eq!(SERVER_VERSION, v, "legacy PIERCE_VERSION"),
+                None => assert_eq!(SERVER_VERSION, env!("CARGO_PKG_VERSION")),
+            },
+        }
+    }
+}

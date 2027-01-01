@@ -451,7 +451,7 @@ async fn config_directive_is_acknowledged_over_stats_without_restarting() {
         .expect("spawn client");
     stack.wait_online().await;
 
-    let same = format!("v{}", pierce_core::VERSION);
+    let same = format!("v{}", pierce_core::CLIENT_VERSION);
     stack
         .apply(json!({
             "tunnel_listen": [format!("127.0.0.1:{}", stack.tunnel_port)],
@@ -478,7 +478,7 @@ async fn config_directive_is_acknowledged_over_stats_without_restarting() {
         let report = &st["clients"]["upd"]["update"];
         if report["state"] == "updated" {
             // The client names the release it really runs.
-            assert_eq!(report["target_version"], pierce_core::VERSION);
+            assert_eq!(report["target_version"], pierce_core::CLIENT_VERSION);
             break;
         }
         assert!(

@@ -8,15 +8,27 @@ import (
 	"strings"
 )
 
-// Manifest is the release manifest schema (v1) published with each release.
+// Manifest is the release manifest published with each release (schema 2).
+//
+// Schema 2 carries two independent versions: ServerVersion (the release tag,
+// used for pierce-server self-updates) and ClientVersion (used for client
+// update directives). Schema 1 manifests only had a single `version`; they are
+// still parsed and normalised into both fields, so callers never have to look
+// at Schema themselves.
 type Manifest struct {
-	Schema       int      `json:"schema"`
-	Version      string   `json:"version"`
-	PublishedAt  string   `json:"published_at"`
-	MinSupported string   `json:"min_supported"`
-	Notes        string   `json:"notes"`
-	URLBase      string   `json:"url_base"`
-	Targets      []Target `json:"targets"`
+	Schema        int      `json:"schema"`
+	ServerVersion string   `json:"server_version,omitempty"`
+	ClientVersion string   `json:"client_version,omitempty"`
+	PublishedAt   string   `json:"published_at"`
+	MinSupported  string   `json:"min_supported"`
+	Notes         string   `json:"notes"`
+	URLBase       string   `json:"url_base"`
+	Targets       []Target `json:"targets"`
+
+	// Version is the schema 1 single version field. It is only decoded from
+	// legacy manifests and encoded by legacy-shaped fixtures; ParseManifest
+	// copies it into ServerVersion/ClientVersion.
+	Version string `json:"version,omitempty"`
 }
 
 // Target is one platform entry in the manifest.
@@ -45,17 +57,32 @@ type DockerTarget struct {
 	Tag         string `json:"tag"`
 }
 
-// ParseManifest decodes and validates the manifest envelope.
+// ParseManifest decodes and validates the manifest envelope. Both schema 2
+// (server_version + client_version) and legacy schema 1 (single version, which
+// fills both) are accepted; the result always carries both versions.
 func ParseManifest(data []byte) (*Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("decode manifest: %w", err)
 	}
-	if m.Schema != 1 {
+	switch m.Schema {
+	case 1:
+		v := strings.TrimSpace(m.Version)
+		if v == "" {
+			return nil, fmt.Errorf("manifest version is empty")
+		}
+		m.ServerVersion, m.ClientVersion = v, v
+	case 2:
+		m.ServerVersion = strings.TrimSpace(m.ServerVersion)
+		m.ClientVersion = strings.TrimSpace(m.ClientVersion)
+		if m.ServerVersion == "" {
+			return nil, fmt.Errorf("manifest server_version is empty")
+		}
+		if m.ClientVersion == "" {
+			return nil, fmt.Errorf("manifest client_version is empty")
+		}
+	default:
 		return nil, fmt.Errorf("unsupported manifest schema %d", m.Schema)
-	}
-	if strings.TrimSpace(m.Version) == "" {
-		return nil, fmt.Errorf("manifest version is empty")
 	}
 	if strings.TrimSpace(m.URLBase) == "" {
 		return nil, fmt.Errorf("manifest url_base is empty")

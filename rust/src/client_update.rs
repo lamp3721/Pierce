@@ -1,7 +1,7 @@
 //! Self-update for `pierce-client` (v1.4).
 //!
 //! The client pulls a version manifest over HTTPS on a schedule, compares it
-//! with its own [`crate::VERSION`], and — when a newer release is published —
+//! with its own [`crate::CLIENT_VERSION`], and — when a newer release is published —
 //! downloads, verifies and atomically replaces its own executable, then
 //! restarts itself in place. Nothing here touches the data plane: the loop
 //! runs as an independent background task.
@@ -10,23 +10,27 @@
 //!
 //! ```json
 //! {
-//!   "schema": 1,
-//!   "version": "v1.0.0",
+//!   "schema": 2,
+//!   "server_version": "v2.4.0",
+//!   "client_version": "v2.4.0",
 //!   "published_at": "2027-01-01T00:00:00Z",
 //!   "min_supported": "v0.1.0",
 //!   "notes": "one line",
-//!   "url_base": "https://github.com/lamp3721/Pierce/releases/download/v1.0.0",
+//!   "url_base": "https://github.com/lamp3721/Pierce/releases/download/v2.4.0",
 //!   "targets": [
 //!     {
 //!       "id": "linux-x86_64",
 //!       "server": { "name": "...", "sha256": "<hex>", "size": 0 },
 //!       "pierced": { "name": "...", "sha256": "<hex>", "size": 0 },
 //!       "client": { "name": "...", "sha256": "<hex>", "size": 0 },
-//!       "docker": { "server_image": "...", "client_image": "...", "tag": "v1.0.0" }
+//!       "docker": { "server_image": "...", "client_image": "...", "tag": "v2.4.0" }
 //!     }
 //!   ]
 //! }
 //! ```
+//!
+//! Schema 1 (`"version": "vX.Y.Z"`) is still accepted for old manifests and
+//! rollbacks; it fills both `server_version` and `client_version`.
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -47,10 +51,13 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
 use crate::proto::ClientUpdateDirective;
-use crate::VERSION;
+use crate::CLIENT_VERSION;
 
-/// Schema version this client understands.
-pub const MANIFEST_SCHEMA: u32 = 1;
+/// Newest manifest schema this client understands (schema 1 is still accepted
+/// for old manifests / rollbacks: it names a single `version`).
+pub const MANIFEST_SCHEMA: u32 = 2;
+/// Legacy manifest schema: `version` is both server and client version.
+const MANIFEST_SCHEMA_V1: u32 = 1;
 /// How long the freshly spawned replacement process gets to prove it started
 /// before the current process treats the restart as failed.
 const RESTART_GRACE: Duration = Duration::from_secs(5);
@@ -64,7 +71,17 @@ const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
 #[derive(Debug, Clone, Deserialize)]
 pub struct Manifest {
     pub schema: u32,
+    /// Internal, normalized release version. For schema 1 it is the original
+    /// `version`; for schema 2 it mirrors `client_version` (the client only
+    /// updates itself, the server release is informational here).
+    #[serde(default)]
     pub version: String,
+    /// Schema 2: server release tag (required when `schema == 2`).
+    #[serde(default)]
+    pub server_version: String,
+    /// Schema 2: client release tag (required when `schema == 2`).
+    #[serde(default)]
+    pub client_version: String,
     #[serde(default)]
     pub published_at: String,
     #[serde(default)]
@@ -157,17 +174,36 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
-/// Parse a manifest document and reject a schema this client cannot read.
+/// Parse a manifest document, accept schema 1 or 2, and normalize the version
+/// fields the client compares against.
+///
+/// * schema 1: `server_version = client_version = version` (old manifests and
+///   rollbacks keep working);
+/// * schema 2: `server_version` and `client_version` are both required;
+/// * anything else: error.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
-    let manifest: Manifest = serde_json::from_slice(bytes).context("parse version manifest")?;
-    if manifest.schema != MANIFEST_SCHEMA {
-        bail!(
-            "manifest schema {} unsupported (expected {MANIFEST_SCHEMA})",
-            manifest.schema
-        );
-    }
-    if manifest.version.trim().is_empty() {
-        bail!("manifest has no version");
+    let mut manifest: Manifest = serde_json::from_slice(bytes).context("parse version manifest")?;
+    match manifest.schema {
+        MANIFEST_SCHEMA_V1 => {
+            if manifest.version.trim().is_empty() {
+                bail!("manifest has no version");
+            }
+            manifest.server_version = manifest.version.clone();
+            manifest.client_version = manifest.version.clone();
+        }
+        MANIFEST_SCHEMA => {
+            if manifest.server_version.trim().is_empty() {
+                bail!("manifest has no server_version");
+            }
+            if manifest.client_version.trim().is_empty() {
+                bail!("manifest has no client_version");
+            }
+            // Downstream bookkeeping (status/skip/rollback) tracks the client.
+            manifest.version = manifest.client_version.clone();
+        }
+        other => bail!(
+            "manifest schema {other} unsupported (expected {MANIFEST_SCHEMA_V1} or {MANIFEST_SCHEMA})"
+        ),
     }
     Ok(manifest)
 }
@@ -426,7 +462,7 @@ impl UpdateStatus {
     pub fn new() -> Self {
         Self {
             state: UpdateState::Idle,
-            current_version: VERSION.to_string(),
+            current_version: CLIENT_VERSION.to_string(),
             latest_version: None,
             last_error: None,
             last_updated_at: None,
@@ -476,7 +512,7 @@ pub fn load_status(config_path: &Path) -> Option<UpdateStatus> {
     let mut st: UpdateStatus = serde_json::from_str(&text).ok()?;
     // The running binary is the truth: a state file written by the process this
     // one just replaced still names the old version.
-    st.current_version = VERSION.to_string();
+    st.current_version = CLIENT_VERSION.to_string();
     Some(st)
 }
 
@@ -705,13 +741,13 @@ pub async fn update_once(
         .unwrap_or_else(|e| e.into_inner())
         .skipped_version
         .clone();
-    if skipped.as_deref() == Some(manifest.version.as_str()) {
+    if skipped.as_deref() == Some(manifest.client_version.as_str()) {
         runner.with_status(|s| {
-            s.latest_version = Some(manifest.version.clone());
+            s.latest_version = Some(manifest.client_version.clone());
             s.set_state(UpdateState::RolledBack);
             s.last_error = Some(format!(
                 "{} was rolled back earlier; waiting for a different release",
-                manifest.version
+                manifest.client_version
             ));
         });
         runner.persist(
@@ -721,18 +757,18 @@ pub async fn update_once(
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
         );
-        tracing::warn!(version = %manifest.version, "skipping a release that failed before");
+        tracing::warn!(client_version = %manifest.client_version, "skipping a release that failed before");
         return Ok(None);
     }
 
-    if !is_newer(&manifest.version, VERSION) {
+    if !is_newer(&manifest.client_version, CLIENT_VERSION) {
         tracing::info!(
-            version = %manifest.version,
-            current = VERSION,
+            client_version = %manifest.client_version,
+            current = CLIENT_VERSION,
             "no update needed"
         );
         runner.with_status(|s| {
-            s.latest_version = Some(manifest.version.clone());
+            s.latest_version = Some(manifest.client_version.clone());
             s.last_error = None;
             s.set_state(UpdateState::Idle);
         });
@@ -747,7 +783,7 @@ pub async fn update_once(
     }
 
     runner.with_status(|s| {
-        s.latest_version = Some(manifest.version.clone());
+        s.latest_version = Some(manifest.client_version.clone());
         s.set_state(UpdateState::Updating);
     });
     runner.persist(
@@ -763,13 +799,13 @@ pub async fn update_once(
         manifest.url_base.trim_end_matches('/'),
         artifact.name
     );
-    tracing::info!(version = %manifest.version, url = %url, "downloading update");
+    tracing::info!(client_version = %manifest.client_version, url = %url, "downloading update");
     let data = download(&url, timeout).await?;
     apply_archive(&runner.exe, &data, artifact, keep_backups)?;
-    tracing::info!(version = %manifest.version, "binary replaced; restarting");
+    tracing::info!(client_version = %manifest.client_version, "binary replaced; restarting");
 
     runner.with_status(|s| {
-        s.latest_version = Some(manifest.version.clone());
+        s.latest_version = Some(manifest.client_version.clone());
     });
     runner.persist(
         &runner
@@ -778,7 +814,7 @@ pub async fn update_once(
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
     );
-    Ok(Some(manifest.version))
+    Ok(Some(manifest.client_version))
 }
 
 /// Spawn the replacement process and wait for it to prove it started.
@@ -1200,11 +1236,64 @@ mod tests {
       ]
     }"#;
 
+    const MANIFEST_JSON_V2: &str = r#"{
+      "schema": 2,
+      "server_version": "v2.4.0",
+      "client_version": "v2.5.1",
+      "published_at": "2027-01-01T00:00:00Z",
+      "min_supported": "v0.1.0",
+      "notes": "test",
+      "url_base": "https://example.test/releases/download/v2.4.0",
+      "targets": [
+        {
+          "id": "linux-x86_64",
+          "server": {"name": "s.tar.gz", "sha256": "aa", "size": 1},
+          "client": {"name": "c.tar.gz", "sha256": "cc", "size": 3},
+          "docker": {"server_image": "i/s", "client_image": "i/c", "tag": "v2.4.0"}
+        }
+      ]
+    }"#;
+
+    #[test]
+    fn schema1_manifest_fills_both_versions_from_the_legacy_field() {
+        let m = parse_manifest(MANIFEST_JSON.as_bytes()).expect("manifest must parse");
+        assert_eq!(m.schema, 1);
+        assert_eq!(m.server_version, "v1.2.3");
+        assert_eq!(m.client_version, "v1.2.3");
+        assert_eq!(m.version, "v1.2.3");
+    }
+
+    #[test]
+    fn schema2_manifest_reads_server_and_client_versions() {
+        let m = parse_manifest(MANIFEST_JSON_V2.as_bytes()).expect("schema 2 must parse");
+        assert_eq!(m.schema, 2);
+        assert_eq!(m.server_version, "v2.4.0");
+        assert_eq!(m.client_version, "v2.5.1");
+        // Internally normalized to the client release.
+        assert_eq!(m.version, "v2.5.1");
+        let t = select_target(&m, "linux-x86_64").unwrap();
+        assert_eq!(t.client.as_ref().unwrap().name, "c.tar.gz");
+    }
+
+    #[test]
+    fn schema2_manifest_rejects_missing_versions() {
+        let no_client =
+            MANIFEST_JSON_V2.replace("\"client_version\": \"v2.5.1\"", "\"client_version\": \"\"");
+        let err = parse_manifest(no_client.as_bytes()).expect_err("missing client_version");
+        assert!(err.to_string().contains("no client_version"), "{err}");
+
+        let no_server =
+            MANIFEST_JSON_V2.replace("\"server_version\": \"v2.4.0\"", "\"server_version\": \"\"");
+        let err = parse_manifest(no_server.as_bytes()).expect_err("missing server_version");
+        assert!(err.to_string().contains("no server_version"), "{err}");
+    }
+
     #[test]
     fn manifest_parses_and_selects_the_host_target() {
         let m = parse_manifest(MANIFEST_JSON.as_bytes()).expect("manifest must parse");
         assert_eq!(m.schema, 1);
         assert_eq!(m.version, "v1.2.3");
+        assert_eq!(m.client_version, "v1.2.3");
         assert_eq!(m.url_base, "https://example.test/releases/download/v1.2.3");
         let t = select_target(&m, "linux-x86_64").expect("target present");
         assert_eq!(t.client.as_ref().unwrap().name, "c.tar.gz");
@@ -1238,23 +1327,35 @@ mod tests {
         assert!(!is_newer("garbage", "1.2.3"), "unparseable never wins");
     }
 
-    /// The update loop compares the manifest against [`VERSION`], so a release
-    /// build that injects `PIERCE_VERSION` must not keep "upgrading" to the
-    /// release it already runs (the v1.4.0 bug: `0.1.0` vs `v1.4.0` always
-    /// looked newer, so the client replaced and restarted itself every cycle).
+    /// The update loop compares the manifest against [`CLIENT_VERSION`], so a
+    /// release build that injects `PIERCE_CLIENT_VERSION` / legacy
+    /// `PIERCE_VERSION` must not keep "upgrading" to the release it already
+    /// runs (the v1.4.0 bug: `0.1.0` vs `v1.4.0` always looked newer).
     #[test]
     fn version_compares_against_the_injected_version() {
-        match option_env!("PIERCE_VERSION") {
-            Some(v) => assert_eq!(VERSION, v, "a release build reports its tag"),
-            None => assert_eq!(VERSION, env!("CARGO_PKG_VERSION")),
+        match option_env!("PIERCE_CLIENT_VERSION") {
+            Some(v) => assert_eq!(CLIENT_VERSION, v, "PIERCE_CLIENT_VERSION wins"),
+            None => match option_env!("PIERCE_VERSION") {
+                Some(v) => assert_eq!(CLIENT_VERSION, v, "legacy PIERCE_VERSION"),
+                None => assert_eq!(CLIENT_VERSION, env!("CARGO_PKG_VERSION")),
+            },
         }
-        assert!(is_newer("v99.0.0", VERSION), "newer release still wins");
-        assert!(!is_newer(VERSION, VERSION), "never newer than itself");
-        let same = format!("v{}", VERSION.trim_start_matches('v'));
-        assert!(!is_newer(&same, VERSION), "same tag with or without 'v'");
-        if is_newer(VERSION, "v0.0.1") {
+        assert!(
+            is_newer("v99.0.0", CLIENT_VERSION),
+            "newer release still wins"
+        );
+        assert!(
+            !is_newer(CLIENT_VERSION, CLIENT_VERSION),
+            "never newer than itself"
+        );
+        let same = format!("v{}", CLIENT_VERSION.trim_start_matches('v'));
+        assert!(
+            !is_newer(&same, CLIENT_VERSION),
+            "same tag with or without 'v'"
+        );
+        if is_newer(CLIENT_VERSION, "v0.0.1") {
             assert!(
-                !is_newer("v0.0.1", VERSION),
+                !is_newer("v0.0.1", CLIENT_VERSION),
                 "an older release must not downgrade"
             );
         }
@@ -1364,7 +1465,7 @@ mod tests {
 
         let mut st = UpdateStatus::new();
         assert_eq!(st.state, UpdateState::Idle);
-        assert_eq!(st.current_version, VERSION);
+        assert_eq!(st.current_version, CLIENT_VERSION);
         assert_eq!(st.state.as_str(), "idle");
         assert!(st.last_updated_at.is_none());
 
@@ -1466,11 +1567,14 @@ mod tests {
     #[test]
     fn directive_version_gating_only_moves_forward() {
         // The gate the data plane uses before queueing a directive.
-        assert!(!is_newer(&format!("v{VERSION}"), VERSION), "same version");
         assert!(
-            !is_newer("v0.0.1", VERSION),
+            !is_newer(&format!("v{CLIENT_VERSION}"), CLIENT_VERSION),
+            "same version"
+        );
+        assert!(
+            !is_newer("v0.0.1", CLIENT_VERSION),
             "an older release never installs"
         );
-        assert!(is_newer("v99.0.0", VERSION), "a newer release does");
+        assert!(is_newer("v99.0.0", CLIENT_VERSION), "a newer release does");
     }
 }

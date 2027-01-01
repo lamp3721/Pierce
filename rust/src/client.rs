@@ -33,7 +33,7 @@ use crate::proto::{
 use crate::proto::{ClientUpdateDirective, ClientUpdateReport};
 use crate::relay::relay;
 use crate::util::{now_ms, rand_u64};
-use crate::VERSION;
+use crate::CLIENT_VERSION;
 
 /// Local dial timeout after `ATTACH` (§1.2.B).
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -536,16 +536,16 @@ impl State {
             tracing::warn!(version = %d.version, "update directive received but no updater in this run");
             return;
         };
-        if !is_newer(&d.version, VERSION) {
+        if !is_newer(&d.version, CLIENT_VERSION) {
             tracing::info!(
                 version = %d.version,
-                current = VERSION,
+                current = CLIENT_VERSION,
                 "update directive ignored: already at this version"
             );
             if let Ok(mut st) = h.status.write() {
                 // Report the release that actually runs: the order is already
                 // satisfied by this binary (same or older).
-                st.latest_version = Some(VERSION.to_string());
+                st.latest_version = Some(CLIENT_VERSION.to_string());
                 st.last_error = None;
                 st.set_state(UpdateState::Updated);
             }
@@ -686,7 +686,7 @@ impl State {
                 // status file left by a hand-swapped install must not make the
                 // console believe this client is on that release.
                 let t = target?;
-                if !same_version(&t, VERSION) {
+                if !same_version(&t, CLIENT_VERSION) {
                     return None;
                 }
                 Some(ClientUpdateReport::new("updated", Some(t)))
@@ -713,7 +713,7 @@ impl State {
             token: self.cfg.token.clone(),
             role: role.to_string(),
             work_conns: 0,
-            client_version: VERSION.to_string(),
+            client_version: CLIENT_VERSION.to_string(),
             tunnel: if role == "work" {
                 self.direct_tunnel()
             } else {
@@ -1780,7 +1780,7 @@ token = \"secret\"
             "do not claim a version this binary is not running"
         );
 
-        let running = format!("v{VERSION}");
+        let running = format!("v{CLIENT_VERSION}");
         h.status.write().unwrap().latest_version = Some(running.clone());
         let r = st.stats_payload().update.expect("success is reported");
         assert_eq!(r.state, "updated");
@@ -1792,7 +1792,7 @@ token = \"secret\"
         let (h, mut rx) = update_handle();
         let st = state_with_update(h.clone());
 
-        let same = format!("v{VERSION}");
+        let same = format!("v{CLIENT_VERSION}");
         st.apply_update_directive(directive(&same));
         assert!(
             rx.try_recv().is_err(),
@@ -1800,7 +1800,7 @@ token = \"secret\"
         );
         let r = st.stats_payload().update.expect("acknowledged over STATS");
         assert_eq!(r.state, "updated");
-        assert_eq!(r.target_version.as_deref(), Some(VERSION));
+        assert_eq!(r.target_version.as_deref(), Some(CLIENT_VERSION));
 
         // An older order is acknowledged the same way, and still installs nothing.
         st.apply_update_directive(directive("v0.0.1"));
@@ -1809,7 +1809,7 @@ token = \"secret\"
         assert_eq!(r.state, "updated");
         assert_eq!(
             r.target_version.as_deref(),
-            Some(VERSION),
+            Some(CLIENT_VERSION),
             "the console is told which release is really running"
         );
     }

@@ -58,11 +58,15 @@ type Status struct {
 	State          string `json:"state"`
 	CurrentVersion string `json:"current_version"`
 	LatestVersion  string `json:"latest_version"`
-	LastCheckedAt  int64  `json:"last_checked_at"`
-	LastUpdatedAt  int64  `json:"last_updated_at"`
-	LastError      string `json:"last_error"`
-	Note           string `json:"note"`
-	CheckURL       string `json:"check_url"`
+	// LatestClientVersion is the newest client package that can be pushed right
+	// now (local update_dir, or the remote manifest's client_version); empty
+	// when no client package is known.
+	LatestClientVersion string `json:"latest_client_version"`
+	LastCheckedAt       int64  `json:"last_checked_at"`
+	LastUpdatedAt       int64  `json:"last_updated_at"`
+	LastError           string `json:"last_error"`
+	Note                string `json:"note"`
+	CheckURL            string `json:"check_url"`
 }
 
 // DefaultStatus returns the status used when no updater is attached.
@@ -375,20 +379,27 @@ func (u *Updater) hasLocalServer() bool {
 
 // localServerManifest builds a release manifest from update_dir when it carries
 // a pierce-server archive for this target. ok=false means "nothing local, use
-// update_url"; a non-nil error is only for a real scan failure.
-func (u *Updater) localServerManifest() (*Manifest, bool, error) {
+// update_url"; a non-nil error is only for a real scan failure. The index is
+// returned even when no server package exists, so the caller can still report
+// the newest pushable client version.
+func (u *Updater) localServerManifest() (*Manifest, *LocalIndex, bool, error) {
 	dir := u.UpdateDir()
 	if dir == "" {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	index, err := ScanLocal(dir)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
-	if _, ok := index.Server(u.opts.TargetID); !ok {
-		return nil, false, nil
+	srv, ok := index.Server(u.opts.TargetID)
+	if !ok {
+		return nil, index, false, nil
 	}
-	return index.Manifest("file://" + filepath.ToSlash(dir)), true, nil
+	m := index.Manifest("file://" + filepath.ToSlash(dir))
+	// The manifest advertises the newest server package across all targets; a
+	// self-update must compare against this target's archive.
+	m.ServerVersion = srv.Version
+	return m, index, true, nil
 }
 
 // CheckOnce performs one manifest check and, if a newer target exists,
@@ -398,7 +409,7 @@ func (u *Updater) localServerManifest() (*Manifest, bool, error) {
 // is installed straight off disk with no HTTP at all. Only when nothing local
 // is found does it fetch the release manifest from update_url.
 func (u *Updater) CheckOnce(ctx context.Context) {
-	localManifest, hasLocal, localErr := u.localServerManifest()
+	localManifest, localIndex, hasLocal, localErr := u.localServerManifest()
 	if localErr != nil {
 		u.log.Warn("scan update_dir for server package failed", "dir", u.UpdateDir(), "err", localErr)
 	}
@@ -407,6 +418,7 @@ func (u *Updater) CheckOnce(ctx context.Context) {
 			s.State = StateIdle
 			s.CheckURL = ""
 			s.LastError = ""
+			s.LatestClientVersion = ""
 			s.Note = "auto-update disabled (no update_url and no local server package)"
 		})
 		return
@@ -447,14 +459,28 @@ func (u *Updater) CheckOnce(ctx context.Context) {
 		}
 	}
 
+	// The pushable client version is independent of the server version: prefer
+	// what update_dir actually holds, otherwise take the manifest's
+	// client_version. It is reported even when no server update is due.
+	latestClient := ""
+	if localIndex != nil {
+		latestClient = localIndex.ClientVersion()
+	}
+	if latestClient == "" {
+		latestClient = manifest.ClientVersion
+	}
+	u.updateStatus(func(s *Status) {
+		s.LatestClientVersion = latestClient
+	})
+
 	target, ok := FindTarget(manifest, u.opts.TargetID)
 	if !ok {
-		msg := fmt.Sprintf("target %q not found in manifest %s", u.opts.TargetID, manifest.Version)
-		u.log.Warn("update target not found", "target", u.opts.TargetID, "version", manifest.Version)
+		msg := fmt.Sprintf("target %q not found in manifest %s", u.opts.TargetID, manifest.ServerVersion)
+		u.log.Warn("update target not found", "target", u.opts.TargetID, "version", manifest.ServerVersion)
 		u.failStreak++
 		u.updateStatus(func(s *Status) {
 			s.State = StateFailed
-			s.LatestVersion = manifest.Version
+			s.LatestVersion = manifest.ServerVersion
 			s.LastCheckedAt = time.Now().Unix()
 			s.LastError = msg
 			s.Note = manifest.Notes
@@ -466,13 +492,13 @@ func (u *Updater) CheckOnce(ctx context.Context) {
 	if curVer == "" {
 		curVer = u.opts.CurrentVersion
 	}
-	cmp := CompareVersions(manifest.Version, curVer)
+	cmp := CompareVersions(manifest.ServerVersion, curVer)
 	switch {
 	case cmp == 0:
 		u.failStreak = 0
 		u.updateStatus(func(s *Status) {
 			s.State = StateIdle
-			s.LatestVersion = manifest.Version
+			s.LatestVersion = manifest.ServerVersion
 			s.LastCheckedAt = time.Now().Unix()
 			s.LastError = ""
 			s.Note = manifest.Notes
@@ -481,11 +507,11 @@ func (u *Updater) CheckOnce(ctx context.Context) {
 		return
 	case cmp < 0:
 		u.failStreak = 0
-		msg := fmt.Sprintf("%s version %s is behind current %s", sourceLabel(checkURL), manifest.Version, curVer)
-		u.log.Warn("清单版本落后，不执行更新", "manifest_version", manifest.Version, "current_version", curVer)
+		msg := fmt.Sprintf("%s version %s is behind current %s", sourceLabel(checkURL), manifest.ServerVersion, curVer)
+		u.log.Warn("清单版本落后，不执行更新", "manifest_version", manifest.ServerVersion, "current_version", curVer)
 		u.updateStatus(func(s *Status) {
 			s.State = StateIdle
-			s.LatestVersion = manifest.Version
+			s.LatestVersion = manifest.ServerVersion
 			s.LastCheckedAt = time.Now().Unix()
 			s.LastError = ""
 			s.Note = msg
@@ -495,12 +521,12 @@ func (u *Updater) CheckOnce(ctx context.Context) {
 
 	u.updateStatus(func(s *Status) {
 		s.State = StateUpdating
-		s.LatestVersion = manifest.Version
+		s.LatestVersion = manifest.ServerVersion
 		s.LastCheckedAt = time.Now().Unix()
 		s.LastError = ""
 		s.Note = manifest.Notes
 	})
-	u.log.Info("new version available", "current", curVer, "latest", manifest.Version, "source", checkURL)
+	u.log.Info("new version available", "current", curVer, "latest", manifest.ServerVersion, "source", checkURL)
 	u.updateServer(ctx, manifest, target, curVer, localDir)
 }
 
@@ -514,15 +540,15 @@ func sourceLabel(checkURL string) string {
 
 func (u *Updater) updateServer(ctx context.Context, manifest *Manifest, target *Target, oldVersion, localDir string) {
 	if u.opts.Supervisor == nil {
-		u.failUpdate(manifest.Version, errors.New("supervisor is not configured"))
+		u.failUpdate(manifest.ServerVersion, errors.New("supervisor is not configured"))
 		return
 	}
 	if u.opts.BinaryPath == "" {
-		u.failUpdate(manifest.Version, errors.New("binary path is empty"))
+		u.failUpdate(manifest.ServerVersion, errors.New("binary path is empty"))
 		return
 	}
 	if target.Server == nil || strings.TrimSpace(target.Server.Name) == "" || strings.TrimSpace(target.Server.SHA256) == "" {
-		u.failUpdate(manifest.Version, fmt.Errorf("manifest target %q has no server asset", u.opts.TargetID))
+		u.failUpdate(manifest.ServerVersion, fmt.Errorf("manifest target %q has no server asset", u.opts.TargetID))
 		return
 	}
 
@@ -558,7 +584,7 @@ func (u *Updater) updateServer(ctx context.Context, manifest *Manifest, target *
 		if u.failStreak >= 2 {
 			u.log.Warn("连续失败 2 次，本次周期放弃，等待下一周期", "err", lastErr)
 		}
-		u.failUpdate(manifest.Version, lastErr)
+		u.failUpdate(manifest.ServerVersion, lastErr)
 		return
 	}
 
@@ -570,25 +596,25 @@ func (u *Updater) updateServer(ctx context.Context, manifest *Manifest, target *
 		now := time.Now().Unix()
 		elapsed := time.Since(start).Round(time.Millisecond)
 		u.failStreak = 0
-		note := fmt.Sprintf("updated %s -> %s in %s", oldVersion, manifest.Version, elapsed)
+		note := fmt.Sprintf("updated %s -> %s in %s", oldVersion, manifest.ServerVersion, elapsed)
 		if strings.TrimSpace(manifest.Notes) != "" {
 			note += "; " + strings.TrimSpace(manifest.Notes)
 		}
 		u.updateStatus(func(s *Status) {
 			s.State = StateUpdated
-			s.CurrentVersion = manifest.Version
-			s.LatestVersion = manifest.Version
+			s.CurrentVersion = manifest.ServerVersion
+			s.LatestVersion = manifest.ServerVersion
 			s.LastCheckedAt = now
 			s.LastUpdatedAt = now
 			s.LastError = ""
 			s.Note = note
 		})
-		u.log.Info("pierce-server updated", "from", oldVersion, "to", manifest.Version, "elapsed", elapsed.String())
+		u.log.Info("pierce-server updated", "from", oldVersion, "to", manifest.ServerVersion, "elapsed", elapsed.String())
 		return
 	}
 
 	u.log.Warn("new pierce-server failed health check, rolling back", "err", restartErr)
-	if err := u.rollback(backupPath, manifest.Version, oldVersion, restartErr); err != nil {
+	if err := u.rollback(backupPath, manifest.ServerVersion, oldVersion, restartErr); err != nil {
 		u.failStreak++
 		msg := fmt.Sprintf("rollback failed: %v (new health check: %v)", err, restartErr)
 		if u.failStreak >= 2 {
@@ -597,7 +623,7 @@ func (u *Updater) updateServer(ctx context.Context, manifest *Manifest, target *
 		u.updateStatus(func(s *Status) {
 			s.State = StateFailed
 			s.CurrentVersion = oldVersion
-			s.LatestVersion = manifest.Version
+			s.LatestVersion = manifest.ServerVersion
 			s.LastCheckedAt = time.Now().Unix()
 			s.LastUpdatedAt = time.Now().Unix()
 			s.LastError = msg
@@ -612,7 +638,7 @@ func (u *Updater) updateServer(ctx context.Context, manifest *Manifest, target *
 	u.updateStatus(func(s *Status) {
 		s.State = StateRolledBack
 		s.CurrentVersion = oldVersion
-		s.LatestVersion = manifest.Version
+		s.LatestVersion = manifest.ServerVersion
 		s.LastCheckedAt = now
 		s.LastUpdatedAt = now
 		s.LastError = msg

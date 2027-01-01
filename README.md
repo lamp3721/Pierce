@@ -49,13 +49,14 @@
 
 ### 自动更新（v1.4 / v1.5）
 
+- **双版本号**：服务端版本 = 发布 tag（`v*`，驱动 `pierce-server` 自更新）；客户端版本 = `go/internal/version.ClientVersion`（只有客户端代码变化才 bump，驱动客户端下发指令）。清单为 schema 2（`server_version` / `client_version`），两条升级路径各看自己的字段；`/api/version` 的 `current_version` 是服务端版本，`latest_client_version` 是当前可下发的客户端版本。
 - **服务端**：`pierced` 定时检查更新，**优先用 `update_dir` 里的 `pierce-server-<版本>-<target>.tar.gz`（直接读磁盘，离线可用）**，没有才拉 release 的 `manifest.json`；有新版时替换 `pierce-server`（sha256 校验、保留 `.bak`、重启失败自动回滚）。远程下载支持 `Range` 断点续传 + 3 次重试。`pierced` 自身**不会自更新**，需要手动替换。
 - **客户端**：服务端可经 `CONFIG.update` 主动下发客户端更新（客户端页「更新」/「全部更新」），客户端下载 → 校验 sha256 → 原子替换 → 重启存活判定 → 失败回滚，并用 `STATS.update` 回报状态；客户端自检定时兜底。
 - 完整配置项（`update_*`）、接口、状态机与失败语义以 **`docs/contracts.md` §7** 为准（本文不重复）。
 
 #### 自托管更新包（不依赖 GitHub）
 
-release 的服务端包解压后 `update/` 里**已经带了同版本的客户端包**（`pierce-client-<version>-<target>.tar.gz`），直接 `./pierced` 就能把客户端更新从本机提供，控制台直接点「更新」即可，完全不碰 GitHub。也可以自己往 `update_dir`（默认 `./update`，相对配置目录）里补包，`pierced` 就自己对外提供清单与文件，境内客户端从本机拉：
+release 的服务端包解压后 `update/` 里**已经带了当前 `client_version` 的客户端包**（`pierce-client-<client_version>-<target>.tar.gz`；服务端版本与客户端版本可以不同），直接 `./pierced` 就能把客户端更新从本机提供，控制台直接点「更新」即可，完全不碰 GitHub。也可以自己往 `update_dir`（默认 `./update`，相对配置目录）里补包，`pierced` 就自己对外提供清单与文件，境内客户端从本机拉：
 
 ```bash
 cp pierce-client-v2.2.1-x86_64-unknown-linux-gnu.tar.gz update/   # 发布包已自带，可替换为新版本

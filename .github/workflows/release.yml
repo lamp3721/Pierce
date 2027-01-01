@@ -59,17 +59,45 @@ jobs:
         with:
           workspaces: rust
 
-      - name: 构建 pierce-server / pierce-client（Rust 数据面）
-        # 仅把形如 v1.4.1 的 tag 传进去；空值/非 v 开头必须 unset，
-        # 否则 option_env!("PIERCE_VERSION") 会拿到空串把版本号弄空。
-        env:
-          PIERCE_VERSION: ${{ github.ref_name }}
+      - name: 解析版本号（服务端 = tag，客户端 = 源码）
+        id: ver
+        shell: bash
         run: |
-          if [ -n "${PIERCE_VERSION:-}" ] && [ "${PIERCE_VERSION#v}" != "$PIERCE_VERSION" ]; then
-            export PIERCE_VERSION
-          else
-            unset PIERCE_VERSION
+          set -euo pipefail
+          # 服务端版本就是发版 tag；非 tag 触发（workflow_dispatch）留空，由 Rust/Go 用代码默认值。
+          SERVER="${GITHUB_REF_NAME:-}"
+          case "$SERVER" in
+            v[0-9]*) ;;
+            *) SERVER="" ;;
+          esac
+          # 客户端版本是唯一真相：go/internal/version/version.go 里的 ClientVersion。
+          CLIENT=$(sed -n 's/^var ClientVersion = "\(v[0-9][^"]*\)".*/\1/p' go/internal/version/version.go | head -n1)
+          if [ -z "$CLIENT" ]; then
+            echo "ERR: 无法从 go/internal/version/version.go 解析 ClientVersion" >&2
+            exit 1
           fi
+          {
+            echo "server=${SERVER}"
+            echo "client=${CLIENT}"
+          } >> "$GITHUB_OUTPUT"
+          echo "server_version=${SERVER:-<未打 tag，用代码默认值>} client_version=${CLIENT}"
+
+      - name: 构建 pierce-server / pierce-client（Rust 数据面）
+        # 服务端 / 客户端分别注入自己的版本；空值或非 v 开头必须 unset，
+        # 否则 option_env!() 会拿到空串把版本号弄空。PIERCE_VERSION 保留兼容。
+        env:
+          PIERCE_VERSION: ${{ steps.ver.outputs.server }}
+          PIERCE_SERVER_VERSION: ${{ steps.ver.outputs.server }}
+          PIERCE_CLIENT_VERSION: ${{ steps.ver.outputs.client }}
+        run: |
+          for name in PIERCE_VERSION PIERCE_SERVER_VERSION PIERCE_CLIENT_VERSION; do
+            value="${!name:-}"
+            if [ -n "$value" ] && [ "${value#v}" != "$value" ]; then
+              export "$name"
+            else
+              unset "$name"
+            fi
+          done
           cargo build --release --locked --target ${{ matrix.target }}
         working-directory: rust
 
@@ -86,15 +114,18 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME:-}"
+          VERSION="${{ steps.ver.outputs.server }}"
+          CLIENT_VERSION="${{ steps.ver.outputs.client }}"
           LDFLAGS="-s -w"
-          # 仅在 tag 形如 v1.4.1 时注入版本号，否则保留 internal/version 默认值。
-          if [ -n "${VERSION}" ] && [ "${VERSION#v}" != "${VERSION}" ]; then
+          # 仅在 tag 形如 v1.4.1 时注入服务端版本，否则保留 internal/version 默认值。
+          if [ -n "${VERSION}" ]; then
             LDFLAGS="${LDFLAGS} -X pierce/pierced/internal/version.Version=${VERSION}"
-          else
-            VERSION=""
           fi
-          echo "pierced build version=${VERSION:-<default>}"
+          # 客户端版本始终来自源码，注入后可跟随注入，便于诊断。
+          if [ -n "${CLIENT_VERSION}" ]; then
+            LDFLAGS="${LDFLAGS} -X pierce/pierced/internal/version.ClientVersion=${CLIENT_VERSION}"
+          fi
+          echo "pierced build server=${VERSION:-<default>} client=${CLIENT_VERSION:-<default>}"
           mkdir -p dist
           ( cd go && go build -trimpath -ldflags "${LDFLAGS}" -o "$GITHUB_WORKSPACE/dist/pierced${{ matrix.ext }}" ./cmd/pierced )
           cp "rust/target/${{ matrix.target }}/release/pierce-server${{ matrix.ext }}" "dist/pierce-server${{ matrix.ext }}"
@@ -121,32 +152,43 @@ jobs:
       - name: 组装发布包（服务端 / 客户端分开）
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME:-dev}"
+          # 服务端版本 = 发版 tag；客户端版本 = 源码里的 ClientVersion（两个版本可不同）。
+          SERVER_VERSION="${GITHUB_REF_NAME:-}"
+          case "$SERVER_VERSION" in
+            v[0-9]*) ;;
+            *) SERVER_VERSION="dev" ;;
+          esac
+          CLIENT_VERSION=$(sed -n 's/^var ClientVersion = "\(v[0-9][^"]*\)".*/\1/p' go/internal/version/version.go | head -n1)
+          if [ -z "$CLIENT_VERSION" ]; then
+            echo "ERR: 无法从 go/internal/version/version.go 解析 ClientVersion" >&2
+            exit 1
+          fi
+          echo "server_version=${SERVER_VERSION} client_version=${CLIENT_VERSION}"
           mkdir -p out dist
           for d in artifacts/bin-*; do
             target="${d#artifacts/bin-}"
             # 客户端包：先打出来，服务端包要把它放进 update/ 一起发布。
-            cli="out/pierce-client-${VERSION}-${target}"
+            cli="out/pierce-client-${CLIENT_VERSION}-${target}"
             mkdir -p "$cli"
             cp "$d/pierce-client" "$cli/"
             cp README.md "$cli/"
             cp deploy/client.toml.example "$cli/client.toml.example"
             chmod 0755 "$cli/pierce-client"
-            tar -czf "dist/pierce-client-${VERSION}-${target}.tar.gz" -C out "$(basename "$cli")"
-            # 服务端包：pierced + pierce-server + 控制台产物 + 服务端配置 + 同版本客户端包。
+            tar -czf "dist/pierce-client-${CLIENT_VERSION}-${target}.tar.gz" -C out "$(basename "$cli")"
+            # 服务端包：pierced + pierce-server + 控制台产物 + 服务端配置 + 当前 client_version 的客户端包。
             # update/ 里自带客户端包：解压后 ./pierced 默认 update_dir=./update 即可自托管，
             # 客户端更新直接走本机，不再依赖 GitHub 下载。
-            srv="out/pierce-server-${VERSION}-${target}"
+            srv="out/pierce-server-${SERVER_VERSION}-${target}"
             mkdir -p "$srv/web" "$srv/update"
             cp "$d/pierced" "$d/pierce-server" "$srv/"
             cp -r artifacts/web-dist/. "$srv/web/"
             cp README.md "$srv/"
             cp deploy/pierced.toml.example "$srv/pierced.toml.example"
-            cp "dist/pierce-client-${VERSION}-${target}.tar.gz" "$srv/update/"
+            cp "dist/pierce-client-${CLIENT_VERSION}-${target}.tar.gz" "$srv/update/"
             # upload-artifact/download-artifact 不保留执行位（一律还原成 644），
             # 这里显式补 +x，否则用户解包后还要手动 chmod 才能运行。
             chmod 0755 "$srv/pierced" "$srv/pierce-server"
-            tar -czf "dist/pierce-server-${VERSION}-${target}.tar.gz" -C out "$(basename "$srv")"
+            tar -czf "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" -C out "$(basename "$srv")"
             # 回归断言：解包后的二进制必须可执行，避免 artifact 再次剥掉权限时静默发布。
             assert_x() {
               local pkg="$1" name="$2" member="$3"
@@ -173,11 +215,11 @@ jobs:
               fi
               rm -rf "$tmp"
             }
-            assert_x "dist/pierce-server-${VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierced"
-            assert_x "dist/pierce-server-${VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierce-server"
-            assert_x "dist/pierce-client-${VERSION}-${target}.tar.gz" "客户端包" "$(basename "$cli")/pierce-client"
-            # 服务端包必须自带同版本客户端包（解压后 update/ 就是开箱即用的自托管源）。
-            assert_file "dist/pierce-server-${VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/update/pierce-client-${VERSION}-${target}.tar.gz"
+            assert_x "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierced"
+            assert_x "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierce-server"
+            assert_x "dist/pierce-client-${CLIENT_VERSION}-${target}.tar.gz" "客户端包" "$(basename "$cli")/pierce-client"
+            # 服务端包必须自带当前 client_version 的客户端包（解压后 update/ 就是开箱即用的自托管源）。
+            assert_file "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/update/pierce-client-${CLIENT_VERSION}-${target}.tar.gz"
           done
           ls -la dist
           ( cd dist && sha256sum *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt )
@@ -187,8 +229,8 @@ jobs:
           TARGETS_JSON=""
           for d in artifacts/bin-*; do
             target="${d#artifacts/bin-}"
-            server_pkg="pierce-server-${VERSION}-${target}.tar.gz"
-            client_pkg="pierce-client-${VERSION}-${target}.tar.gz"
+            server_pkg="pierce-server-${SERVER_VERSION}-${target}.tar.gz"
+            client_pkg="pierce-client-${CLIENT_VERSION}-${target}.tar.gz"
             [ -f "dist/${server_pkg}" ] || { echo "missing dist/${server_pkg}" >&2; exit 1; }
             [ -f "dist/${client_pkg}" ] || { echo "missing dist/${client_pkg}" >&2; exit 1; }
             server_sha=$(sha256sum "dist/${server_pkg}" | awk '{print $1}')
@@ -204,7 +246,7 @@ jobs:
               *)                         manifest_target="$target" ;;
             esac
             entry=$(printf '{"id":"%s","server":{"name":"%s","sha256":"%s","size":%s},"client":{"name":"%s","sha256":"%s","size":%s},"docker":{"server_image":"ghcr.io/%s/pierce-server","client_image":"ghcr.io/%s/pierce-client","tag":"%s"}}' \
-              "$manifest_target" "$server_pkg" "$server_sha" "$server_size" "$client_pkg" "$client_sha" "$client_size" "$GITHUB_REPOSITORY_OWNER" "$GITHUB_REPOSITORY_OWNER" "$VERSION")
+              "$manifest_target" "$server_pkg" "$server_sha" "$server_size" "$client_pkg" "$client_sha" "$client_size" "$GITHUB_REPOSITORY_OWNER" "$GITHUB_REPOSITORY_OWNER" "$SERVER_VERSION")
             if [ -z "$TARGETS_JSON" ]; then
               TARGETS_JSON="$entry"
             else
@@ -212,15 +254,16 @@ jobs:
             fi
           done
           PUBLISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          NOTES="Pierce ${VERSION} release"
+          NOTES="Pierce ${SERVER_VERSION} release (client ${CLIENT_VERSION})"
           {
             printf '{\n'
-            printf '  "schema": 1,\n'
-            printf '  "version": "%s",\n' "${VERSION}"
+            printf '  "schema": 2,\n'
+            printf '  "server_version": "%s",\n' "${SERVER_VERSION}"
+            printf '  "client_version": "%s",\n' "${CLIENT_VERSION}"
             printf '  "published_at": "%s",\n' "${PUBLISHED_AT}"
             printf '  "min_supported": "v0.1.0",\n'
             printf '  "notes": "%s",\n' "${NOTES}"
-            printf '  "url_base": "https://github.com/%s/releases/download/%s",\n' "${GITHUB_REPOSITORY}" "${VERSION}"
+            printf '  "url_base": "https://github.com/%s/releases/download/%s",\n' "${GITHUB_REPOSITORY}" "${SERVER_VERSION}"
             printf '  "targets": [%s]\n' "${TARGETS_JSON}"
             printf '}\n'
           } > dist/manifest.json

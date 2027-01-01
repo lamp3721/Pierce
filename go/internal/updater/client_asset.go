@@ -101,7 +101,7 @@ func (u *Updater) ClientAsset(ctx context.Context, baseURL string) (version stri
 	}
 	t, ok := FindTarget(manifest, u.opts.TargetID)
 	if !ok {
-		return "", nil, nil, fmt.Errorf("target %q not found in manifest %s", u.opts.TargetID, manifest.Version)
+		return "", nil, nil, fmt.Errorf("target %q not found in manifest %s", u.opts.TargetID, manifest.ClientVersion)
 	}
 	a, ok := FindAsset(t, "client")
 	if !ok {
@@ -116,7 +116,7 @@ func (u *Updater) ClientAsset(ctx context.Context, baseURL string) (version stri
 		return "", nil, nil, err
 	}
 	out.URL = downloadURL
-	return manifest.Version, t, &out, nil
+	return manifest.ClientVersion, t, &out, nil
 }
 
 type localClientResult struct {

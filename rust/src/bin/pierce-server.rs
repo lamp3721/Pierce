@@ -14,7 +14,7 @@ use pierce_core::server::{control, ServerState};
 #[derive(Parser, Debug)]
 #[command(
     name = "pierce-server",
-    version,
+    version = pierce_core::SERVER_VERSION,
     about = "Pierce data plane server (gateway + tunnel entry + control port)"
 )]
 struct Args {

@@ -20,7 +20,7 @@ import { isVersionUpToDate, normVersion } from '../lib/version';
 export function Clients() {
   const toast = useToast();
   const { version } = useEvents();
-  const latest = version?.latest_version?.trim() ?? '';
+  const latest = version?.latest_client_version?.trim() ?? '';
   const { data, loading, error, reload, setData } = useLoader(api.clients, '加载客户端失败', 5000);
   const clients = data?.clients ?? [];
   const onlineClients = clients.filter((c) => c.online);

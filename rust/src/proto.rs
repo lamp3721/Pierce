@@ -866,7 +866,7 @@ mod tests {
                         token: "deadbeef".into(),
                         role: "control".into(),
                         work_conns: 4,
-                        client_version: crate::VERSION.to_string(),
+                        client_version: crate::CLIENT_VERSION.to_string(),
                         tunnel: None,
                     },
                 )
@@ -1076,7 +1076,7 @@ mod tests {
             token: "t".into(),
             role: "work".into(),
             work_conns: 4,
-            client_version: crate::VERSION.to_string(),
+            client_version: crate::CLIENT_VERSION.to_string(),
             tunnel: None,
         };
         let f = Frame::json(FrameType::Hello, 0, &hello).unwrap();

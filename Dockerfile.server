@@ -12,22 +12,26 @@ RUN npm run build
 
 # ---------- 2. Rust 数据面 ----------
 FROM rust:1.85-bookworm AS rust
-# 发版 tag（形如 v1.4.1）以环境变量注入；空值/非 v 开头必须 unset，
-# 否则 option_env!("PIERCE_VERSION") 会拿到空串把版本号弄空。
+# 服务端版本 = 发版 tag（形如 v2.4.0），通过 PIERCE_SERVER_VERSION 注入；
+# PIERCE_VERSION 保留兼容旧构建参数。空值/非 v 开头必须 unset，
+# 否则 option_env!() 会拿到空串把版本号弄空。
+ARG PIERCE_SERVER_VERSION=""
 ARG PIERCE_VERSION=""
 WORKDIR /src/rust
 COPY rust/ ./
 RUN set -eux; \
-    if [ -n "${PIERCE_VERSION:-}" ] && [ "${PIERCE_VERSION#v}" != "$PIERCE_VERSION" ]; then \
-      export PIERCE_VERSION; \
+    server="${PIERCE_SERVER_VERSION:-${PIERCE_VERSION:-}}"; \
+    if [ -n "$server" ] && [ "${server#v}" != "$server" ]; then \
+      export PIERCE_SERVER_VERSION="$server"; \
+      export PIERCE_VERSION="$server"; \
     else \
-      unset PIERCE_VERSION; \
+      unset PIERCE_SERVER_VERSION PIERCE_VERSION; \
     fi; \
     cargo build --release --locked --bin pierce-server
 
 # ---------- 3. Go 控制面 ----------
 FROM golang:1.26-bookworm AS go
-# 发版 tag（形如 v1.4.1）注入 pierced 版本号；空值/非 v 开头不注入。
+# 服务端版本（形如 v2.4.0）注入 pierced；空值/非 v 开头不注入。
 ARG VERSION=""
 WORKDIR /src/go
 COPY go/go.mod go/go.sum ./

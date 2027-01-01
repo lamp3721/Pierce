@@ -119,7 +119,7 @@ function createState(): MockState {
       connected_at: t - 1800,
       work_conns: 2,
       idle_conns: 2,
-      version: 'v1.1.0',
+      version: 'v2.3.1',
       created_at: t - 86400 * 10,
       pool_target: null,
       pool_max: null,
@@ -140,7 +140,7 @@ function createState(): MockState {
       connected_at: t - 900,
       work_conns: 1,
       idle_conns: 1,
-      version: 'v0.9.0',
+      version: 'v1.5.0',
       created_at: t - 86400 * 20,
       pool_target: null,
       pool_max: null,
@@ -258,6 +258,7 @@ function createState(): MockState {
       state: 'idle',
       current_version: 'v1.0.0',
       latest_version: 'v1.1.0',
+      latest_client_version: 'v2.3.1',
       last_error: '',
       check_url: 'https://example.com/pierce/releases.json',
       last_checked_at: t - 600,
@@ -431,7 +432,7 @@ function body<T>(input: unknown): T {
   return input as T;
 }
 
-const CLIENT_LATEST_VERSION = 'v1.5.0';
+const CLIENT_LATEST_VERSION = 'v2.3.1';
 
 /** 演示客户端更新流转：requested → updating → updated（约 0.9s / 2.2s） */
 function startMockClientUpdate(client: Client) {

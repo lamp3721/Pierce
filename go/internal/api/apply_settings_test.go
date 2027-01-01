@@ -254,13 +254,14 @@ func TestSettingsUpdateSourceFields(t *testing.T) {
 		t.Fatalf("manifest: status %d body %s", resp.StatusCode, body)
 	}
 	var manifest struct {
-		Version string `json:"version"`
-		URLBase string `json:"url_base"`
+		Schema        int    `json:"schema"`
+		ClientVersion string `json:"client_version"`
+		URLBase       string `json:"url_base"`
 	}
 	if err := json.Unmarshal(body, &manifest); err != nil {
 		t.Fatalf("decode manifest: %v body %s", err, body)
 	}
-	if manifest.Version != "v3.0.0" || !strings.HasSuffix(manifest.URLBase, "/update") {
+	if manifest.Schema != 2 || manifest.ClientVersion != "v3.0.0" || !strings.HasSuffix(manifest.URLBase, "/update") {
 		t.Fatalf("manifest = %+v body %s", manifest, body)
 	}
 	resp, body = e.do(http.MethodGet, "/update/"+name, nil, "")

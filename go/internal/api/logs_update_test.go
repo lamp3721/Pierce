@@ -145,10 +145,12 @@ func TestUpdateManifestAndStaticFiles(t *testing.T) {
 		t.Fatalf("manifest: status %d body %s", resp.StatusCode, body)
 	}
 	var m struct {
-		Schema  int    `json:"schema"`
-		Version string `json:"version"`
-		URLBase string `json:"url_base"`
-		Targets []struct {
+		Schema        int    `json:"schema"`
+		ServerVersion string `json:"server_version"`
+		ClientVersion string `json:"client_version"`
+		Version       string `json:"version"`
+		URLBase       string `json:"url_base"`
+		Targets       []struct {
 			ID     string `json:"id"`
 			Server *struct {
 				Name   string `json:"name"`
@@ -165,8 +167,12 @@ func TestUpdateManifestAndStaticFiles(t *testing.T) {
 	if err := json.Unmarshal(body, &m); err != nil {
 		t.Fatalf("decode manifest: %v", err)
 	}
-	if m.Schema != 1 || m.Version != "v2.2.1" {
-		t.Fatalf("manifest schema/version = %d/%q", m.Schema, m.Version)
+	if m.Schema != 2 || m.ServerVersion != "v2.2.1" || m.ClientVersion != "v2.2.1" {
+		t.Fatalf("manifest schema/versions = %d/%q/%q", m.Schema, m.ServerVersion, m.ClientVersion)
+	}
+	// Schema 2 must not carry the legacy single version field.
+	if m.Version != "" {
+		t.Fatalf("schema 2 manifest still has version=%q", m.Version)
 	}
 	if m.URLBase != "https://pierce.example.com/update" {
 		t.Fatalf("url_base = %q", m.URLBase)

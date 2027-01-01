@@ -1924,7 +1924,7 @@ async fn tunnel_hello_errors_and_heartbeat() {
         token: "wrong".into(),
         role: "control".into(),
         work_conns: 0,
-        client_version: pierce_core::VERSION.to_string(),
+        client_version: pierce_core::CLIENT_VERSION.to_string(),
         tunnel: None,
     };
     write_frame(&mut wr, &Frame::json(FrameType::Hello, 0, &hello).unwrap())

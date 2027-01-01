@@ -64,12 +64,15 @@ export function VersionStrip({ version }: VersionStripProps) {
     : (STATE_META[info.state] ?? STATE_META.idle);
   const hasUpdate = !!info.latest_version && info.latest_version !== info.current_version;
   const unknown = !hasUpdate && !!error;
+  const clientVersion = (info.latest_client_version ?? '').trim();
+  const clientLabel = clientVersion && !/^v/i.test(clientVersion) ? `v${clientVersion}` : clientVersion;
 
   const title = [
     `状态：${meta.text}`,
     `最近检查：${info.last_checked_at ? formatDate(info.last_checked_at) : '—'}`,
     `最近更新：${info.last_updated_at ? formatDate(info.last_updated_at) : '—'}`,
     info.check_url ? `清单：${info.check_url}` : '',
+    clientLabel ? `客户端最新：${clientLabel}` : '',
     error ? `错误：${error}` : '',
   ]
     .filter(Boolean)
@@ -118,6 +121,12 @@ export function VersionStrip({ version }: VersionStripProps) {
           <span className="ver-hint">已是最新</span>
         )}
       </span>
+
+      {clientLabel && (
+        <span className="ver-client" title={`当前可下发的最新客户端版本：${clientLabel}`}>
+          客户端 <b>{clientLabel}</b>
+        </span>
+      )}
 
       <span className="ver-note">{busy ? meta.note : hasUpdate ? '检测到新版本，Server 端将自动更新' : meta.note}</span>
 

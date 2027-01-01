@@ -77,10 +77,15 @@ UPKG="$WORK/update/download/v99.0.0/pierce-server-v99.0.0-linux-x86_64.tar.gz"
 tar -czf "$UPKG" -C "$WORK/update/pkg" "pierce-server-v99.0.0-linux-x86_64"
 USHA=$(sha256sum "$UPKG" | awk '{print $1}')
 USIZE=$(stat -c %s "$UPKG")
+# 双版本号：服务端 v99.0.0（自更新用），客户端 v77.0.0（下发用），刻意不同以证明分流。
+cp "$UPKG" "$WORK/update/download/v99.0.0/pierce-client-v77.0.0-linux-x86_64.tar.gz"
+CSHA=$(sha256sum "$WORK/update/download/v99.0.0/pierce-client-v77.0.0-linux-x86_64.tar.gz" | awk '{print $1}')
+CSIZE=$(stat -c %s "$WORK/update/download/v99.0.0/pierce-client-v77.0.0-linux-x86_64.tar.gz")
 cat > "$WORK/update/manifest.json" <<EOF
 {
-  "schema": 1,
-  "version": "v99.0.0",
+  "schema": 2,
+  "server_version": "v99.0.0",
+  "client_version": "v77.0.0",
   "published_at": "2027-01-01T00:00:00Z",
   "min_supported": "v0.1.0",
   "notes": "local e2e update drill",
@@ -89,7 +94,7 @@ cat > "$WORK/update/manifest.json" <<EOF
     "id": "linux-x86_64",
     "server": {"name": "pierce-server-v99.0.0-linux-x86_64.tar.gz", "sha256": "$USHA", "size": $USIZE},
     "pierced": {"name": "pierced-v99.0.0-linux-x86_64.tar.gz", "sha256": "$USHA", "size": $USIZE},
-    "client": {"name": "pierce-client-v99.0.0-linux-x86_64.tar.gz", "sha256": "$USHA", "size": $USIZE},
+    "client": {"name": "pierce-client-v77.0.0-linux-x86_64.tar.gz", "sha256": "$CSHA", "size": $CSIZE},
     "docker": {"server_image": "ghcr.io/lamp3721/pierce-server", "client_image": "ghcr.io/lamp3721/pierce-client", "tag": "v99.0.0"}
   }]
 }
@@ -158,7 +163,8 @@ import json,sys
 st=json.loads(sys.argv[1])["version"]
 state=st["state"]; cur=st["current_version"]
 if state == "updated":
-    sys.exit(0 if cur == "v99.0.0" else 1)
+    # 服务端自更新只看 server_version（v99.0.0），不是 client_version（v77.0.0）
+    sys.exit(0 if cur == "v99.0.0" and st.get("latest_version") == "v99.0.0" else 1)
 if state == "rolled_back":
     sys.exit(0 if cur != "v99.0.0" else 1)
 sys.exit(1)
@@ -167,6 +173,17 @@ then
   ok "自动更新完成：state=$STATE current_version=$(python3 -c 'import sys,json;print(json.load(sys.stdin)["version"]["current_version"])' <<<"$VER")"
 else
   bad "自动更新未成功（state=$STATE）: $VER"
+fi
+# 双版本号分流：latest_client_version 应是 client_version（v77.0.0），不是发布 tag（v99.0.0）
+if python3 - "$VER" <<'PY'
+import json,sys
+st=json.loads(sys.argv[1])["version"]
+sys.exit(0 if st.get("latest_client_version") == "v77.0.0" else 1)
+PY
+then
+  ok "latest_client_version=v77.0.0（与服务端 v99.0.0 分流）"
+else
+  bad "latest_client_version 不是 v77.0.0: $VER"
 fi
 if pgrep -f "$BIN/pierce-server --control unix:$WORK/data/control.sock" >/dev/null; then
   ok "更新/重启后 pierce-server 进程仍在运行"
@@ -214,10 +231,10 @@ UPD=$(curl -s -o "$WORK/upd_single.out" -w '%{http_code}' -X POST "$API/api/clie
 if [ "$UPD" = "202" ] && python3 - "$WORK/upd_single.out" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
-sys.exit(0 if d.get("version")=="v99.0.0" and d.get("requested")==1 and d.get("skipped")==[] else 1)
+sys.exit(0 if d.get("version")=="v77.0.0" and d.get("requested")==1 and d.get("skipped")==[] else 1)
 PY
 then
-  ok "POST /api/clients/{id}/update 返回 202（version=v99.0.0 requested=1）"
+  ok "POST /api/clients/{id}/update 返回 202（version=v77.0.0 = client_version，requested=1）"
 else
   bad "POST /api/clients/{id}/update 应返回 202，实际 $UPD $(cat "$WORK/upd_single.out")"
 fi
@@ -228,11 +245,11 @@ clients=json.loads(sys.argv[1])["clients"]; cid=sys.argv[2]
 for c in clients:
     if c["id"]==cid:
         u=c.get("update")
-        sys.exit(0 if isinstance(u,dict) and u.get("state")=="requested" and u.get("target_version")=="v99.0.0" else 1)
+        sys.exit(0 if isinstance(u,dict) and u.get("state")=="requested" and u.get("target_version")=="v77.0.0" else 1)
 sys.exit(1)
 PY
 then
-  ok "/api/clients 显示该客户端 update.state=requested 且 target_version=v99.0.0"
+  ok "/api/clients 显示该客户端 update.state=requested 且 target_version=v77.0.0"
 else
   bad "/api/clients 未反映 update=requested: $CLIENTS_JSON"
 fi
@@ -274,7 +291,7 @@ BULK=$(curl -s -o "$WORK/upd_bulk.out" -w '%{http_code}' -X POST "$API/api/clien
 if [ "$BULK" = "202" ] && python3 - "$WORK/upd_bulk.out" "$ONLINE_N" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1])); want=int(sys.argv[2])
-sys.exit(0 if want>=1 and d.get("version")=="v99.0.0" and d.get("requested")==want and d.get("skipped")==[] else 1)
+sys.exit(0 if want>=1 and d.get("version")=="v77.0.0" and d.get("requested")==want and d.get("skipped")==[] else 1)
 PY
 then
   ok "POST /api/clients/update（全部在线）requested=$ONLINE_N 且 skipped=[]"
@@ -288,11 +305,11 @@ clients=json.loads(sys.argv[1])["clients"]; cid=sys.argv[2]
 for c in clients:
     if c["id"]==cid:
         u=c.get("update")
-        sys.exit(0 if isinstance(u,dict) and u.get("state")=="requested" and u.get("target_version")=="v99.0.0" else 1)
+        sys.exit(0 if isinstance(u,dict) and u.get("state")=="requested" and u.get("target_version")=="v77.0.0" else 1)
 sys.exit(1)
 PY
 then
-  ok "批量下发后 /api/clients 显示在线客户端 update.state=requested（v99.0.0）"
+  ok "批量下发后 /api/clients 显示在线客户端 update.state=requested（v77.0.0）"
 else
   bad "批量下发后 /api/clients 未反映 update=requested: $CLIENTS_JSON"
 fi
@@ -301,6 +318,45 @@ if [ "$DEL" = "204" ] || [ "$DEL" = "409" ]; then
   ok "批量下发后 DELETE 指令返回 $DEL"
 else
   bad "批量下发后 DELETE 指令应返回 204/409，实际 $DEL $(cat "$WORK/upd_del2.out")"
+fi
+
+say "5b. 清单 schema 1 兼容（旧清单仍可解析与比较）"
+cat > "$WORK/update/manifest.json" <<EOF
+{
+  "schema": 1,
+  "version": "v98.0.0",
+  "published_at": "2027-01-01T00:00:00Z",
+  "min_supported": "v0.1.0",
+  "notes": "legacy schema 1 compat",
+  "url_base": "https://127.0.0.1:18092/download/v99.0.0",
+  "targets": [{
+    "id": "linux-x86_64",
+    "server": {"name": "pierce-server-v99.0.0-linux-x86_64.tar.gz", "sha256": "$USHA", "size": $USIZE}
+  }]
+}
+EOF
+BEFORE_TS=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["version"]["last_checked_at"])' "$(curl -s "$API/api/version" -H "$AUTH")")
+while [ "$(date +%s)" -le "$BEFORE_TS" ]; do sleep 0.05; done
+R=$(curl -s -o "$WORK/check_s1.out" -w '%{http_code}' -X POST "$API/api/version/check" -H "$AUTH")
+SCHEMA1_OK=0
+for i in $(seq 1 40); do
+  sleep 0.25
+  S1=$(curl -s "$API/api/version" -H "$AUTH")
+  if python3 - "$BEFORE_TS" "$S1" <<'PY'
+import json,sys
+st=json.loads(sys.argv[2])["version"]
+# schema 1 解析后两个版本都取 v98.0.0，低于当前 v99.0.0 → idle + 告警，不能报错
+ok = (st["state"] == "idle" and st["last_checked_at"] > int(sys.argv[1])
+      and st["last_error"] == "" and "behind" in st["note"]
+      and st["current_version"] == "v99.0.0")
+sys.exit(0 if ok else 1)
+PY
+  then SCHEMA1_OK=1; break; fi
+done
+if [ "$SCHEMA1_OK" = "1" ]; then
+  ok "schema 1 旧清单仍可解析（v98.0.0 < v99.0.0 → idle，不误更新、不报错）"
+else
+  bad "schema 1 旧清单兼容失败（HTTP $R）: ${S1:-}"
 fi
 
 say "6. 公网入口（public_listen）：四档模式 + 明文 Host"

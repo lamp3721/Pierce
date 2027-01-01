@@ -4,16 +4,19 @@
 #       然后浏览器打开 http://<host>:8081 填配置（保存即写入 /etc/pierce/client.toml 并热生效）
 
 FROM rust:1.85-bookworm AS rust
-# 发版 tag（形如 v1.4.1）以环境变量注入；空值/非 v 开头必须 unset，
-# 否则 option_env!("PIERCE_VERSION") 会拿到空串把版本号弄空。
+# 客户端版本（形如 v2.3.0）通过 PIERCE_CLIENT_VERSION 注入；PIERCE_VERSION 保留兼容。
+# 空值/非 v 开头必须 unset，否则 option_env!() 会拿到空串把版本号弄空。
+ARG PIERCE_CLIENT_VERSION=""
 ARG PIERCE_VERSION=""
 WORKDIR /src/rust
 COPY rust/ ./
 RUN set -eux; \
-    if [ -n "${PIERCE_VERSION:-}" ] && [ "${PIERCE_VERSION#v}" != "$PIERCE_VERSION" ]; then \
-      export PIERCE_VERSION; \
+    client="${PIERCE_CLIENT_VERSION:-${PIERCE_VERSION:-}}"; \
+    if [ -n "$client" ] && [ "${client#v}" != "$client" ]; then \
+      export PIERCE_CLIENT_VERSION="$client"; \
+      export PIERCE_VERSION="$client"; \
     else \
-      unset PIERCE_VERSION; \
+      unset PIERCE_CLIENT_VERSION PIERCE_VERSION; \
     fi; \
     cargo build --release --locked --bin pierce-client
 

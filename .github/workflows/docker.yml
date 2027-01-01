@@ -54,23 +54,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 生成标签
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}
-          tags: |
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,format=short
-            type=raw,value=latest,enable={{is_default_branch}}
-
       # 解析要注入二进制的版本号：
-      # - tag 构建（ref v1.4.1）直接用该 tag；
-      # - 分支构建（main，也就是 latest 镜像的来源）回落到仓库里最新的 v* tag，
-      #   否则 latest 镜像里的版本号会退回代码默认值，自更新比对就会错版本。
-      - name: 解析注入版本号
+      # - 服务端版本：tag 构建（ref v2.4.0）直接用该 tag；分支构建（main，latest 镜
+      #   像的来源）回落到仓库里最新的 v* tag，否则 latest 镜像里的版本号会退回代码
+      #   默认值，自更新比对就会错版本。
+      # - 客户端版本：唯一真相是 go/internal/version/version.go 的 ClientVersion。
+      - name: 解析版本号（服务端 tag / 客户端源码）
         id: ver
         run: |
           set -uo pipefail
@@ -86,8 +75,29 @@ jobs:
             v[0-9]*) ;;
             *) V="" ;;
           esac
-          echo "version=${V}" >> "$GITHUB_OUTPUT"
-          echo "注入版本号=${V:-<空，保留代码默认值>}"
+          C=$(sed -n 's/^var ClientVersion = "\(v[0-9][^"]*\)".*/\1/p' go/internal/version/version.go | head -n1)
+          if [ -z "$C" ]; then
+            echo "::error::无法从 go/internal/version/version.go 解析 ClientVersion"
+            exit 1
+          fi
+          {
+            echo "version=${V}"
+            echo "client=${C}"
+          } >> "$GITHUB_OUTPUT"
+          echo "服务端版本=${V:-<空，保留代码默认值>} 客户端版本=${C}"
+
+      - name: 生成标签
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ steps.ver.outputs.client }},enable=${{ matrix.name == 'pierce-client' }}
 
       - name: 构建并推送
         id: build
@@ -98,10 +108,13 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # VERSION → pierced（Go ldflags）；PIERCE_VERSION → pierce-server/pierce-client（Rust）
+          # VERSION → pierced（Go ldflags，服务端版本）；PIERCE_SERVER_VERSION → Rust 服务端；
+          # PIERCE_CLIENT_VERSION → Rust 客户端；PIERCE_VERSION 保留给旧 Rust 构建脚本。
           build-args: |
             VERSION=${{ steps.ver.outputs.version }}
             PIERCE_VERSION=${{ steps.ver.outputs.version }}
+            PIERCE_SERVER_VERSION=${{ steps.ver.outputs.version }}
+            PIERCE_CLIENT_VERSION=${{ steps.ver.outputs.client }}
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
           platforms: linux/amd64

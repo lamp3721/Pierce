@@ -13,7 +13,7 @@ use pierce_core::client_webui::{self, Webui};
 #[derive(Parser, Debug)]
 #[command(
     name = "pierce-client",
-    version,
+    version = pierce_core::CLIENT_VERSION,
     about = "Pierce data plane client (outbound tunnel + local config WebUI)"
 )]
 struct Args {

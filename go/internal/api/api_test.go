@@ -1155,7 +1155,7 @@ func TestVersionEndpoint(t *testing.T) {
 		t.Fatalf("GET version: status %d body %s", resp.StatusCode, body)
 	}
 	for _, key := range []string{
-		`"version"`, `"state"`, `"current_version"`, `"latest_version"`,
+		`"version"`, `"state"`, `"current_version"`, `"latest_version"`, `"latest_client_version"`,
 		`"last_checked_at"`, `"last_updated_at"`, `"last_error"`, `"note"`, `"check_url"`,
 	} {
 		if !strings.Contains(string(body), key) {
@@ -1189,6 +1189,10 @@ func TestVersionEndpoint(t *testing.T) {
 	if env.Version.CurrentVersion != "v9.0.0" || env.Version.CheckURL != "" ||
 		!strings.Contains(env.Version.Note, "disabled") {
 		t.Fatalf("unexpected disabled updater status: %+v", env.Version)
+	}
+	// The client version channel is always present, empty when unknown.
+	if env.Version.LatestClientVersion != "" {
+		t.Fatalf("latest_client_version = %q, want empty without an update source", env.Version.LatestClientVersion)
 	}
 	// Disabled updater -> POST /api/version/check 409 update_disabled.
 	resp, body = e.do(http.MethodPost, "/api/version/check", nil, token)

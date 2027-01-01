@@ -216,6 +216,8 @@ export interface VersionInfo {
   state: VersionState;
   current_version: string;
   latest_version: string;
+  /** 当前可下发的最新客户端版本；空串表示暂无 */
+  latest_client_version: string;
   /** 非空表示最近一次失败 / 回滚的原因 */
   last_error: string;
   /** 版本清单地址 */
