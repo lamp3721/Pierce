@@ -45,7 +45,7 @@ React 控制台 (web/)  ──REST+SSE──▶  pierced (go/)  ──unix NDJSO
 
 ## 4. 接口
 
-- 线协议：`contracts.md` §1（帧表、pool 生命周期、mux 可选）、`protocol.md`（时序、状态机、错误码、超时）。
+- 线协议：`contracts.md` §1（帧表、pool 生命周期）、`protocol.md`（时序、状态机、错误码、超时）。
 - 控制口：`contracts.md` §3（`apply` / `stats` / `ping` / `shutdown`，NDJSON）。
 - REST：`contracts.md` §4（`/api/auth/*`、`/api/tunnels`、`/api/clients`、`/api/certs`、`/api/overview`、`/api/events`）。
 - 配置：`contracts.md` §5（`pierced.toml`、client TOML）。
@@ -68,7 +68,7 @@ React 控制台 (web/)  ──REST+SSE──▶  pierced (go/)  ──unix NDJSO
 |---|---|---|
 | D1 | 数据面只有 `pool`（用了就补的连接池）；v1.1 起 **mux 已删除** | 无跨连接队头阻塞、大文件不饿死页面请求、1:1 可 `splice` 零拷贝；frp 的 `poolCount` 只在 `tcpMux=false` 生效（`client/connector.go:141-149`） |
 | D2 | **边缘默认不解析 HTTP** | 省掉 h2↔h1.1 转换与 hop-by-hop/chunked/Upgrade 的实现与 bug 面；CPU、延迟都更低 |
-| D3 | 三档模式 `tcp`/`https`/`http`，默认 `https` | 证书归属与功能按需选择：内网有证书→透传；内网只有 HTTP→终止直通；要 h2/path/XFF→L7 |
+| D3 | 四档模式 `port`/`tcp`/`https`/`http`，默认 `https` | 端口 1:1→port；内网有证书→透传；内网只有 HTTP→终止直通；要 h2/path/XFF→L7 |
 | D4 | Rust 数据面 + Go 控制面 + React 控制台 | 转发热点给 Rust（tokio 多线程、零拷贝）；管理面给 Go（生态与开发效率）；控制台独立构建、由 Go 托管 |
 | D5 | 单端口兼作隧道入口（TLS ALPN `pierce/1`，v1.1 落地） | 防火墙只开一个口；与浏览器 ALPN 分流，不影响正常 HTTPS |
 | D6 | 控制面与数据面用 unix socket NDJSON 解耦 | Go 不碰字节；Rust 不碰持久化；两侧可独立重启 |
@@ -114,47 +114,31 @@ React 控制台 (web/)  ──REST+SSE──▶  pierced (go/)  ──unix NDJSO
 | Rust 集成 | (a) `tcp` 透传 (b) `https` 终止直通 (c) `http` L7 + 复用 (d) 控制口 `apply` 热生效 + stats 增长 (e) 池补足 |
 | Go 单测 | 登录成功/失败、隧道 CRUD、客户端 token 只返回一次、无 Rust 进程时 overview 仍 200 |
 | Web | `npm run build` 成功；dev 下 mock 预览 |
-| 端到端 | `scripts/e2e.sh`：起全栈 → 建客户端/隧道/证书 → 两个域名同一端口访问两个内网站点 → 记录 P1–P8 实测值 |
+| 端到端 | `scripts/e2e.sh`：起全栈 → 建客户端/隧道/证书 → 两个域名同一端口访问两个内网站点 → 记录 P1–P11 实测值 |
 
 ## 9. 里程碑与状态
 
 | 里程碑 | 产出 | 状态 |
 |---|---|---|
 | M1 分析与设计 | `docs/frp-analysis.md`、`design.md`、`protocol.md`、`contracts.md`、本文件 | 完成 |
-| M2 Rust 数据面 | `rust/`（`pierce-server` / `pierce-client` 两个二进制、四档模式、控制口、集成测试） | 进行中 |
+| M2 Rust 数据面 | `rust/`（`pierce-server` / `pierce-client` 两个二进制、四档模式、控制口、集成测试） | 完成 |
 | M3 Go 控制面 | `go/pierced`（REST+JWT+SQLite+supervisor+SSE） | 完成（build/test/race 通过） |
-| M4 React 控制台 | `web/pierce-console`（登录/概览/客户端/隧道/证书） | 进行中 |
-| M5 端到端验收 | `scripts/e2e.sh`、`docs/e2e.md`、P1–P8 实测 | 待 M2/M4 |
+| M4 React 控制台 | `web/pierce-console`（登录/概览/客户端/隧道/证书/设置） | 完成 |
+| M5 端到端验收 | `scripts/e2e.sh`、`docs/e2e.md`、P1–P11 实测 | 完成（见 e2e.md） |
 
-## 10. 对 `protocol.md` §13「待确认约定」的裁定
+## 10. 线协议裁定
 
-| # | 裁定 |
-|---|---|
-| 1 | `flags` 保留置 0；未知 `type` 记 warn 并忽略该帧；**错模式帧**（pool 模式收到 OPEN/DATA/WINDOW/CLOSE）判协议错误，`GOAWAY` 后断连 |
-| 2 | JSON 帧 ≤ 65536 字节；`WINDOW` 必须 4 字节、`PING/PONG` 必须 8 字节、`DATA` ≤ 32768；违反即协议错误 |
-| 3 | `ATTACH` 后必须等 `ATTACH_OK` 才发裸字节（不流水线）；该连接此后不再有帧，也不再有 PING |
-| 4 | 55s/90s 空闲保活**只适用于未附着连接**；已附着连接无心跳（由两端 TCP 语义决定） |
-| 5 | 超时：握手 5s、写 10s、上游响应头 60s、嗅探 5s、`STATS` 5s |
-| 6 | control 判死 45s（3×`heartbeat_sec`）、重连退避 1s→30s：**回填契约 §1** |
-| 7 | `NEED_WORK.count = pool_target - idle`；去抖 ≤ 1 次/秒；`idle + inflight ≤ pool_max` |
-| 8 | `GOAWAY.reason` / `CLOSE.reason` 取值表按 protocol.md；`ATTACH_ERR` 映射 HTTP `502` |
-| 9 | 同 `client_id` 新 control 登录**抢占**旧的（旧连接收 `GOAWAY{reason:"replaced"}`）；超过 `pool_max` 回 `HELLO_ERR{code:"too_many"}` |
-| 10 | 通配域名只匹配左侧单标签；`path_prefix` 按路径段边界匹配；仅 `mode=http` 生效 |
-| 11 | 转发保留原始 `Host`；`Via` 追加 `1.1 pierce`；ALPN 偏好：`pierce/1` > `h2` > `http/1.1`；`mode=https` 只宣告 `http/1.1` |
-| 12 | `pierce/1` 入口用 `default_cert`（无则自签）；客户端默认不校验证书链，可选指纹固定 |
-| 13 | `CONFIG` 帧字段改为 `mode`（`http`/`https`/`tcp`，缺省 `https`），client TOML 同步改 `mode`（**已更新契约**） |
-| 14 | `HELLO_OK` 增加 `stream_window`（仅 mux 用），客户端不再需要本地配置（**已更新契约**） |
-| 15 | §2 措辞修正：pool 模式「取空闲连接」；mux 模式才按「在飞流最少」（**已更新契约**） |
-| 16 | 每隧道复用池上限以 `http_idle_per_tunnel=32` 为准；`pool_max=128` 是单客户端 work 连接总数上限（**已更新契约**） |
-| 17 | 内存预算：**空闲未附着连接不预分配读写缓冲**，附着后按需分配；默认 32 条池 → 稳态 < 5 MiB/客户端 |
+17 条线协议裁定与后续 v3 / v1.1 / v4 变更统一维护在 **`docs/protocol.md` §13**（唯一裁定记录，本文不再复制以免漂移）。
 
-## 11. v1.1「优化 + 优雅」清单（本轮目标）
+> v3 已覆盖原第 3、8 条：`ATTACH` 单向、不等确认（`ATTACH_OK` 已删除）；`ATTACH_ERR` 已删除，dial 失败 = 客户端关闭 work 连接 → 网关见 EOF → `mode=http` 回 502。
+
+## 11. v1.1「优化 + 优雅」交付清单（历史）
 
 | 项 | 内容 | 验收 |
 |---|---|---|
 | O1 | 直通路径（port/https/tcp）双向 `splice(2)` 零拷贝 | P11：port 吞吐与直连差距 ≤ 5% |
 | O2 | 同端口隧道入口：网关 TLS ALPN `pierce/1`；未配 `default_cert` 时启动自动生成自签证书；client `tls = true` | e2e 新增用例：只用 18443 一个端口完成客户端接入 + 四档模式 |
-| O3 | **删除 mux**：`mux.rs`、`transport` / `stream_window` 字段、相关分支 | 代码量下降；`grep -r transport rust/ go/` 为空 |
+| O3 | **删除 mux**：`mux.rs`、`transport` / `stream_window` 字段、相关分支（v1.1 已删除，见契约 §1.3） | 代码量下降；字段与实现已移除 |
 | O4 | 结构优雅：`gateway.rs`（40KB）拆成 sniff / tls / router / forward；池收敛为一个 `Pool` 结构（就绪/空闲/复用三态） | `cargo clippy -- -D warnings`、`cargo fmt --check`、`go vet`、`tsc --noEmit` 全绿 |
 | O5 | 热路径无 `unwrap()`/`panic!`；错误统一 `PierceError` 枚举 | clippy 断言 + 抽查 |
 | O6 | 文档：根 `README.md`（一页讲清 + 快速开始 + 架构图 + 目录索引）；`Makefile`（build / e2e / dev） | 新人按 README 三条命令起得来 |
@@ -368,7 +352,7 @@ React 控制台 (web/)  ──REST+SSE──▶  pierced (go/)  ──unix NDJSO
 - 每连接 2×64 KiB 缓冲（`util.rs:161`），实测分配 273 KB/连接（66.9 次）；但微基准 `malloc(64K)+free` = **19 ns/次** → 每连接缓冲分配 CPU ≈ 2×2×19 ns ≈ 76 ns（相对 0.1 ms 延迟 0.08%），可忽略。
 - 稳态内存由活跃连接的缓冲占用决定，不因池化减少：100→500 活跃连接，server RSS +37.0 MB、client +36.1 MB（**约 183 KB/连接**，其中 128 KB 是 2×64 KiB 缓冲的触达页）；池化后这 128 KB 只是从「每次 malloc」变成「长期留在池里」，活跃时一样占，空闲时反而**多占**（池不缩容时）。
 - 仅观察到 glibc 释放后保留：500 连接关闭 1.2 s 后 server RSS 43.7 MB vs 100 连接时 21.3 MB（+22 MB 保留，未归还 OS）。若想降这部分，正确做法是控制池峰值或 `malloc_trim`，而非全局缓冲池；且该内存只在突刺后短暂存在。
-- 现有「空闲/就绪连接不预分配读写缓冲」（`client.rs`/`pool.rs` 设计 + spec §10.17）已把空闲态压到 ~19 MB/进程。
+- 现有「空闲/就绪连接不预分配读写缓冲」（`client.rs`/`pool.rs` 设计 + protocol §13 裁定 17）已把空闲态压到 ~19 MB/进程。
 
 **结论**：不做全局缓冲池；保留按需分配。若要优化峰值 RSS，可考虑把 `copy_dir` 的 64 KiB 改为 32 KiB（每连接 −64 KB，RSS −~20%，但每 MiB syscall 翻倍：+16 recv +16 send/进程/MiB；小请求路径不受影响因为只读实际字节数，实测小请求 1 KB 只触发 1 次 recv 4K/64K 缓冲不改变拷贝量）——**待压测吞吐后再决定，当前不改**。
 

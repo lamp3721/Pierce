@@ -47,20 +47,11 @@
 - 绑定是尽力而为：若 80/443 被其他服务占用，不会阻断其它配置，控制台概览会显示绑定失败原因（`ingress.http/https.error`）。
 - 入口端口（网关端口 + 开启时的 ingress 端口）保留，`mode=port` 申请会返回 `400 port_reserved`。
 
-### 服务端自动更新（v1.4）
+### 自动更新（v1.4 / v1.5）
 
-- `pierced` 启动即拉取 release 的 `manifest.json`（默认 `https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json`），之后默认每小时检查一次；有新版时只下载并替换 `rust_bin` 指向的 `pierce-server`（校验 sha256，旧版保留为 `.bak`），重启并做健康检查，失败自动回滚到旧版本。
-- 状态可在控制台 `GET /api/version` / SSE `version` 事件查看（`state=updated` 即自动更新成功，`rolled_back` 表示已回滚）。
-- **关闭自动更新**：把 `pierced.toml` 里的 `update_url` 设为空字符串 `""`（或环境变量 `PIERCE_UPDATE_URL=""`）；相关参数：`update_interval_sec`（默认 3600，最小 60）、`update_timeout_sec`（默认 300）、`update_keep_backups`（默认 1）、`update_check_insecure`（默认 false）。
-- Docker 部署可在仓库 Variables 配置 `DEPLOY_WEBHOOK`（Portainer stack webhook）；`main` 分支服务端镜像推送成功后会 POST 触发栈自动拉新镜像。
-
-### 服务端下发客户端更新（v1.5）
-
-除客户端自己按清单定时自检外，控制台可以**主动下发**：客户端页每行「更新」按钮（或页头「全部更新」）→ `pierced` 取版本清单里的 client 包（版本 + url + sha256 + 大小）→ 存成指令随 `apply` 的 `clients[].update` 经 `CONFIG` 帧下发 → 客户端**立即**走下载 → 校验 sha256 → 原子替换 → 重启 → 5s 存活判定 → 失败回滚，并通过 `STATS.update` 回报 `updating/updated/failed`。
-
-- 接口：`POST /api/clients/{id}/update`、`POST /api/clients/update`（缺省全部在线）、`DELETE /api/clients/{id}/update`（取消未开始的指令）。
-- 下发优先、自检兜底；离线客户端先存指令，上线后 apply 即生效；超 15 分钟未完成记 `timeout`。
-- 下发失败**不**记 `skipped_version`（该跳过只用于自检防重启风暴），可人工重复触发。
+- **服务端**：`pierced` 定时拉取 release 的 `manifest.json`，有新版时下载替换 `pierce-server`（sha256 校验、保留 `.bak`、重启失败自动回滚）；`update_url=""` 可关闭。
+- **客户端**：服务端可经 `CONFIG.update` 主动下发客户端更新（客户端页「更新」/「全部更新」），客户端下载 → 校验 sha256 → 原子替换 → 重启存活判定 → 失败回滚，并用 `STATS.update` 回报状态；客户端自检定时兜底。
+- 完整配置项（`update_*`）、接口、状态机与失败语义以 **`docs/contracts.md` §7** 为准（本文不重复）。
 
 ---
 
@@ -71,8 +62,10 @@ make          # 等同于 make help，列出全部目标
 make check    # 统一质量门：Go(gofmt/build/vet/test) → Rust(fmt/clippy -D warnings/test) → Web(tsc/build)
 make fmt      # 自动格式化 gofmt -w . + cargo fmt（不碰 web）
 make build    # 构建 Rust 数据面 + Go 控制面 + 前端产物
-make e2e      # 起全栈跑端到端验收（四档模式 + 热生效 + 端口冲突），退出码 0 = 全过
+make e2e      # 构建后起全栈跑端到端验收（scripts/e2e.sh），退出码 0 = 全过
+make bench    # 数据面基线测量（scripts/bench.sh，结果写 tmp-bench/）
 make dev      # 开发模式：起 pierced（:8080）+ 前端 vite（:5173，代理 /api）
+make clean    # 清理 bin/ 与 tmp-e2e/
 ```
 
 `make check` 串行、失败即停，每阶段打印一行标题与耗时，最后打印总耗时；本地与 CI（`.github/workflows/ci.yml`）跑的是同一套命令，只在 Makefile 维护一份。
@@ -239,19 +232,20 @@ web/       pierce-console：React + Vite + TS 控制台
 scripts/   e2e.sh（端到端验收）· bench.sh（数据面基线/优化测量，基线见 docs/spec.md §12）
 deploy/    pierced.toml.example · client.toml.example · pierced.docker.toml
 构建/发布  Dockerfile.server · Dockerfile.client · docker-compose.yml · .github/workflows/{ci,docker,release}.yml
-docs/      contracts.md · spec.md · design.md · protocol.md · frp-analysis.md · e2e.md · shots/
+docs/      contracts.md · spec.md · design.md · protocol.md · frp-analysis.md · e2e.md · shots/ · audit/
 reference/ frp 上游源码（只读参考，不入库）
 ```
 
 | 文档 | 一句话 |
 |---|---|
-| `docs/contracts.md` | 接口契约：线协议帧表、pool 生命周期、网关路由、控制口、REST（含 `/api/settings`、`/api/auth/password`）、配置字段（**字段以它为准**） |
-| `docs/spec.md` | 需求 → 指标 → 验收：R1–R7、ADR（D1–D8）、P1–P11、v1.1 交付清单（需求与验收的唯一口径） |
-| `docs/design.md` | 设计取舍：四档模式、为什么边缘不解析 HTTP、数据面 `open(tunnel)->Conn`、一个 Pool 三态、为什么不做 mux、快路径清单、路线图 |
-| `docs/protocol.md` | 线协议细化：帧语义、握手/附着时序、池生命周期、超时、重连退避、错误码、SNI/ALPN/转发头规则 |
-| `docs/frp-analysis.md` | frp 源码对照：control/work 连接模型、yamux、vhost、加密，以及 frp 机制 → Pierce 的取舍 |
-| `docs/e2e.md` | 端到端验收记录：12 项用例（四档模式/热生效/端口冲突/控制台）、P1–P11 实测与未达项 |
-| `docs/shots/` | 控制台截图：登录 / 概览 / 隧道 / 客户端 / 证书（`01-login.png` … `05-certs.png`） |
+| `docs/contracts.md` | 接口契约（**唯一真相**）：线协议帧表与字段、pool 生命周期、网关路由、控制口、REST（含 `/api/settings`、`/api/auth/password`）、配置字段与默认值、版本清单 |
+| `docs/spec.md` | 需求 → 指标 → 验收：R1–R7、ADR（D1–D8）、P1–P11、v1.1 交付清单（历史）、通信优化基线（需求与验收的唯一口径） |
+| `docs/design.md` | 设计取舍：为什么边缘不解析 HTTP、数据面 `open(tunnel)->Conn`、一个 Pool 三态、为什么不做 mux、快路径清单、路线图 |
+| `docs/protocol.md` | 线协议细化：握手/附着时序、池生命周期、超时、重连退避、错误码、SNI/ALPN/转发头规则；§13 是 17 条裁定的唯一记录 |
+| `docs/frp-analysis.md` | frp 源码对照（连接模型 / 多路复用 / vhost / 加密）+ frp 机制 → Pierce 的取舍与「抄 / 不抄」审计（原 frp-copy-review 已并入 §7） |
+| `docs/e2e.md` | 端到端验收记录（归档）：45/45 断言通过、复现方式、P1–P11 实测与未达项 |
+| `docs/shots/` | 控制台截图：`01-login.png` … `14-settings-mock.png`（登录/概览/隧道/抽屉/客户端/证书/设置），另有 `preview-*`、`version-*`、`c5-*`、`boot-*` 为各版本视觉验收留档 |
+| `docs/audit/` | 代码与文档契约一致性审计（一次性产物，`code.md` / `docs.md`） |
 
 ## 已知限制与路线图
 

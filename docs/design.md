@@ -2,7 +2,7 @@
 
 单端口网关式内网穿透：公网只暴露一个端口（默认 `:8443`），按 **Host / SNI** 路由到内网多个服务，网页打开要快。
 
-> 需求、性能指标（P1–P8）与验收口径见 **`docs/spec.md`**；接口字段以 `docs/contracts.md` 为准；线协议细节见 `docs/protocol.md`；frp 对照见 `docs/frp-analysis.md`。
+> 需求、性能指标（P1–P11）与验收口径见 **`docs/spec.md`**；接口字段以 `docs/contracts.md` 为准；线协议细节见 `docs/protocol.md`；frp 对照见 `docs/frp-analysis.md`。
 
 三条主线：**边缘只做「嗅探 → 路由 → 搬字节」，默认不解析 HTTP**；数据面只有 **pool**（用了就补的连接池，v1.1 起 mux 已删除）；隧道默认 `mode="https"`（边缘终止 TLS 后字节直通）。
 
@@ -54,15 +54,9 @@
 
 ## 2. 四档隧道模式
 
-| mode | 边缘做什么 | 内网侧 | 浏览器侧 | 适用 |
-|---|---|---|---|---|
-| `tcp` | 嗅探 SNI 后 **TLS 透传** | 自带证书的 HTTPS / 任意 TLS 协议 | 端到端 h2/h1/任意 | 内网服务自己有 TLS：最安全、最快、边缘零 CPU |
-| `https`（**默认**） | 托管证书**终止 TLS**（ALPN 只宣告 `http/1.1`），随后**字节直通** | 明文 HTTP | h1.1 keep-alive（浏览器并行 6 连接） | 内网只有 HTTP、要对外 HTTPS：省 CPU、实现最简 |
-| `http` | 终止 TLS + **解析 HTTP**（h2/h1 终止） | HTTP/1.1（复用池） | h2 / h1 | 需要 h2、path 路由、`X-Forwarded-*`、按请求统计 |
-| `port`（端口直达） | **独占绑定一个公开端口** `bind_port`，accept 即搬字节（**不嗅探、不解析、不路由**） | 任意 TCP 端口（80/443/22/3306…） | 任意 | 只要「公网端口 → 内网端口」1:1 映射：SSH、数据库、RDP、裸 80/443 |
+四档（`port` / `tcp` / `https` / `http`）的定义、边缘行为、浏览器侧与适用场景以 **`docs/contracts.md` §2** 为准（唯一真相），本文不复制定义表。
 
-默认 `https`：绝大多数「内网跑了个 HTTP 服务」的场景只需要「对外 HTTPS + 一个域名」，此时解析 HTTP 是纯成本。要 h2 / XFF / path 路由再显式升到 `http`（§5 有取舍与选型表）。
-前三档共用 `:8443` 一个端口（按 SNI/Host 路由）；`port` 档**不用** `:8443`，每隧道独占一个 `bind_port`（契约 §2）。
+选择逻辑：默认 `https`——绝大多数「内网跑了个 HTTP 服务」的场景只需要「对外 HTTPS + 一个域名」，此时解析 HTTP 是纯成本；要 h2 / XFF / path 路由再显式升到 `http`（§5 有取舍与选型表）。前三档共用 `:8443` 一个端口（按 SNI/Host 路由）；`port` 档**不用** `:8443`，每隧道独占一个 `bind_port`。
 
 ---
 
@@ -311,16 +305,16 @@ v1.0 曾保留 `transport="mux"` 作为可选档（一条 work 连接上多路�
 | 拷贝 | **零拷贝（v1.1 硬要求）** | Linux 双向 `splice(2)`（网关：浏览器 socket ↔ work 连接；客户端：work 连接 ↔ local socket），不经用户态缓冲；非 Linux 用 `copy_buf` + 64 KiB 复用缓冲（P4；`mode=port` 与裸转发差距 ≤ 5%，P11） |
 | 内核 | **socket 调优** | `TCP_NODELAY` 全开；`TCP_QUICKACK`（ACK 不被延迟合并，避免慢启动与响应确认被拖）；listen `backlog ≥ 4096`；`SO_REUSEPORT` 每核一个 accept loop（无跨核锁）；**不写死 `SO_SNDBUF`/`SO_RCVBUF`**（交给内核自动调优）；建议部署侧开 BBR |
 | TLS | **TLS 1.3 + 会话复用** | `ServerSessionMemoryCache` + session tickets；证书按 SNI 预建 `CertifiedKey`（热更新原子替换）；`mode=https` 只宣告 `http/1.1`；kTLS 让加密连接也能零拷贝（路线图） |
-| 调度 | **热路径不加锁** | tokio 多线程 runtime；每 work 连接一对读写 task、归属单一（pool 模式无分帧锁）；统计原子计数不拿锁，2s 汇总；空闲/就绪连接**不预分配读写缓冲**（进入 ACTIVE 才分配 2×64 KiB，spec §10.17） |
+| 调度 | **热路径不加锁** | tokio 多线程 runtime；每 work 连接一对读写 task、归属单一（pool 模式无分帧锁）；统计原子计数不拿锁，2s 汇总；空闲/就绪连接**不预分配读写缓冲**（进入 ACTIVE 才分配 2×64 KiB，protocol §13 裁定 17） |
 | 建连 | **池预热 + 主动补池** | 客户端启动即建满 `pool_target` 32；单隧道时逐条**预拨 local**（Ready 态，省掉内网拨号在关键路径上）；补池与转发并行；`pool_low` 8 触发 `NEED_WORK{count = pool_target - idle}`（去抖 ≤ 1 次/秒，`idle+inflight ≤ pool_max` 128） |
 | 并发 | **池大小 = 并发连接数** | 一个页面（h1.1）约 6 条连接 → 32 条覆盖 ~5 个页面；单 TCP 吞吐受 cwnd/RTT 与丢包限制（Mathis），多连接聚合带宽（P9/P10）；h2 `MAX_CONCURRENT_STREAMS` 建议宣告 `pool_target` |
 | 复用 | **按隧道附着复用池（仅 `mode=http`）** | `http_idle_per_tunnel` 32、空闲 60s、LIFO；`https`/`tcp` 靠连接级端到端复用（零池无解析） |
 | 流式 | **不整包缓冲** | 请求/响应都边收边发；h2 DATA ↔ 裸字节逐块转；`101` 后该连接退化为裸字节 |
 | 头处理 | 仅 `mode=http` 做 | HPACK 交给 hyper；隧道侧发 h1 简单头（不重建 h2），头集合复用 |
-| 可选 | 压缩 / 其他传输 | `mode=http` 可加 gzip/brotli（文本省 ~70% 字节）；`transport=quic`（UDP 可用时，路线图） |
+| 可选 | 压缩 / 其他传输 | `mode=http` 可加 gzip/brotli（文本省 ~70% 字节）；QUIC 传输（UDP 可用时，路线图；当前无 `transport` 配置维度，需先改契约） |
 | 避免 | frp 的坑 | 池默认不是 1 条；不做全局单 TCP 多路复用；不开每连接限速包装层；不在数据路径解析 HTTP（默认） |
 
-验收口径：spec §7 的 P1–P10（TTFB、零握手、复用、吞吐、内存、CPU、页面加载、热生效、多页面并发、16 流聚合）。
+验收口径：spec §7 的 P1–P11（TTFB、零握手、复用、吞吐、内存、CPU、页面加载、热生效、多页面并发、16 流聚合、端口直达）。
 
 ---
 
@@ -340,7 +334,7 @@ v1.0 曾保留 `transport="mux"` 作为可选档（一条 work 连接上多路�
 | 证书缺失 | `mode=https`/`http` 无匹配证书且无 `default_cert` | TLS 握手无法进行 → 断开（契约 §2） | 连接重置 |
 | 未知 SNI | 无 SNI 或查不到 | 有 `default_cert` → 终止后按 Host 再路由；仍不匹配 → 404（TLS 侧断开） | 断开 / 404 |
 | 明文 Host 不匹配 | 路由查空 | 明文 404 | 404 |
-| 上游响应头超时（仅 `http`） | 60s 无响应头（spec §10.5） | 关连接、回 504 | 504 |
+| 上游响应头超时（仅 `http`） | 60s 无响应头（protocol §13 裁定 5） | 关连接、回 504 | 504 |
 | 浏览器连接关闭（`https`/`tcp`） | EOF | 关 work 连接（不回池），客户端补池 | 正常 |
 | 客户端反复认证失败 | `HELLO_ERR` | 退避重试 1s→30s（契约 §1.2.B），日志限速；不计 online | — |
 | `apply` 校验失败 | 控制口 `ok:false` | 旧配置继续生效，API 报错 | 无感 |
@@ -352,25 +346,9 @@ v1.0 曾保留 `transport="mux"` 作为可选档（一条 work 连接上多路�
 
 ---
 
-## 10. 与 frp 的差异表
+## 10. 与 frp 的差异
 
-| 维度 | frp | Pierce | 为什么 |
-|---|---|---|---|
-| 端口模型 | 每域名/每协议一堆端口，或用 bind port 上的 golib mux 复用（`server/service.go:259-386`） | **单端口** `:8443` 嗅探 + 路由；同端口 `ALPN pierce/1` 兼作隧道入口（v1.1 已实现，无 `default_cert` 自动生成自签）；`mode=port` 另按隧道独占 `bind_port` | 用户要求「一个公开端口」；云安全组只开一个口；端口映射类需求用 `port` 兜底 |
-| 端口映射（frp `type=tcp`） | `TCPProxy.Run` 用 `TCPPortManager.Acquire` 独占 `RemotePort` + `net.Listen`（`server/proxy/tcp.go:49-88`），accept 后每次 `GetWorkConnFromPool`（`server/proxy/proxy.go:307-340`） | `mode=port`：同样独占 `bind_port`（`bind_addr` 可指定地址），accept 即从预热池取连接 splice；端口冲突只影响本隧道并进 `port_errors` | 1:1 映射保留；连接来自预热池（零握手），不是每次控制面往返 |
-| HTTPS 处理 | 只做 SNI 透传，不终止（`pkg/util/vhost/https.go:38-50`），看不到请求 | 四档：`port` 独占端口 / `tcp` 透传 / `https`（默认）终止后直通 / `http` L7 转发 | 默认不解析 HTTP（§5）；要 h2/XFF 再升档 |
-| 证书管理 | 无（内网自带） | `certs[]` + `default_cert` 托管，`apply` 热生效 | 控制台一处管；`tcp` 模式仍可把证书留在内网 |
-| 传输模式 | 只有 `tcpMux` 开关，默认开 = 全部多路复用 | **只有 pool**（用了就补的连接池，1:1 裸转发）；v1.1 删掉 mux，`transport`/`stream_window` 字段删除，帧 0x10–0x13 保留不用 | §7：队头阻塞、公平性、零拷贝、预热复用、故障半径 |
-| work 连接池 | 消耗式，默认 1（最大 5），用完补货（`server/control.go:451-473`） | 同样用了就补，但 `pool_target` 32 / `pool_low` 8 / `pool_max` 128，`NEED_WORK` 主动补 | 冷路径不再由请求触发 |
-| 建立一条转发连接 | 池空 → 控制面往返 + 新建连接 + 2 条消息 + 客户端拨内网 | 绑定直连：就绪池取一条**零帧直通**（内网已预拨）；多隧道：单向 `ATTACH` **不等确认**即转发；复用池命中 0 RTT | 首请求快 |
-| 多路复用 | yamux over 单条 TCP，默认开（`client/connector.go:122-152`） | **不做多路复用**（v1.1 删除 mux）；并发靠多条连接 + 预热池 | 消除队头阻塞、可 splice；要多流就换 QUIC |
-| 流控 | yamux 每流窗口，初始 512 KiB / 上限 6 MiB | 内核 TCP 流控（无应用层窗口、无 `WINDOW` 帧） | 大响应不等窗口爬升 |
-| h2 | 明文 h2c 开了但浏览器不用；HTTPS 透传看不到请求 | 仅 `mode=http` 在边缘终止 h2，逐请求借连接 | 「网页打开快」的核心；不需要时不做（§5） |
-| HTTP 复用 | 靠 `http.Transport` 空闲池（60s / 64 per host），键 = route+endpoint | 仅 `mode=http` 有显式附着复用池（32/60s，LIFO）；`https`/`tcp` 靠连接级端到端复用 | 复用池是 L7 终止的代价（§5.2） |
-| 控制面 | 无独立控制面，frps 自带 dashboard | Go `pierced`（REST+JWT+SQLite+SSE）+ unix socket 下发 `apply` | 控制面与数据面解耦 |
-| 认证 | `md5(token+ts)`，可选 OIDC | `HELLO.token` 比对（契约 §1.1），常量时间比较 | 简化；隧道侧 TLS 非必需（契约未要求），安全边界由 `mode=tcp` 端到端 TLS 或 `pierce/1` 入口 TLS 提供 |
-| 加密 | 可选 AEAD + 可选 TLS，默认全关 | 浏览器侧强制 HTTPS（`tcp` 端到端）；隧道侧不强制 TLS（契约 §1），`HELLO.token` 明文属 v1 已知取舍 | 少一层用户态加密；要机密性就用 `pierce/1` 入口或 `mode=tcp` |
-| 实现语言 | Go 单二进制 | Rust 数据面 + Go 控制面 + React 控制台 | 见下 |
+frp 机制与「抄 / 不抄」的完整取舍见 **`docs/frp-analysis.md` §6–§7**（唯一真相），这里不再复制对照表。
 
 ### 为什么 Go / Rust / React 这么分
 
@@ -387,7 +365,7 @@ v1.0 曾保留 `transport="mux"` 作为可选档（一条 work 连接上多路�
 |---|---|---|
 | D1 | 数据面只有 `pool`（用了就补的连接池）；**v1.1 删除 mux** | 无跨连接队头阻塞、大文件不饿死页面请求、1:1 可 `splice` 零拷贝；frp 的 `poolCount` 只在 `tcpMux=false` 生效（`client/connector.go:141-149`）（§7） |
 | D2 | **边缘默认不解析 HTTP** | 省掉 h2↔h1.1 转换与 hop-by-hop/chunked/Upgrade 的实现与 bug 面；CPU、延迟都更低（§5） |
-| D3 | 三档模式 `tcp`/`https`/`http`，默认 `https` | 证书归属与功能按需选择：内网有证书→透传；内网只有 HTTP→终止直通；要 h2/path/XFF→L7（§2） |
+| D3 | 四档模式 `port`/`tcp`/`https`/`http`，默认 `https` | 证书归属与功能按需选择：端口 1:1→port；内网有证书→透传；内网只有 HTTP→终止直通；要 h2/path/XFF→L7（§2） |
 | D4 | Rust 数据面 + Go 控制面 + React 控制台 | 转发热点给 Rust（tokio 多线程、零拷贝）；管理面给 Go（生态与开发效率）；控制台独立构建、由 Go 托管（§10） |
 | D5 | 单端口兼作隧道入口（TLS ALPN `pierce/1`，**v1.1 已实现**） | 防火墙只开一个口；与浏览器 ALPN 分流，不影响正常 HTTPS；`default_cert` 缺省时启动自动生成自签，client `tls = true` / `ca_file`（protocol.md §6） |
 | D6 | 控制面与数据面用 unix socket NDJSON 解耦 | Go 不碰字节；Rust 不碰持久化；两侧可独立重启（§1） |
@@ -401,7 +379,7 @@ v1.0 曾保留 `transport="mux"` 作为可选档（一条 work 连接上多路�
 
 | 方向 | 收益 | 代价 / 风险 | 判断 |
 |---|---|---|---|
-| **QUIC（quinn）传输** | 原生多流（每流独立流控，无跨流 TCP 队头阻塞）、0-RTT 重连（session ticket）、连接迁移（换网不断）、丢包恢复不受其他流影响——**这是 mux 被删后唯一值得的多流方案** | 国内运营商/企业网对 UDP 普遍限速或丢包（QoS 到 10–100 kbps 甚至直接丢弃）；用户态 crypto 比内核 TCP 更吃 CPU；NAT 映射超时 | 路线图：`transport="quic"` 可选，默认关；只在「跨公网 + UDP 可达」时启用，并加 UDP 可达性探测后再自动建议 |
+| **QUIC（quinn）传输** | 原生多流（每流独立流控，无跨流 TCP 队头阻塞）、0-RTT 重连（session ticket）、连接迁移（换网不断）、丢包恢复不受其他流影响——**这是 mux 被删后唯一值得的多流方案** | 国内运营商/企业网对 UDP 普遍限速或丢包（QoS 到 10–100 kbps 甚至直接丢弃）；用户态 crypto 比内核 TCP 更吃 CPU；NAT 映射超时 | 路线图：新增 QUIC 传输维度（当前无 `transport` 字段，需先改契约），默认关；只在「跨公网 + UDP 可达」时启用，并加 UDP 可达性探测后再自动建议 |
 | **边缘 HTTP/3** | 浏览器侧 h3：首字节少 1 RTT（0-RTT 恢复）、弱网/移动网络切换更平滑；与 QUIC 传输共用一套 quinn 依赖 | 同一端口要同时监听 UDP/443 与 TCP/443，防火墙放行不确定；收益集中在弱网；实现要再维护一套 h3 服务端 | 排在 QUIC 传输之后；`mode=http` 才需要 |
 | **ACME 自动证书** | 证书运维归零（自动签发 + 续期），`certs[]` 不再手填 PEM | HTTP-01 要 :80 可达；TLS-ALPN-01 与同端口 `pierce/1` 入口的 ALPN 选择会打架（要定优先级与回退） | **v1.1 高价值项**；先做 TLS-ALPN-01 + 手动上传共存 |
 | **io_uring / 零拷贝** | 去掉 syscall 与缓冲拷贝开销：multishot accept + provided buffers；`send_zc`（内核 6.x） | 内核版本依赖、调试复杂、可移植性差 | **先量后改**：v1 用 `splice` 已到「无用户态拷贝」，只有压测证明 syscall 是瓶颈才上 |

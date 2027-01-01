@@ -50,7 +50,7 @@ pierce-client --config client.toml [--webui-listen 0.0.0.0:8081]
 
 | type | 名称 | 模式 | 方向 | payload |
 |---|---|---|---|---|
-| 0x01 | HELLO | 共用 | client→server | JSON `{"magic":"PIERCE","version":1,"client_id":"home","token":"...","role":"control"\|"work","tunnel":"web1"}`（`tunnel` 可选：仅绑定直连模式带） |
+| 0x01 | HELLO | 共用 | client→server | JSON `{"magic":"PIERCE","version":1,"client_id":"home","token":"...","role":"control"\|"work","client_version":"0.1.0","tunnel":"web1"}`（`tunnel` 可选：仅绑定直连模式带；`client_version` 可选：控制台「版本」列展示；`work_conns` 为已废弃兼容字段，客户端恒为 0（为 0 时序列化省略）、服务端忽略） |
 | 0x02 | HELLO_OK | 共用 | server→client | JSON `{"session":"<hex16>","heartbeat_sec":15,"pool_target":32}` |
 | 0x03 | HELLO_ERR | 共用 | server→client | JSON `{"code":"auth_failed"\|"bad_request"\|"too_many","message":"..."}`，随后断开 |
 | 0x14 | PING | 共用 | 双向 | 8 字节任意 |
@@ -59,7 +59,7 @@ pierce-client --config client.toml [--webui-listen 0.0.0.0:8081]
 | 0x20 | CONFIG | 共用 | server→client（仅 control） | JSON `{"tunnels":[{"name":"web1","mode":"https","local":"127.0.0.1:8080"}],"pool_target":32,"pool_max":128,"direct":null,"update":{"version":"v1.5.0","url":"https://github.com/lamp3721/Pierce/releases/download/v1.5.0/pierce-client-v1.5.0-x86_64-unknown-linux-gnu.tar.gz","sha256":"<hex>","size":3208702,"timeout_sec":300}}`（`mode` 缺省 `https`；`pool_target`/`pool_max` 为该客户端生效值，`direct` 为 `true/false` 强制或 `null` 自动——全部由服务端控制台管理；`update` 可选，仅当服务端有未完成的下发更新指令时出现，客户端优先按它执行更新，见 §7.6） |
 | 0x21 | STATS | 共用 | client→server（仅 control） | JSON `{"tunnels":{"web1":{"rx_bytes":1,"tx_bytes":1,"dial_errors":0}},"update":{"state":"idle\|requested\|updating\|updated\|failed","target_version":"v1.5.0","error":""}}`（`update` 可选：客户端上报自身更新阶段，失败时带 `error`） |
 | 0x30 | ATTACH | pool | server→client（work 连接上，**单向**，不等确认） | JSON `{"tunnel":"web1","mode":"https"}` |
-| 0x31/0x32 | （保留，已删除 ATTACH_OK/ATTACH_ERR） | — | — | 不再使用 |
+| 0x31/0x32 | （保留，已删除 ATTACH_OK/ATTACH_ERR） | — | — | 不再使用；收到即按错模式帧处理（`GOAWAY` 断连） |
 | 0x33 | NEED_WORK | pool | server→client（仅 control） | JSON `{"count":4}`，客户端立刻补建 work 连接 |
 | 0x10–0x13 | （保留，v1.1 已移除 mux） | — | — | 不再使用；收到即按错模式帧处理（GOAWAY 断连） |
 
@@ -111,7 +111,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
   - `mode=http` → L7 转发；`mode=https` / `mode=tcp` → 裸字节直通（已读的首包一并转发）。
 - 都不匹配 → 明文 HTTP 回 `404`；TLS 直接断开。
 
-### 三种隧道模式（`tunnels[].mode`）
+### 四档隧道模式（`tunnels[].mode`）
 
 | mode | 边缘做什么 | 内网侧 | 浏览器侧 | 适用 |
 |---|---|---|---|---|
@@ -205,6 +205,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
   "default_cert": {"cert_file":"/abs/a.crt","key_file":"/abs/a.key"},
   "certs": [{"domain":"app.example.com","cert_file":"/abs/a.crt","key_file":"/abs/a.key"}],
   "clients": [{"id":"home","token":"<随机 32 字节 hex>",
+               "pool_target":64,"pool_max":128,"direct":null,
                "update":{"version":"v1.5.0","url":"https://github.com/lamp3721/Pierce/releases/download/v1.5.0/pierce-client-v1.5.0-x86_64-unknown-linux-gnu.tar.gz","sha256":"<hex>","size":3208702,"timeout_sec":300}}],
   "tunnels": [
     {"name":"web1","client_id":"home","mode":"https","domains":["app.example.com"],
@@ -213,13 +214,13 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
      "path_prefix":"/v1","local":"127.0.0.1:9000","enabled":true},
     {"name":"ssh","client_id":"home","mode":"tcp","domains":["ssh.example.com"],
      "path_prefix":"","local":"127.0.0.1:22","enabled":true},
-    {"name":"nas-ssh","client_id":"home","mode":"port","bind_port":2222,
+    {"name":"nas-ssh","client_id":"home","mode":"port","bind_port":2222,"bind_addr":"0.0.0.0",
      "local":"127.0.0.1:22","enabled":true}
   ],
   "port_range": ""
 }
 ```
-`clients[].update` 可选：仅当该客户端有一条尚未完成的服务端下发更新指令（`requested`/`updating`）时出现，字段固定为 `version`/`url`/`sha256`/`size`/`timeout_sec`；客户端完成（版本等于 `version`）、上报失败或超时后该字段不再下发。`default_cert` / `certs` / `port_range` 可为 `null` 或缺省。`mode=port` 的隧道必须带 `bind_port`。`apply` 必须**热生效**：新增/删除/改端口、域名、证书都无需重启进程。`ingress_http_listen` / `ingress_https_listen` 由 Go 按 `ingress_enabled` 解析后下发：关闭时两者都为 `""`，开启且配置为空时下发默认 `0.0.0.0:80` / `0.0.0.0:443`。
+`clients[]` 可选 `pool_target` / `pool_max`（`number|null`，`null` = 继承全局）与 `direct`（`bool|null`，`null` = 自动判定，`true/false` = 强制开/关绑定直连；控制台「客户端」页管理）。`tunnels[]` 可选 `bind_addr`（仅 `mode=port` 使用；缺省 `0.0.0.0`）。`clients[].update` 可选：仅当该客户端有一条尚未完成的服务端下发更新指令（`requested`/`updating`）时出现，字段固定为 `version`/`url`/`sha256`/`size`/`timeout_sec`；客户端完成（版本等于 `version`）、上报失败或超时后该字段不再下发。`default_cert` / `certs` / `port_range` 可为 `null` 或缺省。`mode=port` 的隧道必须带 `bind_port`。`apply` 必须**热生效**：新增/删除/改端口、域名、证书都无需重启进程。`ingress_http_listen` / `ingress_https_listen` 由 Go 按 `ingress_enabled` 解析后下发：关闭时两者都为 `""`，开启且配置为空时下发默认 `0.0.0.0:80` / `0.0.0.0:443`。
 
 ### StatsSnapshot
 ```json
@@ -258,7 +259,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 
 ---
 
-## 4. REST API（Go，前缀 `/api`，JSON，除登录外都要 `Authorization: Bearer <jwt>`）
+## 4. REST API（Go，前缀 `/api`，JSON，除 `/api/health` 与登录外都要 `Authorization: Bearer <jwt>`）
 
 错误统一 `{"error":{"code":"...","message":"..."}}` + 合适状态码（400/401/404/409/500）。
 
@@ -351,6 +352,7 @@ pool_target     = 32
 pool_low        = 8
 pool_max        = 128
 http_idle_per_tunnel = 32
+port_range      = ""            # mode=port 允许的端口范围（如 "10000-20000"，留空 = 不限制）
 heartbeat_sec   = 15
 web_dir         = "../web/dist"
 update_url          = "https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json"
@@ -361,7 +363,7 @@ update_check_insecure = false
 ```
 
 ### `pierce-client` 的 TOML（接入信息 + 服务端下发的运行配置）
-- **接入信息（bootstrap，本地 WebUI 唯一编辑的部分）**：`server`、`client_id`、`token`、`tls`、`ca_file`。
+- **接入信息（bootstrap，本地 WebUI 唯一编辑的部分）**：`server`、`client_id`、`token`、`tls`、`ca_file`；自检更新兜底 `update_url` / `update_interval_sec` / `update_timeout_sec` / `update_keep_backups`（`update_url` 留空 = 关闭自检，默认空）。
 - **运行配置（服务端所有、下发并写回）**：`[[tunnels]]`、`pool`、`pool_max`、`direct`——客户端收到 `CONFIG` 后热生效，并原子写回本文件；断线/重启时用文件里上次下发的值兜底。本地 WebUI 不再编辑这些字段（只读展示）。
 ```toml
 server    = "127.0.0.1:7000"   # 明文隧道入口；也可填网关端口 + tls = true 走 ALPN pierce/1
@@ -371,6 +373,12 @@ tls       = false        # true 时用 TLS 连接 server，ALPN 声明 pierce/1
 # ca_file = "/path/ca.pem"  # 可选：校验服务端证书（缺省不校验，适配自签）
 pool      = 32           # 空闲池目标
 pool_max  = 128
+# direct  = false         # 可选：强制/关闭绑定直连（缺省自动判定）
+# 客户端自检更新（兜底；留空 update_url 即关闭自检）
+update_url          = ""
+update_interval_sec = 3600   # 最小 60
+update_timeout_sec  = 300
+update_keep_backups = 1
 [[tunnels]]
 name  = "web1"
 mode  = "https"     # http | https | tcp | port
@@ -382,11 +390,15 @@ local = "127.0.0.1:8080"
 ## 6. 仓库布局
 ```
 /workspace/pierce
-├─ docs/            frp-analysis.md  design.md  protocol.md  contracts.md(本文件)  e2e.md
+├─ README.md  Makefile
+├─ docs/            contracts.md(本文件)  spec.md  design.md  protocol.md  frp-analysis.md  e2e.md  shots/  audit/
 ├─ rust/            pierce-server / pierce-client（单 crate，lib + 两个 bin）
 ├─ go/              module pierce/pierced
 ├─ web/             Vite + React + TS
-├─ scripts/         启动与联调脚本
+├─ scripts/         e2e.sh · bench.sh · bench/（基线测量辅助）
+├─ deploy/          pierced.toml.example · pierced.docker.toml · client.toml.example
+├─ Dockerfile.server · Dockerfile.client · docker-compose.yml
+├─ .github/workflows/  ci.yml · docker.yml · release.yml
 └─ reference/frp/   frp 上游源码（只读参考，不入库）
 ```
 

@@ -57,25 +57,25 @@ const INGRESS_FIELDS: FieldDef[] = [
     key: 'ingress_http_listen',
     kind: 'text',
     example: '0.0.0.0:80',
-    hint: '明文 HTTP 入口：按 Host 匹配隧道域名后转发；留空 = 该入口不监听',
+    hint: '明文 HTTP 入口：按访问的域名找到对应隧道后转发；留空 = 该入口不监听',
     validate: optionalListenErr,
   },
   {
     key: 'ingress_https_listen',
     kind: 'text',
     example: '0.0.0.0:443',
-    hint: 'HTTPS 入口：按 SNI 匹配隧道域名后转发；留空 = 该入口不监听',
+    hint: 'HTTPS 入口：按访问的域名找到对应隧道后转发；留空 = 该入口不监听',
     validate: optionalListenErr,
   },
 ];
 
-/** 卡 B：隧道接入（8443 合并入口 + 7000 客户端接入） */
+/** 卡 B：隧道接入（8443 公网入口 + 7000 客户端接入） */
 const ACCESS_FIELDS: FieldDef[] = [
   {
     key: 'gateway_listen',
     kind: 'text',
     example: '0.0.0.0:8443',
-    hint: '合并入口：同一端口同时接 HTTPS 终止、SNI 路由、明文 HTTP，可兼作 ALPN 隧道入口',
+    hint: '公网入口：访问和客户端接入都走这一个端口。HTTPS 在这解密并按域名分流，纯 HTTP 也走这里，客户端设 tls=true 时也用它接入',
     validate: listenErr,
   },
   {
@@ -361,7 +361,7 @@ export function SettingsPage() {
 
       <Card
         title="域名分流入口"
-        subtitle="打开即独占 :80 / :443，按 Host / SNI 把公网流量分到各客户端的隧道"
+        subtitle="打开即独占 :80 / :443，按访问的域名把公网流量分到各客户端的隧道"
         actions={
           <span className="stat-icon" style={{ width: 30, height: 30 }}>
             <Network size={16} />
@@ -418,7 +418,7 @@ export function SettingsPage() {
           </div>
 
           <div className="ingress-rules">
-            <b>路由规则</b> 按 Host / SNI 匹配隧道里填的域名：精确域名优先于 <code>*.example.com</code> 通配；
+            <b>路由规则</b> 按访问的域名匹配隧道里填的域名：精确域名优先于 <code>*.example.com</code> 通配；
             同一域名有多条隧道时，取最长 <code>path_prefix</code> 的那条（仅 http 模式按路径区分）。
           </div>
         </div>
@@ -426,7 +426,7 @@ export function SettingsPage() {
 
       <Card
         title="隧道接入"
-        subtitle="数据面自己的入口：8443 合并入口与 7000 客户端接入端口"
+        subtitle="公网入口与客户端接入端口：8443 给访问和客户端接入共用，7000 是原来的客户端接入端口"
         actions={
           <span className="stat-icon" style={{ width: 30, height: 30 }}>
             <Server size={16} />
