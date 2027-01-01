@@ -34,11 +34,17 @@ export function Modal({
 
   useEffect(() => {
     if (!open) return;
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const panel = panelRef.current;
-    if (!panel) return;
-    // 优先聚焦首个表单控件，没有输入项时才落到按钮（避免焦点跑到右上角关闭按钮）
-    const first = panel.querySelector<HTMLElement>('input, textarea, select') ?? panel.querySelector<HTMLElement>('button');
-    first?.focus();
+    if (panel) {
+      // 优先聚焦首个表单控件，没有输入项时才落到按钮（避免焦点跑到右上角关闭按钮）
+      const first = panel.querySelector<HTMLElement>('input, textarea, select') ?? panel.querySelector<HTMLElement>('button');
+      first?.focus();
+    }
+    return () => {
+      // 关闭后把焦点还给触发元素
+      if (prevFocus && document.contains(prevFocus)) prevFocus.focus();
+    };
   }, [open]);
 
   if (!open) return null;

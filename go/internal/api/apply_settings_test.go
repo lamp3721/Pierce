@@ -216,7 +216,6 @@ func TestSettingsUpdateSourceFields(t *testing.T) {
 	for _, bad := range []map[string]any{
 		{"update_url": "http://example.com/manifest.json"},
 		{"update_base_url": "ftp://example.com"},
-		{"update_dir": "   "},
 	} {
 		resp, body = e.do(http.MethodPut, "/api/settings", bad, token)
 		if resp.StatusCode != http.StatusBadRequest {
@@ -225,6 +224,24 @@ func TestSettingsUpdateSourceFields(t *testing.T) {
 	}
 	if after := readSettings(); after["update_url"] != "https://example.com/manifest.json" || after["update_dir"] != wantDir {
 		t.Fatalf("rejected patch changed settings: %v", after)
+	}
+
+	// An empty update_dir disables self-hosted updates (console hint: 留空 = 关闭本机更新包).
+	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{"update_dir": "  "}, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("clear update_dir: status %d body %s", resp.StatusCode, body)
+	}
+	if got := readSettings(); got["update_dir"] != "" {
+		t.Fatalf("update_dir after clearing = %v, want empty", got["update_dir"])
+	}
+	resp, body = e.do(http.MethodGet, "/update/manifest.json", nil, "")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("manifest after disabling self-hosted: status %d body %s, want 404", resp.StatusCode, body)
+	}
+	// Restore so the manifest assertions below still run against a real dir.
+	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{"update_dir": "selfhosted"}, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("restore update_dir: status %d body %s", resp.StatusCode, body)
 	}
 
 	// /update now serves the new directory: drop a package in and fetch it.

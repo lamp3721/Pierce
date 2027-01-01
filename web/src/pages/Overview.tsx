@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom';
-import { Activity, ArrowRight, Gauge, MonitorSmartphone, Waypoints } from 'lucide-react';
-import { Card, StatCard } from '../components/Card';
+import { ArrowRight } from 'lucide-react';
+import { Card } from '../components/Card';
+import { PageHeader } from '../components/PageHeader';
 import { LineChart } from '../components/LineChart';
 import { Table } from '../components/Table';
 import type { Column } from '../components/Table';
@@ -96,9 +97,12 @@ export function Overview() {
 
   if (!overview) {
     return (
-      <Card>
-        <LoadingState text={status === 'error' ? '无法连接控制面，正在自动重试…' : '正在加载概览数据…'} />
-      </Card>
+      <>
+        <PageHeader title="概览" desc="实时监控 · 每 2 秒采样更新" />
+        <Card>
+          <LoadingState text={status === 'error' ? '无法连接控制面，正在自动重试…' : '正在加载概览数据…'} />
+        </Card>
+      </>
     );
   }
 
@@ -143,6 +147,7 @@ export function Overview() {
 
   return (
     <>
+      <PageHeader title="概览" desc="实时监控 · 在线客户端、隧道流量与数据面配置状态" />
       <VersionStrip version={version} />
 
       {showOnboarding && (
@@ -154,42 +159,36 @@ export function Overview() {
         />
       )}
 
-      <div className="stat-grid">
-        <StatCard
-          label="在线客户端"
-          icon={<MonitorSmartphone size={15} />}
-          value={server.clients_online}
-          unit={`/ ${server.clients_total}`}
-          meta={<span>已注册 {server.clients_total} 个客户端</span>}
-        />
-        <StatCard
-          label="启用隧道"
-          icon={<Waypoints size={15} />}
-          value={server.tunnels_enabled}
-          unit={`/ ${server.tunnels_total}`}
-          meta={<span>当前在线 {onlineTunnels} 条</span>}
-        />
-        <StatCard
-          label="活跃流"
-          icon={<Activity size={15} />}
-          value={server.active_streams}
-          meta={<span>累计请求 {formatNumber(totals.requests)}</span>}
-        />
-        <StatCard label="实时上下行速率" icon={<Gauge size={15} />}>
-          <div className="stat-dual">
-            <div className="stat-dual-row">
-              <span className="dot-rx" />
-              <span className="tag">接收</span>
-              {formatBps(server.rx_bps)}
-            </div>
-            <div className="stat-dual-row">
-              <span className="dot-tx" />
-              <span className="tag">发送</span>
-              {formatBps(server.tx_bps)}
-            </div>
-          </div>
-          <div className="stat-meta">每 2 秒采样更新</div>
-        </StatCard>
+      <div className="kpi-strip" role="group" aria-label="关键指标">
+        <div className="kpi-seg">
+          <span className="kpi-label">在线客户端</span>
+          <span className="kpi-val">
+            {server.clients_online}
+            <small>/ {server.clients_total}</small>
+          </span>
+        </div>
+        <div className="kpi-seg">
+          <span className="kpi-label">启用隧道</span>
+          <span className="kpi-val">
+            {server.tunnels_enabled}
+            <small>/ {server.tunnels_total}</small>
+          </span>
+          <span className="kpi-meta">在线 {onlineTunnels}</span>
+        </div>
+        <div className="kpi-seg">
+          <span className="kpi-label">活跃流</span>
+          <span className="kpi-val">{server.active_streams}</span>
+          <span className="kpi-meta">请求 {formatNumber(totals.requests)}</span>
+        </div>
+        <div className="kpi-seg kpi-seg--rates">
+          <span className="kpi-label">实时速率</span>
+          <span className="kpi-val kpi-val--rate">
+            <span className="dot-rx" />
+            {formatBps(server.rx_bps)}
+            <span className="dot-tx" />
+            {formatBps(server.tx_bps)}
+          </span>
+        </div>
       </div>
 
       <Card
@@ -209,7 +208,7 @@ export function Overview() {
             { key: 'tx_bps', label: '发送 tx', color: 'var(--tx)' },
           ]}
         />
-        <div className="kv-row" style={{ margin: '14px -18px -18px' }}>
+        <div className="kv-board" style={{ margin: '14px -18px -18px' }}>
           <span className="kv">
             累计接收 <b>{formatBytes(totals.rx_bytes)}</b>
           </span>

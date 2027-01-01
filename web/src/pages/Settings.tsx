@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Download, HeartPulse, KeyRound, Layers, Network, Plus, RotateCcw, Save, Server, ShieldAlert, Trash2 } from 'lucide-react';
 import { Card } from '../components/Card';
-import { ErrorBanner } from '../components/State';
+import { PageHeader } from '../components/PageHeader';
+import { ErrorBanner, LoadingState } from '../components/State';
 import { StatusDot } from '../components/StatusDot';
 import { useToast } from '../components/Toast';
 import { api } from '../lib/api';
@@ -229,6 +230,7 @@ function EntryListCard({
   subtitle,
   icon,
   list,
+  dirty,
   errors,
   live,
   quickPorts,
@@ -239,10 +241,11 @@ function EntryListCard({
   onAdd,
   onQuick,
 }: {
-  title: string;
+  title: ReactNode;
   subtitle: string;
   icon: ReactNode;
   list: string[];
+  dirty?: boolean;
   errors: string[];
   live: EntryStatus[];
   quickPorts: string[];
@@ -255,7 +258,12 @@ function EntryListCard({
 }) {
   return (
     <Card
-      title={title}
+      title={
+        <>
+          {title}
+          {dirty && <span className="dirty-mark"> · 未保存</span>}
+        </>
+      }
       subtitle={subtitle}
       actions={
         <span className="stat-icon" style={{ width: 30, height: 30 }}>
@@ -318,8 +326,19 @@ function EntryListCard({
   );
 }
 
+const SETTING_GROUPS = [
+  { id: 'entries', label: '入口' },
+  { id: 'update', label: '更新' },
+  { id: 'pool', label: '连接池' },
+  { id: 'limit', label: '访问限制' },
+  { id: 'heartbeat', label: '心跳' },
+  { id: 'password', label: '密码' },
+] as const;
+type GroupId = (typeof SETTING_GROUPS)[number]['id'];
+
 export function SettingsPage() {
   const toast = useToast();
+  const [mobileGroup, setMobileGroup] = useState<GroupId>('entries');
   const { overview } = useEvents();
   const { data, loading, error, reload, setData } = useLoader(api.settings, '加载设置失败');
   const saved = data?.settings ?? null;
@@ -436,8 +455,28 @@ export function SettingsPage() {
     patchList(which, (list) => list.filter((_, i) => i !== index));
   };
 
+  const dirty = (keys: string[]) => keys.some((k) => dirtyKeys.includes(k));
+  const cellClass = (g: GroupId) => `settings-cell${mobileGroup === g ? ' is-active' : ''}`;
+
   return (
     <>
+      <PageHeader title="设置" desc="所有修改保存后立即热生效；未保存的分组会标注「未保存」" />
+
+      <div className="settings-tabs" role="tablist" aria-label="设置分组">
+        {SETTING_GROUPS.map((g) => (
+          <button
+            key={g.id}
+            type="button"
+            role="tab"
+            aria-selected={mobileGroup === g.id}
+            className={`settings-tab${mobileGroup === g.id ? ' active' : ''}`}
+            onClick={() => setMobileGroup(g.id)}
+          >
+            {g.label}
+          </button>
+        ))}
+      </div>
+
       {error && (
         <div className="banner-embed">
           <ErrorBanner message={error} onRetry={() => void reload()} retrying={loading} />
@@ -446,136 +485,173 @@ export function SettingsPage() {
 
       {!draft && !error && (
         <Card>
-          <div className="loading-block">
-            <span className="spinner" />
-            <span>正在加载设置…</span>
-          </div>
+          <LoadingState text="正在加载设置…" />
         </Card>
       )}
 
-      <EntryListCard
-        title="客户端接入地址"
-        subtitle="默认只开 5000 一个端口给内网 pierce-client 接入，浏览器访问不会走它；需要第二个入口再添加"
-        icon={<Server size={16} />}
-        list={draft?.tunnels ?? []}
-        errors={entryErrors.tunnels}
-        live={liveTunnels}
-        quickPorts={TUNNEL_QUICK}
-        placeholder="0.0.0.0:5000"
-        emptyError={draft && draft.tunnels.length === 0 ? '客户端接入至少保留一个地址' : undefined}
-        onChange={(i, v) => changeEntry('tunnels', i, v)}
-        onRemove={(i) => removeEntry('tunnels', i)}
-        onAdd={() => addEntry('tunnels')}
-        onQuick={(port) => addQuickEntry('tunnels', port)}
-      />
-
-      <EntryListCard
-        title="公网访问地址"
-        subtitle="只给浏览器和外部访问用，按域名分到你配的隧道；不想要 80/443 就把它们删掉"
-        icon={<Network size={16} />}
-        list={draft?.publics ?? []}
-        errors={entryErrors.publics}
-        live={livePublics}
-        quickPorts={PUBLIC_QUICK}
-        placeholder="0.0.0.0:80"
-        onChange={(i, v) => changeEntry('publics', i, v)}
-        onRemove={(i) => removeEntry('publics', i)}
-        onAdd={() => addEntry('publics')}
-        onQuick={(port) => addQuickEntry('publics', port)}
-      />
-
-      <Card
-        title="更新"
-        subtitle="客户端更新包的来源：本机目录或版本清单"
-        actions={
-          <span className="stat-icon" style={{ width: 30, height: 30 }}>
-            <Download size={16} />
-          </span>
-        }
-      >
-        <div className="setting-list">
-          {UPDATE_FIELDS.map((f) => (
-            <SettingRow
-              key={f.key}
-              field={f}
-              value={draft?.fields[f.key] ?? ''}
-              error={fieldError(f.key)}
-              onChange={(v) => onChange(f.key, v)}
-            />
-          ))}
+      <div className="settings-board">
+        <div className={cellClass('entries')} data-group="entries">
+          <EntryListCard
+            title="客户端接入地址"
+            subtitle="默认只开 5000 一个端口给内网 pierce-client 接入，浏览器访问不会走它；需要第二个入口再添加"
+            icon={<Server size={16} />}
+            list={draft?.tunnels ?? []}
+            errors={entryErrors.tunnels}
+            live={liveTunnels}
+            quickPorts={TUNNEL_QUICK}
+            placeholder="0.0.0.0:5000"
+            dirty={dirty(['tunnel_listen'])}
+            emptyError={draft && draft.tunnels.length === 0 ? '客户端接入至少保留一个地址' : undefined}
+            onChange={(i, v) => changeEntry('tunnels', i, v)}
+            onRemove={(i) => removeEntry('tunnels', i)}
+            onAdd={() => addEntry('tunnels')}
+            onQuick={(port) => addQuickEntry('tunnels', port)}
+          />
         </div>
-      </Card>
 
-      <Card
-        title="连接池"
-        subtitle="客户端预建的 work 连接数，决定首包要不要等建连"
-        actions={
-          <span className="stat-icon" style={{ width: 30, height: 30 }}>
-            <Layers size={16} />
-          </span>
-        }
-      >
-        <div className="setting-list">
-          {POOL_FIELDS.map((f) => (
-            <SettingRow
-              key={f.key}
-              field={f}
-              value={draft?.fields[f.key] ?? ''}
-              error={fieldError(f.key)}
-              onChange={(v) => onChange(f.key, v)}
-            />
-          ))}
+        <div className={cellClass('entries')} data-group="entries">
+          <EntryListCard
+            title="公网访问地址"
+            subtitle="只给浏览器和外部访问用，按域名分到你配的隧道；不想要 80/443 就把它们删掉"
+            icon={<Network size={16} />}
+            list={draft?.publics ?? []}
+            errors={entryErrors.publics}
+            live={livePublics}
+            quickPorts={PUBLIC_QUICK}
+            placeholder="0.0.0.0:80"
+            dirty={dirty(['public_listen'])}
+            onChange={(i, v) => changeEntry('publics', i, v)}
+            onRemove={(i) => removeEntry('publics', i)}
+            onAdd={() => addEntry('publics')}
+            onQuick={(port) => addQuickEntry('publics', port)}
+          />
         </div>
-      </Card>
 
-      <Card
-        title="访问限制"
-        subtitle="限制 port 端口直达模式可以独占哪些公开端口"
-        actions={
-          <span className="stat-icon" style={{ width: 30, height: 30 }}>
-            <ShieldAlert size={16} />
-          </span>
-        }
-      >
-        <div className="setting-list">
-          {LIMIT_FIELDS.map((f) => (
-            <SettingRow
-              key={f.key}
-              field={f}
-              value={draft?.fields[f.key] ?? ''}
-              error={fieldError(f.key)}
-              onChange={(v) => onChange(f.key, v)}
-            />
-          ))}
+        <div className={cellClass('update')} data-group="update">
+          <Card
+            title={
+              <>
+                更新
+                {dirty(['update_dir', 'update_base_url', 'update_url']) && <span className="dirty-mark"> · 未保存</span>}
+              </>
+            }
+            subtitle="客户端更新包的来源：本机目录或版本清单"
+            actions={
+              <span className="stat-icon" style={{ width: 30, height: 30 }}>
+                <Download size={16} />
+              </span>
+            }
+          >
+            <div className="setting-list">
+              {UPDATE_FIELDS.map((f) => (
+                <SettingRow
+                  key={f.key}
+                  field={f}
+                  value={draft?.fields[f.key] ?? ''}
+                  error={fieldError(f.key)}
+                  onChange={(v) => onChange(f.key, v)}
+                />
+              ))}
+            </div>
+          </Card>
         </div>
-      </Card>
 
-      <Card
-        title="心跳"
-        subtitle="控制连接保活，3 次无响应即判死并重连"
-        actions={
-          <span className="stat-icon" style={{ width: 30, height: 30 }}>
-            <HeartPulse size={16} />
-          </span>
-        }
-      >
-        <div className="setting-list">
-          {HEARTBEAT_FIELDS.map((f) => (
-            <SettingRow
-              key={f.key}
-              field={f}
-              value={draft?.fields[f.key] ?? ''}
-              error={fieldError(f.key)}
-              onChange={(v) => onChange(f.key, v)}
-            />
-          ))}
+        <div className={cellClass('pool')} data-group="pool">
+          <Card
+            title={
+              <>
+                连接池
+                {dirty(['pool_target', 'pool_low', 'pool_max', 'http_idle_per_tunnel']) && (
+                  <span className="dirty-mark"> · 未保存</span>
+                )}
+              </>
+            }
+            subtitle="客户端预建的 work 连接数，决定首包要不要等建连"
+            actions={
+              <span className="stat-icon" style={{ width: 30, height: 30 }}>
+                <Layers size={16} />
+              </span>
+            }
+          >
+            <div className="setting-list">
+              {POOL_FIELDS.map((f) => (
+                <SettingRow
+                  key={f.key}
+                  field={f}
+                  value={draft?.fields[f.key] ?? ''}
+                  error={fieldError(f.key)}
+                  onChange={(v) => onChange(f.key, v)}
+                />
+              ))}
+            </div>
+          </Card>
         </div>
-      </Card>
 
-      <PasswordCard />
+        <div className={cellClass('limit')} data-group="limit">
+          <Card
+            title={
+              <>
+                访问限制
+                {dirty(['port_range']) && <span className="dirty-mark"> · 未保存</span>}
+              </>
+            }
+            subtitle="限制 port 端口直达模式可以独占哪些公开端口"
+            actions={
+              <span className="stat-icon" style={{ width: 30, height: 30 }}>
+                <ShieldAlert size={16} />
+              </span>
+            }
+          >
+            <div className="setting-list">
+              {LIMIT_FIELDS.map((f) => (
+                <SettingRow
+                  key={f.key}
+                  field={f}
+                  value={draft?.fields[f.key] ?? ''}
+                  error={fieldError(f.key)}
+                  onChange={(v) => onChange(f.key, v)}
+                />
+              ))}
+            </div>
+          </Card>
+        </div>
+
+        <div className={cellClass('heartbeat')} data-group="heartbeat">
+          <Card
+            title={
+              <>
+                心跳
+                {dirty(['heartbeat_sec']) && <span className="dirty-mark"> · 未保存</span>}
+              </>
+            }
+            subtitle="控制连接保活，3 次无响应即判死并重连"
+            actions={
+              <span className="stat-icon" style={{ width: 30, height: 30 }}>
+                <HeartPulse size={16} />
+              </span>
+            }
+          >
+            <div className="setting-list">
+              {HEARTBEAT_FIELDS.map((f) => (
+                <SettingRow
+                  key={f.key}
+                  field={f}
+                  value={draft?.fields[f.key] ?? ''}
+                  error={fieldError(f.key)}
+                  onChange={(v) => onChange(f.key, v)}
+                />
+              ))}
+            </div>
+          </Card>
+        </div>
+
+        <div className={cellClass('password')} data-group="password">
+          <PasswordCard />
+        </div>
+      </div>
 
       {draft && (
-        <div className="save-bar">
+        <div className={`save-bar${dirtyKeys.length > 0 ? ' is-dirty' : ''}`}>
           <div className="save-bar-inner">
             <span className="save-bar-text">
               {saveError ? (
@@ -700,7 +776,7 @@ function PasswordCard() {
             {errs.confirm && <div className="field-error">{errs.confirm}</div>}
           </div>
           <div className="field" style={{ justifyContent: 'flex-end' }}>
-            <button type="button" className="btn btn-primary" onClick={() => void submit()} disabled={saving}>
+            <button type="button" className="btn btn-ghost" onClick={() => void submit()} disabled={saving}>
               {saving && <span className="spinner" />}
               修改密码
             </button>

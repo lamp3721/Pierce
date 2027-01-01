@@ -17,7 +17,7 @@ export function Card({ title, subtitle, actions, children, flush, footer, classN
       {(title || actions) && (
         <header className="card-head">
           <div>
-            {title && <div className="card-title">{title}</div>}
+            {title && <h2 className="card-title">{title}</h2>}
             {subtitle && <div className="card-sub">{subtitle}</div>}
           </div>
           {actions && <div className="card-actions">{actions}</div>}

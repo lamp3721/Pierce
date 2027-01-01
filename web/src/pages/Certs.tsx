@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { FileUp, Plus, ShieldCheck, Trash2 } from 'lucide-react';
 import { Card } from '../components/Card';
+import { PageHeader } from '../components/PageHeader';
 import { Table } from '../components/Table';
 import type { Column } from '../components/Table';
 import { ConfirmDialog, Modal } from '../components/Modal';
@@ -147,12 +148,16 @@ export function Certs() {
     },
   ];
 
+  const expiring = certs.filter((c) => {
+    const d = daysUntil(c.not_after);
+    return d != null && d < 15;
+  }).length;
+
   return (
     <>
-      <Card
+      <PageHeader
         title="TLS 证书"
-        subtitle="https / http 模式由 Server 端解开 HTTPS，需要在这里托管证书；tcp 透传与 port 直达不需要证书"
-        flush
+        desc={`共 ${certs.length} 张 · ${expiring} 张 15 天内到期或已过期；https / http 模式由 Server 端托管证书，tcp 透传与 port 直达不需要`}
         actions={
           <>
             <RefreshButton onClick={() => void reload()} loading={loading} />
@@ -162,7 +167,8 @@ export function Certs() {
             </button>
           </>
         }
-      >
+      />
+      <Card flush>
         {error && (
           <div className="banner-embed">
             <ErrorBanner message={error} onRetry={() => void reload()} retrying={loading} />
@@ -173,6 +179,7 @@ export function Certs() {
           rows={certs}
           rowKey={(c) => c.id}
           loading={loading}
+          hideEmpty={!!error}
           emptyText="暂无证书 — https / http 模式的域名需要证书，点击右上角「上传证书」粘贴 PEM"
         />
       </Card>

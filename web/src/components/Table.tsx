@@ -17,9 +17,11 @@ interface TableProps<T> {
   loading?: boolean;
   emptyText?: ReactNode;
   skeletonRows?: number;
+  /** 有错误提示时不再显示空状态，避免 error 与 empty 同时出现 */
+  hideEmpty?: boolean;
 }
 
-export function Table<T>({ columns, rows, rowKey, loading, emptyText = '暂无数据', skeletonRows = 3 }: TableProps<T>) {
+export function Table<T>({ columns, rows, rowKey, loading, emptyText = '暂无数据', skeletonRows = 3, hideEmpty }: TableProps<T>) {
   const alignClass = (align?: 'left' | 'right' | 'center') =>
     align === 'right' ? 'align-right' : align === 'center' ? 'align-center' : undefined;
 
@@ -58,7 +60,7 @@ export function Table<T>({ columns, rows, rowKey, loading, emptyText = '暂无�
             ))}
         </tbody>
       </table>
-      {!loading && rows.length === 0 && (
+      {!loading && !hideEmpty && rows.length === 0 && (
         <div className="table-empty">
           <Inbox size={26} strokeWidth={1.5} />
           <span>{emptyText}</span>

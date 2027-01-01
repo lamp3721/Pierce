@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pencil, Plus, Trash2 } from 'lucide-react';
 import { Card } from '../components/Card';
+import { PageHeader } from '../components/PageHeader';
 import { Table } from '../components/Table';
 import type { Column } from '../components/Table';
 import { ConfirmDialog } from '../components/Modal';
@@ -308,10 +309,9 @@ export function Tunnels() {
 
   return (
     <>
-      <Card
+      <PageHeader
         title="隧道"
-        subtitle={`共 ${tunnels.length} 条 · 启用 ${tunnels.filter((t) => t.enabled).length} 条 · 在线 ${onlineCount} 条`}
-        flush
+        desc={`共 ${tunnels.length} 条 · 启用 ${tunnels.filter((t) => t.enabled).length} 条 · 在线 ${onlineCount} 条，状态每 4.5 秒自动刷新`}
         actions={
           <>
             <RefreshButton onClick={() => void reload()} loading={loading} />
@@ -321,7 +321,8 @@ export function Tunnels() {
             </button>
           </>
         }
-      >
+      />
+      <Card flush>
         {error && (
           <div className="banner-embed">
             <ErrorBanner message={error} onRetry={() => void reload()} retrying={loading} />
@@ -332,6 +333,7 @@ export function Tunnels() {
           rows={tunnels}
           rowKey={(t) => t.id}
           loading={loading}
+          hideEmpty={!!error}
           emptyText="暂无隧道 — 点击右上角「新建隧道」把公网流量转发到内网服务"
         />
       </Card>

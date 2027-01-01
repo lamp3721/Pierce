@@ -1,11 +1,19 @@
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 
-/** 统一的加载态：圆点 spinner + 文案 */
+/** 统一的加载态：同最终行高的骨架行（读屏可读文案） */
 export function LoadingState({ text = '加载中…' }: { text?: string }) {
   return (
-    <div className="loading-block">
-      <span className="spinner" />
-      <span>{text}</span>
+    <div className="loading-block sk-list" role="status" aria-live="polite">
+      <span className="sr-only">{text}</span>
+      {Array.from({ length: 4 }).map((_, i) => (
+        <div className="sk-row" key={i}>
+          <span className="skeleton sk-avatar" />
+          <span className="sk-lines">
+            <span className="skeleton" style={{ width: `${64 - i * 8}%` }} />
+            <span className="skeleton sk-sub" style={{ width: `${40 + i * 5}%` }} />
+          </span>
+        </div>
+      ))}
     </div>
   );
 }

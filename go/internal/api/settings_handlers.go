@@ -231,8 +231,11 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		updates[store.SettingUpdateDir] = dir
 		// Create it so operators can drop archives in right away; a failure to
 		// create is not fatal (the manifest endpoint just reports no packages).
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			s.log.Warn("create update_dir failed", "dir", dir, "err", err)
+		// An empty dir means self-hosted updates are disabled: nothing to create.
+		if dir != "" {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				s.log.Warn("create update_dir failed", "dir", dir, "err", err)
+			}
 		}
 	}
 	if patch.UpdateBaseURL != nil {
@@ -326,7 +329,9 @@ func (s *Server) configDir() string {
 func (s *Server) resolveUpdateDir(raw string) (string, error) {
 	dir := strings.TrimSpace(raw)
 	if dir == "" {
-		return "", errors.New("update_dir must not be empty")
+		// Empty disables self-hosted updates (matches the console hint and the
+		// RuntimeSettings comment): client updates then fall back to update_url.
+		return "", nil
 	}
 	if filepath.IsAbs(dir) {
 		return filepath.Clean(dir), nil

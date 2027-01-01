@@ -432,25 +432,25 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
             <button
               key={m.value}
               type="button"
-              className={`mode-card${mode === m.value ? ' active' : ''}`}
+              className={`mode-option${mode === m.value ? ' active' : ''}`}
               onClick={() => setMode(m.value)}
               aria-pressed={mode === m.value}
             >
-              <span className="mode-card-top">
-                <span className="mode-card-icon">
+              <span className="mode-option-top">
+                <span className="mode-option-icon">
                   <m.icon size={16} />
                 </span>
-                <span className="mode-card-title">{m.title}</span>
-                <span className="mode-card-check" aria-hidden>
+                <span className="mode-option-title">{m.title}</span>
+                <span className="mode-option-check" aria-hidden>
                   <Check size={11} strokeWidth={3} />
                 </span>
               </span>
-              <span className="mode-card-desc">{m.desc}</span>
-              <span className="mode-card-use">
+              <span className="mode-option-desc">{m.desc}</span>
+              <span className="mode-option-use">
                 <b>适用</b>
                 {m.use}
               </span>
-              <span className="mode-card-facts">
+              <span className="mode-option-facts">
                 <span>
                   <b>证书</b>
                   {m.cert}

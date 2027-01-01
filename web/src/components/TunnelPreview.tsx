@@ -173,7 +173,7 @@ export function TunnelPreview({
 
   return (
     <div
-      className={`tp-card${isPort ? ' is-port' : ''}${missing ? ' is-degraded' : ''}${
+      className={`tp-box${isPort ? ' is-port' : ''}${missing ? ' is-degraded' : ''}${
         clientOnline ? '' : ' is-offline'
       }`}
       style={{

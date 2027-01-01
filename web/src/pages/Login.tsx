@@ -34,13 +34,13 @@ export function Login({ onSuccess }: LoginProps) {
 
   return (
     <div className="login-page">
-      <div className="login-card">
+      <div className="login-box">
         <div className="login-head">
-          <span className="brand-logo" style={{ width: 42, height: 42, borderRadius: 12 }}>
+          <span className="brand-logo brand-logo--lg">
             <Waves size={23} strokeWidth={2.2} />
           </span>
           <div>
-            <div className="login-title">Pierce 控制台</div>
+            <h1 className="login-title">Pierce 控制台</h1>
             <div className="login-sub">单端口网关式内网穿透 · 运维登录</div>
           </div>
         </div>
@@ -92,7 +92,7 @@ export function Login({ onSuccess }: LoginProps) {
             </div>
           )}
 
-          <button type="submit" className="btn btn-primary" style={{ width: '100%', marginTop: 4, padding: '10px 14px' }} disabled={loading}>
+          <button type="submit" className="btn btn-primary login-submit" disabled={loading}>
             {loading ? <span className="spinner" /> : <LogIn size={16} />}
             {loading ? '登录中…' : '登录控制台'}
           </button>

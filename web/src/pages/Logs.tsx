@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, ScrollText, Trash2 } from 'lucide-react';
 import { Card } from '../components/Card';
-import { ErrorBanner, LoadingState } from '../components/State';
+import { PageHeader } from '../components/PageHeader';
+import { ErrorBanner } from '../components/State';
 import { Switch } from '../components/Switch';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
@@ -90,56 +91,67 @@ export function Logs() {
   const hasSomething = visible.length > 0;
 
   return (
-    <Card
-      title="日志"
-      subtitle="控制面与数据面输出，按时间正序，最新在底部 · 每 2 秒自动拉取"
-      flush
-      actions={
-        <>
-          <div className="seg log-filter" role="radiogroup" aria-label="日志级别过滤">
-            {LEVELS.map((l) => (
-              <button
-                key={l.value}
-                type="button"
-                role="radio"
-                aria-checked={level === l.value}
-                className={`seg-btn${level === l.value ? ' active' : ''}`}
-                onClick={() => setLevel(l.value)}
-              >
-                {l.label}
-              </button>
+    <>
+      <PageHeader
+        title="日志"
+        desc="控制面与数据面输出，按时间正序、最新在底部，每 2 秒自动拉取"
+        actions={
+          <>
+            <div className="seg log-filter" role="radiogroup" aria-label="日志级别过滤">
+              {LEVELS.map((l) => (
+                <button
+                  key={l.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={level === l.value}
+                  className={`seg-btn${level === l.value ? ' active' : ''}`}
+                  onClick={() => setLevel(l.value)}
+                >
+                  {l.label}
+                </button>
+              ))}
+            </div>
+            <span className="log-auto" title="新日志到达时自动滚到底部">
+              <Switch checked={autoScroll} label="自动滚动" onChange={setAutoScroll} />
+              <span>自动滚动</span>
+            </span>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void fetchLogs()} disabled={refreshing}>
+              <RefreshCw size={14} className={refreshing ? 'ver-spin' : undefined} />
+              刷新
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={clearDisplay}
+              disabled={lines.length === 0}
+              title="只清空当前显示，不影响服务端日志"
+            >
+              <Trash2 size={14} />
+              清空显示
+            </button>
+          </>
+        }
+      />
+      <Card flush>
+        {error && (
+          <div className="log-banner">
+            <ErrorBanner message={error} onRetry={() => void fetchLogs()} retrying={refreshing} />
+          </div>
+        )}
+
+        {loading ? (
+          <div className="log-skeleton" role="status" aria-live="polite">
+            <span className="sr-only">正在加载日志…</span>
+            {Array.from({ length: 8 }).map((_, i) => (
+              <div className="sk-row sk-row--log" key={i}>
+                <span className="skeleton" style={{ width: 56 }} />
+                <span className="skeleton" style={{ width: 42 }} />
+                <span className="skeleton" style={{ width: 72 }} />
+                <span className="skeleton" style={{ flex: 1 }} />
+              </div>
             ))}
           </div>
-          <span className="log-auto" title="新日志到达时自动滚到底部">
-            <Switch checked={autoScroll} label="自动滚动" onChange={setAutoScroll} />
-            <span>自动滚动</span>
-          </span>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void fetchLogs()} disabled={refreshing}>
-            <RefreshCw size={14} className={refreshing ? 'ver-spin' : undefined} />
-            刷新
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={clearDisplay}
-            disabled={lines.length === 0}
-            title="只清空当前显示，不影响服务端日志"
-          >
-            <Trash2 size={14} />
-            清空显示
-          </button>
-        </>
-      }
-    >
-      {error && (
-        <div className="log-banner">
-          <ErrorBanner message={error} onRetry={() => void fetchLogs()} retrying={refreshing} />
-        </div>
-      )}
-
-      {loading ? (
-        <LoadingState text="正在加载日志…" />
-      ) : hasSomething ? (
+        ) : hasSomething ? (
         <div className="log-view" ref={viewRef}>
           {visible.map((line, i) => (
             <div className={`log-row log-row--${line.level}`} key={`${line.ts}-${i}`}>
@@ -152,15 +164,16 @@ export function Logs() {
             </div>
           ))}
         </div>
-      ) : error ? null : (
-        <div className="log-empty">
-          <ScrollText size={26} strokeWidth={1.5} />
-          <span>{clearedAt > 0 ? '已清空当前显示，新日志到达后会继续出现' : '暂无日志'}</span>
-          {clearedAt === 0 && level !== 'all' && (
-            <span className="log-empty-sub">当前只看 {level} 级别，切到「全部」可查看其它级别</span>
-          )}
-        </div>
-      )}
-    </Card>
+        ) : error ? null : (
+          <div className="log-empty">
+            <ScrollText size={26} strokeWidth={1.5} />
+            <span>{clearedAt > 0 ? '已清空当前显示，新日志到达后会继续出现' : '暂无日志'}</span>
+            {clearedAt === 0 && level !== 'all' && (
+              <span className="log-empty-sub">当前只看 {level} 级别，切到「全部」可查看其它级别</span>
+            )}
+          </div>
+        )}
+      </Card>
+    </>
   );
 }

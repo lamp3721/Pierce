@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Plus, RefreshCw, Settings2, Trash2 } from 'lucide-react';
 import { Card } from '../components/Card';
+import { PageHeader } from '../components/PageHeader';
 import { CodeBlock } from '../components/CodeBlock';
 import { Table } from '../components/Table';
 import type { Column } from '../components/Table';
@@ -359,10 +360,9 @@ export function Clients() {
 
   return (
     <>
-      <Card
+      <PageHeader
         title="客户端"
-        subtitle={`共 ${clients.length} 个 · 在线 ${clients.filter((c) => c.online).length} 个`}
-        flush
+        desc={`共 ${clients.length} 个 · 在线 ${clients.filter((c) => c.online).length} 个 · 更新到 ${latest || '未知版本'}`}
         actions={
           <>
             <RefreshButton onClick={() => void reload()} loading={loading} />
@@ -382,7 +382,8 @@ export function Clients() {
             </button>
           </>
         }
-      >
+      />
+      <Card flush>
         {error && (
           <div className="banner-embed">
             <ErrorBanner message={error} onRetry={() => void reload()} retrying={loading} />
@@ -393,6 +394,7 @@ export function Clients() {
           rows={clients}
           rowKey={(c) => c.id}
           loading={loading}
+          hideEmpty={!!error}
           emptyText="暂无客户端 — 点击右上角「新建客户端」生成一次性接入 token"
         />
       </Card>
