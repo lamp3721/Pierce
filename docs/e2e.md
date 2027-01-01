@@ -1,6 +1,6 @@
 # Pierce 端到端验收记录
 
-- 日期：2027-01-01（v1.2 ingress + v1.3 通信优化 + v1.4 自动更新 + v1.4.1 白屏修复复测）
+- 日期：2027-01-01（v1.2 ingress + v1.3 通信优化 + v1.4 自动更新 + v1.4.1 白屏修复 + v1.4.2 四模式详解复测）
 - 环境：本机环回，12 核，Linux 容器；`pierce-server` / `pierce-client` release、`pierced`、`web/dist` 均为当前 HEAD 构建
 - 复现：`bash scripts/e2e.sh`（或 `make e2e`），退出码 0 = 全过
 - 截图：`docs/shots/`（Chromium 无头实拍：登录 / 概览 / 隧道 / 新建隧道抽屉 / 客户端 / 证书 / 设置）
