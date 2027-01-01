@@ -513,6 +513,306 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+// ---------------------------------------------------------------------------
+// Update marker: the hand-off between pierce-client and pierce-client-init
+// ---------------------------------------------------------------------------
+
+/// Exit code a supervised client uses to say "the binary was replaced, restart
+/// me now". `pierce-client-init` treats it as an immediate restart (no crash
+/// count, no backoff) — the same contract `pierced` has with `pierce-init`.
+pub const EXIT_RESTART_FOR_UPDATE: i32 = 76;
+
+/// Environment variable `pierce-client-init` sets on the child it supervises.
+/// Without it the client keeps its legacy "spawn the replacement myself" path,
+/// so a hand-written `./pierce-client` deployment still self-updates.
+pub const SUPERVISED_ENV: &str = "PIERCE_SUPERVISED";
+
+/// Marker file inside the config directory (`<config dir>/client_update.json`).
+pub const UPDATE_MARKER_FILE: &str = "client_update.json";
+
+pub const MARKER_PENDING: &str = "pending";
+pub const MARKER_HEALTHY: &str = "healthy";
+pub const MARKER_ROLLED_BACK: &str = "rolled_back";
+
+/// Written by the client before it exits 76, resolved by the launcher once the
+/// new binary proved (or failed to prove) that it starts, then consumed by the
+/// client on its next start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMarker {
+    pub from_version: String,
+    pub to_version: String,
+    /// The `.bak0` the replaced binary was saved as (rollback source).
+    pub backup: String,
+    /// `pending` | `healthy` | `rolled_back`.
+    pub state: String,
+    /// Why the rollback happened (empty for pending/healthy).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    pub at: u64,
+}
+
+/// `<config dir>/client_update.json`.
+pub fn marker_path(config_path: &Path) -> PathBuf {
+    match config_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(UPDATE_MARKER_FILE),
+        _ => PathBuf::from(UPDATE_MARKER_FILE),
+    }
+}
+
+/// Read the marker (`None` when absent or unreadable).
+pub fn read_marker(path: &Path) -> Option<UpdateMarker> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Atomically write the marker with mode 0600.
+pub fn write_marker(path: &Path, marker: &UpdateMarker) -> Result<()> {
+    let text = serde_json::to_string_pretty(marker)?;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let tmp = dir.join(format!(".{}.tmp", std::process::id()));
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .with_context(|| format!("create {}", tmp.display()))?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all().context("fsync update marker")?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+/// Remove the marker; a missing file is not an error.
+pub fn remove_marker(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(path = %path.display(), error = %e, "remove update marker failed"),
+    }
+}
+
+fn supervised_from(value: Option<&str>) -> bool {
+    matches!(value, Some(v) if v.trim() == "1")
+}
+
+/// True when this client runs under `pierce-client-init`.
+pub fn is_supervised() -> bool {
+    supervised_from(std::env::var(SUPERVISED_ENV).ok().as_deref())
+}
+
+/// Marker describing the install that just happened.
+fn pending_marker(runner: &UpdateRunner) -> UpdateMarker {
+    let to = runner
+        .status
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .latest_version
+        .clone()
+        .unwrap_or_default();
+    UpdateMarker {
+        from_version: CLIENT_VERSION.to_string(),
+        to_version: to,
+        backup: runner
+            .exe
+            .with_file_name(format!(
+                "{}.bak0",
+                runner.exe.file_name().unwrap_or_default().to_string_lossy()
+            ))
+            .display()
+            .to_string(),
+        state: MARKER_PENDING.to_string(),
+        error: String::new(),
+        at: now_unix(),
+    }
+}
+
+/// What the updater does once the new binary is in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishMode {
+    /// Supervised by `pierce-client-init`: write the marker and exit 76 so the
+    /// launcher owns the restart + health verdict + rollback.
+    ExitForLauncher,
+    /// Legacy unsupervised deployment (`./pierce-client` by hand, old systemd
+    /// unit): keep spawning the replacement ourselves.
+    SpawnReplacement,
+}
+
+/// Pick the post-install path for a given supervision state.
+pub fn finish_mode(supervised: bool) -> FinishMode {
+    if supervised {
+        FinishMode::ExitForLauncher
+    } else {
+        FinishMode::SpawnReplacement
+    }
+}
+
+/// Outcome of a completed install, before the caller acts on it.
+#[derive(Debug, Clone)]
+pub enum UpdateHandoff {
+    /// Supervised: the pending marker is on disk, the caller must exit 76.
+    ExitForLauncher(UpdateMarker),
+    /// Unsupervised fallback: the replacement was spawned and this says whether
+    /// it survived the grace period.
+    Restarted(bool),
+}
+
+/// Decide what happens after `replace_binary` for a given supervision state:
+/// supervised writes the marker and reports [`UpdateHandoff::ExitForLauncher`]
+/// (the caller exits 76); unsupervised keeps the legacy self-spawn path.
+pub async fn finish_update_with(runner: &UpdateRunner, supervised: bool) -> Result<UpdateHandoff> {
+    if finish_mode(supervised) == FinishMode::ExitForLauncher {
+        let marker = write_pending_handoff(runner)?;
+        return Ok(UpdateHandoff::ExitForLauncher(marker));
+    }
+    let alive = restart_self(runner).await?;
+    Ok(UpdateHandoff::Restarted(alive))
+}
+
+/// Decide what happens after `replace_binary`: hand off to the launcher (marker
+/// + exit 76) when supervised, otherwise self-spawn like before.
+pub async fn finish_update(runner: &UpdateRunner) -> Result<bool> {
+    match finish_update_with(runner, is_supervised()).await? {
+        UpdateHandoff::ExitForLauncher(marker) => {
+            tracing::info!(
+                from = %marker.from_version,
+                to = %marker.to_version,
+                "binary replaced; handing off to pierce-client-init (exit {EXIT_RESTART_FOR_UPDATE})"
+            );
+            std::process::exit(EXIT_RESTART_FOR_UPDATE);
+        }
+        UpdateHandoff::Restarted(alive) => Ok(alive),
+    }
+}
+
+/// Write the `pending` marker that describes the install; the caller then exits
+/// [`EXIT_RESTART_FOR_UPDATE`] so the launcher restarts and health-gates it.
+pub fn write_pending_handoff(runner: &UpdateRunner) -> Result<UpdateMarker> {
+    let marker = pending_marker(runner);
+    write_marker(&marker_path(&runner.config_path), &marker)?;
+    Ok(marker)
+}
+
+/// Whether the updater can write next to the binary it has to replace.
+fn exe_dir_writable(exe: &Path) -> bool {
+    let dir = exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let probe = dir.join(format!(".pierce-write-probe-{}", std::process::id()));
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Apply a terminal marker (`healthy` / `rolled_back`) to the persisted status
+/// and delete it. A `pending` marker is left for [`spawn_marker_watcher`].
+///
+/// Returns `true` while the marker is still pending (the caller then starts the
+/// watcher once a runtime exists).
+pub fn resolve_update_marker(config_path: &Path) -> bool {
+    let path = marker_path(config_path);
+    let Some(m) = read_marker(&path) else {
+        return false;
+    };
+    match m.state.as_str() {
+        MARKER_HEALTHY | MARKER_ROLLED_BACK => {
+            apply_terminal_marker(config_path, &path, &m, None);
+            false
+        }
+        _ => true,
+    }
+}
+
+fn apply_terminal_marker(
+    config_path: &Path,
+    path: &Path,
+    m: &UpdateMarker,
+    shared: Option<&SharedUpdateStatus>,
+) {
+    let mut st = load_status(config_path).unwrap_or_default();
+    match m.state.as_str() {
+        MARKER_HEALTHY => {
+            st.set_state(UpdateState::Updated);
+            st.current_version = CLIENT_VERSION.to_string();
+            st.latest_version = Some(m.to_version.clone());
+            st.last_error = None;
+            tracing::info!(from = %m.from_version, to = %m.to_version, "update confirmed healthy");
+        }
+        MARKER_ROLLED_BACK => {
+            st.set_state(UpdateState::RolledBack);
+            st.latest_version = Some(m.to_version.clone());
+            st.skipped_version = Some(m.to_version.clone());
+            st.last_error = Some(if m.error.is_empty() {
+                format!("{} failed its health check; rolled back", m.to_version)
+            } else {
+                m.error.clone()
+            });
+            tracing::warn!(to = %m.to_version, reason = %m.error, "update rolled back");
+        }
+        _ => return,
+    }
+    if let Err(e) = save_status(config_path, &st) {
+        tracing::warn!(error = %e, "persist update status failed");
+    }
+    if let Some(shared) = shared {
+        if let Ok(mut live) = shared.write() {
+            live.state = st.state;
+            live.latest_version = st.latest_version.clone();
+            live.last_error = st.last_error.clone();
+            live.skipped_version = st.skipped_version.clone();
+            live.last_updated_at = st.last_updated_at;
+        }
+    }
+    remove_marker(path);
+}
+
+/// Poll a `pending` marker until the launcher flips it, then apply the verdict
+/// (the marker is written while this process is already running, so the file
+/// has to be watched rather than read once).
+pub fn spawn_marker_watcher(config_path: PathBuf, shared: Option<SharedUpdateStatus>) {
+    let path = marker_path(&config_path);
+    let Some(m) = read_marker(&path) else {
+        return;
+    };
+    if m.state != MARKER_PENDING {
+        apply_terminal_marker(&config_path, &path, &m, shared.as_ref());
+        return;
+    }
+    tokio::spawn(async move {
+        // Bounded: a launcher that died leaves the marker pending forever; the
+        // status then simply keeps saying `updating`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let Some(m) = read_marker(&path) else {
+                return;
+            };
+            if m.state == MARKER_HEALTHY || m.state == MARKER_ROLLED_BACK {
+                apply_terminal_marker(&config_path, &path, &m, shared.as_ref());
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+        }
+    });
+}
+
 /// Path of the state file inside the config directory.
 pub fn state_file(config_path: &Path) -> PathBuf {
     match config_path.parent() {
@@ -821,6 +1121,9 @@ pub async fn update_once(
     );
     tracing::info!(client_version = %manifest.client_version, url = %url, "downloading update");
     let data = download(&url, timeout).await?;
+    if !exe_dir_writable(&runner.exe) {
+        bail!("binary directory is not writable; skipping the self-update");
+    }
     apply_archive(&runner.exe, &data, artifact, keep_backups)?;
     tracing::info!(client_version = %manifest.client_version, "binary replaced; restarting");
 
@@ -1091,11 +1394,14 @@ async fn install_directive(
     }
     verify_sha256(&data, &d.sha256)?;
     let bin = extract_binary(&data, "pierce-client")?;
+    if !exe_dir_writable(&runner.exe) {
+        bail!("binary directory is not writable; skipping the client self-update");
+    }
     let keep = keep_backups_of(runner);
     replace_binary(&runner.exe, &bin, keep)?;
     tracing::info!(version = %d.version, "binary replaced; restarting");
 
-    match restart_self(runner).await {
+    match finish_update(runner).await {
         Ok(true) => {
             // The replacement process is up and running the new binary.
             std::process::exit(0);
@@ -1188,7 +1494,7 @@ pub async fn run_update_loop(runner: Arc<UpdateRunner>, queue: Arc<DirectiveQueu
             }
             Ok(Some(version)) => {
                 tracing::info!(version = %version, "update applied");
-                match restart_self(&runner).await {
+                match finish_update(&runner).await {
                     Ok(true) => {
                         // The replacement is up; hand over by exiting.
                         std::process::exit(0);
@@ -1631,6 +1937,168 @@ mod tests {
         q.finished();
         assert!(q.begin_self_check(), "free again afterwards");
         q.end_self_check();
+    }
+
+    fn temp_cfg(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "pierce-marker-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("client.toml");
+        (dir, cfg)
+    }
+
+    #[test]
+    fn supervised_handoff_writes_a_pending_marker() {
+        let (dir, cfg) = temp_cfg("pending");
+        let r = UpdateRunner::new(
+            Arc::new(RwLock::new(UpdateStatus::default())),
+            cfg.clone(),
+            dir.join("pierce-client"),
+            Vec::new(),
+            CancellationToken::new(),
+        );
+        r.status.write().unwrap().latest_version = Some("v9.9.9".into());
+        let m = write_pending_handoff(&r).expect("write pending marker");
+        assert_eq!(m.state, MARKER_PENDING);
+        assert_eq!(m.from_version, CLIENT_VERSION);
+        assert_eq!(m.to_version, "v9.9.9");
+        assert!(m.backup.ends_with("pierce-client.bak0"), "{}", m.backup);
+        let on_disk = read_marker(&marker_path(&cfg)).expect("marker on disk");
+        assert_eq!(on_disk, m);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(marker_path(&cfg))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "marker must be private");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_mode_picks_the_launcher_only_when_supervised() {
+        assert_eq!(EXIT_RESTART_FOR_UPDATE, 76);
+        assert_eq!(finish_mode(true), FinishMode::ExitForLauncher);
+        assert_eq!(finish_mode(false), FinishMode::SpawnReplacement);
+        assert!(supervised_from(Some("1")));
+        assert!(supervised_from(Some(" 1 ")));
+        assert!(!supervised_from(Some("0")));
+        assert!(!supervised_from(Some("")));
+        assert!(!supervised_from(None));
+    }
+
+    #[tokio::test]
+    async fn supervised_finish_writes_the_marker_and_reports_exit_76() {
+        let (dir, cfg) = temp_cfg("supervised");
+        let exe = dir.join("pierce-client");
+        std::fs::write(&exe, b"#!/bin/sh\nexit 0\n").unwrap();
+        let r = UpdateRunner::new(
+            Arc::new(RwLock::new(UpdateStatus::default())),
+            cfg.clone(),
+            exe,
+            Vec::new(),
+            CancellationToken::new(),
+        );
+        r.status.write().unwrap().latest_version = Some("v9.9.9".into());
+        let out = finish_update_with(&r, true)
+            .await
+            .expect("supervised finish");
+        match out {
+            UpdateHandoff::ExitForLauncher(m) => {
+                assert_eq!(m.state, MARKER_PENDING);
+                assert_eq!(m.to_version, "v9.9.9");
+                let on_disk = read_marker(&marker_path(&cfg)).expect("marker written");
+                assert_eq!(on_disk, m);
+            }
+            UpdateHandoff::Restarted(_) => panic!("supervised mode must exit 76, not spawn"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsupervised_finish_falls_back_to_spawning_the_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, cfg) = temp_cfg("fallback");
+        let exe = dir.join("pierce-client");
+        let started = dir.join("started");
+        let body = format!(
+            "#!/bin/sh\necho up > '{}'\nexec sleep 7\n",
+            started.display()
+        );
+        std::fs::write(&exe, &body).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = UpdateRunner::new(
+            Arc::new(RwLock::new(UpdateStatus::default())),
+            cfg.clone(),
+            exe,
+            Vec::new(),
+            CancellationToken::new(),
+        );
+        let out = finish_update_with(&r, false)
+            .await
+            .expect("fallback finish");
+        match out {
+            UpdateHandoff::Restarted(true) => {
+                assert!(started.exists(), "replacement process must have started");
+                assert_eq!(r.status.read().unwrap().state, UpdateState::Updated);
+            }
+            UpdateHandoff::Restarted(false) => panic!("replacement died during the grace period"),
+            UpdateHandoff::ExitForLauncher(_) => {
+                panic!("unsupervised must not use the launcher path")
+            }
+        }
+        assert!(
+            !marker_path(&cfg).exists(),
+            "unsupervised path must not write the launcher marker"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marker_state_machine_healthy_and_rolled_back() {
+        let (dir, cfg) = temp_cfg("states");
+        let path = marker_path(&cfg);
+        let mk = |state: &str, err: &str| UpdateMarker {
+            from_version: "v1.0.0".into(),
+            to_version: "v2.0.0".into(),
+            backup: dir.join("pierce-client.bak0").display().to_string(),
+            state: state.into(),
+            error: err.into(),
+            at: 1,
+        };
+
+        // Pending: left alone for the watcher.
+        write_marker(&path, &mk(MARKER_PENDING, "")).unwrap();
+        assert!(resolve_update_marker(&cfg), "pending must not be consumed");
+
+        // Healthy: status becomes `updated`, marker removed.
+        write_marker(&path, &mk(MARKER_HEALTHY, "")).unwrap();
+        assert!(!resolve_update_marker(&cfg));
+        assert!(!path.exists(), "marker must be deleted after reading");
+        let st = load_status(&cfg).expect("status persisted");
+        assert_eq!(st.state, UpdateState::Updated);
+        assert_eq!(st.latest_version.as_deref(), Some("v2.0.0"));
+        assert!(st.last_error.is_none());
+
+        // Rolled back: status records rolled_back + last_error + skipped.
+        write_marker(&path, &mk(MARKER_ROLLED_BACK, "health check failed")).unwrap();
+        assert!(!resolve_update_marker(&cfg));
+        assert!(!path.exists());
+        let st = load_status(&cfg).expect("status persisted");
+        assert_eq!(st.state, UpdateState::RolledBack);
+        assert_eq!(st.last_error.as_deref(), Some("health check failed"));
+        assert_eq!(st.skipped_version.as_deref(), Some("v2.0.0"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -9,7 +9,7 @@ import (
 )
 
 // ExitRestartForUpdate is the exit code pierced returns after replacing its own
-// binary. pierce-init treats it as "restart immediately, no crash count/backoff".
+// binary. pierce-server-init treats it as "restart immediately, no crash count/backoff".
 const ExitRestartForUpdate = 76
 
 // Marker states written by the updater / launcher.

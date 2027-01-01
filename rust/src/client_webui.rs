@@ -160,9 +160,41 @@ impl Webui {
         })
     }
 
+    /// Apply a launcher marker left on disk: a terminal `healthy` / `rolled_back`
+    /// state is merged into the status and the marker deleted; a `pending`
+    /// marker is watched until the launcher decides.
+    pub fn resolve_update_marker(&self) {
+        let path = client_update::marker_path(&self.config_path);
+        let Some(m) = client_update::read_marker(&path) else {
+            return;
+        };
+        if m.state == client_update::MARKER_PENDING {
+            client_update::spawn_marker_watcher(
+                self.config_path.clone(),
+                Some(self.update_status.clone()),
+            );
+        } else {
+            client_update::resolve_update_marker(&self.config_path);
+            if let Some(st) = client_update::load_status(&self.config_path) {
+                let mut live = self
+                    .update_status
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                live.state = st.state;
+                live.latest_version = st.latest_version;
+                live.last_error = st.last_error;
+                live.skipped_version = st.skipped_version;
+                live.last_updated_at = st.last_updated_at;
+            }
+        }
+        tracing::debug!(path = %path.display(), "update marker resolved at startup");
+    }
+
     /// Start the client supervisor, the self-update loop and the worker that
     /// installs releases the server pushes over `CONFIG`.
     pub fn start(self: &Arc<Self>) {
+        // Runs inside the runtime: a pending marker spawns a watcher task.
+        self.resolve_update_marker();
         let me = self.clone();
         tokio::spawn(async move { me.supervise().await });
 

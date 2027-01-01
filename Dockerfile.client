@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Pierce 客户端镜像：只含 pierce-client 一个二进制（参考 frpc）
+# Pierce 客户端镜像：pierce-client + 常驻启动器 pierce-client-init（参考 frpc）
 # 用法：docker run -d -p 8081:8081 -v /opt/pierce-client:/etc/pierce ghcr.io/lamp3721/pierce-client:latest
 #       然后浏览器打开 http://<host>:8081 填配置（保存即写入 /etc/pierce/client.toml 并热生效）
 
@@ -18,7 +18,7 @@ RUN set -eux; \
     else \
       unset PIERCE_CLIENT_VERSION PIERCE_VERSION; \
     fi; \
-    cargo build --release --locked --bin pierce-client
+    cargo build --release --locked --bin pierce-client --bin pierce-client-init
 
 FROM debian:bookworm-slim
 RUN apt-get update \
@@ -26,11 +26,13 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=rust /src/rust/target/release/pierce-client /usr/local/bin/pierce-client
+COPY --from=rust /src/rust/target/release/pierce-client-init /usr/local/bin/pierce-client-init
 COPY deploy/client.toml.example /etc/pierce/client.toml.example
 
 # 8081 = 本地配置 WebUI（没有配置文件也能启动，在页面里填服务器/ID/Token）
 EXPOSE 8081
 VOLUME ["/etc/pierce"]
 
-ENTRYPOINT ["/usr/local/bin/pierce-client"]
+# 启动器监督 pierce-client：自更新时客户端退出 76，由启动器重启并做健康闸门/回滚。
+ENTRYPOINT ["/usr/local/bin/pierce-client-init"]
 CMD ["--config", "/etc/pierce/client.toml", "--webui-listen", "0.0.0.0:8081"]

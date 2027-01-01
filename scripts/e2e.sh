@@ -23,9 +23,10 @@ check() { # check <描述> <期望子串> <实际>
 }
 
 cleanup() {
-  pkill -f "$BIN/pierce-init" 2>/dev/null
+  pkill -f "$BIN/pierce-server-init" 2>/dev/null
   pkill -f "$BIN/pierced" 2>/dev/null
   pkill -f "pierce-server --control unix:$WORK/data/control.sock" 2>/dev/null
+  pkill -f "$ROOT/rust/target/release/pierce-client-init" 2>/dev/null
   pkill -f "pierce-client --config $WORK/client.toml" 2>/dev/null
   pkill -f "$WORK/update/serve.py" 2>/dev/null
   pkill -f "http.server 1900" 2>/dev/null
@@ -38,12 +39,14 @@ echo '<h1>WEB1-OK</h1>' > "$WORK/www1/index.html"
 echo '<h1>WEB2-OK</h1>' > "$WORK/www2/index.html"
 
 say "0. 构建"
-( cd "$ROOT/go" && go build -o "$BIN/pierced" ./cmd/pierced && go build -o "$BIN/pierce-init" ./cmd/pierce-init ) || { echo "go build failed"; exit 1; }
-[ -x "$ROOT/rust/target/release/pierce-server" ] && [ -x "$ROOT/rust/target/release/pierce-client" ] || ( cd "$ROOT/rust" && cargo build --release ) || exit 1
+( cd "$ROOT/go" && go build -o "$BIN/pierced" ./cmd/pierced && go build -o "$BIN/pierce-server-init" ./cmd/pierce-server-init ) || { echo "go build failed"; exit 1; }
+[ -x "$ROOT/rust/target/release/pierce-server" ] && [ -x "$ROOT/rust/target/release/pierce-client" ] && [ -x "$ROOT/rust/target/release/pierce-client-init" ] || ( cd "$ROOT/rust" && cargo build --release ) || exit 1
 [ -f "$ROOT/web/dist/index.html" ] || ( cd "$ROOT/web" && npm run build ) || exit 1
 cp "$ROOT/rust/target/release/pierce-server" "$BIN/pierce-server"
-chmod +x "$BIN/pierce-server"
-echo "  pierced / pierce-init / pierce-server / pierce-client / web dist 就绪"
+# 客户端跑在包内副本上：自更新会替换这个文件，不能动 target/release 里的构建产物。
+cp "$ROOT/rust/target/release/pierce-client" "$BIN/pierce-client"
+chmod +x "$BIN/pierce-server" "$BIN/pierce-client"
+echo "  pierced / pierce-server-init / pierce-server / pierce-client / web dist 就绪"
 
 say "1. 生成自签证书（app.example.com + *.example.com；ssh.example.com 给透传用）"
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=app.example.com" \
@@ -103,9 +106,28 @@ cat > "$WORK/update/manifest.v2.json" <<EOF
   }]
 }
 EOF
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=127.0.0.1" \
-  -addext "subjectAltName=IP:127.0.0.1" \
-  -keyout "$WORK/update/certs/server.key" -out "$WORK/update/certs/server.crt" 2>/dev/null
+# 正规两段式证书：CA 只做信任锚，叶子证书只做服务器实体。
+# 单条自签证书会带 CA:TRUE，rustls 会以 CaUsedAsEndEntity 拒绝（客户端 TLS 握手失败），
+# 所以必须把“信任锚”和“服务器证书”分开：
+#   update/certs/ca.crt     → 信任锚（PIERCE_UPDATE_CA_FILE / curl --cacert）
+#   update/certs/server.crt → 叶子（serve.py 使用）
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+  -subj "/CN=pierce-e2e-update-ca" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -keyout "$WORK/update/certs/ca.key" -out "$WORK/update/certs/ca.crt" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -subj "/CN=127.0.0.1" \
+  -keyout "$WORK/update/certs/server.key" -out "$WORK/update/certs/server.csr" 2>/dev/null
+cat > "$WORK/update/certs/server.ext" <<'EXT'
+subjectAltName = IP:127.0.0.1
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+EXT
+openssl x509 -req -in "$WORK/update/certs/server.csr" -days 2 \
+  -CA "$WORK/update/certs/ca.crt" -CAkey "$WORK/update/certs/ca.key" -CAcreateserial \
+  -extfile "$WORK/update/certs/server.ext" \
+  -out "$WORK/update/certs/server.crt" 2>/dev/null
 cat > "$WORK/update/serve.py" <<'PY'
 import http.server, os, ssl, sys
 root, port, cert, key = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
@@ -118,12 +140,12 @@ httpd.serve_forever()
 PY
 python3 "$WORK/update/serve.py" "$WORK/update" 18092 "$WORK/update/certs/server.crt" "$WORK/update/certs/server.key" > "$WORK/update/server.log" 2>&1 &
 for i in $(seq 1 20); do
-  curl -skf --max-time 1 "https://127.0.0.1:18092/manifest.json" >/dev/null 2>&1 && break
+  curl -sf --cacert "$WORK/update/certs/ca.crt" --max-time 1 "https://127.0.0.1:18092/manifest.json" >/dev/null 2>&1 && break
   sleep 0.1
 done
-curl -sk --max-time 2 "https://127.0.0.1:18092/manifest.v2.json" | grep -q "v99.0.0" && echo "  update manifest ok" || echo "  update manifest FAIL"
+curl -s --cacert "$WORK/update/certs/ca.crt" --max-time 2 "https://127.0.0.1:18092/manifest.v2.json" | grep -q "v99.0.0" && echo "  update manifest ok" || echo "  update manifest FAIL"
 
-say "3. 写配置并通过 pierce-init 启动 pierced"
+say "3. 写配置并通过 pierce-server-init 启动 pierced"
 cat > "$WORK/pierced.toml" <<EOF
 listen          = "127.0.0.1:18080"
 data_dir        = "$WORK/data"
@@ -144,7 +166,7 @@ update_timeout_sec  = 60
 update_keep_backups = 1
 update_check_insecure = true
 EOF
-"$BIN/pierce-init" --config "$WORK/pierced.toml" > "$WORK/pierced.log" 2>&1 &
+"$BIN/pierce-server-init" --config "$WORK/pierced.toml" > "$WORK/pierced.log" 2>&1 &
 LAUNCHER_PID=$!
 for i in $(seq 1 50); do curl -sf "$API/api/health" >/dev/null 2>&1 && break; sleep 0.2; done
 curl -sf "$API/api/health" && echo "  health ok"
@@ -222,7 +244,7 @@ for i in $(seq 1 40); do
   sleep 0.1
 done
 if [ "$MARKER_GONE" = "1" ]; then ok "更新 marker 已清理（update_pending.json 不存在）"; else bad "更新 marker 未清理"; fi
-if kill -0 "$LAUNCHER_PID" 2>/dev/null; then ok "pierce-init 启动器仍在运行（PID $LAUNCHER_PID）"; else bad "pierce-init 启动器已退出"; fi
+if kill -0 "$LAUNCHER_PID" 2>/dev/null; then ok "pierce-server-init 启动器仍在运行（PID $LAUNCHER_PID）"; else bad "pierce-server-init 启动器已退出"; fi
 # 双版本号分流：latest_client_version 应是 client_version（v77.0.0），不是发布 tag（v99.0.0）
 if python3 - "$VER" <<'PY'
 import json,sys
@@ -334,7 +356,10 @@ token     = "$CTOKEN"
 pool      = 32
 pool_max  = 128
 EOF
-"$ROOT/rust/target/release/pierce-client" --config "$WORK/client.toml" > "$WORK/client.log" 2>&1 &
+PIERCE_UPDATE_CA_FILE="$WORK/update/certs/ca.crt" \
+  "$ROOT/rust/target/release/pierce-client-init" \
+  --config "$WORK/client.toml" --webui-listen 127.0.0.1:8081 --binary "$BIN/pierce-client" \
+  > "$WORK/client.log" 2>&1 &
 CLIENT_PID=$!
 sleep 2
 curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;c=json.load(sys.stdin)["clients"][0];print("  client online=%s work_conns=%s idle=%s"%(c["online"],c["work_conns"],c["idle_conns"]))'
@@ -515,7 +540,9 @@ tls       = true
 client_id = "$NEG_ID"
 token     = "$NEG_TOKEN"
 EOF
-"$ROOT/rust/target/release/pierce-client" --config "$WORK/neg.toml" > "$WORK/neg.log" 2>&1 &
+"$ROOT/rust/target/release/pierce-client-init" \
+  --config "$WORK/neg.toml" --webui-listen 127.0.0.1:8082 --binary "$BIN/pierce-client" \
+  > "$WORK/neg.log" 2>&1 &
 NEG_PID=$!
 sleep 2
 if curl -s "$API/api/clients" -H "$AUTH" | python3 -c '
@@ -873,7 +900,14 @@ print("  延迟(https, 小响应): p50 %.2f ms  p99 %.2f ms  (n=%d)"%(lat[len(la
 PYEOF
 
 say "11. 客户端改走 TLS + ALPN pierce/1（同一 tunnel 口 15000）"
-kill $CLIENT_PID 2>/dev/null; sleep 0.5
+# 等旧启动器把客户端（及其 8081 WebUI 监听）收干净，再起新的；否则第 14 节的
+# 健康闸门可能因子进程抢不到 8081 而误判并回滚。
+kill $CLIENT_PID 2>/dev/null
+for i in $(seq 1 30); do
+  kill -0 "$CLIENT_PID" 2>/dev/null || break
+  sleep 0.1
+done
+sleep 0.5
 cat > "$WORK/client.toml" <<EOF
 server    = "127.0.0.1:15000"
 tls       = true
@@ -882,7 +916,10 @@ token     = "$CTOKEN"
 pool      = 32
 pool_max  = 128
 EOF
-"$ROOT/rust/target/release/pierce-client" --config "$WORK/client.toml" > "$WORK/client-alpn.log" 2>&1 &
+PIERCE_UPDATE_CA_FILE="$WORK/update/certs/ca.crt" \
+  "$ROOT/rust/target/release/pierce-client-init" \
+  --config "$WORK/client.toml" --webui-listen 127.0.0.1:8081 --binary "$BIN/pierce-client" \
+  > "$WORK/client-alpn.log" 2>&1 &
 CLIENT_PID=$!
 sleep 3
 curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;c=json.load(sys.stdin)["clients"][0];print("  client(ALPN 15000) online=%s work_conns=%s idle=%s"%(c["online"],c["work_conns"],c["idle_conns"]))'
@@ -968,7 +1005,7 @@ else
   bad "回滚后 pierced 二进制与旧版不一致（$PRE_SHA → $RB_SHA）"
 fi
 if curl -sf "$API/api/health" >/dev/null; then ok "回滚后 /api/health 可用"; else bad "回滚后 /api/health 不可用"; fi
-if kill -0 "$LAUNCHER_PID" 2>/dev/null; then ok "回滚后 pierce-init 启动器仍在运行"; else bad "回滚后 pierce-init 启动器已退出"; fi
+if kill -0 "$LAUNCHER_PID" 2>/dev/null; then ok "回滚后 pierce-server-init 启动器仍在运行"; else bad "回滚后 pierce-server-init 启动器已退出"; fi
 if [ ! -e "$WORK/data/update_pending.json" ]; then ok "回滚 marker 已清理"; else bad "回滚 marker 仍存在"; fi
 RB_PS_OK=0
 for i in $(seq 1 50); do
@@ -980,6 +1017,71 @@ if [ "$RB_PS_OK" = "1" ]; then
 else
   bad "回滚后 pierce-server 不存在"
 fi
+
+say "14. 客户端自更新演练（pierce-client-init → pierce-client，退出码 76 + 健康闸门）"
+CLI_CHILD_PID=$(pgrep -P "$CLIENT_PID" -x pierce-client | head -n1 || true)
+echo "  更新前 client launcher=$CLIENT_PID child=${CLI_CHILD_PID:-none}"
+# 真客户端包（内容就是当前二进制；目录名带 v77.0.0 只为演练版本门控）。
+mkdir -p "$WORK/update/pkgcli/pierce-client-v77.0.0-linux-x86_64" "$WORK/update/download/v77.0.0"
+cp "$BIN/pierce-client" "$WORK/update/pkgcli/pierce-client-v77.0.0-linux-x86_64/pierce-client"
+CLIPKG="$WORK/update/download/v77.0.0/pierce-client-v77.0.0-linux-x86_64.tar.gz"
+tar -czf "$CLIPKG" -C "$WORK/update/pkgcli" "pierce-client-v77.0.0-linux-x86_64"
+CLISHA=$(sha256sum "$CLIPKG" | awk '{print $1}')
+CLISIZE=$(stat -c %s "$CLIPKG")
+cat > "$WORK/update/manifest.json" <<EOF
+{
+  "schema": 2,
+  "server_version": "v99.0.0",
+  "client_version": "v77.0.0",
+  "published_at": "2027-01-01T00:00:00Z",
+  "min_supported": "v0.1.0",
+  "notes": "client self-update drill",
+  "url_base": "https://127.0.0.1:18092/download/v77.0.0",
+  "targets": [{
+    "id": "linux-x86_64",
+    "client": {"name": "pierce-client-v77.0.0-linux-x86_64.tar.gz", "sha256": "$CLISHA", "size": $CLISIZE}
+  }]
+}
+EOF
+R=$(curl -s -o "$WORK/cli_update.out" -w '%{http_code}' -X POST "$API/api/clients/$CID/update" -H "$AUTH")
+[ "$R" = "202" ] && ok "客户端更新指令已下发（HTTP 202）" || bad "客户端更新指令下发失败：$R $(cat "$WORK/cli_update.out")"
+CLI_NEW_PID=""
+for i in $(seq 1 100); do
+  sleep 0.2
+  CLI_NEW_PID=$(pgrep -P "$CLIENT_PID" -x pierce-client | head -n1 || true)
+  [ -n "$CLI_NEW_PID" ] && [ "$CLI_NEW_PID" != "$CLI_CHILD_PID" ] && break
+done
+if [ -z "$CLI_CHILD_PID" ]; then
+  bad "采集不到更新前的客户端子进程（启动器 $CLIENT_PID 下没有 pierce-client）"
+elif [ -n "$CLI_NEW_PID" ] && [ "$CLI_NEW_PID" != "$CLI_CHILD_PID" ]; then
+  ok "退出码 76 → 启动器立即重启客户端（PID $CLI_CHILD_PID → $CLI_NEW_PID）"
+else
+  bad "客户端 PID 未变化（$CLI_CHILD_PID → ${CLI_NEW_PID:-none}）"
+fi
+# 立刻撤销指令，避免版本号是假的 v77 造成反复安装。
+curl -s -o /dev/null -X DELETE "$API/api/clients/$CID/update" -H "$AUTH" || true
+# 新客户端启动后才会消费 marker（healthy/rolled_back），先等它重新上线。
+ONLINE_OK=0
+for i in $(seq 1 100); do
+  if curl -s "$API/api/clients" -H "$AUTH" | python3 -c '
+import sys,json
+for c in json.load(sys.stdin)["clients"]:
+    if c.get("online"):
+        sys.exit(0)
+sys.exit(1)
+'; then ONLINE_OK=1; break; fi
+  sleep 0.2
+done
+[ "$ONLINE_OK" = "1" ] && ok "重启后的客户端重新上线" || bad "重启后的客户端未上线"
+MARK_CLEAN=0
+for i in $(seq 1 80); do
+  [ ! -e "$WORK/client_update.json" ] && { MARK_CLEAN=1; break; }
+  sleep 0.1
+done
+if [ "$MARK_CLEAN" = "1" ]; then ok "客户端更新 marker 已清理（client_update.json 不存在）"; else bad "client_update.json 未清理"; fi
+if kill -0 "$CLIENT_PID" 2>/dev/null; then ok "客户端启动器存活（PID $CLIENT_PID）"; else bad "客户端启动器已退出"; fi
+# --binary 指向 $BIN/pierce-client，备份由 updater 写在同目录的 pierce-client.bak0。
+if [ -f "$BIN/pierce-client.bak0" ]; then ok "旧客户端已备份为 $BIN/pierce-client.bak0"; else bad "缺少 $BIN/pierce-client.bak0 备份"; fi
 
 say "结果"
 echo "  PASS=$PASS FAIL=$FAIL"

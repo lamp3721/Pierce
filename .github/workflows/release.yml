@@ -128,9 +128,10 @@ jobs:
           echo "pierced build server=${VERSION:-<default>} client=${CLIENT_VERSION:-<default>}"
           mkdir -p dist
           ( cd go && go build -trimpath -ldflags "${LDFLAGS}" -o "$GITHUB_WORKSPACE/dist/pierced${{ matrix.ext }}" ./cmd/pierced )
-          ( cd go && go build -trimpath -ldflags "${LDFLAGS}" -o "$GITHUB_WORKSPACE/dist/pierce-init${{ matrix.ext }}" ./cmd/pierce-init )
+          ( cd go && go build -trimpath -ldflags "${LDFLAGS}" -o "$GITHUB_WORKSPACE/dist/pierce-server-init${{ matrix.ext }}" ./cmd/pierce-server-init )
           cp "rust/target/${{ matrix.target }}/release/pierce-server${{ matrix.ext }}" "dist/pierce-server${{ matrix.ext }}"
           cp "rust/target/${{ matrix.target }}/release/pierce-client${{ matrix.ext }}" "dist/pierce-client${{ matrix.ext }}"
+          cp "rust/target/${{ matrix.target }}/release/pierce-client-init${{ matrix.ext }}" "dist/pierce-client-init${{ matrix.ext }}"
           ls -la dist
 
       - uses: actions/upload-artifact@v4
@@ -171,24 +172,24 @@ jobs:
             # 客户端包：先打出来，服务端包要把它放进 update/ 一起发布。
             cli="out/pierce-client-${CLIENT_VERSION}-${target}"
             mkdir -p "$cli"
-            cp "$d/pierce-client" "$cli/"
+            cp "$d/pierce-client" "$d/pierce-client-init" "$cli/"
             cp README.md "$cli/"
             cp deploy/client.toml.example "$cli/client.toml.example"
-            chmod 0755 "$cli/pierce-client"
+            chmod 0755 "$cli/pierce-client" "$cli/pierce-client-init"
             tar -czf "dist/pierce-client-${CLIENT_VERSION}-${target}.tar.gz" -C out "$(basename "$cli")"
-            # 服务端包：pierce-init + pierced + pierce-server + 控制台产物 + 服务端配置 + 当前 client_version 的客户端包。
+            # 服务端包：pierce-server-init + pierced + pierce-server + 控制台产物 + 服务端配置 + 当前 client_version 的客户端包。
             # update/ 里自带客户端包：解压后 ./pierced 默认 update_dir=./update 即可自托管，
             # 客户端更新直接走本机，不再依赖 GitHub 下载。
             srv="out/pierce-server-${SERVER_VERSION}-${target}"
             mkdir -p "$srv/web" "$srv/update"
-            cp "$d/pierce-init" "$d/pierced" "$d/pierce-server" "$srv/"
+            cp "$d/pierce-server-init" "$d/pierced" "$d/pierce-server" "$srv/"
             cp -r artifacts/web-dist/. "$srv/web/"
             cp README.md "$srv/"
             cp deploy/pierced.toml.example "$srv/pierced.toml.example"
             cp "dist/pierce-client-${CLIENT_VERSION}-${target}.tar.gz" "$srv/update/"
             # upload-artifact/download-artifact 不保留执行位（一律还原成 644），
             # 这里显式补 +x，否则用户解包后还要手动 chmod 才能运行。
-            chmod 0755 "$srv/pierce-init" "$srv/pierced" "$srv/pierce-server"
+            chmod 0755 "$srv/pierce-server-init" "$srv/pierced" "$srv/pierce-server"
             tar -czf "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" -C out "$(basename "$srv")"
             # 回归断言：解包后的二进制必须可执行，避免 artifact 再次剥掉权限时静默发布。
             assert_x() {
@@ -216,10 +217,11 @@ jobs:
               fi
               rm -rf "$tmp"
             }
-            assert_x "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierce-init"
+            assert_x "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierce-server-init"
             assert_x "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierced"
             assert_x "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierce-server"
             assert_x "dist/pierce-client-${CLIENT_VERSION}-${target}.tar.gz" "客户端包" "$(basename "$cli")/pierce-client"
+            assert_x "dist/pierce-client-${CLIENT_VERSION}-${target}.tar.gz" "客户端包" "$(basename "$cli")/pierce-client-init"
             # 服务端包必须自带当前 client_version 的客户端包（解压后 update/ 就是开箱即用的自托管源）。
             assert_file "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/update/pierce-client-${CLIENT_VERSION}-${target}.tar.gz"
           done

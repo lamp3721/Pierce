@@ -1,0 +1,27 @@
+# Pierce 客户端 systemd 示例（常驻启动器 pierce-client-init 监督 pierce-client）。
+#
+# 一次性迁移：把 ExecStart 从旧的 `/opt/pierce-client/pierce-client --config ...`
+# 改成 `/opt/pierce-client/pierce-client-init --config ...`（默认拉起同目录的
+# pierce-client），然后 `systemctl daemon-reload && systemctl restart pierce-client`。
+# 注意：`pierce-client` 只应作为 pierce-client-init 的子进程运行，不要单独作为
+# systemd 主进程启动——否则自更新（退出码 76 → 重启 + 健康闸门 + 回滚）不生效。
+[Unit]
+Description=Pierce client (pierce-client-init -> pierce-client)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/pierce-client
+ExecStart=/opt/pierce-client/pierce-client-init --config /opt/pierce-client/client.toml
+# 启动器与客户端同生共死：客户端退出（0 或崩溃）时启动器以相同码退出，
+# 由 systemd 决定是否重启。自更新时客户端退出 76，由启动器自己原地重启。
+Restart=on-failure
+RestartSec=5
+# SIGTERM 交给 pierce-client-init，它转发给客户端并在 10s 后 SIGKILL 子进程。
+KillMode=mixed
+TimeoutStopSec=20
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

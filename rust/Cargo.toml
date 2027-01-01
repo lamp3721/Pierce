@@ -15,6 +15,10 @@ path = "src/bin/pierce-server.rs"
 name = "pierce-client"
 path = "src/bin/pierce-client.rs"
 
+[[bin]]
+name = "pierce-client-init"
+path = "src/bin/pierce-client-init.rs"
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }

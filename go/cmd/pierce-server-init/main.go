@@ -1,7 +1,8 @@
-// Command pierce-init is the resident launcher for pierced. It keeps the
-// control plane supervised across self-updates: when pierced exits with code
-// 76 it restarts immediately, verifies /api/health and rolls back to the saved
-// backup if the new binary never becomes healthy.
+// Command pierce-server-init is the life-bound supervisor of pierced: it starts
+// the control plane and shares its fate. The only thing it does on its own is
+// restart the subject when the subject asks for it (exit code 76, "binary
+// swapped, restart me"); any other exit code is mirrored and the launcher exits
+// too, leaving the process restart policy to systemd / docker.
 package main
 
 import (
@@ -27,10 +28,9 @@ import (
 
 const (
 	healthPollInterval = 250 * time.Millisecond
-	healthTimeout      = 30 * time.Second
-	shutdownGrace      = 10 * time.Second
-	crashWindow        = 60 * time.Second
-	maxCrashes         = 5
+	defaultHealthWait  = 30 * time.Second
+	defaultShutdown    = 10 * time.Second
+	defaultKillWait    = 5 * time.Second
 )
 
 type procExit struct {
@@ -44,6 +44,13 @@ type healthResult struct {
 	err error
 }
 
+// childResult is the single decision the launcher can make about a finished
+// subject: restart it right away, or die with it.
+type childResult struct {
+	restart bool
+	code    int
+}
+
 type launcher struct {
 	cfgPath     string
 	binPath     string
@@ -51,19 +58,23 @@ type launcher struct {
 	healthURL   string
 	keepBackups int
 
+	// Durations; tests shorten them.
+	healthWait    time.Duration
+	shutdownGrace time.Duration
+	killWait      time.Duration
+
 	sigCh    chan os.Signal
 	exitCh   chan procExit
 	healthCh chan healthResult
 
 	gen      int
 	childPid int
-	crashes  []time.Time
 }
 
 func main() {
 	code, err := run()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "pierce-init: %v\n", err)
+		fmt.Fprintf(os.Stderr, "pierce-server-init: %v\n", err)
 		if code == 0 {
 			code = 1
 		}
@@ -73,7 +84,7 @@ func main() {
 
 func run() (int, error) {
 	configFlag := flag.String("config", "pierced.toml", "path to pierced TOML config")
-	binaryFlag := flag.String("binary", "", "path to pierced binary (default: pierced next to pierce-init, then PATH)")
+	binaryFlag := flag.String("binary", "", "path to pierced binary (default: pierced next to pierce-server-init, then PATH)")
 	flag.Parse()
 
 	exeDir, err := config.ExecutableDir()
@@ -95,14 +106,17 @@ func run() (int, error) {
 	}
 
 	l := &launcher{
-		cfgPath:     cfgPath,
-		binPath:     binPath,
-		markerPath:  updater.MarkerPath(cfg.DataDir),
-		healthURL:   healthURL,
-		keepBackups: cfg.UpdateKeepBackups,
-		sigCh:       make(chan os.Signal, 8),
-		exitCh:      make(chan procExit, 32),
-		healthCh:    make(chan healthResult, 8),
+		cfgPath:       cfgPath,
+		binPath:       binPath,
+		markerPath:    updater.MarkerPath(cfg.DataDir),
+		healthURL:     healthURL,
+		keepBackups:   cfg.UpdateKeepBackups,
+		healthWait:    defaultHealthWait,
+		shutdownGrace: defaultShutdown,
+		killWait:      defaultKillWait,
+		sigCh:         make(chan os.Signal, 8),
+		exitCh:        make(chan procExit, 32),
+		healthCh:      make(chan healthResult, 8),
 	}
 	signal.Notify(l.sigCh, syscall.SIGTERM, syscall.SIGINT)
 
@@ -110,12 +124,12 @@ func run() (int, error) {
 	signal.Notify(sigchld, syscall.SIGCHLD)
 	go reapLoop(sigchld, l.exitCh)
 
-	slog.Info("pierce-init starting", "binary", binPath, "config", cfgPath, "health", healthURL)
+	slog.Info("pierce-server-init starting", "binary", binPath, "config", cfgPath, "health", healthURL)
 	return l.loop(), nil
 }
 
 // reapLoop reaps every exited child via wait4(WNOHANG). It never uses cmd.Wait
-// so the main process exit can be matched by pid.
+// so the subject exit can be matched by pid.
 func reapLoop(sigchld <-chan os.Signal, exitCh chan<- procExit) {
 	for range sigchld {
 		for {
@@ -142,18 +156,17 @@ func exitCode(ws syscall.WaitStatus) int {
 	return 1
 }
 
-type childOutcome int
-
-const (
-	outcomeRestart childOutcome = iota
-	outcomeExit0
-	outcomeExit1
-)
+// shouldRestart reports whether a subject exit code means "my binary is already
+// swapped, start me again". It is the launcher's only restart rule: no crash
+// counting, no backoff.
+func shouldRestart(code int) bool {
+	return code == updater.ExitRestartForUpdate
+}
 
 func (l *launcher) loop() int {
 	for {
 		marker, isUpdate := l.loadPendingMarker()
-		pid, err := l.startChild()
+		pid, err := l.startSubject()
 		if err != nil {
 			slog.Error("start pierced failed", "binary", l.binPath, "err", err)
 			if isUpdate && marker != nil {
@@ -163,13 +176,7 @@ func (l *launcher) loop() int {
 				}
 				continue
 			}
-			if !l.recordCrash() {
-				return 1
-			}
-			if !l.sleepBackoff() {
-				return 0
-			}
-			continue
+			return 1
 		}
 		l.childPid = pid
 		if isUpdate {
@@ -177,16 +184,18 @@ func (l *launcher) loop() int {
 		} else {
 			slog.Info("pierced started", "pid", pid)
 		}
-		switch l.superviseChild(pid, isUpdate, marker) {
-		case outcomeExit0:
-			return 0
-		case outcomeExit1:
-			return 1
+		res := l.supervise(pid, isUpdate, marker)
+		if res.restart {
+			continue
 		}
+		return res.code
 	}
 }
 
-func (l *launcher) superviseChild(pid int, isUpdate bool, marker *updater.UpdateMarker) childOutcome {
+// supervise waits for the subject to finish and decides what happens next. The
+// health gate is only armed on the 76-restart path (isUpdate): every other exit
+// is mirrored to the launcher, which then ends the whole unit.
+func (l *launcher) supervise(pid int, isUpdate bool, marker *updater.UpdateMarker) childResult {
 	l.gen++
 	gen := l.gen
 	ctx, cancel := context.WithCancel(context.Background())
@@ -196,53 +205,38 @@ func (l *launcher) superviseChild(pid int, isUpdate bool, marker *updater.Update
 	for {
 		select {
 		case sig := <-l.sigCh:
-			l.shutdown(pid, sig)
+			code := l.shutdown(pid, sig)
 			l.childPid = 0
-			return outcomeExit0
+			return childResult{code: code}
 		case ex := <-l.exitCh:
 			if ex.pid != pid {
 				continue
 			}
 			l.childPid = 0
-			// Clean up any grandchildren left behind by a crash/exit that skipped
-			// pierced's graceful supervisor shutdown.
+			// Reap anything the subject left behind if it exited without
+			// shutting its own data plane down.
 			l.killGroup(pid)
-			switch {
-			case ex.code == updater.ExitRestartForUpdate:
-				slog.Info("pierced exited for update; restarting immediately", "exit_code", ex.code)
-				l.crashes = nil
-				return outcomeRestart
-			case ex.code == 0:
-				slog.Info("pierced stopped normally")
-				return outcomeExit0
-			default:
-				slog.Warn("pierced crashed", "exit_code", ex.code)
-				if isUpdate && marker != nil {
-					if rbErr := l.rollback(marker, fmt.Sprintf("new pierced exited with code %d before becoming healthy", ex.code)); rbErr != nil {
-						slog.Error("rollback failed", "err", rbErr)
-						return outcomeExit1
-					}
-					return outcomeRestart
-				}
-				if !l.recordCrash() {
-					return outcomeExit1
-				}
-				if !l.sleepBackoff() {
-					return outcomeExit0
-				}
-				return outcomeRestart
+			if shouldRestart(ex.code) {
+				slog.Info("pierced asked for a restart after swapping its binary; restarting immediately", "exit_code", ex.code)
+				return childResult{restart: true}
 			}
+			if isUpdate && marker != nil && ex.code != 0 {
+				slog.Warn("updated pierced exited before becoming healthy; rolling back", "exit_code", ex.code)
+				if rbErr := l.rollback(marker, fmt.Sprintf("new pierced exited with code %d before becoming healthy", ex.code)); rbErr != nil {
+					slog.Error("rollback failed", "err", rbErr)
+					return childResult{code: 1}
+				}
+				return childResult{restart: true}
+			}
+			slog.Info("pierced exited; launcher exits with the same code", "exit_code", ex.code)
+			return childResult{code: ex.code}
 		case hr := <-l.healthCh:
-			if hr.gen != gen {
-				continue
-			}
-			if !isUpdate || marker == nil {
+			if hr.gen != gen || !isUpdate || marker == nil {
 				continue
 			}
 			if hr.ok {
 				slog.Info("updated pierced is healthy", "from", marker.OldVersion, "to", marker.NewVersion)
 				l.finalizeHealthy(marker)
-				l.crashes = nil
 				isUpdate = false
 				marker = nil
 				continue
@@ -252,18 +246,18 @@ func (l *launcher) superviseChild(pid int, isUpdate bool, marker *updater.Update
 			l.childPid = 0
 			if rbErr := l.rollback(marker, fmt.Sprintf("health check failed: %v", hr.err)); rbErr != nil {
 				slog.Error("rollback failed", "err", rbErr)
-				return outcomeExit1
+				return childResult{code: 1}
 			}
-			return outcomeRestart
+			return childResult{restart: true}
 		}
 	}
 }
 
-func (l *launcher) startChild() (int, error) {
+func (l *launcher) startSubject() (int, error) {
 	attr := &os.ProcAttr{
 		Env:   os.Environ(),
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
-		// Own process group so a rollback/crash cleanup can also reap the
+		// Own process group so a rollback or crash cleanup can also reap the
 		// pierce-server grandchild if pierced exited without stopping it.
 		Sys: &syscall.SysProcAttr{Setpgid: true},
 	}
@@ -278,7 +272,7 @@ func (l *launcher) startChild() (int, error) {
 
 func (l *launcher) pollHealth(ctx context.Context, gen int) {
 	client := &http.Client{Timeout: time.Second}
-	deadline := time.Now().Add(healthTimeout)
+	deadline := time.Now().Add(l.healthWait)
 	var lastErr error
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, l.healthURL, nil)
@@ -363,7 +357,6 @@ func (l *launcher) rollback(marker *updater.UpdateMarker, reason string) error {
 	if err := updater.WriteMarker(l.markerPath, &m); err != nil {
 		return fmt.Errorf("write rolled_back marker: %w", err)
 	}
-	l.crashes = nil
 	slog.Warn("rolled back pierced", "backup", marker.Backup, "reason", reason)
 	return nil
 }
@@ -382,87 +375,51 @@ func (l *launcher) stopChild(pid int) {
 		return
 	}
 	l.killGroup(pid)
-	if !l.waitExit(pid, 5*time.Second) {
+	if _, ok := l.waitExit(pid, l.killWait); !ok {
 		slog.Warn("pierced did not exit after SIGKILL", "pid", pid)
 	}
 }
 
-func (l *launcher) shutdown(pid int, sig os.Signal) {
+// shutdown forwards sig to the subject, waits shutdownGrace for it to stop,
+// escalates to SIGKILL and returns the subject's exit code so the launcher can
+// exit with exactly the same status.
+func (l *launcher) shutdown(pid int, sig os.Signal) int {
+	code := 0
 	if pid > 0 {
 		if s, ok := sig.(syscall.Signal); ok {
-			_ = syscall.Kill(pid, s)
+			if err := syscall.Kill(pid, s); err != nil && !errors.Is(err, syscall.ESRCH) {
+				slog.Warn("forward signal failed", "pid", pid, "signal", sig.String(), "err", err)
+			}
 		}
-		if !l.waitExit(pid, shutdownGrace) {
+		var exited bool
+		code, exited = l.waitExit(pid, l.shutdownGrace)
+		if !exited {
 			slog.Warn("pierced did not stop in time; sending SIGKILL", "pid", pid)
 			l.killGroup(pid)
-			_ = l.waitExit(pid, 2*time.Second)
+			if c, ok := l.waitExit(pid, l.killWait); ok {
+				code = c
+			} else {
+				code = 128 + int(syscall.SIGKILL)
+			}
 		}
 		l.killGroup(pid)
 	}
-	slog.Info("pierce-init stopped", "signal", sig.String())
+	slog.Info("pierce-server-init stopped", "signal", sig.String(), "exit_code", code)
+	return code
 }
 
-func (l *launcher) waitExit(pid int, timeout time.Duration) bool {
+func (l *launcher) waitExit(pid int, timeout time.Duration) (int, bool) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	for {
 		select {
 		case ex := <-l.exitCh:
 			if ex.pid == pid {
-				return true
+				return ex.code, true
 			}
 		case <-timer.C:
-			return false
+			return 0, false
 		}
-	}
-}
-
-func (l *launcher) recordCrash() bool {
-	now := time.Now()
-	cutoff := now.Add(-crashWindow)
-	kept := l.crashes[:0]
-	for _, t := range l.crashes {
-		if t.After(cutoff) {
-			kept = append(kept, t)
-		}
-	}
-	l.crashes = append(kept, now)
-	if len(l.crashes) >= maxCrashes {
-		slog.Error("pierced crashed too many times; giving up", "crashes", len(l.crashes), "window", crashWindow.String())
-		return false
-	}
-	return true
-}
-
-func (l *launcher) backoffDelay() time.Duration {
-	n := len(l.crashes)
-	if n < 1 {
-		n = 1
-	}
-	d := time.Second
-	for i := 1; i < n; i++ {
-		if d >= 30*time.Second {
-			break
-		}
-		d *= 2
-	}
-	if d > 30*time.Second {
-		d = 30 * time.Second
-	}
-	return d
-}
-
-func (l *launcher) sleepBackoff() bool {
-	delay := l.backoffDelay()
-	slog.Info("restarting pierced after backoff", "delay", delay.String())
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case sig := <-l.sigCh:
-		slog.Info("pierce-init stopped during backoff", "signal", sig.String())
-		return false
-	case <-timer.C:
-		return true
 	}
 }
 
