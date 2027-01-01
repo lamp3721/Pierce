@@ -1,6 +1,6 @@
 # Pierce 端到端验收记录
 
-- 日期：2027-01-01（v1.2 ingress + v1.3 通信优化 + v1.4 自动更新 + v1.4.1 白屏修复 + v1.4.2 四模式详解 + v1.4.3 手动检查 + v1.4.4 配置自动生成复测）
+- 日期：2027-01-01（v1.2 ingress + v1.3 通信优化 + v1.4 自动更新 + v1.4.1 白屏修复 + v1.4.2 四模式详解 + v1.4.3 手动检查 + v1.4.4 配置自动生成 + v1.5.0 服务端下发客户端更新/居中弹窗复测）
 - 环境：本机环回，12 核，Linux 容器；`pierce-server` / `pierce-client` release、`pierced`、`web/dist` 均为当前 HEAD 构建
 - 复现：`bash scripts/e2e.sh`（或 `make e2e`），退出码 0 = 全过
 - 截图：`docs/shots/`（Chromium 无头实拍：登录 / 概览 / 隧道 / 新建隧道抽屉 / 客户端 / 证书 / 设置）
@@ -23,7 +23,7 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 | ssh | tcp（SNI 透传） | 8443，SNI `ssh.example.com` | 127.0.0.1:19003（TLS，openssl s_server） |
 | nas-http | port（端口直达） | 独占端口 18081 | 127.0.0.1:19001（HTTP） |
 
-## 2. 功能验收：39/39 PASS
+## 2. 功能验收：45/45 PASS
 
 | # | 用例 | 结果 |
 |---|---|---|
@@ -53,6 +53,12 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 | 24 | **缺失静态资源返回 404**：`GET /assets/not-exist.js` → 404（此前一律回落 `index.html`，浏览器把 HTML 当 JS 执行 → 模块加载失败 → 整页白屏） | PASS |
 | 25 | **静态缓存头**：`/` 与 SPA 回落响应 `Cache-Control: no-cache`；`/assets/<真实文件>` 为 `public, max-age=31536000, immutable` | PASS |
 | 26 | **首次启动自动生成配置**：不带 `--config` 启动 pierced → 生成 `pierced.toml`（0600）、日志提示、API 可达；二次启动文件 sha256 不变 | PASS |
+| 27 | **单个下发客户端更新**：`POST /api/clients/{id}/update` → 202 `version=v99.0.0, requested=1, skipped=[]` | PASS |
+| 28 | **指令落库到客户端视图**：`/api/clients` 中该客户端 `update.state=requested`、`target_version=v99.0.0` | PASS |
+| 29 | **取消未开始的下发**：`DELETE /api/clients/{id}/update` → 204（已开始则 409 `update_in_progress`） | PASS |
+| 30 | **批量下发**：`POST /api/clients/update`（缺省全部在线）→ `requested=在线数, skipped=[]` | PASS |
+| 31 | **批量后状态可见**：`/api/clients` 中在线客户端 `update.state=requested` | PASS |
+| 32 | **批量取消**：再次 `DELETE /api/clients/{id}/update` → 204/409 | PASS |
 
 Rust 侧 `cargo test`：**57 单测 + 16 集成 + 4 更新演练全绿**（新增 splice 4MiB 逐字节校验、ALPN `pierce/1` 自签入口、P3「连续 2 请求内网 dial 次数==1」、C7 死连接重试、C6 借连接等待/超时/补池）。
 `cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`go vet`、`go test -race`、`npx tsc --noEmit` 全绿。
@@ -64,6 +70,18 @@ Rust 侧 `cargo test`：**57 单测 + 16 集成 + 4 更新演练全绿**（新�
 - **Docker**：`docker.yml` 镜像推送成功后 POST Portainer stack webhook（`vars.DEPLOY_WEBHOOK`），main 分支自动触发。
 - **发版**：`release.yml` 生成 `dist/manifest.json` 随 Release 资产发布（url_base 指向该 Release），稳定 URL `releases/latest/download/manifest.json`。
 - e2e 含本地假清单演练（2b 节准备清单 + 4a 节服务端更新断言）：`state=updated`、`current_version=v99.0.0`、重启成功、`.bak` 保留。
+
+## 2b0. 服务端下发客户端更新（v1.5.0）
+
+- **下发**：`POST /api/clients/{id}/update` 与 `POST /api/clients/update` 拉取版本清单里的 client 包（版本 + url + sha256 + 大小），存成指令（内存，不改 SQLite），随 apply 的 `clients[].update` 下发；离线客户端先存，上线 apply 即生效。
+- **执行（客户端）**：收到 `CONFIG.update` 先做版本门控（不比自身新则直接记 `updated`，绝不重启），新版立即走既有安装链路：下载 → sha256 → 备份轮转 → fsync+rename 原子替换 → 重启 → 5s 存活判定 → 失败回滚。与自检循环共用一道互斥门（一次只装一个，新指令只覆盖目标版本，同版本幂等）。
+- **回报**：客户端经 `STATS.update` 上报 `updating/updated/failed`，状态一变立刻发一次；服务端版本对上即清指令记 `updated`，上报失败保留 error 不自动重试，超 15 分钟记 `timeout`。
+- **与自检的关系**：下发优先，自检保留为兜底；下发失败**不写** `skipped_version`（那是自检防重启风暴用的），人工可重复触发。
+
+## 2b0b. 控制台居中弹窗 + 白屏自愈（v1.5.0）
+
+- **表单居中弹窗**：隧道表单从右侧抽屉改为居中 Modal（720px、最高 90vh、头尾固定、内容区内部滚动），窄屏≤700px 近似全屏；删除 Drawer 组件与样式。
+- **白屏自愈**：index.html 内联启动看守（script/link 加载失败或 3/6s 后 `#root` 仍空 → 自动重试 1 次，`sessionStorage` 限 1 次 → 仍空显示内联样式提示面板 + 刷新按钮）；React ErrorBoundary 捕获渲染异常，不再整树卸载成白屏。
 
 ## 2b2. 白屏修复与版本号注入（v1.4.1）
 

@@ -33,6 +33,9 @@ type Asset struct {
 	Name   string `json:"name"`
 	SHA256 string `json:"sha256"`
 	Size   int64  `json:"size"`
+	// URL is the resolved download URL; never read from or written to the
+	// manifest JSON (computed from url_base + name when needed).
+	URL string `json:"-"`
 }
 
 // DockerTarget carries the image coordinates for a release target.
@@ -93,6 +96,28 @@ func FindTarget(m *Manifest, id string) (*Target, bool) {
 		}
 	}
 	return nil, false
+}
+
+// FindAsset returns the named asset ("client"|"server"|"pierced") of target.
+func FindAsset(target *Target, kind string) (*Asset, bool) {
+	if target == nil {
+		return nil, false
+	}
+	var asset *Asset
+	switch kind {
+	case "client":
+		asset = target.Client
+	case "server":
+		asset = target.Server
+	case "pierced":
+		asset = target.Pierced
+	default:
+		return nil, false
+	}
+	if asset == nil || strings.TrimSpace(asset.Name) == "" {
+		return nil, false
+	}
+	return asset, true
 }
 
 // CompareVersions compares two release versions (leading "v" optional).

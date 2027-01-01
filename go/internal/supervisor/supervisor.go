@@ -34,6 +34,7 @@ type Options struct {
 	GatewayListen string
 	TunnelListen  string
 	Provider      ConfigProvider
+	ClientUpdates *ClientUpdateStore
 	Logger        *slog.Logger
 }
 
@@ -44,6 +45,7 @@ type Supervisor struct {
 	gatewayListen string
 	tunnelListen  string
 	provider      ConfigProvider
+	clientUpdates *ClientUpdateStore
 	log           *slog.Logger
 
 	mu           sync.Mutex
@@ -94,6 +96,7 @@ func New(opts Options) *Supervisor {
 		gatewayListen: opts.GatewayListen,
 		tunnelListen:  opts.TunnelListen,
 		provider:      opts.Provider,
+		clientUpdates: opts.ClientUpdates,
 		log:           log,
 		snapshot: StatsSnapshot{
 			Ts:            time.Now().Unix(),
@@ -256,6 +259,9 @@ func (s *Supervisor) sendApply(conn net.Conn) error {
 	if err != nil {
 		return fmt.Errorf("build server config: %w", err)
 	}
+	// Pending client update directives are merged at apply assembly time, so
+	// offline clients receive them on their next apply as well.
+	s.clientUpdates.Merge(&cfg)
 	if err := s.writeLine(conn, map[string]any{"op": "apply", "config": cfg}); err != nil {
 		return fmt.Errorf("send apply: %w", err)
 	}
@@ -734,7 +740,6 @@ func (s *Supervisor) logRustLog(level, msg string) {
 
 func (s *Supervisor) handleStats(stats StatsSnapshot) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	if stats.Ts == 0 {
 		stats.Ts = time.Now().Unix()
@@ -786,6 +791,12 @@ func (s *Supervisor) handleStats(stats StatsSnapshot) {
 		trimmed := make([]SeriesPoint, seriesSize)
 		copy(trimmed, s.series[len(s.series)-seriesSize:])
 		s.series = trimmed
+	}
+	snap := s.snapshot
+	updates := s.clientUpdates
+	s.mu.Unlock()
+	if updates != nil {
+		updates.ObserveStats(snap)
 	}
 }
 

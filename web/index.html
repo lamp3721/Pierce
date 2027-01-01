@@ -3,12 +3,308 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
     <title>Pierce 控制台</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d1117'/%3E%3Cpath d='M9 7h8a5 5 0 0 1 0 10h-4v8H9V7zm4 3v4h4a2 2 0 0 0 0-4h-4z' fill='%2338bdf8'/%3E%3C/svg%3E" />
+    <style id="pierce-fallback-css">
+      .pierce-fallback {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483647;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: #0b1017;
+        color: #e6edf5;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+        line-height: 1.55;
+        text-align: left;
+        -webkit-font-smoothing: antialiased;
+      }
+      .pierce-fallback *,
+      .pierce-fallback *::before,
+      .pierce-fallback *::after {
+        box-sizing: border-box;
+      }
+      .pierce-fallback-card {
+        width: 100%;
+        max-width: 460px;
+        padding: 28px;
+        border: 1px solid #243041;
+        border-radius: 14px;
+        background: #111821;
+        box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+      }
+      .pierce-fallback-title {
+        margin: 0 0 10px;
+        font-size: 20px;
+        font-weight: 650;
+        letter-spacing: 0.01em;
+        color: #f2f6fb;
+      }
+      .pierce-fallback-reason {
+        display: inline-block;
+        margin: 0 0 14px;
+        padding: 2px 8px;
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        border-radius: 999px;
+        background: rgba(56, 189, 248, 0.12);
+        color: #7dd3fc;
+        font-size: 12.5px;
+        font-weight: 600;
+      }
+      .pierce-fallback-desc {
+        margin: 0 0 20px;
+        color: #a8b6c8;
+        font-size: 13.5px;
+      }
+      .pierce-fallback-detail {
+        margin: 0 0 18px;
+        padding: 10px 12px;
+        max-height: 140px;
+        overflow: auto;
+        border: 1px solid #2a3648;
+        border-radius: 8px;
+        background: #0a0f16;
+        color: #fca5a5;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .pierce-fallback-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+      }
+      .pierce-fallback-btn {
+        appearance: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 36px;
+        padding: 8px 18px;
+        border: 1px solid #38bdf8;
+        border-radius: 8px;
+        background: #38bdf8;
+        color: #06121c;
+        font: inherit;
+        font-size: 13.5px;
+        font-weight: 650;
+        cursor: pointer;
+      }
+      .pierce-fallback-btn:hover {
+        background: #7dd3fc;
+        border-color: #7dd3fc;
+      }
+      .pierce-fallback-btn:focus-visible {
+        outline: 2px solid #7dd3fc;
+        outline-offset: 2px;
+      }
+      .pierce-fallback-btn--secondary {
+        border-color: #334155;
+        background: transparent;
+        color: #dbe5f1;
+      }
+      .pierce-fallback-btn--secondary:hover {
+        border-color: #4b5d75;
+        background: rgba(148, 163, 184, 0.12);
+      }
+      @media (prefers-color-scheme: light) {
+        .pierce-fallback {
+          background: #f3f6fa;
+          color: #0f172a;
+        }
+        .pierce-fallback-card {
+          border-color: #d7e0ea;
+          background: #ffffff;
+          box-shadow: 0 18px 50px rgba(15, 23, 42, 0.12);
+        }
+        .pierce-fallback-title {
+          color: #0f172a;
+        }
+        .pierce-fallback-reason {
+          border-color: rgba(2, 132, 199, 0.35);
+          background: rgba(2, 132, 199, 0.1);
+          color: #0369a1;
+        }
+        .pierce-fallback-desc {
+          color: #475569;
+        }
+        .pierce-fallback-detail {
+          border-color: #e2e8f0;
+          background: #f8fafc;
+          color: #b91c1c;
+        }
+        .pierce-fallback-btn {
+          border-color: #0284c7;
+          background: #0284c7;
+          color: #ffffff;
+        }
+        .pierce-fallback-btn:hover {
+          border-color: #0369a1;
+          background: #0369a1;
+        }
+        .pierce-fallback-btn:focus-visible {
+          outline-color: #0284c7;
+        }
+        .pierce-fallback-btn--secondary {
+          border-color: #cbd5e1;
+          background: transparent;
+          color: #1e293b;
+        }
+        .pierce-fallback-btn--secondary:hover {
+          border-color: #94a3b8;
+          background: rgba(15, 23, 42, 0.06);
+        }
+      }
+    </style>
   </head>
   <body>
     <div id="root"></div>
+    <script>
+      (function () {
+        var RETRY_KEY = 'pierce.boot.retry';
+        var root = document.getElementById('root');
+        var failedAsset = false;
+        var succeeded = false;
+        var panelShown = false;
+        var timers = [];
+        var observer = null;
+
+        function clearTimers() {
+          for (var i = 0; i < timers.length; i++) window.clearTimeout(timers[i]);
+          timers = [];
+        }
+
+        function markSuccess() {
+          if (succeeded) return;
+          succeeded = true;
+          clearTimers();
+          if (observer) {
+            observer.disconnect();
+            observer = null;
+          }
+          window.removeEventListener('error', onError, true);
+          try {
+            window.sessionStorage.removeItem(RETRY_KEY);
+          } catch (e) {}
+        }
+
+        function onError(e) {
+          var target = e && e.target;
+          if (!target) return;
+          var tag = target.tagName;
+          if (tag === 'SCRIPT' || tag === 'LINK') failedAsset = true;
+        }
+
+        function renderPanel() {
+          if (panelShown) return;
+          panelShown = true;
+          clearTimers();
+          if (observer) {
+            observer.disconnect();
+            observer = null;
+          }
+          window.removeEventListener('error', onError, true);
+          if (!document.getElementById('pierce-fallback-css')) {
+            var style = document.createElement('style');
+            style.id = 'pierce-fallback-css';
+            style.textContent = '.pierce-fallback{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:24px;background:#0b1017;color:#e6edf5;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.55}.pierce-fallback-card{width:100%;max-width:460px;padding:28px;border:1px solid #243041;border-radius:14px;background:#111821}.pierce-fallback-title{margin:0 0 10px;font-size:20px;font-weight:650;color:#f2f6fb}.pierce-fallback-reason{display:inline-block;margin:0 0 14px;padding:2px 8px;border:1px solid rgba(56,189,248,.35);border-radius:999px;background:rgba(56,189,248,.12);color:#7dd3fc;font-size:12.5px;font-weight:600}.pierce-fallback-desc{margin:0 0 20px;color:#a8b6c8;font-size:13.5px}.pierce-fallback-btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;min-height:36px;padding:8px 18px;border:1px solid #38bdf8;border-radius:8px;background:#38bdf8;color:#06121c;font:inherit;font-size:13.5px;font-weight:650;cursor:pointer}';
+            document.head.appendChild(style);
+          }
+
+          var overlay = document.createElement('div');
+          overlay.className = 'pierce-fallback';
+          overlay.setAttribute('role', 'alert');
+
+          var card = document.createElement('div');
+          card.className = 'pierce-fallback-card';
+
+          var title = document.createElement('h1');
+          title.className = 'pierce-fallback-title';
+          title.textContent = '界面没能加载出来';
+
+          var reason = document.createElement('p');
+          reason.className = 'pierce-fallback-reason';
+          reason.textContent = failedAsset ? '脚本加载失败' : '服务正在重启';
+
+          var desc = document.createElement('p');
+          desc.className = 'pierce-fallback-desc';
+          desc.textContent = '通常是页面刚更新或服务正在重启，刷新即可';
+
+          var actions = document.createElement('div');
+          actions.className = 'pierce-fallback-actions';
+
+          var refresh = document.createElement('button');
+          refresh.type = 'button';
+          refresh.className = 'pierce-fallback-btn';
+          refresh.textContent = '刷新页面';
+          refresh.addEventListener('click', function () {
+            window.location.reload();
+          });
+
+          actions.appendChild(refresh);
+          card.appendChild(title);
+          card.appendChild(reason);
+          card.appendChild(desc);
+          card.appendChild(actions);
+          overlay.appendChild(card);
+          document.body.appendChild(overlay);
+        }
+
+        function fail() {
+          if (succeeded) return;
+          var retried = true;
+          try {
+            retried = window.sessionStorage.getItem(RETRY_KEY) === '1';
+          } catch (e) {
+            // 无 sessionStorage 时直接出面板，避免无限刷新
+            retried = true;
+          }
+          if (!retried) {
+            try {
+              window.sessionStorage.setItem(RETRY_KEY, '1');
+            } catch (e) {}
+            succeeded = true;
+            clearTimers();
+            if (observer) {
+              observer.disconnect();
+              observer = null;
+            }
+            window.removeEventListener('error', onError, true);
+            window.location.replace(window.location.pathname + '?_r=' + Date.now());
+            return;
+          }
+          succeeded = true;
+          renderPanel();
+        }
+
+        function check() {
+          if (succeeded) return;
+          if (root && root.childElementCount > 0) {
+            markSuccess();
+            return;
+          }
+          fail();
+        }
+
+        window.addEventListener('error', onError, true);
+
+        timers.push(window.setTimeout(check, 3000));
+        timers.push(window.setTimeout(check, 6000));
+
+        if (root && typeof MutationObserver !== 'undefined') {
+          observer = new MutationObserver(function () {
+            if (root.childElementCount > 0) markSuccess();
+          });
+          observer.observe(root, { childList: true });
+        }
+
+        if (root && root.childElementCount > 0) markSuccess();
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

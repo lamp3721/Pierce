@@ -92,6 +92,13 @@ function createState(): MockState {
       idle_conns: 0,
       version: '0.1.0',
       created_at: t - 86400 * 2,
+      update: {
+        state: 'failed',
+        target_version: 'v1.5.0',
+        error: '客户端离线，等待重连后再试',
+        requested_at: t - 3600,
+        updated_at: t - 3200,
+      },
       pool_target: null,
       pool_max: null,
       direct: null,
@@ -373,6 +380,32 @@ function body<T>(input: unknown): T {
   return input as T;
 }
 
+const CLIENT_LATEST_VERSION = 'v1.5.0';
+
+/** 演示客户端更新流转：requested → updating → updated（约 0.9s / 2.2s） */
+function startMockClientUpdate(client: Client) {
+  client.update = {
+    state: 'requested',
+    target_version: CLIENT_LATEST_VERSION,
+    error: '',
+    requested_at: now(),
+    updated_at: 0,
+  };
+  const id = client.id;
+  window.setTimeout(() => {
+    const cur = state.clients.find((c) => c.id === id);
+    if (!cur || cur.update?.state !== 'requested') return;
+    cur.update = { ...cur.update, state: 'updating' };
+  }, 900);
+  window.setTimeout(() => {
+    const cur = state.clients.find((c) => c.id === id);
+    if (!cur || !cur.update || (cur.update.state !== 'requested' && cur.update.state !== 'updating')) return;
+    const target = cur.update.target_version || CLIENT_LATEST_VERSION;
+    cur.update = { ...cur.update, state: 'updated', target_version: target, error: '', updated_at: now() };
+    cur.version = target;
+  }, 2200);
+}
+
 export function mockRequest<T>(method: string, rawPath: string, input?: unknown): T {
   const path = rawPath.split('?')[0].replace(/\/+$/, '') || '/';
   const m = method.toUpperCase();
@@ -509,6 +542,23 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
     }
   }
 
+  if (m === 'POST' && path === '/api/clients/update') {
+    const b = input && typeof input === 'object' ? (input as { ids?: unknown }) : {};
+    const ids = Array.isArray(b.ids) ? b.ids.map((x) => String(x)) : null;
+    const skipped: { id: string; reason: string }[] = [];
+    let requested = 0;
+    for (const c of state.clients) {
+      if (ids && !ids.includes(c.id)) continue;
+      if (!c.online) {
+        skipped.push({ id: c.id, reason: 'offline' });
+        continue;
+      }
+      startMockClientUpdate(c);
+      requested += 1;
+    }
+    return { version: CLIENT_LATEST_VERSION, requested, skipped } as T;
+  }
+
   if (path === '/api/clients') {
     if (m === 'GET') return { clients: clone(state.clients) } as T;
     if (m === 'POST') {
@@ -546,6 +596,18 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
     const id = decodeURIComponent(seg[2]);
     const idx = state.clients.findIndex((c) => c.id === id);
     if (idx < 0) throw new ApiError(404, 'not_found', '客户端不存在');
+    if (seg[3] === 'update') {
+      const c = state.clients[idx];
+      if (m === 'POST') {
+        startMockClientUpdate(c);
+        return { version: CLIENT_LATEST_VERSION, requested: 1, skipped: [] } as T;
+      }
+      if (m === 'DELETE') {
+        if (c.update?.state === 'updating') throw new ApiError(409, 'update_in_progress', '客户端已开始更换，无法取消');
+        c.update = undefined;
+        return undefined as T;
+      }
+    }
     if (m === 'PUT') {
       const b = body<{ pool_target?: number | null; pool_max?: number | null; direct?: boolean | null }>(input);
       const c = state.clients[idx];

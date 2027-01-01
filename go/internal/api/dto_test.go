@@ -14,7 +14,7 @@ func TestDTOMirrorsC5Metrics(t *testing.T) {
 		BorrowHits: 1280, BorrowWaits: 3, BorrowTimeouts: 1,
 		WaitMsAvg: 0.8, WaitMsMax: 4.2, Version: "0.1.0",
 	}
-	cd := clientDTO(store.Client{ID: "home", Name: "home"}, map[string]supervisor.ClientStats{"home": cst})
+	cd := clientDTO(store.Client{ID: "home", Name: "home"}, map[string]supervisor.ClientStats{"home": cst}, nil)
 	if !cd.Online || cd.ReadyConns != 4 || cd.ReuseConns != 2 ||
 		cd.BorrowHits != 1280 || cd.BorrowWaits != 3 || cd.BorrowTimeouts != 1 ||
 		cd.WaitMsAvg != 0.8 || cd.WaitMsMax != 4.2 {

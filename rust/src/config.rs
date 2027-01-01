@@ -60,6 +60,9 @@ pub struct ClientCfg {
     /// Per-client forced bound-direct mode (None = auto).
     #[serde(default)]
     pub direct: Option<bool>,
+    /// Release the console wants this client to run (None = no order).
+    #[serde(default)]
+    pub update: Option<crate::proto::ClientUpdateDirective>,
 }
 
 /// One tunnel in `ServerConfig.tunnels`.
@@ -236,6 +239,10 @@ pub struct ClientSnapshot {
     #[serde(default)]
     pub wait_ms_max: f64,
     pub version: String,
+    /// Last self-update report the client pushed over `STATS` (absent when the
+    /// client never mentioned one, so the JSON shape is unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<crate::proto::ClientUpdateReport>,
 }
 
 /// Per-tunnel entry of `StatsSnapshot.tunnels`.
@@ -510,6 +517,7 @@ mod tests {
                     wait_ms_avg: 0.8,
                     wait_ms_max: 4.2,
                     version: crate::VERSION.into(),
+                    update: None,
                 },
             )]),
             tunnels: BTreeMap::from([(

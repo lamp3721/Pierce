@@ -88,12 +88,14 @@ func run() error {
 	provider := func() (supervisor.ServerConfig, error) {
 		return supervisor.BuildConfig(st, cfg)
 	}
+	clientUpdates := supervisor.NewClientUpdateStore()
 	sup := supervisor.New(supervisor.Options{
 		DataDir:       cfg.DataDir,
 		RustBin:       cfg.RustBin,
 		GatewayListen: cfg.GatewayListen,
 		TunnelListen:  cfg.TunnelListen,
 		Provider:      provider,
+		ClientUpdates: clientUpdates,
 		Logger:        logger,
 	})
 
@@ -118,6 +120,7 @@ func run() error {
 
 	apiSrv := api.New(cfg, st, authMgr, sup, logger)
 	apiSrv.SetUpdater(up)
+	apiSrv.SetClientUpdates(clientUpdates)
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           apiSrv.Handler(),

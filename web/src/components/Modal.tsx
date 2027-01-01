@@ -13,27 +13,50 @@ interface ModalProps {
   footer?: ReactNode;
   width?: number;
   closeOnBackdrop?: boolean;
+  panelClassName?: string;
+  backdropClassName?: string;
 }
 
-export function Modal({ open, title, subtitle, onClose, children, footer, width = 520, closeOnBackdrop = true }: ModalProps) {
+export function Modal({
+  open,
+  title,
+  subtitle,
+  onClose,
+  children,
+  footer,
+  width = 520,
+  closeOnBackdrop = true,
+  panelClassName,
+  backdropClassName,
+}: ModalProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   useOverlay(open, onClose);
 
   useEffect(() => {
     if (!open) return;
-    panelRef.current?.querySelector<HTMLElement>('input, textarea, select, button')?.focus();
+    const panel = panelRef.current;
+    if (!panel) return;
+    // 优先聚焦首个表单控件，没有输入项时才落到按钮（避免焦点跑到右上角关闭按钮）
+    const first = panel.querySelector<HTMLElement>('input, textarea, select') ?? panel.querySelector<HTMLElement>('button');
+    first?.focus();
   }, [open]);
 
   if (!open) return null;
 
   return createPortal(
     <div
-      className="modal-backdrop"
+      className={`modal-backdrop${backdropClassName ? ` ${backdropClassName}` : ''}`}
       onMouseDown={(e) => {
         if (closeOnBackdrop && e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal" style={{ ['--modal-w' as string]: `${width}px` }} role="dialog" aria-modal="true" ref={panelRef}>
+      <div
+        className={`modal${panelClassName ? ` ${panelClassName}` : ''}`}
+        style={{ ['--modal-w' as string]: `${width}px` }}
+        role="dialog"
+        aria-modal="true"
+        ref={panelRef}
+      >
         <div className="modal-head">
           <div style={{ minWidth: 0 }}>
             <div className="modal-title">{title}</div>

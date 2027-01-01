@@ -17,9 +17,10 @@ func (s *Server) handleListClients(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	state := s.supervisorState()
+	s.observeClientUpdates(state.Stats)
 	out := make([]ClientDTO, 0, len(clients))
 	for _, c := range clients {
-		out = append(out, clientDTO(c, state.Stats.Clients))
+		out = append(out, clientDTO(c, state.Stats.Clients, s.clientUpdateStatus(c.ID)))
 	}
 	writeJSON(w, http.StatusOK, struct {
 		Clients []ClientDTO `json:"clients"`
@@ -66,7 +67,7 @@ func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, struct {
 		Client ClientDTO `json:"client"`
 		Token  string    `json:"token"`
-	}{Client: clientDTO(rec, state.Stats.Clients), Token: token})
+	}{Client: clientDTO(rec, state.Stats.Clients, nil), Token: token})
 }
 
 func (s *Server) handleDeleteClient(w http.ResponseWriter, r *http.Request) {
@@ -82,6 +83,9 @@ func (s *Server) handleDeleteClient(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "internal_error", "failed to delete client")
 		}
 		return
+	}
+	if s.clientUpdates != nil {
+		s.clientUpdates.Delete(id)
 	}
 	s.applyConfig()
 	writeNoContent(w)
@@ -143,7 +147,8 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := s.supervisorState()
+	s.observeClientUpdates(state.Stats)
 	writeJSON(w, http.StatusOK, struct {
 		Client ClientDTO `json:"client"`
-	}{Client: clientDTO(rec, state.Stats.Clients)})
+	}{Client: clientDTO(rec, state.Stats.Clients, s.clientUpdateStatus(id))})
 }

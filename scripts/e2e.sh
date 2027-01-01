@@ -202,6 +202,40 @@ CID=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["client"]["id"])
 CTOKEN=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["token"])' "$CLIENT_JSON")
 echo "  client_id=$CID token=${CTOKEN:0:8}…"
 
+# 服务端下发客户端更新（假清单 v99.0.0；此时客户端离线，指令也应保存）
+UPD=$(curl -s -o "$WORK/upd_single.out" -w '%{http_code}' -X POST "$API/api/clients/$CID/update" -H "$AUTH")
+if [ "$UPD" = "202" ] && python3 - "$WORK/upd_single.out" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))
+sys.exit(0 if d.get("version")=="v99.0.0" and d.get("requested")==1 and d.get("skipped")==[] else 1)
+PY
+then
+  ok "POST /api/clients/{id}/update 返回 202（version=v99.0.0 requested=1）"
+else
+  bad "POST /api/clients/{id}/update 应返回 202，实际 $UPD $(cat "$WORK/upd_single.out")"
+fi
+CLIENTS_JSON=$(curl -s "$API/api/clients" -H "$AUTH")
+if python3 - "$CLIENTS_JSON" "$CID" <<'PY'
+import json,sys
+clients=json.loads(sys.argv[1])["clients"]; cid=sys.argv[2]
+for c in clients:
+    if c["id"]==cid:
+        u=c.get("update")
+        sys.exit(0 if isinstance(u,dict) and u.get("state")=="requested" and u.get("target_version")=="v99.0.0" else 1)
+sys.exit(1)
+PY
+then
+  ok "/api/clients 显示该客户端 update.state=requested 且 target_version=v99.0.0"
+else
+  bad "/api/clients 未反映 update=requested: $CLIENTS_JSON"
+fi
+DEL=$(curl -s -o "$WORK/upd_del.out" -w '%{http_code}' -X DELETE "$API/api/clients/$CID/update" -H "$AUTH")
+if [ "$DEL" = "204" ] || [ "$DEL" = "409" ]; then
+  ok "DELETE /api/clients/{id}/update 返回 $DEL"
+else
+  bad "DELETE /api/clients/{id}/update 应返回 204/409，实际 $DEL $(cat "$WORK/upd_del.out")"
+fi
+
 python3 -c 'import json,sys;print(json.dumps({"domain":"app.example.com","cert_pem":open(sys.argv[1]).read(),"key_pem":open(sys.argv[2]).read()}))' \
   "$WORK/certs/app.crt" "$WORK/certs/app.key" > "$WORK/cert.json"
 curl -s -o "$WORK/cert.out" -w '%{http_code}' -X POST "$API/api/certs" -H "$AUTH" -H 'Content-Type: application/json' --data-binary @"$WORK/cert.json" | grep -q 201 \
@@ -226,6 +260,41 @@ EOF
 CLIENT_PID=$!
 sleep 2
 curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;c=json.load(sys.stdin)["clients"][0];print("  client online=%s work_conns=%s idle=%s"%(c["online"],c["work_conns"],c["idle_conns"]))'
+
+# 服务端下发客户端更新（批量，客户端在线）
+ONLINE_N=$(curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;print(sum(1 for c in json.load(sys.stdin)["clients"] if c.get("online")))')
+BULK=$(curl -s -o "$WORK/upd_bulk.out" -w '%{http_code}' -X POST "$API/api/clients/update" -H "$AUTH")
+if [ "$BULK" = "202" ] && python3 - "$WORK/upd_bulk.out" "$ONLINE_N" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1])); want=int(sys.argv[2])
+sys.exit(0 if want>=1 and d.get("version")=="v99.0.0" and d.get("requested")==want and d.get("skipped")==[] else 1)
+PY
+then
+  ok "POST /api/clients/update（全部在线）requested=$ONLINE_N 且 skipped=[]"
+else
+  bad "POST /api/clients/update 批量下发失败: $BULK $(cat "$WORK/upd_bulk.out")"
+fi
+CLIENTS_JSON=$(curl -s "$API/api/clients" -H "$AUTH")
+if python3 - "$CLIENTS_JSON" "$CID" <<'PY'
+import json,sys
+clients=json.loads(sys.argv[1])["clients"]; cid=sys.argv[2]
+for c in clients:
+    if c["id"]==cid:
+        u=c.get("update")
+        sys.exit(0 if isinstance(u,dict) and u.get("state")=="requested" and u.get("target_version")=="v99.0.0" else 1)
+sys.exit(1)
+PY
+then
+  ok "批量下发后 /api/clients 显示在线客户端 update.state=requested（v99.0.0）"
+else
+  bad "批量下发后 /api/clients 未反映 update=requested: $CLIENTS_JSON"
+fi
+DEL=$(curl -s -o "$WORK/upd_del2.out" -w '%{http_code}' -X DELETE "$API/api/clients/$CID/update" -H "$AUTH")
+if [ "$DEL" = "204" ] || [ "$DEL" = "409" ]; then
+  ok "批量下发后 DELETE 指令返回 $DEL"
+else
+  bad "批量下发后 DELETE 指令应返回 204/409，实际 $DEL $(cat "$WORK/upd_del2.out")"
+fi
 
 say "6. 四档模式验证（同一个网关端口 18443）"
 R=$(curl -sk --max-time 5 --resolve "app.example.com:18443:127.0.0.1" "https://app.example.com:18443/")

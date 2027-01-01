@@ -14,11 +14,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, UnixStream};
+use tokio::process::{Child, Command};
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+
 use pierce_core::client_update::{
     apply_archive, replace_binary, restart_self, rollback, sha256_hex, ManifestArtifact,
     UpdateRunner, UpdateState,
 };
 use tokio_util::sync::CancellationToken;
+
+const T: Duration = Duration::from_secs(30);
 
 fn tmp_dir(tag: &str) -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
@@ -194,4 +203,380 @@ fn replace_binary_rotates_backups() {
         b"v2"
     );
     assert!(!dir.join("pierce-client.bak2").exists(), "only 2 kept");
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end: the server pushes a release over CONFIG
+// ---------------------------------------------------------------------------
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+struct Stack {
+    server: Child,
+    control: PathBuf,
+    tunnel_port: u16,
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        let _ = self.server.start_kill();
+    }
+}
+
+impl Stack {
+    async fn start(dir: &Path) -> Stack {
+        let control = dir.join("control.sock");
+        let gw = free_port();
+        let tun = free_port();
+        let server = Command::new(env!("CARGO_BIN_EXE_pierce-server"))
+            .args([
+                "--control",
+                &format!("unix:{}", control.display()),
+                "--log-level",
+                "warn",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn pierce-server");
+        let deadline = tokio::time::Instant::now() + T;
+        while UnixStream::connect(&control).await.is_err() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server control socket never appeared"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let stack = Stack {
+            server,
+            control,
+            tunnel_port: tun,
+        };
+        stack
+            .apply(json!({
+                "gateway_listen": format!("127.0.0.1:{gw}"),
+                "tunnel_listen": format!("127.0.0.1:{tun}"),
+                "ingress_http_listen": "",
+                "ingress_https_listen": "",
+                "heartbeat_sec": 1,
+                "clients": [{"id":"upd","token":"t"}],
+                "tunnels": []
+            }))
+            .await;
+        stack
+    }
+
+    async fn call(&self, req: Value) -> Value {
+        let stream = UnixStream::connect(&self.control)
+            .await
+            .expect("connect control");
+        let (rd, mut wr) = stream.into_split();
+        let mut line = serde_json::to_string(&req).unwrap();
+        line.push('\n');
+        wr.write_all(line.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(rd);
+        loop {
+            let mut buf = String::new();
+            let n = timeout(Duration::from_secs(5), reader.read_line(&mut buf))
+                .await
+                .expect("control response timeout")
+                .unwrap();
+            assert!(n > 0, "control socket closed");
+            let v: Value = serde_json::from_str(buf.trim()).unwrap();
+            if v.get("ok").is_some() {
+                return v;
+            }
+        }
+    }
+
+    async fn apply(&self, cfg: Value) {
+        let resp = self.call(json!({"op":"apply","config": cfg})).await;
+        assert_eq!(resp["ok"], true, "apply failed: {resp}");
+    }
+
+    async fn stats(&self) -> Value {
+        let resp = self.call(json!({"op":"stats"})).await;
+        assert_eq!(resp["ok"], true);
+        resp["stats"].clone()
+    }
+
+    async fn wait_online(&self) {
+        let deadline = tokio::time::Instant::now() + T;
+        loop {
+            if self.stats().await["clients"]["upd"]["online"] == true {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "client never came online"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+fn client_toml(dir: &Path, tunnel_port: u16) -> PathBuf {
+    let path = dir.join("client.toml");
+    let body = format!(
+        "server    = \"127.0.0.1:{tunnel_port}\"
+client_id = \"upd\"
+token     = \"t\"
+pool      = 2
+pool_max  = 4
+"
+    );
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+/// CA + leaf for the local HTTPS server (the client trusts it through
+/// `PIERCE_UPDATE_CA_FILE`, exactly like a private release mirror).
+fn tls_material() -> (String, TlsAcceptor) {
+    pierce_core::server::tls::init_crypto_provider();
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "pierce-drill-ca");
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf_params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    let leaf = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+    let certs = vec![rustls::pki_types::CertificateDer::from(leaf.der().to_vec())];
+    let key = rustls::pki_types::PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap();
+    #[allow(deprecated)] // ring provider, like the rest of the crate
+    let cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server tls config");
+    (ca_cert.pem(), TlsAcceptor::from(Arc::new(cfg)))
+}
+
+/// One-file HTTPS server: any GET is answered with `body`.
+async fn serve_archive(acceptor: TlsAcceptor, body: Vec<u8>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let acceptor = acceptor.clone();
+            let body = body.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tls.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = tls.write_all(resp.as_bytes()).await;
+                let _ = tls.write_all(&body).await;
+                let _ = tls.flush().await;
+            });
+        }
+    });
+    port
+}
+
+/// A directive for a release that is *not* newer than the running binary:
+/// the client acknowledges it and must not restart.
+#[tokio::test]
+async fn config_directive_is_acknowledged_over_stats_without_restarting() {
+    let dir = tmp_dir("push-equal");
+    let stack = Stack::start(&dir).await;
+    let cfg = client_toml(&dir, stack.tunnel_port);
+    let mut client = Command::new(env!("CARGO_BIN_EXE_pierce-client"))
+        .args([
+            "--config",
+            &cfg.to_string_lossy(),
+            "--webui-listen",
+            "127.0.0.1:0",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn client");
+    stack.wait_online().await;
+
+    let same = format!("v{}", pierce_core::VERSION);
+    stack
+        .apply(json!({
+            "gateway_listen": format!("127.0.0.1:{}", free_port()),
+            "tunnel_listen": format!("127.0.0.1:{}", stack.tunnel_port),
+            "ingress_http_listen": "",
+            "ingress_https_listen": "",
+            "heartbeat_sec": 1,
+            "clients": [{
+                "id": "upd",
+                "token": "t",
+                "update": {
+                    "version": same,
+                    "url": "https://127.0.0.1:1/never-fetched.tar.gz",
+                    "sha256": "00".repeat(32),
+                    "size": 0,
+                    "timeout_sec": 30
+                }
+            }],
+            "tunnels": []
+        }))
+        .await;
+
+    let deadline = tokio::time::Instant::now() + T;
+    loop {
+        let st = stack.stats().await;
+        let report = &st["clients"]["upd"]["update"];
+        if report["state"] == "updated" {
+            // The client names the release it really runs.
+            assert_eq!(report["target_version"], pierce_core::VERSION);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no update report in stats: {st}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Not restarted: the same process is still there and nothing was replaced.
+    assert!(
+        client.try_wait().unwrap().is_none(),
+        "a non-newer directive must not restart the client"
+    );
+    assert!(
+        !dir.join("update_state.json").exists() || {
+            let s = std::fs::read_to_string(dir.join("update_state.json")).unwrap();
+            !s.contains("updating")
+        }
+    );
+    let _ = client.start_kill();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A real push: directive → download → sha256 → replace → restart, on a
+/// client binary copied into the test dir (the build output stays intact).
+#[tokio::test]
+async fn config_directive_replaces_the_binary_and_restarts_the_process() {
+    let dir = tmp_dir("push");
+    let exe = dir.join("pierce-client");
+    let marker = dir.join("restarted-marker");
+    std::fs::copy(env!("CARGO_BIN_EXE_pierce-client"), &exe).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let original = std::fs::read(&exe).unwrap();
+
+    // The "release": a shell script that proves it ran and stays alive long
+    // enough to pass the 5 s grace period.
+    let body = format!(
+        "#!/bin/sh\necho restarted > '{}'\nexec sleep 8\n",
+        marker.display()
+    );
+    let archive = tgz("pierce-client", body.as_bytes());
+    let (ca_pem, acceptor) = tls_material();
+    let ca_file = dir.join("ca.pem");
+    std::fs::write(&ca_file, &ca_pem).unwrap();
+    let port = serve_archive(acceptor, archive.clone()).await;
+
+    let stack = Stack::start(&dir).await;
+    let cfg = client_toml(&dir, stack.tunnel_port);
+    let mut client = Command::new(&exe)
+        .args([
+            "--config",
+            &cfg.to_string_lossy(),
+            "--webui-listen",
+            "127.0.0.1:0",
+        ])
+        .env("PIERCE_UPDATE_CA_FILE", &ca_file)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn client");
+    stack.wait_online().await;
+
+    stack
+        .apply(json!({
+            "gateway_listen": format!("127.0.0.1:{}", free_port()),
+            "tunnel_listen": format!("127.0.0.1:{}", stack.tunnel_port),
+            "ingress_http_listen": "",
+            "ingress_https_listen": "",
+            "heartbeat_sec": 1,
+            "clients": [{
+                "id": "upd",
+                "token": "t",
+                "update": {
+                    "version": "v9.9.9",
+                    "url": format!("https://127.0.0.1:{port}/pierce-client-v9.9.9.tar.gz"),
+                    "sha256": sha256_hex(&archive),
+                    "size": archive.len(),
+                    "timeout_sec": 60
+                }
+            }],
+            "tunnels": []
+        }))
+        .await;
+
+    // The replacement process ran.
+    let deadline = tokio::time::Instant::now() + T;
+    while !marker.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the replacement process never started"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Installed and backed up.
+    assert_eq!(std::fs::read(&exe).unwrap(), body.as_bytes());
+    let bak = dir.join("pierce-client.bak0");
+    assert!(bak.exists(), "the previous binary must be kept");
+    assert_eq!(std::fs::read(&bak).unwrap(), original);
+
+    // `updated` is only recorded once the replacement survived the grace
+    // period, so wait for the state to leave `updating`.
+    let deadline = tokio::time::Instant::now() + T;
+    let status: Value = loop {
+        let st: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("update_state.json")).unwrap())
+                .expect("status file");
+        if st["state"] != "updating" {
+            break st;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the update never settled: {st}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(status["state"], "updated", "{status}");
+    assert_eq!(status["latest_version"], "v9.9.9");
+
+    // The old process handed over and exited.
+    let deadline = tokio::time::Instant::now() + T;
+    loop {
+        if client.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the replaced client process never exited"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

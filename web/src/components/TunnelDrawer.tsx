@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, Globe, Lock, Plug, ShieldCheck, X } from 'lucide-react';
-import { Drawer } from './Drawer';
+import { Modal } from './Modal';
 import { StatusDot } from './StatusDot';
 import { Switch } from './Switch';
 import { TunnelPreview } from './TunnelPreview';
@@ -369,15 +369,17 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
   };
 
   return (
-    <Drawer
+    <Modal
       open={open}
       title={editing ? `编辑隧道 · ${editing.name}` : '新建隧道'}
       subtitle="先选模式，再填参数；下方链路预览实时显示最终效果"
       onClose={onClose}
-      width={620}
+      width={720}
+      panelClassName="modal-tunnel"
+      backdropClassName="modal-backdrop-tunnel"
       footer={
         <>
-          <span className="drawer-foot-note">
+          <span className="modal-foot-note">
             {editing ? `最后更新 ${new Date(editing.updated_at * 1000).toLocaleString('zh-CN')}` : '保存后立即热生效，无需重启'}
           </span>
           <button type="button" className="btn btn-ghost" onClick={onClose} disabled={saving}>
@@ -390,8 +392,8 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
         </>
       }
     >
-      <section className="drawer-section">
-        <div className="drawer-section-title">1 · 选择模式</div>
+      <section className="modal-section">
+        <div className="modal-section-title">1 · 选择模式</div>
         <div className="mode-grid">
           {MODES.map((m) => (
             <button
@@ -434,8 +436,8 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
         summary={preview}
       />
 
-      <section className="drawer-section">
-        <div className="drawer-section-title">2 · 填写参数</div>
+      <section className="modal-section">
+        <div className="modal-section-title">2 · 填写参数</div>
         <div className="form-stack">
           <div className="field-row">
             <div className="field">
@@ -601,6 +603,6 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
           {generalError && <div className="error-text">{generalError}</div>}
         </div>
       </section>
-    </Drawer>
+    </Modal>
   );
 }

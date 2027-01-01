@@ -46,6 +46,7 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
+use crate::proto::ClientUpdateDirective;
 use crate::VERSION;
 
 /// Schema version this client understands.
@@ -433,7 +434,7 @@ impl UpdateStatus {
         }
     }
 
-    fn set_state(&mut self, state: UpdateState) {
+    pub fn set_state(&mut self, state: UpdateState) {
         self.state = state;
         if state != UpdateState::Checking && state != UpdateState::Updating {
             self.last_updated_at = Some(now_unix());
@@ -837,12 +838,262 @@ pub fn rollback(runner: &UpdateRunner) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Server-driven directives
+// ---------------------------------------------------------------------------
+
+/// Serialises every update path in one process: the periodic self-check and the
+/// directives the console pushes over `CONFIG`.
+///
+/// Only one install runs at a time. A directive that arrives while an install
+/// is in flight only replaces the recorded target (last one wins) instead of
+/// starting a second download, and the same version submitted twice while it
+/// is being installed is a no-op — so a repeated `CONFIG` is idempotent and can
+/// never turn into a restart loop.
+#[derive(Debug, Default)]
+pub struct DirectiveQueue {
+    inner: std::sync::Mutex<QueueInner>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Owner {
+    /// A console directive for this version is being installed.
+    Directive(String),
+    /// The periodic manifest self-check is running.
+    SelfCheck,
+}
+
+#[derive(Debug, Default)]
+struct QueueInner {
+    /// Directive waiting to be applied (newest wins).
+    pending: Option<ClientUpdateDirective>,
+    /// Who owns the install slot right now.
+    owner: Option<Owner>,
+}
+
+impl DirectiveQueue {
+    pub fn new() -> Arc<DirectiveQueue> {
+        Arc::new(DirectiveQueue::default())
+    }
+
+    /// Queue `d`.
+    ///
+    /// Returns `true` when the caller has to hand it to a worker (the slot was
+    /// free), `false` when an install is already in flight: the target was
+    /// overridden, no second run is started.
+    pub fn submit(&self, d: ClientUpdateDirective) -> bool {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if q.owner == Some(Owner::Directive(d.version.clone())) {
+            // The very same release is already being installed: a repeated
+            // CONFIG must not queue a second (identical) run.
+            return false;
+        }
+        if q.owner.is_some() {
+            tracing::info!(
+                version = %d.version,
+                target = ?q.target_version(),
+                "update already in flight; overriding the target version"
+            );
+            q.pending = Some(d);
+            return false;
+        }
+        q.pending = Some(d);
+        true
+    }
+
+    /// Reserve the slot for the periodic self-check. `false` = an install (or a
+    /// queued directive) owns it, so this cycle must be skipped.
+    pub fn begin_self_check(&self) -> bool {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if q.owner.is_some() || q.pending.is_some() {
+            return false;
+        }
+        q.owner = Some(Owner::SelfCheck);
+        true
+    }
+
+    /// Release the slot after a self-check pass.
+    pub fn end_self_check(&self) {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if q.owner == Some(Owner::SelfCheck) {
+            q.owner = None;
+        }
+    }
+
+    /// Take the next directive to install, marking the slot busy.
+    fn next(&self) -> Option<ClientUpdateDirective> {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let d = q.pending.take()?;
+        q.owner = Some(Owner::Directive(d.version.clone()));
+        Some(d)
+    }
+
+    fn finished(&self) {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        q.owner = None;
+    }
+
+    /// True while an install (directive or self-check) is running.
+    pub fn is_busy(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .owner
+            .is_some()
+    }
+
+    /// Version the queue is working towards (running or queued).
+    pub fn target(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .target_version()
+    }
+}
+
+impl QueueInner {
+    fn target_version(&self) -> Option<String> {
+        match (&self.owner, &self.pending) {
+            (Some(Owner::Directive(v)), _) => Some(v.clone()),
+            (_, Some(d)) => Some(d.version.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// What the data-plane side needs to execute server-pushed updates.
+#[derive(Clone)]
+pub struct UpdateHandle {
+    /// Shared with the local WebUI, which reads `/api/update` from it.
+    pub status: SharedUpdateStatus,
+    /// Queue a directive to the worker thread.
+    pub directives: tokio::sync::mpsc::UnboundedSender<ClientUpdateDirective>,
+    /// Wakes the control loop so a fresh state goes out on `STATS` at once.
+    pub kick: Arc<tokio::sync::Notify>,
+}
+
+/// Keep the number of `.bakN` files a directive may create inside the range the
+/// config allows.
+fn keep_backups_of(runner: &UpdateRunner) -> usize {
+    runner
+        .disk_config()
+        .map(|c| c.update_keep_backups.min(10))
+        .unwrap_or(1)
+}
+
+/// Apply one console directive: download → verify → install → restart.
+///
+/// Unlike the self-check path this never records `skipped_version`: a failed
+/// push must stay retryable from the console instead of being silenced for
+/// this release forever.
+pub async fn apply_directive(
+    runner: &Arc<UpdateRunner>,
+    d: &ClientUpdateDirective,
+    kick: &Arc<tokio::sync::Notify>,
+) -> Result<()> {
+    let timeout = Duration::from_secs(if d.timeout_sec == 0 {
+        300
+    } else {
+        d.timeout_sec.clamp(30, 3_600)
+    });
+    runner.with_status(|s| {
+        s.latest_version = Some(d.version.clone());
+        s.last_error = None;
+        s.set_state(UpdateState::Updating);
+    });
+    runner.persist(
+        &runner
+            .status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    );
+    kick.notify_one();
+
+    let outcome = install_directive(runner, d, timeout).await;
+    if let Err(e) = &outcome {
+        let text = format!("{e:#}");
+        tracing::warn!(version = %d.version, error = %text, "server-directed update failed");
+        runner.set(UpdateState::Failed, Some(text));
+        kick.notify_one();
+    }
+    outcome
+}
+
+async fn install_directive(
+    runner: &Arc<UpdateRunner>,
+    d: &ClientUpdateDirective,
+    timeout: Duration,
+) -> Result<()> {
+    tracing::info!(version = %d.version, url = %d.url, "downloading pushed update");
+    let data = download(&d.url, timeout).await?;
+    if d.size > 0 && data.len() as u64 != d.size {
+        bail!(
+            "archive size mismatch: manifest says {} bytes, got {}",
+            d.size,
+            data.len()
+        );
+    }
+    verify_sha256(&data, &d.sha256)?;
+    let bin = extract_binary(&data, "pierce-client")?;
+    let keep = keep_backups_of(runner);
+    replace_binary(&runner.exe, &bin, keep)?;
+    tracing::info!(version = %d.version, "binary replaced; restarting");
+
+    match restart_self(runner).await {
+        Ok(true) => {
+            // The replacement process is up and running the new binary.
+            std::process::exit(0);
+        }
+        Ok(false) => {
+            let err = format!("{} did not come up after the restart", d.version);
+            match rollback_binary(&runner.exe) {
+                Ok(()) => Err(anyhow!(err)),
+                Err(e) => {
+                    tracing::error!(error = %format!("{e:#}"), "rollback failed");
+                    Err(anyhow!("{err}; rollback failed: {e:#}"))
+                }
+            }
+        }
+        Err(e) => {
+            if let Err(rb) = rollback_binary(&runner.exe) {
+                tracing::error!(error = %format!("{rb:#}"), "rollback failed");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Worker: takes directives off the channel and applies them one at a time.
+///
+/// The process exits on success (the replacement is already serving), so this
+/// loop only keeps running for failures, which are reported over `STATS` and
+/// stay retryable from the console.
+pub async fn run_directive_worker(
+    runner: Arc<UpdateRunner>,
+    queue: Arc<DirectiveQueue>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<ClientUpdateDirective>,
+    kick: Arc<tokio::sync::Notify>,
+) {
+    while let Some(first) = rx.recv().await {
+        queue.submit(first);
+        while let Some(d) = queue.next() {
+            // The error is already reported through the shared status.
+            let _ = apply_directive(&runner, &d, &kick).await;
+            queue.finished();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Background loop
 // ---------------------------------------------------------------------------
 
 /// Run the self-update loop forever: check on start and every interval.
 /// Never touches the data plane; failures are recorded and retried next cycle.
-pub async fn run_update_loop(runner: Arc<UpdateRunner>) {
+///
+/// `queue` is the same slot the directive worker takes, so a console push and
+/// a periodic check can never install at the same time.
+pub async fn run_update_loop(runner: Arc<UpdateRunner>, queue: Arc<DirectiveQueue>) {
     let interval = Duration::from_secs(3600);
     loop {
         let Some(cfg) = runner.disk_config() else {
@@ -866,7 +1117,16 @@ pub async fn run_update_loop(runner: Arc<UpdateRunner>) {
         let interval = Duration::from_secs(cfg.update_interval_sec.clamp(60, 86_400));
         let timeout = Duration::from_secs(cfg.update_timeout_sec.clamp(30, 3_600));
         let keep = cfg.update_keep_backups.min(10);
-        match update_once(&runner, &url, timeout, keep).await {
+        if !queue.begin_self_check() {
+            // A console directive is being installed: it wins, we just retry
+            // on the next tick.
+            tracing::debug!("self-update check skipped: an update is in flight");
+            tokio::time::sleep(interval).await;
+            continue;
+        }
+        let outcome = update_once(&runner, &url, timeout, keep).await;
+        queue.end_self_check();
+        match outcome {
             Ok(None) => {
                 // Already current: nothing to restart.
             }
@@ -1134,5 +1394,83 @@ mod tests {
         up.set_state(UpdateState::Updated);
         assert_eq!(up.state.as_str(), "updated");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn directive(version: &str) -> ClientUpdateDirective {
+        ClientUpdateDirective {
+            version: version.into(),
+            url: format!("https://example.test/{version}.tar.gz"),
+            sha256: "ab".repeat(32),
+            size: 1024,
+            timeout_sec: 0,
+        }
+    }
+
+    #[test]
+    fn one_install_at_a_time_and_the_last_target_wins() {
+        let q = DirectiveQueue::new();
+        assert!(!q.is_busy());
+
+        // Idle queue: the caller starts the worker.
+        assert!(q.submit(directive("v2.0.0")));
+        assert!(!q.is_busy(), "submitting does not start anything");
+        assert_eq!(q.target().as_deref(), Some("v2.0.0"));
+
+        // The worker takes it: the slot is now busy.
+        let taken = q.next().expect("worker picks it up");
+        assert_eq!(taken.version, "v2.0.0");
+        assert!(q.is_busy());
+
+        // Same version while it installs: idempotent, nothing queued.
+        assert!(!q.submit(directive("v2.0.0")));
+        assert_eq!(q.target().as_deref(), Some("v2.0.0"));
+        assert_eq!(q.next(), None, "no second identical run");
+
+        // A newer order only overrides the target, never runs concurrently.
+        assert!(!q.submit(directive("v2.1.0")));
+        assert_eq!(
+            q.target().as_deref(),
+            Some("v2.0.0"),
+            "still the running one"
+        );
+        assert!(q.is_busy());
+
+        // When the running install releases, the overridden target runs.
+        q.finished();
+        assert!(!q.is_busy());
+        let next = q.next().expect("the overridden target runs next");
+        assert_eq!(next.version, "v2.1.0");
+        q.finished();
+        assert_eq!(q.next(), None);
+        assert!(!q.is_busy());
+    }
+
+    #[test]
+    fn the_self_check_cannot_run_alongside_a_directive() {
+        let q = DirectiveQueue::new();
+        assert!(q.begin_self_check(), "idle: the periodic check may run");
+        assert!(!q.begin_self_check(), "and not twice at the same time");
+        assert!(!q.submit(directive("v3.0.0")), "a push waits for the check");
+        q.end_self_check();
+
+        // The queued directive now wins over the next self-check tick.
+        assert!(!q.begin_self_check(), "queued directive takes priority");
+        let d = q.next().expect("directive runs");
+        assert_eq!(d.version, "v3.0.0");
+        assert!(!q.begin_self_check(), "still busy while installing");
+        q.finished();
+        assert!(q.begin_self_check(), "free again afterwards");
+        q.end_self_check();
+    }
+
+    #[test]
+    fn directive_version_gating_only_moves_forward() {
+        // The gate the data plane uses before queueing a directive.
+        assert!(!is_newer(&format!("v{VERSION}"), VERSION), "same version");
+        assert!(
+            !is_newer("v0.0.1", VERSION),
+            "an older release never installs"
+        );
+        assert!(is_newer("v99.0.0", VERSION), "a newer release does");
     }
 }

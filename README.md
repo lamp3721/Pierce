@@ -54,6 +54,14 @@
 - **关闭自动更新**：把 `pierced.toml` 里的 `update_url` 设为空字符串 `""`（或环境变量 `PIERCE_UPDATE_URL=""`）；相关参数：`update_interval_sec`（默认 3600，最小 60）、`update_timeout_sec`（默认 300）、`update_keep_backups`（默认 1）、`update_check_insecure`（默认 false）。
 - Docker 部署可在仓库 Variables 配置 `DEPLOY_WEBHOOK`（Portainer stack webhook）；`main` 分支服务端镜像推送成功后会 POST 触发栈自动拉新镜像。
 
+### 服务端下发客户端更新（v1.5）
+
+除客户端自己按清单定时自检外，控制台可以**主动下发**：客户端页每行「更新」按钮（或页头「全部更新」）→ `pierced` 取版本清单里的 client 包（版本 + url + sha256 + 大小）→ 存成指令随 `apply` 的 `clients[].update` 经 `CONFIG` 帧下发 → 客户端**立即**走下载 → 校验 sha256 → 原子替换 → 重启 → 5s 存活判定 → 失败回滚，并通过 `STATS.update` 回报 `updating/updated/failed`。
+
+- 接口：`POST /api/clients/{id}/update`、`POST /api/clients/update`（缺省全部在线）、`DELETE /api/clients/{id}/update`（取消未开始的指令）。
+- 下发优先、自检兜底；离线客户端先存指令，上线后 apply 即生效；超 15 分钟未完成记 `timeout`。
+- 下发失败**不**记 `skipped_version`（该跳过只用于自检防重启风暴），可人工重复触发。
+
 ---
 
 ## 快速开始

@@ -770,8 +770,38 @@ table.data-table tbody tr:hover {
 
 .row-actions {
   display: flex;
+  align-items: center;
   gap: 2px;
   justify-content: flex-end;
+}
+
+.client-row-actions {
+  flex-wrap: nowrap;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.client-update-btn {
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  gap: 5px;
+}
+
+.client-update-btn svg {
+  flex: 0 0 auto;
+}
+
+.client-version-cell {
+  align-items: flex-start;
+}
+
+.client-update-pill {
+  gap: 4px;
+  padding: 2px 7px;
+  font-size: 11px;
 }
 
 .chips-inline {
@@ -1051,7 +1081,14 @@ table.data-table tbody tr:hover {
   margin-top: 3px;
 }
 
+.modal-head,
+.modal-foot {
+  flex: 0 0 auto;
+}
+
 .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
   padding: 18px;
   overflow-y: auto;
 }
@@ -1063,6 +1100,43 @@ table.data-table tbody tr:hover {
   padding: 14px 18px;
   border-top: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.015);
+}
+
+/* 隧道表单弹窗：宽 720、最高 90vh，头尾固定、内容区滚动；轻微淡入 */
+.modal-tunnel {
+  max-height: 90vh;
+  animation: fade-in 0.16s ease;
+}
+
+.modal-tunnel .modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overscroll-behavior: contain;
+}
+
+.modal-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.modal-section-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.modal-foot-note {
+  margin-right: auto;
+  font-size: 11.5px;
+  color: var(--text-faint);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 @keyframes fade-in {
@@ -1466,91 +1540,6 @@ table.data-table tbody tr:hover {
     gap: 12px;
     flex-direction: column;
   }
-}
-
-/* ------------------------- 抽屉（右侧表单） ------------------------- */
-
-.drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 100;
-  display: flex;
-  justify-content: flex-end;
-  background: rgba(4, 7, 11, 0.68);
-  backdrop-filter: blur(4px);
-  animation: fade-in 0.16s ease;
-}
-
-.drawer {
-  width: min(100%, var(--drawer-w, 600px));
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  background: linear-gradient(180deg, #141d29, #0f1620);
-  border-left: 1px solid var(--border-strong);
-  box-shadow: -24px 0 60px rgba(0, 0, 0, 0.5);
-  animation: drawer-in 0.24s cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-@keyframes drawer-in {
-  from {
-    transform: translateX(28px);
-    opacity: 0.5;
-  }
-  to {
-    transform: none;
-    opacity: 1;
-  }
-}
-
-.drawer-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 16px 18px;
-  border-bottom: 1px solid var(--border);
-}
-
-.drawer-body {
-  flex: 1 1 auto;
-  overflow-y: auto;
-  padding: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.drawer-foot {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 14px 18px;
-  border-top: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.015);
-}
-
-.drawer-foot-note {
-  margin-right: auto;
-  font-size: 11.5px;
-  color: var(--text-faint);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.drawer-section {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.drawer-section-title {
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-faint);
 }
 
 /* ------------------------- 模式卡片 ------------------------- */
@@ -2913,8 +2902,20 @@ table.data-table tbody tr:hover {
     gap: 8px;
   }
 
-  .drawer-foot-note {
+  .modal-foot-note {
     display: none;
+  }
+
+  /* 窄屏隧道弹窗：四周 12px 边距，几乎全屏，头尾固定、内容区滚动 */
+  .modal-backdrop-tunnel {
+    padding: 12px;
+  }
+
+  .modal-tunnel {
+    width: 100%;
+    height: calc(100vh - 24px);
+    max-height: calc(100vh - 24px);
+    border-radius: 14px;
   }
 }
 

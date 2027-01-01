@@ -368,6 +368,51 @@ fn default_https_mode() -> String {
     "https".to_string()
 }
 
+/// A self-update order pushed to one client over `CONFIG`.
+///
+/// The console already knows the release it wants this client to run, so the
+/// client does not have to poll a manifest: it downloads `url`, checks
+/// `sha256` and installs it right away.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ClientUpdateDirective {
+    pub version: String,
+    pub url: String,
+    #[serde(default)]
+    pub sha256: String,
+    /// Archive size in bytes; `0` = not declared (the digest is the check).
+    #[serde(default)]
+    pub size: u64,
+    /// Download timeout; the client clamps it into a sane range.
+    #[serde(default)]
+    pub timeout_sec: u64,
+}
+
+/// What the client reports back about a self-update over `STATS`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ClientUpdateReport {
+    /// `updating` | `updated` | `failed`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+impl ClientUpdateReport {
+    pub fn new(state: impl Into<String>, target_version: Option<String>) -> Self {
+        Self {
+            state: state.into(),
+            target_version,
+            error: String::new(),
+        }
+    }
+
+    pub fn with_error(mut self, error: impl Into<String>) -> Self {
+        self.error = error.into();
+        self
+    }
+}
+
 /// Payload of `CONFIG` (server → client, control connection).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct ConfigPayload {
@@ -382,6 +427,9 @@ pub struct ConfigPayload {
     /// (single tunnel enables bound direct). Server-managed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct: Option<bool>,
+    /// The release this client should be running (server-managed, optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<ClientUpdateDirective>,
 }
 
 /// Per-tunnel counters pushed by the client via `STATS`.
@@ -400,6 +448,9 @@ pub struct StatsTunnel {
 pub struct StatsPayload {
     #[serde(default)]
     pub tunnels: std::collections::BTreeMap<String, StatsTunnel>,
+    /// Last self-update outcome, when there is one to report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<ClientUpdateReport>,
 }
 
 /// Encoder/decoder for the framed protocol.
@@ -910,5 +961,105 @@ mod tests {
             3,
             "HELLO_OK carries exactly 3 fields"
         );
+    }
+
+    #[test]
+    fn config_payload_carries_an_optional_update_directive() {
+        // No directive: the field is absent, so pre-1.5 clients see the same
+        // JSON they always did.
+        let plain = ConfigPayload {
+            tunnels: vec![ConfigTunnel {
+                name: "web1".into(),
+                mode: "https".into(),
+                local: "127.0.0.1:8080".into(),
+            }],
+            pool_target: Some(32),
+            pool_max: Some(128),
+            direct: None,
+            update: None,
+        };
+        let f = Frame::json(FrameType::Config, 0, &plain).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+        assert!(v.get("update").is_none(), "absent when there is no order");
+        assert_eq!(
+            v.as_object().unwrap().len(),
+            3,
+            "tunnels/pool_target/pool_max"
+        );
+
+        // With a directive: exactly the contract fields.
+        let with_update = ConfigPayload {
+            update: Some(ClientUpdateDirective {
+                version: "v1.5.0".into(),
+                url: "https://example.test/pkg.tar.gz".into(),
+                sha256: "ab".repeat(32),
+                size: 3208702,
+                timeout_sec: 300,
+            }),
+            ..plain
+        };
+        let f = Frame::json(FrameType::Config, 0, &with_update).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(v["update"]["version"], "v1.5.0");
+        assert_eq!(v["update"]["url"], "https://example.test/pkg.tar.gz");
+        assert_eq!(v["update"]["sha256"], "ab".repeat(32));
+        assert_eq!(v["update"]["size"], 3208702u64);
+        assert_eq!(v["update"]["timeout_sec"], 300);
+        assert_eq!(v["update"].as_object().unwrap().len(), 5);
+
+        // And it survives the round trip.
+        let back: ConfigPayload = f.json_payload().unwrap();
+        assert_eq!(back.update, with_update.update);
+
+        // A directive may omit the optional numbers (older console).
+        let raw =
+            br#"{"tunnels":[],"update":{"version":"v2","url":"https://h/x.tgz","sha256":"ff"}}"#;
+        let p: ConfigPayload = serde_json::from_slice(raw).unwrap();
+        let u = p.update.expect("directive parsed");
+        assert_eq!(u.version, "v2");
+        assert_eq!(u.size, 0);
+        assert_eq!(u.timeout_sec, 0);
+    }
+
+    #[test]
+    fn stats_payload_reports_update_state_and_omits_empty_fields() {
+        let plain = StatsPayload::default();
+        let f = Frame::json(FrameType::Stats, 0, &plain).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+        assert!(
+            v.get("update").is_none(),
+            "a client that never updates keeps the old shape"
+        );
+
+        let p = StatsPayload {
+            tunnels: std::collections::BTreeMap::new(),
+            update: Some(ClientUpdateReport::new("updating", Some("v1.5.0".into()))),
+        };
+        let f = Frame::json(FrameType::Stats, 0, &p).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(v["update"]["state"], "updating");
+        assert_eq!(v["update"]["target_version"], "v1.5.0");
+        assert!(
+            v["update"].get("error").is_none(),
+            "no error key when there is none"
+        );
+
+        let failed =
+            ClientUpdateReport::new("failed", Some("v1.5.0".into())).with_error("sha256 mismatch");
+        let f = Frame::json(
+            FrameType::Stats,
+            0,
+            &StatsPayload {
+                tunnels: std::collections::BTreeMap::new(),
+                update: Some(failed),
+            },
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(v["update"]["state"], "failed");
+        assert_eq!(v["update"]["error"], "sha256 mismatch");
+
+        let back: StatsPayload = f.json_payload().unwrap();
+        assert_eq!(back.update.unwrap().state, "failed");
     }
 }

@@ -475,3 +475,93 @@ func TestUpdateDisabled(t *testing.T) {
 		t.Fatalf("disabled check status=%+v", st)
 	}
 }
+
+func TestClientAssetResolvesClientPackage(t *testing.T) {
+	assetName := "pierce-client-v1.5.0-x86_64-unknown-linux-gnu.tar.gz"
+	rs := newReleaseServer(t, "v1.5.0", assetName, []byte("client-pkg"))
+	sha := strings.Repeat("a", 64)
+	rs.setManifestJSON(Manifest{
+		Schema: 1, Version: "v1.5.0", PublishedAt: "2027-01-01T00:00:00Z",
+		URLBase: rs.urlBase(),
+		Targets: []Target{{
+			ID: "linux-x86_64",
+			Client: &Asset{
+				Name:   assetName,
+				SHA256: sha,
+				Size:   3208702,
+			},
+		}},
+	})
+	up := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), rs.manifestURL(), &fakeSupervisor{})
+	version, target, asset, err := up.ClientAsset(context.Background())
+	if err != nil {
+		t.Fatalf("ClientAsset: %v", err)
+	}
+	if version != "v1.5.0" {
+		t.Fatalf("version = %q, want v1.5.0", version)
+	}
+	if target == nil || target.ID != "linux-x86_64" {
+		t.Fatalf("target = %+v", target)
+	}
+	if asset == nil || asset.Name != assetName || asset.SHA256 != sha || asset.Size != 3208702 {
+		t.Fatalf("asset = %+v", asset)
+	}
+	wantURL := rs.urlBase() + "/" + assetName
+	if asset.URL != wantURL {
+		t.Fatalf("asset URL = %q, want %q", asset.URL, wantURL)
+	}
+	if up.TimeoutSec() != 5 {
+		t.Fatalf("TimeoutSec = %d, want 5", up.TimeoutSec())
+	}
+	// The server self-update status must be untouched by ClientAsset.
+	if st := up.Status(); st.State != StateIdle || st.LastCheckedAt != 0 || st.LastError != "" {
+		t.Fatalf("ClientAsset touched server update status: %+v", st)
+	}
+}
+
+func TestClientAssetDisabled(t *testing.T) {
+	up := New(Options{URL: "", CurrentVersion: "v1.0.0", BinaryPath: "/nonexistent"})
+	_, _, _, err := up.ClientAsset(context.Background())
+	if !errors.Is(err, ErrUpdateDisabled) {
+		t.Fatalf("ClientAsset disabled err = %v, want ErrUpdateDisabled", err)
+	}
+	if up.TimeoutSec() != 300 {
+		t.Fatalf("default TimeoutSec = %d, want 300", up.TimeoutSec())
+	}
+}
+
+func TestClientAssetManifestErrors(t *testing.T) {
+	rs := newReleaseServer(t, "v1.5.0", "x.tar.gz", []byte("x"))
+	rs.setManifestJSON(Manifest{
+		Schema: 1, Version: "v1.5.0", URLBase: rs.urlBase(),
+		Targets: []Target{{ID: "linux-aarch64", Client: &Asset{Name: "x.tar.gz", SHA256: strings.Repeat("b", 64)}}},
+	})
+	up := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), rs.manifestURL(), &fakeSupervisor{})
+	if _, _, _, err := up.ClientAsset(context.Background()); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("missing target err = %v, want not found", err)
+	}
+
+	// Target exists but has no client asset.
+	rs.setManifestJSON(Manifest{
+		Schema: 1, Version: "v1.5.0", URLBase: rs.urlBase(),
+		Targets: []Target{{ID: "linux-x86_64", Server: &Asset{Name: "s.tar.gz", SHA256: strings.Repeat("b", 64)}}},
+	})
+	if _, _, _, err := up.ClientAsset(context.Background()); err == nil || !strings.Contains(err.Error(), "no client asset") {
+		t.Fatalf("missing client asset err = %v, want no client asset", err)
+	}
+
+	// Missing sha256.
+	rs.setManifestJSON(Manifest{
+		Schema: 1, Version: "v1.5.0", URLBase: rs.urlBase(),
+		Targets: []Target{{ID: "linux-x86_64", Client: &Asset{Name: "c.tar.gz"}}},
+	})
+	if _, _, _, err := up.ClientAsset(context.Background()); err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("missing sha256 err = %v, want sha256", err)
+	}
+
+	// Manifest fetch failure.
+	bad := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), "https://127.0.0.1:1/manifest.json", &fakeSupervisor{})
+	if _, _, _, err := bad.ClientAsset(context.Background()); err == nil {
+		t.Fatalf("ClientAsset should fail when manifest is unreachable")
+	}
+}

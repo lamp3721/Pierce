@@ -56,8 +56,8 @@ pierce-client --config client.toml [--webui-listen 0.0.0.0:8081]
 | 0x14 | PING | 共用 | 双向 | 8 字节任意 |
 | 0x15 | PONG | 共用 | 双向 | 原样回填 |
 | 0x16 | GOAWAY | 共用 | 双向 | JSON `{"reason":"..."}`，优雅关闭整条连接 |
-| 0x20 | CONFIG | 共用 | server→client（仅 control） | JSON `{"tunnels":[{"name":"web1","mode":"https","local":"127.0.0.1:8080"}],"pool_target":32,"pool_max":128,"direct":null}`（`mode` 缺省 `https`；`pool_target`/`pool_max` 为该客户端生效值，`direct` 为 `true/false` 强制或 `null` 自动——全部由服务端控制台管理） |
-| 0x21 | STATS | 共用 | client→server（仅 control） | JSON `{"tunnels":{"web1":{"rx_bytes":1,"tx_bytes":1,"dial_errors":0}}}` |
+| 0x20 | CONFIG | 共用 | server→client（仅 control） | JSON `{"tunnels":[{"name":"web1","mode":"https","local":"127.0.0.1:8080"}],"pool_target":32,"pool_max":128,"direct":null,"update":{"version":"v1.5.0","url":"https://github.com/lamp3721/Pierce/releases/download/v1.5.0/pierce-client-v1.5.0-x86_64-unknown-linux-gnu.tar.gz","sha256":"<hex>","size":3208702,"timeout_sec":300}}`（`mode` 缺省 `https`；`pool_target`/`pool_max` 为该客户端生效值，`direct` 为 `true/false` 强制或 `null` 自动——全部由服务端控制台管理；`update` 可选，仅当服务端有未完成的下发更新指令时出现，客户端优先按它执行更新，见 §7.6） |
+| 0x21 | STATS | 共用 | client→server（仅 control） | JSON `{"tunnels":{"web1":{"rx_bytes":1,"tx_bytes":1,"dial_errors":0}},"update":{"state":"idle\|requested\|updating\|updated\|failed","target_version":"v1.5.0","error":""}}`（`update` 可选：客户端上报自身更新阶段，失败时带 `error`） |
 | 0x30 | ATTACH | pool | server→client（work 连接上，**单向**，不等确认） | JSON `{"tunnel":"web1","mode":"https"}` |
 | 0x31/0x32 | （保留，已删除 ATTACH_OK/ATTACH_ERR） | — | — | 不再使用 |
 | 0x33 | NEED_WORK | pool | server→client（仅 control） | JSON `{"count":4}`，客户端立刻补建 work 连接 |
@@ -204,7 +204,8 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
   "heartbeat_sec": 15,
   "default_cert": {"cert_file":"/abs/a.crt","key_file":"/abs/a.key"},
   "certs": [{"domain":"app.example.com","cert_file":"/abs/a.crt","key_file":"/abs/a.key"}],
-  "clients": [{"id":"home","token":"<随机 32 字节 hex>"}],
+  "clients": [{"id":"home","token":"<随机 32 字节 hex>",
+               "update":{"version":"v1.5.0","url":"https://github.com/lamp3721/Pierce/releases/download/v1.5.0/pierce-client-v1.5.0-x86_64-unknown-linux-gnu.tar.gz","sha256":"<hex>","size":3208702,"timeout_sec":300}}],
   "tunnels": [
     {"name":"web1","client_id":"home","mode":"https","domains":["app.example.com"],
      "path_prefix":"/","local":"127.0.0.1:8080","enabled":true},
@@ -218,7 +219,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
   "port_range": ""
 }
 ```
-`default_cert` / `certs` / `port_range` 可为 `null` 或缺省。`mode=port` 的隧道必须带 `bind_port`。`apply` 必须**热生效**：新增/删除/改端口、域名、证书都无需重启进程。`ingress_http_listen` / `ingress_https_listen` 由 Go 按 `ingress_enabled` 解析后下发：关闭时两者都为 `""`，开启且配置为空时下发默认 `0.0.0.0:80` / `0.0.0.0:443`。
+`clients[].update` 可选：仅当该客户端有一条尚未完成的服务端下发更新指令（`requested`/`updating`）时出现，字段固定为 `version`/`url`/`sha256`/`size`/`timeout_sec`；客户端完成（版本等于 `version`）、上报失败或超时后该字段不再下发。`default_cert` / `certs` / `port_range` 可为 `null` 或缺省。`mode=port` 的隧道必须带 `bind_port`。`apply` 必须**热生效**：新增/删除/改端口、域名、证书都无需重启进程。`ingress_http_listen` / `ingress_https_listen` 由 Go 按 `ingress_enabled` 解析后下发：关闭时两者都为 `""`，开启且配置为空时下发默认 `0.0.0.0:80` / `0.0.0.0:443`。
 
 ### StatsSnapshot
 ```json
@@ -242,7 +243,8 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
     "home": {"online": true, "remote_addr":"1.2.3.4:5555", "connected_at":1767225000,
              "work_conns":4, "idle_conns":3, "ready_conns":0, "reuse_conns":2,
              "borrow_hits":1280, "borrow_waits":3, "borrow_timeouts":0,
-             "wait_ms_avg":0.8, "wait_ms_max":4.2, "version":"0.1.0"}
+             "wait_ms_avg":0.8, "wait_ms_max":4.2, "version":"0.1.0",
+             "update":{"state":"updating","target_version":"v1.5.0","error":""}}
   },
   "tunnels": {
     "web1": {"rx_bytes":1024,"tx_bytes":2048,"requests":12,"errors":0,"active_streams":1,"online":true,"error":"",
@@ -272,6 +274,9 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 | GET | `/api/clients` | | `{clients:[Client]}` |
 | POST | `/api/clients` | `{name}` | `{client:Client, token:"..."}` 201（token 只此一次返回） |
 | PUT | `/api/clients/{id}` | `{pool_target?:number\|null, pool_max?:number\|null, direct?:boolean\|null}` | `{client:Client}` 200；null/缺省 = 继承全局 / 自动；保存即 `apply` 下发 CONFIG |
+| POST | `/api/clients/{id}/update` | | 下发客户端更新：202 `{version, requested, skipped}`；`update_url` 为空 409 `update_disabled`；拉清单失败 502 `manifest_failed`（message 带原因） |
+| POST | `/api/clients/update` | 可选 `{ids?:string[]}`（缺省 = 全部在线客户端） | 202 `{version, requested, skipped:[{id,reason}]}`（离线缺省跳过 `offline`；显式 id 不存在 `not_found`） |
+| DELETE | `/api/clients/{id}/update` | | 取消未开始的指令 204；客户端已开始更换 409 `update_in_progress` |
 | DELETE | `/api/clients/{id}` | | 204 |
 | GET | `/api/certs` | | `{certs:[Cert]}` |
 | POST | `/api/certs` | `{domain, cert_pem, key_pem}` | `Cert` 201 |
@@ -293,7 +298,10 @@ Client = { id:string, name:string, online:boolean, remote_addr:string, connected
            work_conns:number, idle_conns:number, ready_conns:number, reuse_conns:number,
            borrow_hits:number, borrow_waits:number, borrow_timeouts:number,
            wait_ms_avg:number, wait_ms_max:number, version:string, created_at:number,
-           pool_target:number|null, pool_max:number|null, direct:boolean|null }   // 每客户端下发覆盖（null = 继承全局 / 自动）
+           pool_target:number|null, pool_max:number|null, direct:boolean|null,   // 每客户端下发覆盖（null = 继承全局 / 自动）
+           update?:{state:"idle"|"requested"|"updating"|"updated"|"failed",
+                    target_version:string, error:string,
+                    requested_at:number, updated_at:number} }   // 服务端下发更新指令状态（无记录时省略）
 Cert   = { id:string, domain:string, not_after:number|null, created_at:number }
 Settings = { gateway_listen:string, tunnel_listen:string, ingress_enabled:boolean,
              ingress_http_listen:string, ingress_https_listen:string,
@@ -501,3 +509,15 @@ https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json
 ```
 
 webhook URL 不写死，只来自仓库 Variables；非 2xx 响应使工作流失败（不忽略错误），从而阻塞失败的部署触发。
+
+### 7.6 服务端下发客户端更新
+
+客户端更新以**服务端下发优先**：`pierced` 从同一份 manifest（§7.1）的 `targets[].client` 解析客户端包，通过 apply 的 `clients[].update = {version,url,sha256,size,timeout_sec}` 下发给指定客户端（`url` = `url_base` 去尾 `/` + `/` + `client.name`，`timeout_sec` 取 `update_timeout_sec`）。**服务端下发优先于客户端自检**：客户端收到 CONFIG 里的 `update` 立即按该指令执行；客户端原有的定时自检保留，作为没有下发指令（或服务端 `update_url` 为空）时的兜底。
+
+- **指令存储**：仅保存在控制面内存 map（`clientID → 指令 + 状态`，加锁），不改 SQLite schema。apply 组装时把未完成（`requested`/`updating`）指令合入 `clients[].update`；离线客户端也会保存，下次上线首次 apply 即生效。
+- **状态机**：`POST` → `requested`；客户端 STATS 上报 `update.state=updating` → `updating`；快照 `clients[id].version == target_version`（或上报 `updated`）→ `updated`，清除指令并记 `updated_at`；客户端上报 `update.state=failed` → `failed` 并保留 `error`（不再自动重试，等人工再次下发）；指令超过 15 分钟未完成 → `failed`，`error="timeout"`。状态直接反映在 `GET /api/clients` 的 `Client.update`（`state`/`target_version`/`error`/`requested_at`/`updated_at`），不新增 SSE 事件。
+- **接口**（§4）：
+  - `POST /api/clients/{id}/update` → 202 `{"version":"v1.5.0","requested":1,"skipped":[]}`；`update_url` 为空 → 409 `update_disabled`；拉清单失败 → 502 `manifest_failed`（`message` 带原因）。离线客户端也会保存指令。
+  - `POST /api/clients/update`，body 可选 `{"ids":["a","b"]}`（缺省 = 全部在线客户端）→ 202 `{"version":"v1.5.0","requested":2,"skipped":[{"id":"c","reason":"offline"}]}`；显式 id 不存在时跳过原因 `not_found`，存在则即使离线也保存指令。
+  - `DELETE /api/clients/{id}/update` → 204 取消尚未执行的指令（已上报 `updating` 后无法撤销 → 409 `update_in_progress`）。
+- **独立性**：服务端自更新 `pierce-server`（§7.3）与客户端下发是两条独立路径——只共用 manifest 拉取/解析与 `FindTarget`/资产查找，客户端下发不触碰 `rust_bin` 二进制、不改变 `/api/version` 状态机。

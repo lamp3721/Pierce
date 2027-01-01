@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Plus, Settings2, Trash2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Plus, RefreshCw, Settings2, Trash2 } from 'lucide-react';
 import { Card } from '../components/Card';
 import { CodeBlock } from '../components/CodeBlock';
 import { Table } from '../components/Table';
@@ -16,7 +16,7 @@ import { useLoader } from '../lib/useLoader';
 
 export function Clients() {
   const toast = useToast();
-  const { data, loading, error, reload } = useLoader(api.clients, '加载客户端失败', 5000);
+  const { data, loading, error, reload, setData } = useLoader(api.clients, '加载客户端失败', 5000);
   const clients = data?.clients ?? [];
 
   const [createOpen, setCreateOpen] = useState(false);
@@ -37,6 +37,82 @@ export function Clients() {
   const [cfgSaving, setCfgSaving] = useState(false);
   const [cfgError, setCfgError] = useState('');
 
+  // 客户端更新：单行请求中 / 全部更新中
+  const [rowBusy, setRowBusy] = useState<string | null>(null);
+  const [allUpdating, setAllUpdating] = useState(false);
+
+  // 有更新请求在流转时临时加快刷新，及时呈现 requested → updating → updated
+  const hasActiveUpdate = clients.some((c) => c.update && (c.update.state === 'requested' || c.update.state === 'updating'));
+  useEffect(() => {
+    if (!hasActiveUpdate) return;
+    const timer = window.setInterval(() => void reload(true), 700);
+    return () => window.clearInterval(timer);
+  }, [hasActiveUpdate, reload]);
+
+  const applyRequested = (ids: string[], version: string) => {
+    if (ids.length === 0) return;
+    const t = Math.floor(Date.now() / 1000);
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            clients: prev.clients.map((c) =>
+              ids.includes(c.id)
+                ? {
+                    ...c,
+                    update: {
+                      state: 'requested' as const,
+                      target_version: version,
+                      error: '',
+                      requested_at: t,
+                      updated_at: c.update?.updated_at ?? 0,
+                    },
+                  }
+                : c,
+            ),
+          }
+        : prev,
+    );
+  };
+
+  const runClientUpdate = async (c: Client) => {
+    if (rowBusy) return;
+    setRowBusy(c.id);
+    try {
+      const res = await api.updateClient(c.id);
+      applyRequested([c.id], res.version);
+      toast.success(`已向 ${c.name} 请求更新${res.version ? ` → ${res.version}` : ''}`);
+      void reload(true);
+    } catch (e) {
+      toast.error(e instanceof ApiError ? e.message : '请求更新失败，请稍后再试');
+    } finally {
+      setRowBusy(null);
+    }
+  };
+
+  const runUpdateAll = async () => {
+    if (allUpdating) return;
+    setAllUpdating(true);
+    try {
+      const res = await api.updateAllClients();
+      const skipped = res.skipped.length;
+      const reasons = Array.from(new Set(res.skipped.map((s) => s.reason))).filter(Boolean).join('、');
+      const msg = `已请求更新 ${res.requested} 个客户端${skipped ? `，跳过 ${skipped} 个${reasons ? `（${reasons}）` : ''}` : ''}${res.version ? ` · ${res.version}` : ''}`;
+      if (res.requested > 0) toast.success(msg);
+      else toast.push(msg, 'info');
+      const skippedIds = new Set(res.skipped.map((s) => s.id));
+      applyRequested(
+        clients.filter((c) => c.online && !skippedIds.has(c.id)).map((c) => c.id),
+        res.version,
+      );
+      void reload(true);
+    } catch (e) {
+      toast.error(e instanceof ApiError ? e.message : '批量更新请求失败，请稍后再试');
+    } finally {
+      setAllUpdating(false);
+    }
+  };
+
   const openConfig = (c: Client) => {
     setEditing(c);
     setCfgTarget(c.pool_target == null ? '' : String(c.pool_target));
@@ -56,7 +132,7 @@ export function Clients() {
     setCfgSaving(true);
     setCfgError('');
     try {
-      await api.updateClient(editing.id, {
+      await api.updateClientConfig(editing.id, {
         pool_target: t ? Number(t) : null,
         pool_max: m ? Number(m) : null,
         direct: cfgDirect === 'auto' ? null : cfgDirect === 'on',
@@ -194,8 +270,35 @@ export function Clients() {
     {
       key: 'version',
       title: '版本',
-      width: 92,
-      render: (c) => <span className="mono">{c.version || '—'}</span>,
+      width: 156,
+      render: (c) => {
+        const u = c.update;
+        const active = u?.state === 'requested' || u?.state === 'updating';
+        const pill =
+          !u || u.state === 'idle'
+            ? null
+            : u.state === 'requested'
+              ? { tone: 'pill--accent', label: `已请求${u.target_version ? ` → ${u.target_version}` : ''}` }
+              : u.state === 'updating'
+                ? { tone: 'pill--warn', label: `更新中${u.target_version ? ` → ${u.target_version}` : ''}` }
+                : u.state === 'updated'
+                  ? { tone: 'pill--ok', label: `已更新${u.target_version ? ` ${u.target_version}` : ''}` }
+                  : { tone: 'pill--err', label: '更新失败' };
+        return (
+          <div className="cell-stack client-version-cell">
+            <span className="mono">{c.version || '—'}</span>
+            {pill && (
+              <span
+                className={`pill client-update-pill ${pill.tone}`}
+                title={u?.state === 'failed' && u.error ? u.error : undefined}
+              >
+                {active && <span className="spinner" style={{ width: 9, height: 9, borderWidth: 1.5 }} />}
+                {pill.label}
+              </span>
+            )}
+          </div>
+        );
+      },
     },
     {
       key: 'connected_at',
@@ -214,17 +317,33 @@ export function Clients() {
       key: 'actions',
       title: '',
       align: 'right',
-      width: 96,
-      render: (c) => (
-        <div className="row-actions">
-          <button type="button" className="btn btn-icon" title="客户端配置（服务端下发）" onClick={() => openConfig(c)}>
-            <Settings2 size={15} />
-          </button>
-          <button type="button" className="btn btn-icon danger" title="删除客户端" onClick={() => setPendingDelete(c)}>
-            <Trash2 size={15} />
-          </button>
-        </div>
-      ),
+      width: 164,
+      render: (c) => {
+        const u = c.update;
+        const active = u?.state === 'requested' || u?.state === 'updating';
+        const failed = u?.state === 'failed';
+        const busy = active || rowBusy === c.id;
+        return (
+          <div className="row-actions client-row-actions">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm client-update-btn"
+              disabled={busy}
+              title={failed ? u?.error || '上次更新失败，点击重试' : '向该客户端下发更新'}
+              onClick={() => void runClientUpdate(c)}
+            >
+              <RefreshCw size={12} className={busy ? 'ver-spin' : undefined} />
+              更新
+            </button>
+            <button type="button" className="btn btn-icon" title="客户端配置（服务端下发）" onClick={() => openConfig(c)}>
+              <Settings2 size={15} />
+            </button>
+            <button type="button" className="btn btn-icon danger" title="删除客户端" onClick={() => setPendingDelete(c)}>
+              <Trash2 size={15} />
+            </button>
+          </div>
+        );
+      },
     },
   ];
 
@@ -237,6 +356,16 @@ export function Clients() {
         actions={
           <>
             <RefreshButton onClick={() => void reload()} loading={loading} />
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm client-update-all"
+              onClick={() => void runUpdateAll()}
+              disabled={allUpdating || clients.length === 0}
+              title="向所有在线客户端下发更新"
+            >
+              {allUpdating ? <span className="spinner" style={{ width: 12, height: 12, borderWidth: 1.5 }} /> : <RefreshCw size={14} />}
+              全部更新
+            </button>
             <button type="button" className="btn btn-primary btn-sm" onClick={openCreate}>
               <Plus size={15} />
               新建客户端

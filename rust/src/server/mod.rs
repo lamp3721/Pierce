@@ -113,11 +113,20 @@ impl ActiveConfig {
             .iter()
             .find(|c| c.id == client_id)
             .and_then(|c| c.direct);
+        // A push directive is part of the same snapshot: the client applies it
+        // right away (no manifest poll) and reports back over `STATS`.
+        let update = self
+            .cfg
+            .clients
+            .iter()
+            .find(|c| c.id == client_id)
+            .and_then(|c| c.update.clone());
         ConfigPayload {
             tunnels,
             pool_target: Some(self.pool_target_for(client_id)),
             pool_max: Some(self.pool_max_for(client_id)),
             direct,
+            update,
         }
     }
 
@@ -222,6 +231,9 @@ pub struct ServerState {
     port_errors: Mutex<HashMap<String, String>>,
     /// Last known state of the two ingress entries, published in `stats`.
     ingress: Mutex<IngressSnapshot>,
+    /// Last self-update report each client pushed over `STATS`, merged into
+    /// that client's snapshot so the console can show it.
+    client_updates: Mutex<HashMap<String, crate::proto::ClientUpdateReport>>,
     control_conns: Mutex<Vec<mpsc::UnboundedSender<String>>>,
     pub shutdown: CancellationToken,
     log_seq: AtomicU64,
@@ -257,6 +269,7 @@ impl ServerState {
             listeners: Mutex::new(Listeners::default()),
             port_errors: Mutex::new(HashMap::new()),
             ingress: Mutex::new(IngressSnapshot::default()),
+            client_updates: Mutex::new(HashMap::new()),
             control_conns: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
             log_seq: AtomicU64::new(0),
@@ -763,6 +776,18 @@ impl ServerState {
     pub fn snapshot(&self) -> StatsSnapshot {
         let active = self.active();
         let mut clients = self.pool.snapshot(&active.client_ids);
+        // Attach the last self-update report each client pushed (if any).
+        {
+            let updates = self
+                .client_updates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (id, c) in clients.iter_mut() {
+                if let Some(r) = updates.get(id) {
+                    c.update = Some(r.clone());
+                }
+            }
+        }
         // The pool keys the reuse state by tunnel; the per-client number is the
         // sum over the tunnels that client owns (C5).
         for t in &active.tunnels {
@@ -848,6 +873,20 @@ impl ServerState {
         let snap = self.snapshot();
         let line = json!({"event":"stats","stats":snap}).to_string();
         self.push_control_line(line);
+    }
+
+    /// Record the self-update report a client just pushed over `STATS`.
+    /// An empty report clears the entry again (the shape stays optional).
+    pub fn note_client_update(&self, client_id: &str, report: &crate::proto::ClientUpdateReport) {
+        let mut map = self
+            .client_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if report.state.is_empty() && report.target_version.is_none() && report.error.is_empty() {
+            map.remove(client_id);
+        } else {
+            map.insert(client_id.to_string(), report.clone());
+        }
     }
 
     pub fn log_event(&self, level: &str, msg: &str) {

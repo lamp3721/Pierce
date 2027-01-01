@@ -58,6 +58,29 @@ export interface TunnelInput {
   enabled: boolean;
 }
 
+/** 服务端下发的客户端更新状态（Client.update.state） */
+export type ClientUpdateState = 'idle' | 'requested' | 'updating' | 'updated' | 'failed';
+
+export interface ClientUpdate {
+  state: ClientUpdateState;
+  target_version: string;
+  error: string;
+  requested_at: number;
+  updated_at: number;
+}
+
+export interface ClientUpdateSkipped {
+  id: string;
+  reason: string;
+}
+
+/** POST /api/clients/{id}/update 与 POST /api/clients/update 的返回 */
+export interface ClientUpdateResult {
+  version: string;
+  requested: number;
+  skipped: ClientUpdateSkipped[];
+}
+
 export interface Client {
   id: string;
   name: string;
@@ -69,6 +92,8 @@ export interface Client {
   idle_conns: number;
   version: string;
   created_at: number;
+  /** 服务端下发的客户端更新状态（可选；缺省视为无更新） */
+  update?: ClientUpdate;
   /** 服务端下发给客户端的覆盖值（null = 继承全局 / 自动） */
   pool_target: number | null;
   pool_max: number | null;

@@ -202,7 +202,7 @@ async fn run_control(
                         FrameType::Pong => {}
                         FrameType::Stats => {
                             if let Ok(p) = frame.json_payload::<StatsPayload>() {
-                                apply_client_stats(&state, &p);
+                                apply_client_stats(&state, &client_id, &p);
                             }
                         }
                         FrameType::GoAway => break,
@@ -233,12 +233,15 @@ async fn run_control(
     tracing::info!(client = %client_id, "control connection closed");
 }
 
-fn apply_client_stats(state: &ServerState, payload: &StatsPayload) {
+fn apply_client_stats(state: &ServerState, client_id: &str, payload: &StatsPayload) {
     for (name, st) in &payload.tunnels {
         if let Some(ts) = state.stats.get(name) {
             ts.dial_errors
                 .store(st.dial_errors, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+    if let Some(report) = &payload.update {
+        state.note_client_update(client_id, report);
     }
 }
 

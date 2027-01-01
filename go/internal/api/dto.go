@@ -64,6 +64,8 @@ type ClientDTO struct {
 	PoolTarget *int  `json:"pool_target"`
 	PoolMax    *int  `json:"pool_max"`
 	Direct     *bool `json:"direct"`
+	// Server-pushed update directive lifecycle (omitted when no record).
+	Update *supervisor.ClientUpdateStatus `json:"update,omitempty"`
 }
 
 // CertDTO matches the contract Cert type (PEMs are never returned).
@@ -169,7 +171,7 @@ func tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelStats) TunnelDT
 	}
 }
 
-func clientDTO(c store.Client, stats map[string]supervisor.ClientStats) ClientDTO {
+func clientDTO(c store.Client, stats map[string]supervisor.ClientStats, update *supervisor.ClientUpdateStatus) ClientDTO {
 	st, ok := stats[c.ID]
 	dto := ClientDTO{
 		ID:         c.ID,
@@ -179,6 +181,7 @@ func clientDTO(c store.Client, stats map[string]supervisor.ClientStats) ClientDT
 		PoolTarget: c.PoolTarget,
 		PoolMax:    c.PoolMax,
 		Direct:     c.Direct,
+		Update:     update,
 	}
 	if dto.Online {
 		dto.RemoteAddr = st.RemoteAddr

@@ -4,6 +4,7 @@ import type {
   Cert,
   CheckVersionResult,
   Client,
+  ClientUpdateResult,
   LoginResponse,
   Overview,
   Settings,
@@ -139,9 +140,14 @@ export const api = {
 
   clients: () => request<{ clients: Client[] }>('GET', '/api/clients'),
   createClient: (name: string) => request<{ client: Client; token: string }>('POST', '/api/clients', { name }),
-  updateClient: (id: string, body: { pool_target: number | null; pool_max: number | null; direct: boolean | null }) =>
+  updateClientConfig: (id: string, body: { pool_target: number | null; pool_max: number | null; direct: boolean | null }) =>
     request<{ client: Client }>('PUT', `/api/clients/${encodeURIComponent(id)}`, body),
   deleteClient: (id: string) => request<void>('DELETE', `/api/clients/${encodeURIComponent(id)}`),
+  updateClient: (id: string) => request<ClientUpdateResult>('POST', `/api/clients/${encodeURIComponent(id)}/update`),
+  updateAllClients: (ids?: string[]) =>
+    request<ClientUpdateResult>('POST', '/api/clients/update', ids ? { ids } : undefined),
+  cancelClientUpdate: (id: string) =>
+    request<void>('DELETE', `/api/clients/${encodeURIComponent(id)}/update`),
 
   settings: () => request<{ settings: Settings }>('GET', '/api/settings'),
   updateSettings: (patch: Partial<Settings>) => request<{ settings: Settings }>('PUT', '/api/settings', patch),

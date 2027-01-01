@@ -22,12 +22,14 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
+use crate::client_update::{is_newer, UpdateHandle, UpdateState};
 use crate::io::{PrefixedStream, Stream};
 use crate::proto::{
     write_frame, AttachPayload, ConfigPayload, ConfigTunnel, Frame, FrameReader, FrameType,
     HelloErrPayload, HelloOkPayload, HelloPayload, NeedWorkPayload, StatsPayload, StatsTunnel,
     ALPN_TUNNEL,
 };
+use crate::proto::{ClientUpdateDirective, ClientUpdateReport};
 use crate::relay::relay;
 use crate::util::{now_ms, rand_u64};
 use crate::VERSION;
@@ -311,18 +313,22 @@ struct State {
     direct_override: RwLock<Option<bool>>,
     /// Where the server-pushed config is persisted (`--config`), if known.
     config_path: Option<PathBuf>,
+    /// Server-pushed update machinery (absent when the caller has none, e.g.
+    /// a bare `client::run`).
+    update: Option<UpdateHandle>,
 }
 
 impl State {
     #[cfg(test)]
     fn new(cfg: ClientFileConfig) -> Arc<State> {
-        Self::with_shutdown(cfg, CancellationToken::new(), None)
+        Self::with_shutdown(cfg, CancellationToken::new(), None, None)
     }
 
     fn with_shutdown(
         cfg: ClientFileConfig,
         shutdown: CancellationToken,
         config_path: Option<PathBuf>,
+        update: Option<UpdateHandle>,
     ) -> Arc<State> {
         let mut tunnels = HashMap::new();
         for t in &cfg.tunnels {
@@ -347,6 +353,7 @@ impl State {
             shutdown,
             direct_override: RwLock::new(direct_override),
             config_path,
+            update,
         })
     }
 
@@ -460,6 +467,41 @@ impl State {
         }
         self.set_tunnels(payload.tunnels);
         self.persist_config();
+        if let Some(d) = payload.update {
+            self.apply_update_directive(d);
+        }
+    }
+
+    /// Handle the release the console ordered for this client.
+    ///
+    /// The version gate runs here, not in the worker: an order that is not
+    /// newer than the running binary is answered with an `updated` report and
+    /// never restarts, so a re-sent `CONFIG` stays idempotent.
+    fn apply_update_directive(&self, d: ClientUpdateDirective) {
+        let Some(h) = &self.update else {
+            tracing::warn!(version = %d.version, "update directive received but no updater in this run");
+            return;
+        };
+        if !is_newer(&d.version, VERSION) {
+            tracing::info!(
+                version = %d.version,
+                current = VERSION,
+                "update directive ignored: already at this version"
+            );
+            if let Ok(mut st) = h.status.write() {
+                // Report the release that actually runs: the order is already
+                // satisfied by this binary (same or older).
+                st.latest_version = Some(VERSION.to_string());
+                st.last_error = None;
+                st.set_state(UpdateState::Updated);
+            }
+            h.kick.notify_one();
+            return;
+        }
+        tracing::info!(version = %d.version, "server ordered an update; applying now");
+        if let Err(e) = h.directives.send(d) {
+            tracing::warn!(error = %e, "cannot hand the update directive to the updater");
+        }
     }
 
     /// Write the server-managed fields (tunnels, pool, direct) back into the
@@ -561,7 +603,52 @@ impl State {
                 },
             );
         }
-        StatsPayload { tunnels }
+        StatsPayload {
+            tunnels,
+            update: self.update_report(),
+        }
+    }
+
+    /// What to report over `STATS` about the last self-update.
+    ///
+    /// Only terminal or in-flight outcomes are reported (`updating`,
+    /// `updated`, `failed`); `idle` / `checking` carry no information the
+    /// console acts on, so the field stays absent and the JSON shape is the
+    /// same as before for clients that never update.
+    fn update_report(&self) -> Option<ClientUpdateReport> {
+        let h = self.update.as_ref()?;
+        let st = h.status.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let target = st.latest_version.clone();
+        match st.state {
+            UpdateState::Updating => {
+                let mut r = ClientUpdateReport::new("updating", target);
+                if let Some(e) = st.last_error {
+                    r = r.with_error(e);
+                }
+                Some(r)
+            }
+            UpdateState::Updated => {
+                // Only claim success for the binary that is actually running: a
+                // status file left by a hand-swapped install must not make the
+                // console believe this client is on that release.
+                let t = target?;
+                if !same_version(&t, VERSION) {
+                    return None;
+                }
+                Some(ClientUpdateReport::new("updated", Some(t)))
+            }
+            UpdateState::Failed => Some(
+                ClientUpdateReport::new("failed", target)
+                    .with_error(st.last_error.unwrap_or_default()),
+            ),
+            UpdateState::RolledBack => Some(
+                ClientUpdateReport::new("failed", target).with_error(
+                    st.last_error
+                        .unwrap_or_else(|| "update rolled back to the previous binary".into()),
+                ),
+            ),
+            UpdateState::Idle | UpdateState::Checking => None,
+        }
     }
 
     fn hello(&self, role: &str) -> HelloPayload {
@@ -704,10 +791,15 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
     }
 }
 
+/// `v1.4.0` and `1.4.0` name the same release.
+fn same_version(a: &str, b: &str) -> bool {
+    a.trim().trim_start_matches('v') == b.trim().trim_start_matches('v')
+}
+
 /// Run the client forever: control connection + work connection pool.
 pub async fn run(cfg: ClientFileConfig) -> Result<()> {
     let status: SharedStatus = Arc::new(RwLock::new(ClientStatus::default()));
-    run_until(cfg, CancellationToken::new(), status, None).await
+    run_until(cfg, CancellationToken::new(), status, None, None).await
 }
 
 /// Run the client until `cancel` fires. Every state owned by this run (control
@@ -718,8 +810,9 @@ pub async fn run_until(
     cancel: CancellationToken,
     status: SharedStatus,
     config_path: Option<PathBuf>,
+    update: Option<UpdateHandle>,
 ) -> Result<()> {
-    let state = State::with_shutdown(cfg, cancel.clone(), config_path);
+    let state = State::with_shutdown(cfg, cancel.clone(), config_path, update);
     tracing::info!(
         server = %state.cfg.server,
         client_id = %state.cfg.client_id,
@@ -817,10 +910,23 @@ async fn control_once(state: Arc<State>, status: SharedStatus) -> Result<()> {
     let mut stats_ticker = tokio::time::interval(Duration::from_secs(5));
     stats_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_rx = now_ms();
+    // Woken by the updater after every state change so `STATS` carries
+    // `updating` / `failed` / `updated` right away instead of on the 5 s tick.
+    let kick = state.update.as_ref().map(|u| u.kick.clone());
 
     loop {
         tokio::select! {
             _ = state.shutdown.cancelled() => return Ok(()),
+            _ = async {
+                match &kick {
+                    Some(k) => k.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let payload = state.stats_payload();
+                let f = Frame::json(FrameType::Stats, 0, &payload)?;
+                write_frame(&mut wr, &f).await?;
+            }
             _ = hb_ticker.tick() => {
                 if now_ms().saturating_sub(last_rx) > dead_after_ms {
                     bail!("heartbeat timeout");
@@ -1366,5 +1472,128 @@ token = \"secret\"
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "the config carries the token");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn update_handle() -> (
+        UpdateHandle,
+        tokio::sync::mpsc::UnboundedReceiver<ClientUpdateDirective>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let h = UpdateHandle {
+            status: Arc::new(RwLock::new(crate::client_update::UpdateStatus::default())),
+            directives: tx,
+            kick: Arc::new(tokio::sync::Notify::new()),
+        };
+        (h, rx)
+    }
+
+    fn state_with_update(h: UpdateHandle) -> Arc<State> {
+        let cfg =
+            parse_client_config("server = \"127.0.0.1:7000\"\nclient_id = \"home\"\n").unwrap();
+        State::with_shutdown(cfg, CancellationToken::new(), None, Some(h))
+    }
+
+    fn directive(version: &str) -> ClientUpdateDirective {
+        ClientUpdateDirective {
+            version: version.into(),
+            url: format!("https://example.test/{version}.tar.gz"),
+            sha256: "ab".repeat(32),
+            size: 0,
+            timeout_sec: 0,
+        }
+    }
+
+    #[test]
+    fn stats_carry_the_update_state_and_only_when_there_is_one() {
+        // No update machinery (bare `client::run`): the field stays absent.
+        let plain = State::new(
+            parse_client_config("server = \"127.0.0.1:7000\"\nclient_id = \"home\"\n").unwrap(),
+        );
+        assert!(plain.stats_payload().update.is_none());
+
+        let (h, _rx) = update_handle();
+        let st = state_with_update(h.clone());
+        assert!(
+            st.stats_payload().update.is_none(),
+            "idle: nothing worth reporting"
+        );
+
+        h.status.write().unwrap().set_state(UpdateState::Updating);
+        h.status.write().unwrap().latest_version = Some("v9.0.0".into());
+        let r = st.stats_payload().update.expect("updating is reported");
+        assert_eq!(r.state, "updating");
+        assert_eq!(r.target_version.as_deref(), Some("v9.0.0"));
+        assert!(r.error.is_empty());
+
+        {
+            let mut s = h.status.write().unwrap();
+            s.set_state(UpdateState::Failed);
+            s.last_error = Some("sha256 mismatch".into());
+        }
+        let r = st.stats_payload().update.expect("failure is reported");
+        assert_eq!(r.state, "failed");
+        assert_eq!(r.error, "sha256 mismatch");
+
+        // A rollback has no state of its own on the wire: it is a failure.
+        {
+            let mut s = h.status.write().unwrap();
+            s.set_state(UpdateState::RolledBack);
+            s.last_error = None;
+        }
+        let r = st.stats_payload().update.expect("rollback is reported");
+        assert_eq!(r.state, "failed");
+        assert!(r.error.contains("rolled back"), "{}", r.error);
+
+        // A stale `updated` (the binary in place is not that release) is not
+        // reported: the console would otherwise believe a wrong version.
+        h.status.write().unwrap().set_state(UpdateState::Updated);
+        assert!(
+            st.stats_payload().update.is_none(),
+            "do not claim a version this binary is not running"
+        );
+
+        let running = format!("v{VERSION}");
+        h.status.write().unwrap().latest_version = Some(running.clone());
+        let r = st.stats_payload().update.expect("success is reported");
+        assert_eq!(r.state, "updated");
+        assert_eq!(r.target_version.as_deref(), Some(running.as_str()));
+    }
+
+    #[tokio::test]
+    async fn directive_that_is_not_newer_is_acknowledged_without_installing() {
+        let (h, mut rx) = update_handle();
+        let st = state_with_update(h.clone());
+
+        let same = format!("v{VERSION}");
+        st.apply_update_directive(directive(&same));
+        assert!(
+            rx.try_recv().is_err(),
+            "no install is queued for the running version"
+        );
+        let r = st.stats_payload().update.expect("acknowledged over STATS");
+        assert_eq!(r.state, "updated");
+        assert_eq!(r.target_version.as_deref(), Some(VERSION));
+
+        // An older order is acknowledged the same way, and still installs nothing.
+        st.apply_update_directive(directive("v0.0.1"));
+        assert!(rx.try_recv().is_err(), "an older release never installs");
+        let r = st.stats_payload().update.expect("still acknowledged");
+        assert_eq!(r.state, "updated");
+        assert_eq!(
+            r.target_version.as_deref(),
+            Some(VERSION),
+            "the console is told which release is really running"
+        );
+    }
+
+    #[tokio::test]
+    async fn newer_directive_is_handed_to_the_updater() {
+        let (h, mut rx) = update_handle();
+        let st = state_with_update(h);
+        st.apply_update_directive(directive("v99.0.0"));
+        let got = rx.try_recv().expect("the updater receives the directive");
+        assert_eq!(got.version, "v99.0.0");
+        assert_eq!(got.url, "https://example.test/v99.0.0.tar.gz");
+        assert_eq!(got.sha256, "ab".repeat(32));
     }
 }

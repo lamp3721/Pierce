@@ -17,13 +17,14 @@ import (
 // Server wires the REST API handlers to the store, auth manager and
 // supervisor.
 type Server struct {
-	cfg     *config.Config
-	store   *store.Store
-	auth    *auth.Manager
-	sup     *supervisor.Supervisor
-	updater *updater.Updater
-	log     *slog.Logger
-	webDir  string
+	cfg           *config.Config
+	store         *store.Store
+	auth          *auth.Manager
+	sup           *supervisor.Supervisor
+	updater       *updater.Updater
+	clientUpdates *supervisor.ClientUpdateStore
+	log           *slog.Logger
+	webDir        string
 }
 
 // New creates an API server.
@@ -35,7 +36,24 @@ func New(cfg *config.Config, st *store.Store, am *auth.Manager, sup *supervisor.
 	if cfg != nil {
 		webDir = cfg.WebDir
 	}
-	return &Server{cfg: cfg, store: st, auth: am, sup: sup, log: log, webDir: webDir}
+	return &Server{
+		cfg:           cfg,
+		store:         st,
+		auth:          am,
+		sup:           sup,
+		clientUpdates: supervisor.NewClientUpdateStore(),
+		log:           log,
+		webDir:        webDir,
+	}
+}
+
+// SetClientUpdates attaches the shared client-update directive store (the same
+// instance passed to supervisor.Options.ClientUpdates so pending directives
+// are merged into apply configs).
+func (s *Server) SetClientUpdates(store *supervisor.ClientUpdateStore) {
+	if store != nil {
+		s.clientUpdates = store
+	}
 }
 
 // Handler returns the complete HTTP handler: /api routes plus the SPA static
@@ -55,6 +73,9 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("DELETE /api/tunnels/{id}", s.handleDeleteTunnel)
 	protected.HandleFunc("GET /api/clients", s.handleListClients)
 	protected.HandleFunc("POST /api/clients", s.handleCreateClient)
+	protected.HandleFunc("POST /api/clients/update", s.handleRequestClientUpdates)
+	protected.HandleFunc("POST /api/clients/{id}/update", s.handleRequestClientUpdate)
+	protected.HandleFunc("DELETE /api/clients/{id}/update", s.handleCancelClientUpdate)
 	protected.HandleFunc("PUT /api/clients/{id}", s.handleUpdateClient)
 	protected.HandleFunc("DELETE /api/clients/{id}", s.handleDeleteClient)
 	protected.HandleFunc("GET /api/certs", s.handleListCerts)

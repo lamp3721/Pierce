@@ -30,12 +30,13 @@ import (
 )
 
 type testEnv struct {
-	t      *testing.T
-	srv    *httptest.Server
-	st     *store.Store
-	cfg    *config.Config
-	sup    *supervisor.Supervisor
-	apiSrv *api.Server
+	t       *testing.T
+	srv     *httptest.Server
+	st      *store.Store
+	cfg     *config.Config
+	sup     *supervisor.Supervisor
+	apiSrv  *api.Server
+	updates *supervisor.ClientUpdateStore
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -87,18 +88,21 @@ func newTestEnvWith(t *testing.T, mutate func(*config.Config)) *testEnv {
 	provider := func() (supervisor.ServerConfig, error) {
 		return supervisor.BuildConfig(st, cfg)
 	}
+	clientUpdates := supervisor.NewClientUpdateStore()
 	sup := supervisor.New(supervisor.Options{
 		DataDir:       cfg.DataDir,
 		RustBin:       cfg.RustBin,
 		GatewayListen: cfg.GatewayListen,
 		TunnelListen:  cfg.TunnelListen,
 		Provider:      provider,
+		ClientUpdates: clientUpdates,
 		Logger:        logger,
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	sup.Start(ctx)
 
 	apiSrv := api.New(cfg, st, authMgr, sup, logger)
+	apiSrv.SetClientUpdates(clientUpdates)
 	srv := httptest.NewServer(apiSrv.Handler())
 
 	t.Cleanup(func() {
@@ -110,7 +114,7 @@ func newTestEnvWith(t *testing.T, mutate func(*config.Config)) *testEnv {
 		_ = st.Close()
 	})
 
-	return &testEnv{t: t, srv: srv, st: st, cfg: cfg, sup: sup, apiSrv: apiSrv}
+	return &testEnv{t: t, srv: srv, st: st, cfg: cfg, sup: sup, apiSrv: apiSrv, updates: clientUpdates}
 }
 
 func (e *testEnv) do(method, path string, body any, token string) (*http.Response, []byte) {
@@ -1415,4 +1419,263 @@ func makeSelfSignedCert(t *testing.T, domain string) (certPEM, keyPEM string) {
 	}
 	keyPEM = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
 	return certPEM, keyPEM
+}
+
+func TestClientUpdateEndpoints(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	createClient := func(name string) string {
+		t.Helper()
+		resp, body := e.do(http.MethodPost, "/api/clients", map[string]string{"name": name}, token)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create client %s: status %d body %s", name, resp.StatusCode, body)
+		}
+		var out struct {
+			Client struct {
+				ID string `json:"id"`
+			} `json:"client"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatalf("decode created client: %v", err)
+		}
+		return out.Client.ID
+	}
+	a := createClient("a")
+	b := createClient("b")
+
+	// No updater -> 409 update_disabled.
+	resp, body := e.do(http.MethodPost, "/api/clients/"+a+"/update", nil, token)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), `"update_disabled"`) {
+		t.Fatalf("single update without updater: status %d body %s", resp.StatusCode, body)
+	}
+	resp, body = e.do(http.MethodPost, "/api/clients/update", nil, token)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), `"update_disabled"`) {
+		t.Fatalf("bulk update without updater: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Empty update_url -> 409 update_disabled.
+	disabled := updater.New(updater.Options{
+		URL: "", CurrentVersion: "v1.0.0",
+		BinaryPath: filepath.Join(t.TempDir(), "pierce-server"),
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	e.apiSrv.SetUpdater(disabled)
+	resp, body = e.do(http.MethodPost, "/api/clients/"+a+"/update", nil, token)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), `"update_disabled"`) {
+		t.Fatalf("single update disabled: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Manifest fetch failure -> 502 manifest_failed with reason.
+	bad := updater.New(updater.Options{
+		URL: "https://127.0.0.1:1/manifest.json", Timeout: time.Second,
+		Insecure: true, CurrentVersion: "v1.0.0",
+		BinaryPath: filepath.Join(t.TempDir(), "pierce-server"),
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	e.apiSrv.SetUpdater(bad)
+	resp, body = e.do(http.MethodPost, "/api/clients/"+a+"/update", nil, token)
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), `"manifest_failed"`) ||
+		!strings.Contains(string(body), `"message"`) {
+		t.Fatalf("single update manifest failure: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Fake manifest served over TLS (insecure skip verify as configured).
+	assetName := "pierce-client-v1.5.0-linux-x86_64.tar.gz"
+	sha := strings.Repeat("c", 64)
+	manifest := map[string]any{
+		"schema": 1, "version": "v1.5.0", "url_base": "https://example.com/download/v1.5.0",
+		"targets": []map[string]any{{
+			"id": updater.CurrentTargetID(),
+			"client": map[string]any{
+				"name": assetName, "sha256": sha, "size": 1234,
+			},
+		}},
+	}
+	manifestSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/manifest.json" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(manifest)
+	}))
+	defer manifestSrv.Close()
+	up := updater.New(updater.Options{
+		URL: manifestSrv.URL + "/manifest.json", Timeout: 5 * time.Second,
+		Insecure: true, CurrentVersion: "v1.0.0", TargetID: updater.CurrentTargetID(),
+		BinaryPath: filepath.Join(t.TempDir(), "pierce-server"),
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	e.apiSrv.SetUpdater(up)
+
+	type updateView struct {
+		State         string `json:"state"`
+		TargetVersion string `json:"target_version"`
+		Error         string `json:"error"`
+		RequestedAt   int64  `json:"requested_at"`
+		UpdatedAt     int64  `json:"updated_at"`
+	}
+	type clientView struct {
+		ID     string      `json:"id"`
+		Update *updateView `json:"update"`
+	}
+	listClients := func() map[string]clientView {
+		t.Helper()
+		resp, body := e.do(http.MethodGet, "/api/clients", nil, token)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("list clients: status %d body %s", resp.StatusCode, body)
+		}
+		var out struct {
+			Clients []clientView `json:"clients"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatalf("decode clients: %v", err)
+		}
+		m := make(map[string]clientView, len(out.Clients))
+		for _, c := range out.Clients {
+			m[c.ID] = c
+		}
+		return m
+	}
+	type updateResponse struct {
+		Version   string `json:"version"`
+		Requested int    `json:"requested"`
+		Skipped   []struct {
+			ID     string `json:"id"`
+			Reason string `json:"reason"`
+		} `json:"skipped"`
+	}
+
+	// Single client request -> 202 requested=1.
+	resp, body = e.do(http.MethodPost, "/api/clients/"+a+"/update", nil, token)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("single update: status %d body %s", resp.StatusCode, body)
+	}
+	var single updateResponse
+	if err := json.Unmarshal(body, &single); err != nil {
+		t.Fatalf("decode single update: %v", err)
+	}
+	if single.Version != "v1.5.0" || single.Requested != 1 || len(single.Skipped) != 0 {
+		t.Fatalf("single update response = %+v body %s", single, body)
+	}
+
+	clients := listClients()
+	if clients[a].Update == nil {
+		t.Fatalf("client %s missing update status", a)
+	}
+	if u := clients[a].Update; u.State != "requested" || u.TargetVersion != "v1.5.0" ||
+		u.RequestedAt == 0 || u.UpdatedAt != 0 || u.Error != "" {
+		t.Fatalf("client %s update status = %+v", a, u)
+	}
+	if clients[b].Update != nil {
+		t.Fatalf("client %s should not have update status: %+v", b, clients[b].Update)
+	}
+
+	// Directive merged into apply config uses the manifest client asset.
+	sc := supervisor.ServerConfig{Clients: []supervisor.ClientCred{{ID: a}, {ID: b}}}
+	e.updates.Merge(&sc)
+	if sc.Clients[0].Update == nil {
+		t.Fatalf("apply config missing merged update directive")
+	}
+	got := sc.Clients[0].Update
+	if got.Version != "v1.5.0" || got.URL != "https://example.com/download/v1.5.0/"+assetName ||
+		got.SHA256 != sha || got.Size != 1234 || got.TimeoutSec != 5 {
+		t.Fatalf("merged directive = %+v", got)
+	}
+	if sc.Clients[1].Update != nil {
+		t.Fatalf("unrelated client got directive: %+v", sc.Clients[1].Update)
+	}
+
+	// DELETE pending directive -> 204 and status removed.
+	resp, body = e.do(http.MethodDelete, "/api/clients/"+a+"/update", nil, token)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("cancel pending update: status %d body %s", resp.StatusCode, body)
+	}
+	if listClients()[a].Update != nil {
+		t.Fatalf("cancelled update status should be gone")
+	}
+
+	// Bulk update with explicit ids: existing clients requested, missing skipped.
+	resp, body = e.do(http.MethodPost, "/api/clients/update", map[string]any{"ids": []string{a, b, "missing"}}, token)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("bulk update: status %d body %s", resp.StatusCode, body)
+	}
+	var bulk updateResponse
+	if err := json.Unmarshal(body, &bulk); err != nil {
+		t.Fatalf("decode bulk update: %v", err)
+	}
+	if bulk.Version != "v1.5.0" || bulk.Requested != 2 || len(bulk.Skipped) != 1 ||
+		bulk.Skipped[0].ID != "missing" || bulk.Skipped[0].Reason != "not_found" {
+		t.Fatalf("bulk update response = %+v body %s", bulk, body)
+	}
+	clients = listClients()
+	for _, id := range []string{a, b} {
+		if clients[id].Update == nil || clients[id].Update.State != "requested" ||
+			clients[id].Update.TargetVersion != "v1.5.0" {
+			t.Fatalf("client %s update = %+v", id, clients[id].Update)
+		}
+	}
+
+	// Bulk update with no body: only online clients requested; offline skipped.
+	resp, body = e.do(http.MethodPost, "/api/clients/update", nil, token)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("bulk default update: status %d body %s", resp.StatusCode, body)
+	}
+	bulk = updateResponse{}
+	if err := json.Unmarshal(body, &bulk); err != nil {
+		t.Fatalf("decode bulk default update: %v", err)
+	}
+	if bulk.Requested != 0 || len(bulk.Skipped) != 2 {
+		t.Fatalf("bulk default (all offline) response = %+v body %s", bulk, body)
+	}
+	for _, s := range bulk.Skipped {
+		if s.Reason != "offline" {
+			t.Fatalf("skipped reason = %q, want offline", s.Reason)
+		}
+	}
+
+	// Unknown client -> 404.
+	resp, body = e.do(http.MethodPost, "/api/clients/nope/update", nil, token)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("update unknown client: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Client reported updating -> DELETE 409 update_in_progress.
+	e.updates.ObserveStats(supervisor.StatsSnapshot{Clients: map[string]supervisor.ClientStats{
+		a: {Online: true, Update: &supervisor.ClientUpdateReport{State: supervisor.ClientUpdateUpdating, TargetVersion: "v1.5.0"}},
+	}})
+	resp, body = e.do(http.MethodDelete, "/api/clients/"+a+"/update", nil, token)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), `"update_in_progress"`) {
+		t.Fatalf("cancel in-progress update: status %d body %s", resp.StatusCode, body)
+	}
+	if u := listClients()[a].Update; u == nil || u.State != "updating" {
+		t.Fatalf("in-progress update status = %+v", u)
+	}
+
+	// Client reported failed -> status failed keeps error, then DELETE cancels.
+	e.updates.ObserveStats(supervisor.StatsSnapshot{Clients: map[string]supervisor.ClientStats{
+		a: {Online: true, Update: &supervisor.ClientUpdateReport{State: supervisor.ClientUpdateFailed, TargetVersion: "v1.5.0", Error: "sha256 mismatch"}},
+	}})
+	if u := listClients()[a].Update; u == nil || u.State != "failed" || u.Error != "sha256 mismatch" {
+		t.Fatalf("failed update status = %+v", u)
+	}
+	resp, body = e.do(http.MethodDelete, "/api/clients/"+a+"/update", nil, token)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("cancel failed update: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Version match on stats -> updated + updated_at; DELETE clears it.
+	e.updates.ObserveStats(supervisor.StatsSnapshot{Clients: map[string]supervisor.ClientStats{
+		b: {Online: true, Version: "v1.5.0"},
+	}})
+	if u := listClients()[b].Update; u == nil || u.State != "updated" || u.UpdatedAt == 0 || u.Error != "" {
+		t.Fatalf("updated status = %+v", u)
+	}
+	resp, body = e.do(http.MethodDelete, "/api/clients/"+b+"/update", nil, token)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("cancel updated record: status %d body %s", resp.StatusCode, body)
+	}
+	if listClients()[b].Update != nil {
+		t.Fatalf("updated record should be removed by DELETE")
+	}
 }

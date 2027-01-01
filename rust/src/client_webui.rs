@@ -23,7 +23,8 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{self, ClientFileConfig, ClientStatus, SharedStatus};
-use crate::client_update::{self, SharedUpdateStatus, UpdateRunner};
+use crate::client_update::{self, DirectiveQueue, SharedUpdateStatus, UpdateHandle, UpdateRunner};
+use crate::proto::ClientUpdateDirective;
 
 const INDEX_HTML: &str = include_str!("client_webui.html");
 
@@ -42,6 +43,14 @@ pub struct Webui {
     config: RwLock<Option<ClientFileConfig>>,
     status: SharedStatus,
     update_status: SharedUpdateStatus,
+    /// One install at a time across the self-check loop and server directives.
+    update_queue: Arc<DirectiveQueue>,
+    /// Directives handed to the worker started by `start()`.
+    directive_tx: tokio::sync::mpsc::UnboundedSender<ClientUpdateDirective>,
+    directive_rx:
+        std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<ClientUpdateDirective>>>,
+    /// Wakes the control loop so update states go out on `STATS` at once.
+    update_kick: Arc<tokio::sync::Notify>,
     tx: watch::Sender<Option<ClientFileConfig>>,
     shutdown: CancellationToken,
 }
@@ -88,24 +97,55 @@ impl Webui {
         let update_status: SharedUpdateStatus = Arc::new(RwLock::new(
             client_update::load_status(&config_path).unwrap_or_default(),
         ));
+        let (directive_tx, directive_rx) = tokio::sync::mpsc::unbounded_channel();
         Arc::new(Webui {
             config_path,
             config: RwLock::new(initial),
             status: Arc::new(RwLock::new(ClientStatus::default())),
             update_status,
+            update_queue: DirectiveQueue::new(),
+            directive_tx,
+            directive_rx: std::sync::Mutex::new(Some(directive_rx)),
+            update_kick: Arc::new(tokio::sync::Notify::new()),
             tx,
             shutdown: CancellationToken::new(),
         })
     }
 
-    /// Start the client supervisor and the self-update loop.
+    /// Start the client supervisor, the self-update loop and the worker that
+    /// installs releases the server pushes over `CONFIG`.
     pub fn start(self: &Arc<Self>) {
         let me = self.clone();
         tokio::spawn(async move { me.supervise().await });
 
         let runner = self.update_runner();
         let r = runner.clone();
-        tokio::spawn(async move { client_update::run_update_loop(r).await });
+        let q = self.update_queue.clone();
+        tokio::spawn(async move { client_update::run_update_loop(r, q).await });
+
+        let rx = self
+            .directive_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(rx) = rx {
+            let runner = runner.clone();
+            let queue = self.update_queue.clone();
+            let kick = self.update_kick.clone();
+            tokio::spawn(async move {
+                client_update::run_directive_worker(runner, queue, rx, kick).await
+            });
+        }
+    }
+
+    /// Channel handle the data plane uses to receive update directives and to
+    /// report their state back over `STATS`.
+    pub fn update_handle(&self) -> UpdateHandle {
+        UpdateHandle {
+            status: self.update_status.clone(),
+            directives: self.directive_tx.clone(),
+            kick: self.update_kick.clone(),
+        }
     }
 
     /// Build the update runner: replace/restart the current executable, reusing
@@ -158,9 +198,10 @@ impl Webui {
                 let cancel = cancel.clone();
                 let status = self.status.clone();
                 let path = self.config_path.clone();
-                tokio::spawn(
-                    async move { client::run_until(cfg, cancel, status, Some(path)).await },
-                )
+                let update = self.update_handle();
+                tokio::spawn(async move {
+                    client::run_until(cfg, cancel, status, Some(path), Some(update)).await
+                })
             };
             tokio::select! {
                 r = &mut run => {

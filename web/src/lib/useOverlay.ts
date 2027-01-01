@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 
-/** 弹层公共行为：ESC 关闭 + 锁定页面滚动（Modal / Drawer 共用） */
+/** 弹层公共行为：ESC 关闭 + 锁定页面滚动（Modal 共用） */
 export function useOverlay(open: boolean, onClose: () => void) {
   const closeRef = useRef(onClose);
   closeRef.current = onClose;

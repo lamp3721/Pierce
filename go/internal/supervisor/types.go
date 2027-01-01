@@ -27,13 +27,42 @@ type CertConfig struct {
 	KeyFile  string `json:"key_file"`
 }
 
+// ClientUpdateDirective is the server-pushed client update instruction sent in
+// ServerConfig.clients[].update (contracts.md §3).
+type ClientUpdateDirective struct {
+	Version    string `json:"version"`
+	URL        string `json:"url"`
+	SHA256     string `json:"sha256"`
+	Size       int64  `json:"size"`
+	TimeoutSec int    `json:"timeout_sec"`
+}
+
+// ClientUpdateReport is the client self-update state reported via STATS and
+// surfaced in StatsSnapshot.clients[].update (contracts.md §1.1).
+type ClientUpdateReport struct {
+	State         string `json:"state"`
+	TargetVersion string `json:"target_version,omitempty"`
+	Error         string `json:"error,omitempty"`
+}
+
+// ClientUpdateStatus is the control-plane update state exposed in
+// GET /api/clients as Client.update (contracts.md §4).
+type ClientUpdateStatus struct {
+	State         string `json:"state"`
+	TargetVersion string `json:"target_version"`
+	Error         string `json:"error"`
+	RequestedAt   int64  `json:"requested_at"`
+	UpdatedAt     int64  `json:"updated_at"`
+}
+
 // ClientCred is a tunnel client credential.
 type ClientCred struct {
-	ID         string `json:"id"`
-	Token      string `json:"token"`
-	PoolTarget *int   `json:"pool_target,omitempty"`
-	PoolMax    *int   `json:"pool_max,omitempty"`
-	Direct     *bool  `json:"direct,omitempty"`
+	ID         string                 `json:"id"`
+	Token      string                 `json:"token"`
+	PoolTarget *int                   `json:"pool_target,omitempty"`
+	PoolMax    *int                   `json:"pool_max,omitempty"`
+	Direct     *bool                  `json:"direct,omitempty"`
+	Update     *ClientUpdateDirective `json:"update,omitempty"`
 }
 
 // TunnelCfg describes a tunnel forwarded to the data plane.
@@ -85,19 +114,20 @@ type IngressListenerStats struct {
 
 // ClientStats is per-client runtime information.
 type ClientStats struct {
-	Online         bool    `json:"online"`
-	RemoteAddr     string  `json:"remote_addr"`
-	ConnectedAt    int64   `json:"connected_at"`
-	WorkConns      int     `json:"work_conns"`
-	IdleConns      int     `json:"idle_conns"`
-	ReadyConns     int     `json:"ready_conns"`
-	ReuseConns     int     `json:"reuse_conns"`
-	BorrowHits     int64   `json:"borrow_hits"`
-	BorrowWaits    int64   `json:"borrow_waits"`
-	BorrowTimeouts int64   `json:"borrow_timeouts"`
-	WaitMsAvg      float64 `json:"wait_ms_avg"`
-	WaitMsMax      float64 `json:"wait_ms_max"`
-	Version        string  `json:"version"`
+	Online         bool                `json:"online"`
+	RemoteAddr     string              `json:"remote_addr"`
+	ConnectedAt    int64               `json:"connected_at"`
+	WorkConns      int                 `json:"work_conns"`
+	IdleConns      int                 `json:"idle_conns"`
+	ReadyConns     int                 `json:"ready_conns"`
+	ReuseConns     int                 `json:"reuse_conns"`
+	BorrowHits     int64               `json:"borrow_hits"`
+	BorrowWaits    int64               `json:"borrow_waits"`
+	BorrowTimeouts int64               `json:"borrow_timeouts"`
+	WaitMsAvg      float64             `json:"wait_ms_avg"`
+	WaitMsMax      float64             `json:"wait_ms_max"`
+	Version        string              `json:"version"`
+	Update         *ClientUpdateReport `json:"update,omitempty"`
 }
 
 // TunnelStats is per-tunnel runtime information.
