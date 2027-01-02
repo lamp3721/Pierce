@@ -234,7 +234,7 @@ curl -s -o "$WORK/cert-api.out" -w '%{http_code}' -X POST "$API/api/certs" -H "$
 
 mk() { curl -s -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' -d "$1"; }
 # v3 站点（spec-v3 §2）：一条记录同时管 80 与 443。app.example.com 已上传证书 → 443 由边缘终止后转明文到 19002。
-mk "{\"kind\":\"site\",\"name\":\"web1\",\"client_id\":\"$CID\",\"domains\":[\"app.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19001\",\"ports\":[18091]},\"https\":{\"upstream\":\"127.0.0.1:19002\",\"backend\":\"plain\",\"ports\":[18444]},\"enabled\":true}" >/dev/null
+mk "{\"kind\":\"site\",\"name\":\"web1\",\"client_id\":\"$CID\",\"domains\":[\"app.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19001\"},\"https\":{\"upstream\":\"127.0.0.1:19002\",\"backend\":\"plain\"},\"enabled\":true}" >/dev/null
 # paths 分流：/ → 19002(WEB2)，/api → 19001(WEB1-API)
 mk "{\"kind\":\"site\",\"name\":\"api\",\"client_id\":\"$CID\",\"domains\":[\"api.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19002\",\"paths\":[{\"prefix\":\"/\",\"upstream\":\"127.0.0.1:19002\"},{\"prefix\":\"/api\",\"upstream\":\"127.0.0.1:19001\"}]},\"enabled\":true}" >/dev/null
 # 纯 TLS 直通站点：只有 https 块、backend=tls，证书留在内网；同域明文 404。
@@ -290,9 +290,7 @@ for i in $(seq 1 20); do
   if curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c '
 import sys,json
 rows=[t for t in json.load(sys.stdin)["tunnels"] if "app.example.com" in (t.get("domains") or [])]
-sys.exit(0 if len(rows)==1 and rows[0].get("kind")=="site" and rows[0].get("http") and rows[0].get("https")
-         and (rows[0]["http"].get("ports") or [])==[18091]
-         and (rows[0]["https"].get("ports") or [])==[18444] else 1)
+sys.exit(0 if len(rows)==1 and rows[0].get("kind")=="site" and rows[0].get("http") and rows[0].get("https") else 1)
 '; then ONEROW=1; break; fi
   sleep 0.2
 done
@@ -690,32 +688,26 @@ for t in json.load(sys.stdin)["tunnels"]:
 else:
     sys.exit(1)
 ')
-# ports 语义：18445 不在 web1 的 https.ports([18444]) 里 → 新监听起来了，但该站点不应答（404）
-FILTER_OK=0; CODE=""
-for i in $(seq 1 20); do
-  sleep 0.3
-  CODE=$(curl -sk --max-time 3 -o "$WORK/p18445.out" -w '%{http_code}' --resolve "app.example.com:18445:127.0.0.1" "https://app.example.com:18445/" 2>/dev/null)
-  [ "$CODE" = "404" ] && { FILTER_OK=1; break; }
-done
-if [ "$FILTER_OK" = "1" ]; then
-  ok "ports 语义：18445 不在 web1 https.ports 中 → 该站点不回应该端口（404）"
-else
-  bad "18445 不在 ports 中应回 404，实际 $CODE $(head -c 120 "$WORK/p18445.out" 2>/dev/null)"
-fi
-# 把 18445 加进 web1 的 https.ports → 同一地址立刻通（web1 的 443 上游是 19002 → WEB2）
-R=$(curl -s -o "$WORK/ports-add.out" -w '%{http_code}' -X PUT "$API/api/tunnels/$WEB1_ID" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"kind\":\"site\",\"name\":\"web1\",\"client_id\":\"$CID\",\"domains\":[\"app.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19001\",\"ports\":[18091]},\"https\":{\"upstream\":\"127.0.0.1:19002\",\"backend\":\"plain\",\"ports\":[18444,18445]},\"enabled\":true}")
-if [ "$R" = "200" ]; then ok "把 18445 加入 web1 的 https.ports"; else bad "更新 web1 https.ports 失败：$R $(cat "$WORK/ports-add.out")"; fi
-R3=""
+# 端口选择已移除：18445 属于 public_listen 后，web1 立刻在该端口生效（不再有 per-site 过滤）
+FILTER_OK=0; R3=""
 for i in $(seq 1 20); do
   sleep 0.3
   R3=$(curl -sk --max-time 3 --resolve "app.example.com:18445:127.0.0.1" "https://app.example.com:18445/" 2>/dev/null)
-  printf '%s' "$R3" | grep -q "WEB2-OK" && break
+  printf '%s' "$R3" | grep -q "WEB2-OK" && { FILTER_OK=1; break; }
 done
-check "加入 ports 后 18445 立刻生效（https → WEB2，web1 的 443 上游）" "WEB2-OK" "$R3"
-# 复原 web1 的 https.ports，后续断言继续用 18444
-curl -s -o /dev/null -X PUT "$API/api/tunnels/$WEB1_ID" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"kind\":\"site\",\"name\":\"web1\",\"client_id\":\"$CID\",\"domains\":[\"app.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19001\",\"ports\":[18091]},\"https\":{\"upstream\":\"127.0.0.1:19002\",\"backend\":\"plain\",\"ports\":[18444]},\"enabled\":true}"
+if [ "$FILTER_OK" = "1" ]; then
+  ok "新增入口 18445 后 web1 立刻在所有 public 端口生效（https → WEB2，无 per-site 端口过滤）"
+else
+  bad "18445 上 web1 未生效: ${R3:-}"
+fi
+# API 契约：再带 ports 的更新被拒（400 ports_removed），避免用户误以为端口过滤仍生效
+R=$(curl -s -o "$WORK/ports-removed.out" -w '%{http_code}' -X PUT "$API/api/tunnels/$WEB1_ID" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"kind\":\"site\",\"name\":\"web1\",\"client_id\":\"$CID\",\"domains\":[\"app.example.com\"],\"https\":{\"upstream\":\"127.0.0.1:19002\",\"backend\":\"plain\",\"ports\":[18444]},\"enabled\":true}")
+if [ "$R" = "400" ] && grep -q 'ports_removed' "$WORK/ports-removed.out"; then
+  ok "带 ports 的站点更新被拒（400 ports_removed）"
+else
+  bad "带 ports 应返回 400 ports_removed，实际 $R $(cat "$WORK/ports-removed.out")"
+fi
 GROW_OK=0
 for i in $(seq 1 20); do
   if curl -s "$API/api/overview" -H "$AUTH" | python3 -c '
@@ -788,39 +780,20 @@ else
   bad "更新设置恢复失败：$R $(cat "$WORK/updset-restore.out")"
 fi
 
-say "9e. 自定义入口端口 + 端口选择 + 明文入口→TLS 出站"
+say "9e. 自定义入口端口 + 明文入口→TLS 出站"
 R=$(curl -s -o "$WORK/entry-custom.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"public_listen":["127.0.0.1:18091","127.0.0.1:18444","127.0.0.1:18082","127.0.0.1:18443"]}')
 if [ "$R" = "200" ]; then ok "新增自定义入口端口（18082 / 18443，全部并入 public_listen）"; else bad "新增自定义入口端口失败：$R $(cat "$WORK/entry-custom.out")"; fi
-# Site only listens on the explicitly selected entry port 18082.
-mk "{\"kind\":\"site\",\"name\":\"only80\",\"client_id\":\"$CID\",\"domains\":[\"only.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19001\",\"ports\":[18082]},\"enabled\":true}" >/dev/null
+# 站点不再按端口过滤：新增入口 18082 上既有站点即刻生效（app.example.com → 19001 → WEB1）
 OK=0
 for i in $(seq 1 30); do
   sleep 0.2
-  R=$(curl -s --max-time 3 -H 'Host: only.example.com' "http://127.0.0.1:18082/")
+  R=$(curl -s --max-time 3 -H 'Host: app.example.com' "http://127.0.0.1:18082/")
   printf '%s' "$R" | grep -q "WEB1-OK" && { OK=1; break; }
 done
-[ "$OK" = "1" ] && ok "站点只在选定的入口 18082 生效 → WEB1" || bad "选定入口 18082 未生效: ${R:-}"
-R=$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H 'Host: only.example.com' "http://127.0.0.1:18091/")
-[ "$R" = "404" ] && ok "未选中的入口 18091 明文 → 404（ports 过滤）" || bad "未选中入口明文应 404，实际 $R"
-# Unselected entry ports also 404 over TLS: the fallback terminates (self-signed
-# / managed cert) then the Host dispatch is filtered by the accept port.
-TLS404=0
-for i in $(seq 1 20); do
-  R=$(curl -sk --max-time 3 -o /dev/null -w '%{http_code}' --resolve "only.example.com:18091:127.0.0.1" "https://only.example.com:18091/" 2>/dev/null)
-  [ "$R" = "404" ] && { TLS404=1; break; }
-  sleep 0.2
-done
-[ "$TLS404" = "1" ] && ok "未选中的入口 18091 https → 404（按 accept 端口过滤）" || bad "未选中入口 https 应 404，实际 ${R:-}"
-TLS404B=0
-for i in $(seq 1 20); do
-  R=$(curl -sk --max-time 3 -o /dev/null -w '%{http_code}' --resolve "only.example.com:18443:127.0.0.1" "https://only.example.com:18443/" 2>/dev/null)
-  [ "$R" = "404" ] && { TLS404B=1; break; }
-  sleep 0.2
-done
-[ "$TLS404B" = "1" ] && ok "未选中的入口 18443 https → 404（ports 过滤）" || bad "18443 未选中应 404，实际 ${R:-}"
+[ "$OK" = "1" ] && ok "新增入口 18082 上既有站点即刻生效（app.example.com → WEB1，无端口过滤）" || bad "新增入口 18082 上站点未生效: ${R:-}"
 # 明文入口 -> TLS 出站（2x2 的新格）：边缘向 19003 重新发起 TLS。
-mk "{\"kind\":\"site\",\"name\":\"tlsout\",\"client_id\":\"$CID\",\"domains\":[\"tlsout.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19003\",\"ports\":[18082],\"backend\":\"tls\",\"tls_verify\":false,\"tls_sni\":\"app.example.com\"},\"enabled\":true}" >/dev/null
+mk "{\"kind\":\"site\",\"name\":\"tlsout\",\"client_id\":\"$CID\",\"domains\":[\"tlsout.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19003\",\"backend\":\"tls\",\"tls_verify\":false,\"tls_sni\":\"app.example.com\"},\"enabled\":true}" >/dev/null
 OUT_OK=0
 for i in $(seq 1 30); do
   sleep 0.2

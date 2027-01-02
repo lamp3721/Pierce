@@ -142,7 +142,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 
 | kind | 字段 | 语义 |
 |---|---|---|
-| `site` | `domains`（必填）、`http{upstream,ports[],paths[]}`、`https{upstream,backend,ports[]}` | 至少一个入口块；两块都写就是 80 和 443 都通，**一条记录** |
+| `site` | `domains`（必填）、`http{upstream,paths[]}`、`https{upstream,backend,paths[]}` | 至少一个入口块；两块都写就是 80 和 443 都通，**一条记录**。站点在所有公网入口端口生效，没有按端口过滤 |
 | `port` | `bind_port`（必填，1–65535）、`bind_addr`、`proto`（`tcp`\|`udp`）、`upstream` | 独占绑定公开端口，accept 即搬字节；不参与 SNI/Host 路由 |
 
 站点字段：
@@ -151,15 +151,15 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 |---|---|
 | `domains` | 必填；忽略大小写、去端口、支持 `*.example.com`（最长后缀优先，通配按字面比较） |
 | `http.upstream` | 明文入口的上游，`host:port` 或 `unix:/path` |
-| `http.ports` | 可选；从 `public_listen` 里选端口，空 = 全部入口端口；build 时展开成显式列表 |
 | `http.paths[]` | 可选；`{prefix, upstream}`，按最长前缀 L7 分流，每项可有自己的上游 |
 | `http.backend` | 出站协议：`plain`（默认，明文到内网）或 `tls`（边缘重新发起 TLS） |
 | `http.tls_verify` | 仅 `backend=tls`；默认 `true` 校验内网证书，`false` 关闭（自签上游） |
 | `http.tls_sni` | 仅 `backend=tls`；合法主机名，SNI 覆盖（上游是 IP 或证书名不一致时用） |
 | `https.upstream` | TLS 入口的上游；`backend=tls` 时是内网 TLS 端口，`plain` 时是内网明文端口 |
 | `https.backend` | `tls`（SNI 直通，证书在内网）或 `plain`（边缘用托管证书终止）；缺省 `tls` |
-| `https.ports` | 可选；从 `public_listen` 里选端口，空 = 全部入口端口；build 时展开成显式列表 |
 | `https.paths[]` | 仅 `backend=plain` 有意义；同 `http.paths`（透传忽略） |
+
+> **端口选择已移除（v3.3+）**：`http.ports` / `https.ports` 不再存在，站点一律在所有公网入口端口生效。请求体带**非空** `ports` 返回 `400 ports_removed`（空数组/`null` 视为未选、接受）；DTO 与下发给数据面的线路由都不含 `ports`。v3.2 遗留的 `ports` 会在启动迁移 `ClearLegacySitePorts` 时清空并写回，日志记录清理条数。这样即使入口端口改过，老站点也不会再因旧端口列表而 404。
 
 **语义推导**：
 
@@ -276,13 +276,13 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
                "update":{"version":"v1.5.0","url":"https://github.com/lamp3721/Pierce/releases/download/v1.5.0/pierce-client-v1.5.0-x86_64-unknown-linux-gnu.tar.gz","sha256":"<hex>","size":3208702,"timeout_sec":300}}],
   "tunnels": [
     {"kind":"site","name":"nas","client_id":"home","enabled":true,
-     "domains":["nas.example.com"],"side":"http","backend":"plain","ports":[80],
+     "domains":["nas.example.com"],"side":"http","backend":"plain",
      "local":"127.0.0.1:80","paths":[{"prefix":"/api","local":"127.0.0.1:8080"}]},
     {"kind":"site","name":"edge","client_id":"home","enabled":true,
-     "domains":["edge.example.com"],"side":"http","backend":"tls","ports":[80],
+     "domains":["edge.example.com"],"side":"http","backend":"tls",
      "local":"127.0.0.1:8443","tls_verify":false,"tls_sni":"edge.internal"},
     {"kind":"site","name":"nas#https","client_id":"home","enabled":true,
-     "domains":["nas.example.com"],"side":"https","backend":"tls","ports":[443],
+     "domains":["nas.example.com"],"side":"https","backend":"tls",
      "local":"127.0.0.1:443"},
     {"kind":"port","name":"nas-ssh","client_id":"home","enabled":true,
      "bind_port":2222,"bind_addr":"0.0.0.0","proto":"tcp","local":"127.0.0.1:22"}
@@ -292,7 +292,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 ```
 `tunnel_listen` / `public_listen` 是两个地址数组（见 §2），Go 直接按 settings 下发，不再做 ingress 开关解析。`allow_plain_token` 来自 `pierced.toml`（`PIERCE_ALLOW_PLAIN_TOKEN`，不是控制台设置项），决定数据面是否继续接受 v1 明文 token HELLO。`clients[]` 可选 `pool_target` / `pool_max`（`number|null`，`null` = 继承全局）与 `direct`（`bool|null`，`null` = 自动判定，`true/false` = 强制开/关绑定直连；控制台「客户端」页管理）。`clients[].update` 可选：仅当该客户端有一条尚未完成的服务端下发更新指令（`requested`/`updating`）时出现，字段固定为 `version`/`url`/`sha256`/`size`/`timeout_sec`；客户端完成（版本等于 `version`）、上报失败或超时后该字段不再下发。`default_cert` / `certs` / `port_range` 可为 `null` 或缺省。`apply` 必须**热生效**：新增/删除/改入口地址、端口、域名、证书都无需重启进程。
 
-`tunnels[]` 是**线路由条目**（站点展开后的形态，见 spec §8.1）：一条 `site` 展开成 1–2 条——明文侧 `name=<站点名>`、`side=http`、`backend=plain|tls`，TLS 侧 `name=<站点名>#https`、`side=https`、`backend=tls|plain`；条目名同时以 `tunnel` 字段给出同一值（新旧读者兼容）。两边的 `ports` 与站点里的 `http.ports` / `https.ports` **原样一致**（空/缺省 = 该 side 的全部入口端口，数据面按 accept 到的本机端口过滤），`paths[]` 每项带自己的 `local`，为空时用条目自身的 `local`。`side=http` + `backend=tls` 表示边缘向内网重新发起 TLS（此时可选 `tls_verify` 默认 `true`、`tls_sni`）；`side=https` + `backend=tls` 仍是 SNI 直通。`kind=port` 保持单条，带 `bind_port`/`bind_addr`/`proto`/`local`。数据面按条目名回报统计（`<站点名>` 与 `<站点名>#https`）。客户端视图**不单独下发**：数据面从同一份线路由条目自行生成 `{name, local}`（spec §8.2），客户端不认 kind/side；L7 跨上游时由数据面在 `ATTACH` 里带可选 `upstream`（spec §8.3）。
+`tunnels[]` 是**线路由条目**（站点展开后的形态，见 spec §8.1）：一条 `site` 展开成 1–2 条——明文侧 `name=<站点名>`、`side=http`、`backend=plain|tls`，TLS 侧 `name=<站点名>#https`、`side=https`、`backend=tls|plain`；条目名同时以 `tunnel` 字段给出同一值（新旧读者兼容）。线路由**不带 `ports` 字段**：站点在所有已绑定的 `public_listen` 端口上生效，数据面按 `Host`（明文）或 SNI/托管证书终止后的 `Host`（TLS）路由，不再按入口端口过滤。`paths[]` 每项带自己的 `local`，为空时用条目自身的 `local`。`side=http` + `backend=tls` 表示边缘向内网重新发起 TLS（此时可选 `tls_verify` 默认 `true`、`tls_sni`）；`side=https` + `backend=tls` 仍是 SNI 直通。`kind=port` 保持单条，带 `bind_port`/`bind_addr`/`proto`/`local`。数据面按条目名回报统计（`<站点名>` 与 `<站点名>#https`）。客户端视图**不单独下发**：数据面从同一份线路由条目自行生成 `{name, local}`（spec §8.2），客户端不认 kind/side；L7 跨上游时由数据面在 `ATTACH` 里带可选 `upstream`（spec §8.3）。
 
 ### StatsSnapshot
 ```json
@@ -386,10 +386,10 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 Tunnel = { id:string, name:string, client_id:string, kind:"site"|"port",
            enabled:boolean, created_at:number, updated_at:number,
            domains:string[],                                  // kind=site；kind=port 为 []
-           http?:{ upstream:string, ports?:number[],          // kind=site 的明文入口
+           http?:{ upstream:string,                          // kind=site 的明文入口
                    paths?:{prefix:string, upstream:string}[] },
            https?:{ upstream:string, backend:"tls"|"plain",   // kind=site 的 TLS 入口
-                    ports?:number[] },
+                    paths?:{prefix:string, upstream:string}[] },
            bind_port?:number, bind_addr?:string, proto?:"tcp"|"udp",   // kind=port
            upstream?:string,                                  // kind=port 的拨号目标
            stats?:{rx_bytes:number,tx_bytes:number,requests:number,errors:number,busy:number,active_streams:number,online:boolean,

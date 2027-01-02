@@ -1207,7 +1207,7 @@ mod tests {
             &lines.unavailable_https,
         );
         let marker = routes
-            .lookup_tls("nas.example.com", 443)
+            .lookup_tls("nas.example.com")
             .expect("declared https side must be a marker");
         assert!(marker.tls_unavailable);
         assert_eq!(marker.tunnel, "nas#https");

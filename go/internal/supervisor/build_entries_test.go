@@ -8,7 +8,7 @@ import (
 	"pierce/pierced/internal/store"
 )
 
-func TestBuildConfigExpandsEmptyPortsToPublicListen(t *testing.T) {
+func TestBuildConfigSiteAppliesOnEveryPublicEntry(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -33,15 +33,12 @@ func TestBuildConfigExpandsEmptyPortsToPublicListen(t *testing.T) {
 	if len(sc.Tunnels) != 2 {
 		t.Fatalf("tunnels = %+v", sc.Tunnels)
 	}
+	// A site now yields one line per side regardless of port selection; the
+	// TunnelCfg has no Ports field, so the wire carries no `ports` key and the
+	// data plane treats the line as "every public entry port".
 	httpSide, httpsSide := sc.Tunnels[0], sc.Tunnels[1]
-	// Empty ports expand to *every* public_listen port, for both sides; the
-	// entry is no longer grouped by protocol.
-	want := []int{18080, 18081, 18443}
-	if !reflect.DeepEqual(httpSide.Ports, want) {
-		t.Fatalf("http line ports = %v, want %v", httpSide.Ports, want)
-	}
-	if !reflect.DeepEqual(httpsSide.Ports, want) {
-		t.Fatalf("https line ports = %v, want %v", httpsSide.Ports, want)
+	if httpSide.Side != "http" || httpsSide.Side != "https" {
+		t.Fatalf("sides = %q / %q", httpSide.Side, httpsSide.Side)
 	}
 	if want := []string{"0.0.0.0:18080", "0.0.0.0:18081", "0.0.0.0:18443"}; !reflect.DeepEqual(sc.PublicListen, want) {
 		t.Fatalf("server config public_listen = %v, want %v", sc.PublicListen, want)
@@ -72,8 +69,8 @@ func TestBuildConfigSkipsSidesWhenPublicListenEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	// With no public entry ports there is nothing to bind, so neither side
-	// produces a line.
+	// With no public entry there is nothing to bind, so neither side produces a
+	// line.
 	if len(sc.Tunnels) != 0 {
 		t.Fatalf("empty public_listen must not produce site lines: %+v", sc.Tunnels)
 	}
@@ -109,8 +106,5 @@ func TestBuildConfigHTTPOutboundTLSWire(t *testing.T) {
 	if line.Side != "http" || line.Backend != "tls" || line.TLSVerify == nil || *line.TLSVerify ||
 		line.TLSSNI != "backend.internal" || line.Local != "127.0.0.1:8443" {
 		t.Fatalf("http outbound TLS line = %+v", line)
-	}
-	if !reflect.DeepEqual(line.Ports, []int{80, 443}) {
-		t.Fatalf("line ports = %v, want every default public_listen port", line.Ports)
 	}
 }

@@ -88,10 +88,8 @@ type TunnelCfg struct {
 	Domains []string `json:"domains,omitempty"`
 	Side    string   `json:"side,omitempty"`
 	Backend string   `json:"backend,omitempty"`
-	// Ports restricts the line to these public entry ports; empty = every entry
-	// port of that side (spec-v3 §8.1). Copied verbatim from the site block, so
-	// GET /api/tunnels returns exactly the same values.
-	Ports []int           `json:"ports,omitempty"`
+	// Sites carry no `ports` field: a line applies on every public entry port
+	// (spec-v3 §8.1). The data plane treats a missing list as "all ports".
 	Local string          `json:"local"`
 	Paths []TunnelPathCfg `json:"paths,omitempty"`
 	// TLS outbound (side=http, backend=tls): re-encrypt to the intranet.

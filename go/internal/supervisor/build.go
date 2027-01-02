@@ -66,7 +66,10 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 		tunnelEntries = append([]string(nil), config.DefaultTunnelListen...)
 	}
 	publicEntries := config.NormalizeEntryList(rs.PublicListen)
-	publicPorts := entryPorts(publicEntries)
+	// Sites apply on every public entry port, so there is no per-site port
+	// filter anymore. The only gate is whether any public entry exists at all:
+	// with none there is nothing to attach a line route to.
+	hasPublicEntry := len(entryPorts(publicEntries)) > 0
 
 	sc := ServerConfig{
 		TunnelListen:      tunnelEntries,
@@ -149,56 +152,48 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 		}
 		domains := make([]string, len(t.Domains))
 		copy(domains, t.Domains)
-		if t.HTTP != nil && len(publicPorts) > 0 {
-			ports := linePorts(t.HTTP.Ports, publicPorts)
-			if len(ports) > 0 {
-				paths := make([]TunnelPathCfg, 0, len(t.HTTP.Paths))
-				for _, p := range t.HTTP.Paths {
-					paths = append(paths, TunnelPathCfg{Prefix: p.Prefix, Local: p.Upstream})
-				}
-				backend := t.HTTP.EffectiveBackend()
-				tc := TunnelCfg{
-					Kind:     store.TunnelKindSite,
-					Name:     t.Name,
-					Tunnel:   t.Name,
-					ClientID: t.ClientID,
-					Enabled:  t.Enabled,
-					Domains:  domains,
-					Side:     "http",
-					Backend:  backend,
-					Ports:    ports,
-					Local:    t.HTTP.Upstream,
-					Paths:    paths,
-				}
-				if backend == store.HTTPSBackendTLS {
-					verify := t.HTTP.VerifyOutboundTLS()
-					tc.TLSVerify = &verify
-					tc.TLSSNI = strings.TrimSpace(t.HTTP.TLSSNI)
-				}
-				sc.Tunnels = append(sc.Tunnels, tc)
+		if t.HTTP != nil && hasPublicEntry {
+			paths := make([]TunnelPathCfg, 0, len(t.HTTP.Paths))
+			for _, p := range t.HTTP.Paths {
+				paths = append(paths, TunnelPathCfg{Prefix: p.Prefix, Local: p.Upstream})
 			}
+			backend := t.HTTP.EffectiveBackend()
+			tc := TunnelCfg{
+				Kind:     store.TunnelKindSite,
+				Name:     t.Name,
+				Tunnel:   t.Name,
+				ClientID: t.ClientID,
+				Enabled:  t.Enabled,
+				Domains:  domains,
+				Side:     "http",
+				Backend:  backend,
+				Local:    t.HTTP.Upstream,
+				Paths:    paths,
+			}
+			if backend == store.HTTPSBackendTLS {
+				verify := t.HTTP.VerifyOutboundTLS()
+				tc.TLSVerify = &verify
+				tc.TLSSNI = strings.TrimSpace(t.HTTP.TLSSNI)
+			}
+			sc.Tunnels = append(sc.Tunnels, tc)
 		}
-		if t.HTTPS != nil && len(publicPorts) > 0 {
-			ports := linePorts(t.HTTPS.Ports, publicPorts)
-			if len(ports) > 0 {
-				paths := make([]TunnelPathCfg, 0, len(t.HTTPS.Paths))
-				for _, p := range t.HTTPS.Paths {
-					paths = append(paths, TunnelPathCfg{Prefix: p.Prefix, Local: p.Upstream})
-				}
-				sc.Tunnels = append(sc.Tunnels, TunnelCfg{
-					Kind:     store.TunnelKindSite,
-					Name:     t.Name + store.TunnelHTTPSSuffix,
-					Tunnel:   t.Name + store.TunnelHTTPSSuffix,
-					ClientID: t.ClientID,
-					Enabled:  t.Enabled,
-					Domains:  domains,
-					Side:     "https",
-					Backend:  t.HTTPS.EffectiveBackend(),
-					Ports:    ports,
-					Local:    t.HTTPS.Upstream,
-					Paths:    paths,
-				})
+		if t.HTTPS != nil && hasPublicEntry {
+			paths := make([]TunnelPathCfg, 0, len(t.HTTPS.Paths))
+			for _, p := range t.HTTPS.Paths {
+				paths = append(paths, TunnelPathCfg{Prefix: p.Prefix, Local: p.Upstream})
 			}
+			sc.Tunnels = append(sc.Tunnels, TunnelCfg{
+				Kind:     store.TunnelKindSite,
+				Name:     t.Name + store.TunnelHTTPSSuffix,
+				Tunnel:   t.Name + store.TunnelHTTPSSuffix,
+				ClientID: t.ClientID,
+				Enabled:  t.Enabled,
+				Domains:  domains,
+				Side:     "https",
+				Backend:  t.HTTPS.EffectiveBackend(),
+				Local:    t.HTTPS.Upstream,
+				Paths:    paths,
+			})
 		}
 	}
 	return sc, nil
@@ -223,18 +218,8 @@ func entryPorts(entries []string) []int {
 	return out
 }
 
-// linePorts expands a site block's empty port list to every public entry port;
-// explicit lists are passed through (same values as GET /api/tunnels).
-func linePorts(explicit []int, group []int) []int {
-	if len(explicit) > 0 {
-		out := make([]int, len(explicit))
-		copy(out, explicit)
-		return out
-	}
-	out := make([]int, len(group))
-	copy(out, group)
-	return out
-}
+// linePorts was removed: sites now apply on every public entry port, so build
+// no longer expands or filters a per-site port list.
 
 func ensureFile(path string, content []byte, perm os.FileMode) error {
 	if existing, err := os.ReadFile(path); err == nil && string(existing) == string(content) {

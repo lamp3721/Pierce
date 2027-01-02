@@ -21,10 +21,9 @@ func TestBuildConfigExpandsSiteIntoLineEntries(t *testing.T) {
 		Domains:   []string{"nas.example.com"},
 		HTTP: &store.SiteHTTP{
 			Upstream: "127.0.0.1:80",
-			Ports:    []int{18091, 80},
 			Paths:    []store.SitePath{{Prefix: "/api", Upstream: "127.0.0.1:8080"}},
 		},
-		HTTPS: &store.SiteHTTPS{Upstream: "127.0.0.1:443", Backend: store.HTTPSBackendTLS, Ports: []int{18444}},
+		HTTPS: &store.SiteHTTPS{Upstream: "127.0.0.1:443", Backend: store.HTTPSBackendTLS},
 	}); err != nil {
 		t.Fatalf("create site: %v", err)
 	}
@@ -54,9 +53,6 @@ func TestBuildConfigExpandsSiteIntoLineEntries(t *testing.T) {
 	if len(httpSide.Paths) != 1 || httpSide.Paths[0].Prefix != "/api" || httpSide.Paths[0].Local != "127.0.0.1:8080" {
 		t.Fatalf("http side paths = %+v", httpSide.Paths)
 	}
-	if len(httpSide.Ports) != 2 || httpSide.Ports[0] != 18091 || httpSide.Ports[1] != 80 {
-		t.Fatalf("http side ports = %+v, want the stored values verbatim", httpSide.Ports)
-	}
 	if len(httpSide.Domains) != 1 || httpSide.Domains[0] != "nas.example.com" || httpSide.ClientID != "home" {
 		t.Fatalf("http side routing fields = %+v", httpSide)
 	}
@@ -66,9 +62,6 @@ func TestBuildConfigExpandsSiteIntoLineEntries(t *testing.T) {
 	}
 	if len(httpsSide.Paths) != 0 {
 		t.Fatalf("https side must not carry paths: %+v", httpsSide.Paths)
-	}
-	if len(httpsSide.Ports) != 1 || httpsSide.Ports[0] != 18444 {
-		t.Fatalf("https side ports = %+v", httpsSide.Ports)
 	}
 	if portSide.Kind != "port" || portSide.Name != "ssh" || portSide.Local != "127.0.0.1:22" ||
 		portSide.BindPort == nil || *portSide.BindPort != 2222 || portSide.BindAddr != "0.0.0.0" ||

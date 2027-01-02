@@ -262,9 +262,6 @@ pub async fn handle_public_entry_conn(
 /// ports are browser-only); otherwise route by SNI across the four cases.
 async fn handle_public_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
     let active = state.active();
-    // The public entry port this connection was accepted on; `ports` filters
-    // site lines by it (spec v3 §8.1).
-    let local_port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
     let (buf, info) = match sniff::read_client_hello(&mut stream).await {
         Some(v) => v,
         None => return,
@@ -280,7 +277,7 @@ async fn handle_public_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<S
     // TLS side of this host (spec v3 §3): backend=tls passes the ClientHello
     // through; backend=plain terminates with that domain's managed certificate
     // (L7 only when the line splits by path).
-    if let Some(entry) = active.routes.lookup_tls(&sni, local_port) {
+    if let Some(entry) = active.routes.lookup_tls(&sni) {
         if entry.tls_unavailable {
             // The site declares an https side but it cannot be served (e.g.
             // cert_missing). Fail closed: never fall back to `default_cert` +
@@ -336,20 +333,11 @@ async fn handle_public_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<S
         return;
     };
     let sni_opt = if sni.is_empty() { None } else { Some(sni) };
-    dispatch(
-        Box::new(tls_stream),
-        sni_opt,
-        "https",
-        local_port,
-        peer.ip(),
-        state,
-    )
-    .await;
+    dispatch(Box::new(tls_stream), sni_opt, "https", peer.ip(), state).await;
 }
 
 async fn handle_plain(stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
-    let local_port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
-    dispatch(Box::new(stream), None, "http", local_port, peer.ip(), state).await;
+    dispatch(Box::new(stream), None, "http", peer.ip(), state).await;
 }
 
 /// Route one HTTP request by its `Host` header: sniff the head, look up the
@@ -363,7 +351,6 @@ async fn dispatch(
     mut io: Box<dyn Stream>,
     sni: Option<String>,
     tls_scheme: &'static str,
-    local_port: u16,
     peer_ip: IpAddr,
     state: Arc<ServerState>,
 ) {
@@ -377,9 +364,12 @@ async fn dispatch(
     }
     let host = sniff::parse_host_header(&buf).unwrap_or_default();
     let path = sniff::parse_request_path(&buf).unwrap_or_else(|| "/".to_string());
+    let head_only = sniff::parse_request_method(&buf)
+        .map(|m| m.eq_ignore_ascii_case("HEAD"))
+        .unwrap_or(false);
     // Plaintext HTTP only serves the `side=http` line; an https-only host (or
     // an unmatched path) is a 404 — never a fallback to a TLS-passthrough line.
-    let route = active.routes.lookup_plain(&host, &path, local_port);
+    let route = active.routes.lookup_plain(&host, &path);
     let public = PrefixedStream::new(buf.freeze(), io);
     match route {
         Some(r) if r.entry.has_paths() || r.entry.outbound_tls() => {
@@ -388,7 +378,15 @@ async fn dispatch(
         Some(r) => passthrough(public, r.entry, state, true).await,
         None => {
             let mut public = public;
-            sniff::write_404(&mut public).await;
+            let target = match (host.trim().is_empty(), sni.as_deref()) {
+                (false, Some(s)) if !s.is_empty() && !host.eq_ignore_ascii_case(s) => {
+                    format!("{host}（SNI: {s}）")
+                }
+                (false, _) => host.clone(),
+                (true, Some(s)) => s.to_string(),
+                (true, None) => String::new(),
+            };
+            sniff::write_404(&mut public, &target, head_only).await;
         }
     }
 }

@@ -241,6 +241,16 @@ pub fn parse_request_path(buf: &[u8]) -> Option<String> {
     Some(target.split('?').next().unwrap_or("/").to_string())
 }
 
+/// Request method from the request line (`GET`, `HEAD`, …).
+pub fn parse_request_method(buf: &[u8]) -> Option<String> {
+    let head = head_str(buf);
+    head.lines()
+        .next()?
+        .split_whitespace()
+        .next()
+        .map(str::to_string)
+}
+
 /// Minimal HTTP reply for the paths that never reach hyper (404 / 502 / 101
 /// hand-off failures). Closes the connection.
 pub async fn write_simple_response<S: AsyncWrite + Unpin>(io: &mut S, status: &str, body: &str) {
@@ -253,9 +263,52 @@ pub async fn write_simple_response<S: AsyncWrite + Unpin>(io: &mut S, status: &s
     let _ = io.shutdown().await;
 }
 
-/// Best-effort 404 for plaintext connections that match no tunnel.
-pub async fn write_404<S: AsyncWrite + Unpin>(io: &mut S) {
-    write_simple_response(io, "404 Not Found", "not found\n").await;
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Public-entry 404 page (Host/SNI did not match a site). Deliberately
+/// contains no internal paths, config or version information.
+pub fn not_found_html(host_or_sni: &str) -> String {
+    let shown = html_escape(host_or_sni.trim());
+    format!(
+        "<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+<title>没有匹配的站点</title></head>\
+<body style=\"font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;\
+max-width:640px;margin:48px auto;padding:0 20px;color:#1f2937;line-height:1.7\">\
+<h1 style=\"font-size:22px\">没有匹配的站点</h1>\
+<p>Host/SNI: <code>{shown}</code> 没有对应站点（或该域名未配置 TLS 侧）。</p>\
+<p>如果你要打开控制台，控制台在 pierced 的 listen 端口（默认 8080，http://），不在公网入口上。</p>\
+</body></html>\n"
+    )
+}
+
+/// Best-effort 404 for public connections that match no site. `HEAD` gets the
+/// same headers (including Content-Length) but no body.
+pub async fn write_404<S: AsyncWrite + Unpin>(io: &mut S, host_or_sni: &str, head_only: bool) {
+    let body = not_found_html(host_or_sni);
+    let head = format!(
+        "HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = io.write_all(head.as_bytes()).await;
+    if !head_only {
+        let _ = io.write_all(body.as_bytes()).await;
+    }
+    let _ = io.flush().await;
+    let _ = io.shutdown().await;
 }
 
 /// Wrapper so `io::Error` failures inside sniffing read naturally.
@@ -358,6 +411,59 @@ mod tests {
             Some("App.Example.com:8443")
         );
         assert_eq!(parse_request_path(raw).as_deref(), Some("/a/b"));
+        assert_eq!(parse_request_method(raw).as_deref(), Some("GET"));
         assert!(find_head_end(raw).is_some());
+    }
+
+    #[tokio::test]
+    async fn write_404_returns_html_and_head_omits_the_body() {
+        use tokio::io::AsyncReadExt;
+        let (mut a, mut b) = tokio::io::duplex(8192);
+        write_404(&mut a, "nope.example", true).await;
+        drop(a);
+        let mut out = Vec::new();
+        b.read_to_end(&mut out).await.unwrap();
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(text.starts_with("HTTP/1.1 404 Not Found"), "{text}");
+        assert!(
+            text.contains("Content-Type: text/html; charset=utf-8"),
+            "{text}"
+        );
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(body.is_empty(), "HEAD must not include a body: {body:?}");
+        let cl: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap();
+        assert!(cl > 100, "HEAD still advertises the GET body length");
+
+        let (mut a, mut b) = tokio::io::duplex(8192);
+        write_404(&mut a, "nope.example", false).await;
+        drop(a);
+        let mut out = Vec::new();
+        b.read_to_end(&mut out).await.unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("没有匹配的站点"), "{text}");
+        assert!(
+            text.contains("Host/SNI: <code>nope.example</code>"),
+            "{text}"
+        );
+        assert_eq!(text.split_once("\r\n\r\n").unwrap().1.len(), cl);
+    }
+
+    #[test]
+    fn not_found_page_is_html_escaped_and_has_no_internal_paths() {
+        let html = not_found_html("<script>alert(1)</script>");
+        assert!(html.contains("没有匹配的站点"), "{html}");
+        assert!(html.contains("Host/SNI:"), "{html}");
+        assert!(
+            html.contains("&lt;script&gt;"),
+            "value must be escaped: {html}"
+        );
+        assert!(html.contains("pierced 的 listen 端口"), "{html}");
+        assert!(html.contains("默认 8080"), "{html}");
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(!html.contains("/etc/"), "{html}");
     }
 }

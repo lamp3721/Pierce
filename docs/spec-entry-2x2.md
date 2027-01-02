@@ -52,7 +52,6 @@ public_listen = ["0.0.0.0:80", "0.0.0.0:443"]
 ```toml
 [http]
 upstream = "127.0.0.1:80"
-ports    = [80, 8080]          # 不写 = 全部入口端口
 backend  = "plain"             # plain | tls
 tls_verify = true              # 仅 http 块 backend=tls
 tls_sni  = "internal.local"    # 仅 http 块 backend=tls，可选
@@ -60,7 +59,6 @@ paths    = [{ prefix = "/api", upstream = "127.0.0.1:8080" }]
 
 [https]
 upstream = "127.0.0.1:443"
-ports    = [443]
 backend  = "plain"             # plain = 终止；tls = 透传
 paths    = []                  # backend=plain 时可选
 ```
@@ -68,14 +66,14 @@ paths    = []                  # backend=plain 时可选
 约束：
 
 - `tls_verify` / `tls_sni` 只对 `http.backend=tls` 有意义；`https` 块带这两个字段报 400；`http.backend=plain` 带 `tls_sni` 或 `tls_verify=false` 报 400。
-- `ports`：空 = 全部公网入口端口（不分协议）；非空 = 只在这些入口端口上生效（该端口上无论 http 还是 https 流量都按上面的规则落到对应块 / 回落）。**控制台不再暴露它**（总是空 = 全部入口），它是留给脚本/特殊部署的 API 级过滤；理由见 §6.1。
+- **端口选择已移除**：`http.ports` / `https.ports` 不再存在，站点一律在所有公网入口端口生效。请求体带非空 `ports` → `400 ports_removed`（空数组/`null` 视为未选、接受）；v3.2 遗留的 `ports` 在启动迁移时清空并写回。理由见 §6.1。
 
 ## 5. 数据面
 
 - 绑定 `public_listen` 的地址；协议按连接首字节嗅探（不变）。
-- 线路由 `ports` 过滤按 accept 到的本地端口（不变）；Go 在 build 时把空 `ports` 展开成全部 `public_listen` 端口。
+- 线路由**不带 `ports` 字段**：站点在所有 `public_listen` 入口端口生效，数据面按 `Host`/SNI 路由，不再按 accept 端口过滤。
 - 出站 TLS（`side=http` + `backend=tls`）：rustls 客户端、SNI = `tls_sni` 或上游主机名（IP 用 IP）、校验 = `tls_verify`、握手失败 502 且不进池、成功连接进复用池（键仍是 `tunnel\0upstream`）。
-- TLS 回落路径（无 https 块 → 终止 → 按 Host 派发）：派发时仍用 accept 到的本地端口做 `ports` 过滤，所以「只选了某些入口端口的站点，在没选的端口上仍然 404」。
+- TLS 回落路径（无 https 块 → 终止 → 按 Host 派发）：派发时不再做入口端口过滤，站点在所有入口端口一致生效。
 
 ## 6. 控制台
 
@@ -90,12 +88,12 @@ paths    = []                  # backend=plain 时可选
 
 - 入口是服务器级的「我在哪些端口上对外监听」；站点是「这个域名指向哪」。两者相乘会产生「为什么这个域名在 8080 上 404」这类问题，而绝大多数人希望**所有入口都通**。
 - 原来的按隧道选端口是为了多端口分流（80 给 A、8080 给 B）。真要分流，用**不同的域名**（站点本身就是按域名路由）或端口映射就够了，不需要再给每条隧道加一个过滤维度。
-- 代价很具体：表单多一组芯片、语义多一条「没选就不生效」、排障多一类 404。所以控制台移除它；`ports` 字段留在 API/契约里作为脚本与特殊部署的逃生口（空 = 全部）。
+- 代价很具体：表单多一组芯片、语义多一条「没选就不生效」、排障多一类 404。所以控制台移除它，并在 v3.3+ **彻底删掉 `ports` 字段**：API 带非空 `ports` 返回 `400 ports_removed`，DTO/线路由都不再输出，旧数据在启动迁移时清空。留一个「能选但没人用、还会让老站点 404」的字段没有价值。
 
 ## 7. 相对 v3.2 的行为变化
 
 - 撤销入口分组及由其带来的两条断裂：http-only 站点在 TLS 入口恢复为「default_cert/托管证书终止后按 Host 落到 http 块」；明文打到 TLS 入口恢复为按 Host 路由。
-- 其余保留：每块可选入口端口、四种出口组合（含明文进 → 内网 TLS）、`[update]` 表与更新热生效。
+- 其余保留：四种出口组合（含明文进 → 内网 TLS）、`[update]` 表与更新热生效；每块的入口端口选择在 v3.3+ 已彻底移除。
 
 ## 8. 验收（e2e）
 

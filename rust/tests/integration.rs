@@ -729,8 +729,19 @@ async fn plain_http_routing_and_unknown_host_404() {
         "hop-by-hop response header must be stripped: {head}"
     );
 
-    let (status, _, _) = plain_http(gw_port, "nope.test.example", "/").await;
+    let (status, head, body) = plain_http(gw_port, "nope.test.example", "/").await;
     assert_eq!(status, 404);
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: text/html; charset=utf-8"),
+        "404 page must be HTML: {head}"
+    );
+    assert!(body.contains("没有匹配的站点"), "{body}");
+    assert!(
+        body.contains("Host/SNI: <code>nope.test.example</code>"),
+        "{body}"
+    );
+    assert!(body.contains("pierced 的 listen 端口"), "{body}");
 
     // POST echo: headers added, hop-by-hop stripped, body streamed through.
     let mut sock = TcpStream::connect(("127.0.0.1", gw_port)).await.unwrap();
@@ -1044,7 +1055,7 @@ async fn plaintext_request_on_any_entry_port_routes_by_host() {
 }
 
 #[tokio::test]
-async fn site_selected_ports_404_on_other_entry_ports_for_http_and_https() {
+async fn site_serves_all_public_entry_ports_ignoring_ports() {
     pierce_core::server::tls::init_crypto_provider();
     let dir = TempDir::new("portfilter");
     let server = start_server(&dir.path).await;
@@ -1053,7 +1064,8 @@ async fn site_selected_ports_404_on_other_entry_ports_for_http_and_https() {
     let (cert_file, key_file) = write_cert(&dir.path, "partial", &cert);
     let local = format!("127.0.0.1:{}", backend.port);
 
-    // The site only selects the first of the two public entry ports.
+    // The site still carries `ports:[ports[0]]`, but line routing no longer
+    // filters by entry port: every bound public port serves the site.
     let (ports, tun_port, _) = apply_with_public_ports(&server.control, 2, |ports, tun| {
         json!({
             "tunnel_listen": [format!("127.0.0.1:{tun}")],
@@ -1084,37 +1096,22 @@ async fn site_selected_ports_404_on_other_entry_ports_for_http_and_https() {
     let _client = spawn_client(&client_cfg);
     wait_online(&server.control, "home").await;
 
-    // Selected port: plaintext 200, TLS (fallback via the managed cert + Host)
-    // 200.
-    let (status, head, body) = plain_http(ports[0], "partial.test.example", "/sel").await;
-    assert_eq!(status, 200, "head={head}");
-    assert_eq!(body, "hello from backend: /sel");
-    let tls = tls_connect(
-        ports[0],
-        "partial.test.example",
-        &cert.der,
-        vec![b"http/1.1".to_vec()],
-    )
-    .await
-    .expect("managed cert should terminate tls");
-    let (status, head, body) = raw_http_on(tls, "partial.test.example", "/sel-tls").await;
-    assert_eq!(status, 200, "head={head}");
-    assert_eq!(body, "hello from backend: /sel-tls");
-
-    // Unselected port: both protocols 404 (ports filter uses the accepted port
-    // even on the TLS termination -> Host fallback path).
-    let (status, _, _) = plain_http(ports[1], "partial.test.example", "/other").await;
-    assert_eq!(status, 404);
-    let tls = tls_connect(
-        ports[1],
-        "partial.test.example",
-        &cert.der,
-        vec![b"http/1.1".to_vec()],
-    )
-    .await
-    .expect("managed cert should terminate tls");
-    let (status, _, _) = raw_http_on(tls, "partial.test.example", "/other-tls").await;
-    assert_eq!(status, 404);
+    for port in ports {
+        let (status, head, body) = plain_http(port, "partial.test.example", "/sel").await;
+        assert_eq!(status, 200, "port {port}: head={head}");
+        assert_eq!(body, "hello from backend: /sel");
+        let tls = tls_connect(
+            port,
+            "partial.test.example",
+            &cert.der,
+            vec![b"http/1.1".to_vec()],
+        )
+        .await
+        .expect("managed cert should terminate tls");
+        let (status, head, body) = raw_http_on(tls, "partial.test.example", "/sel-tls").await;
+        assert_eq!(status, 200, "port {port}: head={head}");
+        assert_eq!(body, "hello from backend: /sel-tls");
+    }
 }
 
 // ---------------------------------------------------------------------------

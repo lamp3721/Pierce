@@ -30,10 +30,11 @@ type SitePath struct {
 	Upstream string `json:"upstream"`
 }
 
-// SiteHTTP is the plaintext entry of a site.
+// SiteHTTP is the plaintext entry of a site. Sites apply on every public entry
+// port; the v3.2 per-entry `ports` restriction was removed and is cleared on
+// startup by Store.ClearLegacySitePorts.
 type SiteHTTP struct {
 	Upstream string     `json:"upstream"`
-	Ports    []int      `json:"ports,omitempty"`
 	Paths    []SitePath `json:"paths,omitempty"`
 	// Backend selects the outbound protocol to the intranet: "" / "plain"
 	// (default) forwards plaintext, "tls" re-encrypts at the edge.
@@ -66,11 +67,11 @@ func (h *SiteHTTPS) EffectiveBackend() string {
 	return strings.ToLower(strings.TrimSpace(h.Backend))
 }
 
-// SiteHTTPS is the TLS entry of a site.
+// SiteHTTPS is the TLS entry of a site. Like SiteHTTP it applies on every
+// public entry port; the legacy `ports` restriction is no longer stored.
 type SiteHTTPS struct {
 	Upstream string     `json:"upstream"`
 	Backend  string     `json:"backend"`
-	Ports    []int      `json:"ports,omitempty"`
 	Paths    []SitePath `json:"paths,omitempty"`
 }
 

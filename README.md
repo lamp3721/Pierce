@@ -36,8 +36,8 @@
 v3 只有两类隧道（`kind`），不再选「边缘模式」——边缘行为由「公网入口协议 × 内网协议」推导：
 
 - **域名站点 `kind=site`**：一条记录同时管 80 与 443，按域名（SNI / Host）路由。两个入口块都可选：
-  - `http` 块 = **明文入口**：`upstream` 指内网目标；`backend=plain`（默认）原样转发 / 有 `paths[]` 时 L7 解析；`backend=tls` 则在边缘重新发起 TLS（`tls_verify` 默认校验、`tls_sni` 可覆盖）。`ports` 从 `public_listen` 里选，空 = 全部入口端口。
-  - `https` 块 = **TLS 入口**：`backend=plain` 用该域名的托管证书在边缘终止后转明文；`backend=tls` 直接 SNI 直通，证书留在内网。`ports` 从 `public_listen` 里选，空 = 全部入口端口。
+  - `http` 块 = **明文入口**：`upstream` 指内网目标；`backend=plain`（默认）原样转发 / 有 `paths[]` 时 L7 解析；`backend=tls` 则在边缘重新发起 TLS（`tls_verify` 默认校验、`tls_sni` 可覆盖）。站点在所有 `public_listen` 端口生效，没有按端口过滤（`ports` 已移除）。
+  - `https` 块 = **TLS 入口**：`backend=plain` 用该域名的托管证书在边缘终止后转明文；`backend=tls` 直接 SNI 直通，证书留在内网。同样在所有入口端口生效。
   - 该域名只有 `http` 块时，TLS 流量仍可用托管证书（没有则 `default_cert`）终止后按 `Host` 落到 `http` 块（v3.0 行为）。
 - **端口映射 `kind=port`**：独占 `bind_port`，accept 即搬字节（不嗅探、不解析、不路由）；`proto=tcp|udp`，`upstream` 是内网拨号目标（`host:port` 或 `unix:/path`）。
 

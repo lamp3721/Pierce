@@ -37,7 +37,6 @@ type TunnelPathDTO struct {
 // SiteHTTPDTO is a site's plaintext entry.
 type SiteHTTPDTO struct {
 	Upstream string          `json:"upstream"`
-	Ports    []int           `json:"ports,omitempty"`
 	Paths    []TunnelPathDTO `json:"paths,omitempty"`
 	// Backend is the outbound protocol: plain (default) or tls.
 	Backend   string `json:"backend"`
@@ -49,7 +48,6 @@ type SiteHTTPDTO struct {
 type SiteHTTPSDTO struct {
 	Upstream string          `json:"upstream"`
 	Backend  string          `json:"backend"`
-	Ports    []int           `json:"ports,omitempty"`
 	Paths    []TunnelPathDTO `json:"paths,omitempty"`
 }
 
@@ -221,7 +219,6 @@ func (s *Server) tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelSta
 		verify := t.HTTP.VerifyOutboundTLS()
 		h := &SiteHTTPDTO{
 			Upstream:  t.HTTP.Upstream,
-			Ports:     copyInts(t.HTTP.Ports),
 			Backend:   t.HTTP.EffectiveBackend(),
 			TLSVerify: &verify,
 			TLSSNI:    t.HTTP.TLSSNI,
@@ -235,7 +232,6 @@ func (s *Server) tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelSta
 		h := &SiteHTTPSDTO{
 			Upstream: t.HTTPS.Upstream,
 			Backend:  t.HTTPS.EffectiveBackend(),
-			Ports:    copyInts(t.HTTPS.Ports),
 		}
 		for _, p := range t.HTTPS.Paths {
 			h.Paths = append(h.Paths, TunnelPathDTO{Prefix: p.Prefix, Upstream: p.Upstream})
@@ -310,15 +306,6 @@ func (s *Server) missingCertDomain(t store.Tunnel) string {
 		return host
 	}
 	return ""
-}
-
-func copyInts(in []int) []int {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]int, len(in))
-	copy(out, in)
-	return out
 }
 
 // effectiveProto reports the tunnel's transport protocol. Only kind=port is

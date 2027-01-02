@@ -106,6 +106,16 @@ func run() error {
 		logger.Info(m.Message)
 	}
 
+	// v3.2 removed-port cleanup (spec-v3 §2.1): sites now apply on every public
+	// entry port, so any stored `http.ports`/`https.ports` list is dropped. This
+	// matters for sites created before the entry port last changed: a stale list
+	// no longer matches and would 404 with no way to fix it in the console.
+	if n, err := st.ClearLegacySitePorts(); err != nil {
+		return fmt.Errorf("clear legacy site ports: %w", err)
+	} else if n > 0 {
+		logger.Info("cleared legacy site ports", "count", n)
+	}
+
 	created, err := st.EnsureAdmin(cfg.AdminUser, cfg.AdminPassword)
 	if err != nil {
 		return err

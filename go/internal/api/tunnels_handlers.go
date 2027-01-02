@@ -18,6 +18,8 @@ type tunnelPathInput struct {
 
 // tunnelHTTPInput is a site's plaintext entry (spec-v3 §2.1). Backend selects
 // the outbound protocol: plain (default) or tls (re-encrypt at the edge).
+// Ports is the removed v3.2 field: it is only decoded so the handler can reject
+// it with a clear error instead of silently ignoring a caller's intent.
 type tunnelHTTPInput struct {
 	Upstream  string            `json:"upstream"`
 	Ports     []int             `json:"ports"`
@@ -29,7 +31,7 @@ type tunnelHTTPInput struct {
 
 // tunnelHTTPSInput is a site's TLS entry (spec-v3 §2.1). tls_verify/tls_sni are
 // accepted as fields only so the handler can reject them: passthrough never
-// opens a new TLS connection.
+// opens a new TLS connection. Ports is the removed v3.2 field (rejected).
 type tunnelHTTPSInput struct {
 	Upstream  string            `json:"upstream"`
 	Backend   string            `json:"backend"`
@@ -64,6 +66,15 @@ type tunnelInput struct {
 }
 
 const v2ShapeMessage = "v2 隧道格式（mode/local/path_prefix）已移除；POST/PUT /api/tunnels 只接受 docs/spec-v3.md 的 kind=site|port 结构"
+
+const portsRemovedMessage = "http.ports / https.ports 已移除：站点现在一律在所有公网入口端口生效，无需也无法按端口过滤"
+
+// hasRemovedPorts reports whether the body still selects entry ports. A `ports`
+// key with an empty/null list is accepted (treated as absent); a non-empty list
+// is rejected so callers are not misled into thinking it still filters.
+func (in *tunnelInput) hasRemovedPorts() bool {
+	return (in.HTTP != nil && len(in.HTTP.Ports) > 0) || (in.HTTPS != nil && len(in.HTTPS.Ports) > 0)
+}
 
 // normalize converts the request body into the v3 storage model.
 func (in *tunnelInput) normalize() (store.Tunnel, error) {
@@ -207,10 +218,6 @@ func normalizeHTTPBlock(in *tunnelHTTPInput) (*store.SiteHTTP, error) {
 	if upstream == "" {
 		return nil, errors.New("http.upstream is required")
 	}
-	ports, err := normalizePorts(in.Ports)
-	if err != nil {
-		return nil, fmt.Errorf("http.ports: %w", err)
-	}
 	paths, err := normalizeSitePaths("http.paths", in.Paths)
 	if err != nil {
 		return nil, err
@@ -227,7 +234,7 @@ func normalizeHTTPBlock(in *tunnelHTTPInput) (*store.SiteHTTP, error) {
 		if in.TLSVerify != nil && !*in.TLSVerify {
 			return nil, errors.New("http.tls_verify=false is only valid with http.backend=tls")
 		}
-		return &store.SiteHTTP{Upstream: upstream, Ports: ports, Paths: paths, Backend: backend}, nil
+		return &store.SiteHTTP{Upstream: upstream, Paths: paths, Backend: backend}, nil
 	case store.HTTPSBackendTLS:
 	default:
 		return nil, errors.New(`http.backend must be "tls" or "plain"`)
@@ -241,7 +248,7 @@ func normalizeHTTPBlock(in *tunnelHTTPInput) (*store.SiteHTTP, error) {
 		verify = *in.TLSVerify
 	}
 	return &store.SiteHTTP{
-		Upstream: upstream, Ports: ports, Paths: paths,
+		Upstream: upstream, Paths: paths,
 		Backend: backend, TLSVerify: &verify, TLSSNI: sni,
 	}, nil
 }
@@ -262,15 +269,11 @@ func normalizeHTTPSBlock(in *tunnelHTTPSInput) (*store.SiteHTTPS, error) {
 	default:
 		return nil, errors.New(`https.backend must be "tls" or "plain"`)
 	}
-	ports, err := normalizePorts(in.Ports)
-	if err != nil {
-		return nil, fmt.Errorf("https.ports: %w", err)
-	}
 	paths, err := normalizeSitePaths("https.paths", in.Paths)
 	if err != nil {
 		return nil, err
 	}
-	return &store.SiteHTTPS{Upstream: upstream, Backend: backend, Ports: ports, Paths: paths}, nil
+	return &store.SiteHTTPS{Upstream: upstream, Backend: backend, Paths: paths}, nil
 }
 
 func validTLSHostname(host string) bool {
@@ -294,25 +297,6 @@ func validTLSHostname(host string) bool {
 	return true
 }
 
-func normalizePorts(in []int) ([]int, error) {
-	if len(in) == 0 {
-		return nil, nil
-	}
-	out := make([]int, 0, len(in))
-	seen := make(map[int]struct{}, len(in))
-	for _, p := range in {
-		if p < 1 || p > 65535 {
-			return nil, fmt.Errorf("port %d must be between 1 and 65535", p)
-		}
-		if _, ok := seen[p]; ok {
-			continue
-		}
-		seen[p] = struct{}{}
-		out = append(out, p)
-	}
-	return out, nil
-}
-
 func (s *Server) handleListTunnels(w http.ResponseWriter, _ *http.Request) {
 	tunnels, err := s.store.ListTunnels()
 	if err != nil {
@@ -334,6 +318,10 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 	var in tunnelInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	if in.hasRemovedPorts() {
+		writeError(w, http.StatusBadRequest, "ports_removed", portsRemovedMessage)
 		return
 	}
 	f, err := in.normalize()
@@ -404,6 +392,10 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 	var in tunnelInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	if in.hasRemovedPorts() {
+		writeError(w, http.StatusBadRequest, "ports_removed", portsRemovedMessage)
 		return
 	}
 	f, err := in.normalize()

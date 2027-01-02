@@ -24,9 +24,6 @@ pub struct RouteEntry {
     /// L7 split (`side=http`, or `side=https backend=plain`); ignored on the
     /// TLS passthrough path.
     pub paths: Vec<PathCfg>,
-    /// Public entry ports this line serves; empty = every entry port of the
-    /// side (spec v3 §8.1).
-    pub ports: Vec<u16>,
     /// `side=http backend=tls`: SNI override for the upstream TLS handshake.
     pub tls_sni: Option<String>,
     /// `side=http backend=tls`: verify the upstream certificate (default true).
@@ -56,12 +53,6 @@ impl RouteEntry {
     /// Does this line split by path (L7)?
     pub fn has_paths(&self) -> bool {
         !self.paths.is_empty()
-    }
-
-    /// Is this line active on the public entry port the connection arrived on?
-    /// An empty `ports` list means every entry port of the side.
-    pub fn serves_port(&self, port: u16) -> bool {
-        self.ports.is_empty() || self.ports.contains(&port)
     }
 
     /// Selected upstream and its precomputed reuse key for `path`.
@@ -180,7 +171,6 @@ impl RouteTable {
                 local: t.local.clone(),
                 reuse_key: Arc::from(format!("{}\u{0}{}", t.name, t.local)),
                 paths,
-                ports: t.ports.clone(),
                 tls_sni: t
                     .tls_sni
                     .as_deref()
@@ -235,7 +225,6 @@ impl RouteTable {
                 local: t.local.clone(),
                 reuse_key: Arc::from(format!("{}\u{0}{}", t.name, t.local)),
                 paths,
-                ports: t.ports.clone(),
                 tls_sni: t
                     .tls_sni
                     .as_deref()
@@ -280,17 +269,12 @@ impl RouteTable {
         None
     }
 
-    /// Plaintext (`Host`) routing: only the `side=http` line, and only when it
-    /// serves the entry port the connection arrived on (`port`).
+    /// Plaintext (`Host`) routing: only the `side=http` line.
     ///
-    /// The host having only an `https` line, no line, or an `http` line bound
-    /// to other ports yields `None` (404): a plaintext request is never handed
-    /// to a TLS-only site or to a site that does not serve this port.
-    pub fn lookup_plain(&self, host: &str, path: &str, port: u16) -> Option<PlainRoute> {
+    /// A host having only an `https` line or no line yields `None` (404): a
+    /// plaintext request is never handed to a TLS-only site.
+    pub fn lookup_plain(&self, host: &str, path: &str) -> Option<PlainRoute> {
         let entry = self.site_for(host)?.http.clone()?;
-        if !entry.serves_port(port) {
-            return None;
-        }
         // A path that matches no path entry is a 404 (never fall back to the
         // entry's default local); the same rule `handle_http` applies.
         if entry.has_paths() && entry.upstream_for(path).is_none() {
@@ -299,18 +283,9 @@ impl RouteTable {
         Some(PlainRoute { entry })
     }
 
-    /// TLS (`SNI`) routing: only the `side=https` line, and only when it serves
-    /// the entry port the connection arrived on (`port`).
-    ///
-    /// A line bound to other ports is treated as "this host has no site on this
-    /// port" (`None`): the caller falls back to `default_cert` / disconnect.
-    pub fn lookup_tls(&self, host: &str, port: u16) -> Option<RouteEntry> {
-        let entry = self.site_for(host)?.https.clone()?;
-        if entry.serves_port(port) {
-            Some(entry)
-        } else {
-            None
-        }
+    /// TLS (`SNI`) routing: only the `side=https` line.
+    pub fn lookup_tls(&self, host: &str) -> Option<RouteEntry> {
+        self.site_for(host)?.https.clone()
     }
 
     /// Does any site claim this host (either side)?
@@ -390,11 +365,11 @@ mod tests {
             https_tls("raw#https", &["app.example.com"], "127.0.0.1:443"),
         ]);
         // Plaintext only ever takes the http side ...
-        let plain = table.lookup_plain("app.example.com", "/", 80).unwrap();
+        let plain = table.lookup_plain("app.example.com", "/").unwrap();
         assert_eq!(plain.entry.tunnel, "web");
         assert_eq!(plain.entry.upstream_for("/").unwrap(), "127.0.0.1:80");
         // ... and TLS only the https side.
-        let tls = table.lookup_tls("app.example.com", 443).unwrap();
+        let tls = table.lookup_tls("app.example.com").unwrap();
         assert_eq!(tls.tunnel, "raw#https");
         assert!(tls.backend_tls());
     }
@@ -402,14 +377,14 @@ mod tests {
     #[test]
     fn https_only_site_returns_404_for_plaintext() {
         let table = RouteTable::build(&[https_tls("raw", &["r.example.com"], "127.0.0.1:443")]);
-        assert!(table.lookup_plain("r.example.com", "/", 80).is_none());
-        assert!(table.lookup_tls("r.example.com", 443).is_some());
+        assert!(table.lookup_plain("r.example.com", "/").is_none());
+        assert!(table.lookup_tls("r.example.com").is_some());
     }
 
     #[test]
     fn http_only_site_has_no_tls_route() {
         let table = RouteTable::build(&[http("web", &["w.example.com"], "127.0.0.1:80")]);
-        assert!(table.lookup_tls("w.example.com", 443).is_none());
+        assert!(table.lookup_tls("w.example.com").is_none());
     }
 
     #[test]
@@ -424,7 +399,7 @@ mod tests {
         )]);
         assert_eq!(
             table
-                .lookup_plain("app.example.com", "/x", 80)
+                .lookup_plain("app.example.com", "/x")
                 .unwrap()
                 .entry
                 .upstream_for("/x")
@@ -433,7 +408,7 @@ mod tests {
         );
         assert_eq!(
             table
-                .lookup_plain("app.example.com", "/api/v1", 80)
+                .lookup_plain("app.example.com", "/api/v1")
                 .unwrap()
                 .entry
                 .upstream_for("/api/v1")
@@ -443,7 +418,7 @@ mod tests {
         // `/apifoo` is not inside `/api` (segment boundary).
         assert_eq!(
             table
-                .lookup_plain("app.example.com", "/apifoo", 80)
+                .lookup_plain("app.example.com", "/apifoo")
                 .unwrap()
                 .entry
                 .upstream_for("/apifoo")
@@ -462,9 +437,7 @@ mod tests {
             "127.0.0.1:80",
             &[("/api", "127.0.0.1:8080")],
         )]);
-        assert!(table
-            .lookup_plain("app.example.com", "/other", 80)
-            .is_none());
+        assert!(table.lookup_plain("app.example.com", "/other").is_none());
     }
 
     #[test]
@@ -475,7 +448,7 @@ mod tests {
         ]);
         assert_eq!(
             table
-                .lookup_plain("x.example.com", "/", 80)
+                .lookup_plain("x.example.com", "/")
                 .unwrap()
                 .entry
                 .tunnel,
@@ -483,13 +456,13 @@ mod tests {
         );
         assert_eq!(
             table
-                .lookup_plain("y.example.com", "/", 80)
+                .lookup_plain("y.example.com", "/")
                 .unwrap()
                 .entry
                 .tunnel,
             "wide"
         );
-        assert!(table.lookup_plain("a.b.example.com", "/", 80).is_none());
+        assert!(table.lookup_plain("a.b.example.com", "/").is_none());
     }
 
     #[test]
@@ -498,62 +471,26 @@ mod tests {
             https_plain("term#https", &["app.example.com"], "127.0.0.1:80"),
             https_tls("raw#https", &["app.example.com"], "127.0.0.1:443"),
         ]);
-        assert!(table
-            .lookup_tls("app.example.com", 443)
-            .unwrap()
-            .backend_tls());
+        assert!(table.lookup_tls("app.example.com").unwrap().backend_tls());
     }
 
     #[test]
-    fn tls_line_serves_only_its_ports() {
-        let mut tls = https_tls("raw#https", &["r.example.com"], "127.0.0.1:443");
-        tls.ports = vec![443];
-        let table = RouteTable::build(&[tls]);
-        // On 443 the line matches.
-        assert_eq!(
-            table.lookup_tls("r.example.com", 443).unwrap().tunnel,
-            "raw#https"
-        );
-        // On another TLS entry port (8443) the host has no site there.
-        assert!(table.lookup_tls("r.example.com", 8443).is_none());
-    }
-
-    #[test]
-    fn tls_line_with_empty_ports_serves_every_entry_port() {
-        let table =
-            RouteTable::build(&[https_plain("web#https", &["r.example.com"], "127.0.0.1:80")]);
-        for port in [443, 8443, 9443] {
-            assert!(
-                table.lookup_tls("r.example.com", port).is_some(),
-                "empty ports must match port {port}"
-            );
-        }
-    }
-
-    #[test]
-    fn plaintext_line_serves_only_its_ports() {
+    fn site_matches_on_every_public_entry_port_ignoring_ports() {
+        // `ports` is no longer part of line routing: a site configured with a
+        // subset of ports is still reachable on every bound public entry port.
         let mut web = http("web", &["app.example.com"], "127.0.0.1:80");
         web.ports = vec![80];
-        let table = RouteTable::build(&[web]);
-        assert_eq!(
-            table
-                .lookup_plain("app.example.com", "/", 80)
-                .unwrap()
-                .entry
-                .tunnel,
-            "web"
-        );
-        // On 8080 the host has no plaintext site -> 404.
-        assert!(table.lookup_plain("app.example.com", "/", 8080).is_none());
-    }
-
-    #[test]
-    fn plaintext_line_with_empty_ports_serves_every_entry_port() {
-        let table = RouteTable::build(&[http("web", &["app.example.com"], "127.0.0.1:80")]);
-        for port in [80, 8080, 8888] {
+        let mut tls = https_tls("web#https", &["app.example.com"], "127.0.0.1:443");
+        tls.ports = vec![443];
+        let table = RouteTable::build(&[web, tls]);
+        for port in [80, 443, 8080, 8443, 9443] {
             assert!(
-                table.lookup_plain("app.example.com", "/", port).is_some(),
-                "empty ports must match port {port}"
+                table.lookup_plain("app.example.com", "/").is_some(),
+                "plaintext must match on entry port {port}"
+            );
+            assert!(
+                table.lookup_tls("app.example.com").is_some(),
+                "TLS must match on entry port {port}"
             );
         }
     }
@@ -569,7 +506,7 @@ mod tests {
         // Plaintext still works.
         assert_eq!(
             table
-                .lookup_plain("nas.example.com", "/", 80)
+                .lookup_plain("nas.example.com", "/")
                 .unwrap()
                 .entry
                 .tunnel,
@@ -577,13 +514,10 @@ mod tests {
         );
         // TLS sees a marker and must fail closed (never fall back to Host).
         let marker = table
-            .lookup_tls("nas.example.com", 443)
+            .lookup_tls("nas.example.com")
             .expect("declared https side must be visible to TLS routing");
         assert!(marker.tls_unavailable);
         assert_eq!(marker.tunnel, "nas#https");
-        // The marker respects `ports`; on another TLS entry port the host is
-        // simply not declared there.
-        assert!(table.lookup_tls("nas.example.com", 8443).is_none());
     }
 
     #[test]
@@ -592,7 +526,7 @@ mod tests {
         let mut unavailable = https_plain("nas#https", &["nas.example.com"], "127.0.0.1:80");
         unavailable.ports = vec![443];
         let table = RouteTable::build_full(&[routable], &[unavailable]);
-        let entry = table.lookup_tls("nas.example.com", 443).unwrap();
+        let entry = table.lookup_tls("nas.example.com").unwrap();
         assert!(!entry.tls_unavailable);
         assert!(entry.backend_tls());
         assert_eq!(entry.tunnel, "raw#https");
@@ -605,7 +539,7 @@ mod tests {
         let mut port = http("p", &["p.example.com"], "127.0.0.1:80");
         port.kind = Some(crate::config::TunnelKind::Port);
         let table = RouteTable::build(&[disabled, port]);
-        assert!(table.lookup_plain("off.example.com", "/", 80).is_none());
+        assert!(table.lookup_plain("off.example.com", "/").is_none());
         assert!(!table.has_host("p.example.com"));
     }
 }
