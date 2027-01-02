@@ -1,0 +1,117 @@
+{
+  "schema": 1,
+  "environment": {
+    "generated_at": "2027-01-02T16:21:12Z",
+    "date": "2027-01-03",
+    "cores": 12,
+    "kernel": "6.12.107+deb13-amd64",
+    "pipe_max_size": 1048576,
+    "pipe_capacity_default": 65536,
+    "pipe_set_ok": true,
+    "pipe_set_error": "",
+    "pipe_bytes": 1048576,
+    "splice_enabled": true,
+    "pool_target": 64,
+    "pool_max": 512,
+    "latency_seconds": 3,
+    "large_response_bytes": 1073741824,
+    "concurrency": [
+      1,
+      8,
+      32,
+      200
+    ]
+  },
+  "build": {
+    "server_sha256": "f3c5b3cd6b20a070",
+    "client_sha256": "ea378d62f0b20405"
+  },
+  "pipe_probe": {
+    "pipe_max_size": 1048576,
+    "pipe_capacity_default": 65536,
+    "pipe_set_ok": true,
+    "pipe_set_error": ""
+  },
+  "results": [
+    {
+      "name": "udp_direct_lat",
+      "path": "direct",
+      "kind": "udp",
+      "splice_enabled": true,
+      "pipe_bytes": 1048576,
+      "packets": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "p50_ms": 0.015,
+      "p99_ms": 0.032,
+      "qps": 58936.3,
+      "mb_s": 15.088,
+      "server_cpu_pct": 0.0,
+      "client_cpu_pct": 0.0,
+      "elapsed_s": 0.017,
+      "server_syscalls_per_packet": 0.0
+    },
+    {
+      "name": "udp_direct_tput",
+      "path": "direct",
+      "kind": "udp",
+      "splice_enabled": true,
+      "pipe_bytes": 1048576,
+      "packets": 8000,
+      "ok": 8000,
+      "errors": 0,
+      "window": 32,
+      "qps": 157277.6,
+      "mb_s": 161.052,
+      "server_cpu_pct": 0.0,
+      "client_cpu_pct": 0.0,
+      "elapsed_s": 0.051,
+      "server_syscalls_per_packet": 0.0
+    },
+    {
+      "name": "udp_portmap_lat",
+      "path": "kind_port_udp",
+      "kind": "udp",
+      "splice_enabled": true,
+      "pipe_bytes": 1048576,
+      "packets": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "p50_ms": 0.063,
+      "p99_ms": 0.116,
+      "qps": 15436.9,
+      "mb_s": 3.952,
+      "server_cpu_pct": 30.8,
+      "client_cpu_pct": 15.4,
+      "elapsed_s": 0.065,
+      "server_syscalls_per_packet": 8.06
+    },
+    {
+      "name": "udp_portmap_tput",
+      "path": "kind_port_udp",
+      "kind": "udp",
+      "splice_enabled": true,
+      "pipe_bytes": 1048576,
+      "packets": 8000,
+      "ok": 8000,
+      "errors": 0,
+      "window": 32,
+      "qps": 57798.3,
+      "mb_s": 59.186,
+      "server_cpu_pct": 122.8,
+      "client_cpu_pct": 137.2,
+      "elapsed_s": 0.138,
+      "server_syscalls_per_packet": 6.04
+    }
+  ],
+  "notes": [
+    "UDP-only re-run (BENCH_ONLY=udp) after the full-duplex UDP_DATAGRAM_BIN redesign (v5.4.0): per-peer connected sockets + decoupled reply readers, binary frames. Compare against the udp rows in bench-v4.json (same container, splice state differs but UDP does not use splice).",
+    "gbps is GB/s (10^9 bytes/s); gbit_s = gbps * 8.",
+    "server_syscalls_per_req counts read+write syscalls (syscr+syscw in /proc/<pid>/io); it is a magnitude, not every syscall.",
+    "CPU% uses utime+stime ticks over the run window; one fully busy core is 100%.",
+    "v4 has no TLS termination: L7 is HTTP/1.1 only. h2 rows are end-to-end through domain tls_upstream, not L7 h2.",
+    "UDP rows are stop-and-wait latency and 32-datagram window throughput against a local UDP echo backend.",
+    "conn rows are fresh TCP connect -> HTTP request -> first response byte, with server syscalls per connection from the profiler.",
+    "Direct rows are the no-proxy baselines."
+  ]
+}

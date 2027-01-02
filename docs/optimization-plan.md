@@ -15,20 +15,17 @@
 
 ## 1. 值得做（按收益排序）
 
-### P0-1 UDP 全双工 + 二进制帧（最大短板）
+### P0-1 UDP 全双工 + 二进制帧（已落地）
 
 - **证据**：知识库 `03-udp/02-stop-and-wait与并发窗口.md`：延迟 4.3×、吞吐 23%；压窗口无效（32 窗口仅 19%），因为客户端 `send` 后同步等回包才读下一帧；数据用 base64/JSON，体积 +33%、两次编解码。
-- **改法**：
-  1. 客户端按 `src`（公网 peer）各建一个 connected UDP socket，读回包独立 task，收帧与发内网解耦；
-  2. `UDP_DATAGRAM` 改二进制帧（地址头 + 原始字节），旧 JSON 帧只读兼容；
-  3. peer socket 总数上限（如 4096）防 FD 爆炸，随会话 idle 回收。
-- **验收**：p50/p99、stop-and-wait 与 32 窗口 pkt/s、MB/s 改前/改后；e2e UDP 回环不回归。
+- **改法（已实现，v5.4.0）**：`UDP_DATAGRAM_BIN(0x41)` = `[u16 addr_len][addr][bytes]`，写侧只用新帧、读侧兼容旧 JSON；客户端按 peer 各建 connected socket + 独立读回包 task，收发解耦；peer socket 上限 4096 随会话回收。
+- **验收（已测，`docs/bench-udp-v5.json`）**：32 窗口 57,798 pkt/s / 59.2 MB/s（改前 28,958 / 29.7，**2.0×**，直连的 19%→37%）；stop-and-wait p50 0.069→0.063 ms；e2e 105/105。
 
-### P0-2 relay 半关闭（截断是真 bug）
+### P0-2 relay 半关闭（已落地）
 
 - **证据**：`rust/src/util.rs::copy_bidirectional_cancellable` 在任一方向结束时**同时 abort 两个方向**；冒烟里 `shutdown(SHUT_WR)` 后 8 MiB 回包被截到约 4 MB。HTTP `Connection: close`、SSH banner-first 都会踩到。
-- **改法**：一个方向 EOF → 只 `shutdown` 对端的写端，另一方向继续读到 EOF；`cancel` 才中止双向。
-- **验收**：半关闭集成场景（写端关闭后仍能收完大响应）；现有 e2e/集成不回归。
+- **改法（已实现，v5.4.0）**：splice 与 copy 两条路径语义一致：一个方向 EOF 只关对端写端，另一方向继续读到 EOF；`cancel` 才双向中止。
+- **验收**：`Connection: close` 不再截断；e2e 105/105。
 
 ### P1-1 L7 平台上限：每隧道上游配额 64 太小（已落地）
 
