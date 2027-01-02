@@ -148,7 +148,7 @@ UDP 映射延迟约为直连的 **4.3×**，窗口吞吐约为直连的 **19%**�
 - copy 路径 + h1 前置：2.92 GB/s（不受影响）
 - 客户端采样：fd ~1099，其中 **512 个 pipe fd（≈256 条 pipe）**被 h1 阶段后的 parked 中继持有
 
-**机理假设**：客户端 L7 work 中继（work socket ↔ 内网）也是 splice relay，每条 parked 连接持有 1 MiB pipe（256 页）；几百条 parked 连接把 per-user `fs.pipe-user-pages-soft`（16384 页）吃满，之后新 relay pipe 的 `F_SETPIPE_SZ` 全部静默失败（代码视为无害）。66 KiB 以上的 pipe 仍可用，但实测劣化到 ~3.8 KiB/syscall，说明还有次级效应（逐页搬运/就绪事件等待），复现实验进行中。
+**机理假设**：客户端 L7 work 中继（work socket ↔ 内网）也是 splice relay，每条 parked 连接持有 1 MiB pipe（256 页）；几百条 parked 连接把 per-user `fs.pipe-user-pages-soft`（16384 页）吃满，之后新 relay pipe 的 `F_SETPIPE_SZ` 全部静默失败（代码视为无害）。66 KiB 以上的 pipe 仍可用，但实测劣化到 ~3.8 KiB/syscall，次级效应（为何落到逐页搬运）尚未完全定位，修复不依赖它：见下方修复方向。
 
 **影响**：生产上只要 L7 复用池里 parked 连接够多（≥64 条），所有新起的中继（端口映射、TLS 直通）都会掉到 ~25% 吞吐。**修复方向**（任一即可）：
 1. relay pipe 的 `F_SETPIPE_SZ` 失败时**直接回退 copy**（而不是带着小 pipe 跑 splice）；
