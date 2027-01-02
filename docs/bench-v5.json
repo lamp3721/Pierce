@@ -467,6 +467,7 @@
     }
   ],
   "notes": [
+    "v5.4.1 full-suite rerun (splice auto, 1 MiB pipe). Standalone splice relays reach ~4.2-4.4 GB/s on the TCP port mapping (copy: 2.97; direct: ~4.4); see perf-v4.md §7 for the splice-after-L7 degradation found by this run and its bisect.",
     "gbps is GB/s (10^9 bytes/s); gbit_s = gbps * 8.",
     "server_syscalls_per_req counts read+write syscalls (syscr+syscw in /proc/<pid>/io); it is a magnitude, not every syscall.",
     "CPU% uses utime+stime ticks over the run window; one fully busy core is 100%.",

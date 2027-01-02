@@ -126,3 +126,31 @@ UDP 映射延迟约为直连的 **4.3×**，窗口吞吐约为直连的 **19%**�
 |---|---:|---:|---:|
 | stop-and-wait p50 | 0.069 ms | 0.063 ms | 0.015 ms |
 | 32 窗口吞吐 | 28,958 pkt/s / 29.7 MB/s（直连 19%） | **57,798 pkt/s / 59.2 MB/s（直连 37%）** | 153,138 / 156.8 |
+
+## 7. v5.4.1 全量基线（splice 开启）与发现的 splice 劣化
+
+环境同 §1，本机 1 MiB pipe（`splice_enabled=true`）。完整数据 `docs/bench-v5.json`。
+
+### 7.1 正常路径（单组隔离测量）
+
+| 场景 | copy（splice=off） | splice（auto/force） | 直连 | 结论 |
+|---|---:|---:|---:|---|
+| 端口映射 TCP 1 GiB | 2.97 GB/s | **4.24–4.37 GB/s** | 4.3–4.6 | splice **+42%**，≈98% 直连，待验证项关闭 |
+| TLS 直通 1 GiB | — | 1.455 GB/s | 1.43–1.47 | 与 v4 持平 |
+| L7 h1 / h2 / UDP / conn | 与 v4 基线一致 | 同 | — | 无回归 |
+
+### 7.2 回归：L7 负载之后的 splice 中继劣化（待修）
+
+**完整套件跑法**下，h1 组（3.3–4.7 万 qps 的 L7 压测）之后，随后的 splice 大流量中继劣化到 **1.0–1.2 GB/s**（copy 路径不受影响，仍 2.92）。二分定位：
+
+- tcp 单独跑：4.24–4.37 GB/s（正常）
+- h1 + tcp：1.07–1.09 GB/s（劣化复现）
+- copy 路径 + h1 前置：2.92 GB/s（不受影响）
+- 客户端采样：fd ~1099，其中 **512 个 pipe fd（≈256 条 pipe）**被 h1 阶段后的 parked 中继持有
+
+**机理假设**：客户端 L7 work 中继（work socket ↔ 内网）也是 splice relay，每条 parked 连接持有 1 MiB pipe（256 页）；几百条 parked 连接把 per-user `fs.pipe-user-pages-soft`（16384 页）吃满，之后新 relay pipe 的 `F_SETPIPE_SZ` 全部静默失败（代码视为无害）。66 KiB 以上的 pipe 仍可用，但实测劣化到 ~3.8 KiB/syscall，说明还有次级效应（逐页搬运/就绪事件等待），复现实验进行中。
+
+**影响**：生产上只要 L7 复用池里 parked 连接够多（≥64 条），所有新起的中继（端口映射、TLS 直通）都会掉到 ~25% 吞吐。**修复方向**（任一即可）：
+1. relay pipe 的 `F_SETPIPE_SZ` 失败时**直接回退 copy**（而不是带着小 pipe 跑 splice）；
+2. parked/idle 的中继**释放 pipe**（读回数据或迁移到 copy），只在活跃中继持有大 pipe；
+3. 全局限制同时持有的大 pipe 数量（如 32 条），超出用 copy。
