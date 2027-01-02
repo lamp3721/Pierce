@@ -741,6 +741,10 @@ async fn container_zip_upload_requires_force_and_reports_status() {
             "--webui-listen",
             &format!("127.0.0.1:{webui_port}"),
         ])
+        // This drill exercises the container path; CI runners are not in a
+        // container, so force the deployment kind instead of relying on
+        // /.dockerenv.
+        .env("PIERCE_DEPLOY", "container")
         .env("PIERCE_SUPERVISED", "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
