@@ -8,8 +8,8 @@
 
 ## 特性
 
-- **三类入口，各管一件事**：`tunnel_listen`（默认 `0.0.0.0:5000`）只给 Pierce 客户端接入；`public_http_listen`（默认 `0.0.0.0:80`，明文组）与 `public_https_listen`（默认 `0.0.0.0:443`，TLS 组）只给浏览器/公网访问，按 Host/SNI 把请求转发到对应站点。两组都可以留空 `[]`（纯隧道服务器）。
-- **两类隧道**：**域名站点**（`kind=site`，一条记录同时管明文与 TLS 两个入口块）+ **端口映射**（`kind=port`）。入口不再是写死的 80/443：每块从对应的入口组里选端口；出站协议也由块里的 `backend` 决定——明文原样转发、`backend=tls` 重新加密到内网、TLS 入口 `plain` 终止 / `tls` 直通，正好是「入口是否加密 × 内网是否加密」的 2×2。
+- **两类入口，各管一件事**：`tunnel_listen`（默认 `0.0.0.0:5000`）只给 Pierce 客户端接入；`public_listen`（默认 `0.0.0.0:80` 与 `0.0.0.0:443`）只给浏览器/公网访问，每个端口同时接 HTTP 与 HTTPS（按连接首字节嗅探），再按 Host/SNI 把请求转发到对应站点。`public_listen` 可以留空 `[]`（纯隧道服务器）。
+- **两类隧道**：**域名站点**（`kind=site`，一条记录同时管明文与 TLS 两个入口块）+ **端口映射**（`kind=port`）。入口不再是写死的 80/443：每块从 `public_listen` 里选端口；出站协议由块里的 `backend` 决定——明文原样转发、`backend=tls` 重新加密到内网、TLS 入口 `plain` 终止 / `tls` 直通，正好是「入口是否加密 × 内网是否加密」的 2×2。
 - **连接池零握手**：客户端启动即建满 `pool_target`(32) 条 work 连接；单隧道客户端是**绑定直连**（预拨内网，网关零帧 `splice` 直通），多隧道是**乐观 ATTACH**（不等确认就转发首包）。新连接 0 额外 RTT。
 - **网页快**：直通路径双向 `splice(2)` 零拷贝、`TCP_NODELAY`/`TCP_QUICKACK`/`SO_REUSEPORT`/backlog ≥ 4096、TLS 1.3 会话复用、响应流式不整包缓冲；站点配了 `http.paths` 做 L7 时有按隧道的 keep-alive 复用池（下个请求不重拨内网）。
 - **管理面**：JWT 登录 + 改密码、客户端 / 隧道 / 证书 / **设置**（`GET/PUT /api/settings`）、SSE 2s 实时流量；**配置的唯一入口是控制台**，保存即写 SQLite 并 `apply` 热生效（不重启、不断在途连接）。
@@ -36,8 +36,9 @@
 v3 只有两类隧道（`kind`），不再选「边缘模式」——边缘行为由「公网入口协议 × 内网协议」推导：
 
 - **域名站点 `kind=site`**：一条记录同时管 80 与 443，按域名（SNI / Host）路由。两个入口块都可选：
-  - `http` 块 = **明文入口**：`upstream` 指内网目标；`backend=plain`（默认）原样转发 / 有 `paths[]` 时 L7 解析；`backend=tls` 则在边缘重新发起 TLS（`tls_verify` 默认校验、`tls_sni` 可覆盖）。`ports` 从 `public_http_listen` 里选。
-  - `https` 块 = **TLS 入口**：`backend=plain` 用该域名的托管证书在边缘终止后转明文；`backend=tls` 直接 SNI 直通，证书留在内网。`ports` 从 `public_https_listen` 里选。
+  - `http` 块 = **明文入口**：`upstream` 指内网目标；`backend=plain`（默认）原样转发 / 有 `paths[]` 时 L7 解析；`backend=tls` 则在边缘重新发起 TLS（`tls_verify` 默认校验、`tls_sni` 可覆盖）。`ports` 从 `public_listen` 里选，空 = 全部入口端口。
+  - `https` 块 = **TLS 入口**：`backend=plain` 用该域名的托管证书在边缘终止后转明文；`backend=tls` 直接 SNI 直通，证书留在内网。`ports` 从 `public_listen` 里选，空 = 全部入口端口。
+  - 该域名只有 `http` 块时，TLS 流量仍可用托管证书（没有则 `default_cert`）终止后按 `Host` 落到 `http` 块（v3.0 行为）。
 - **端口映射 `kind=port`**：独占 `bind_port`，accept 即搬字节（不嗅探、不解析、不路由）；`proto=tcp|udp`，`upstream` 是内网拨号目标（`host:port` 或 `unix:/path`）。
 
 例：`nas.example.com` 一条站点同时搞定 80 与 443：
@@ -52,12 +53,12 @@ v3 只有两类隧道（`kind`），不再选「边缘模式」——边缘行�
 
 > **v3.0 是破坏性变更**：v2 的 `mode` / `local` / `path_prefix` 平铺字段不再接受（`POST/PUT /api/tunnels` 返回 400 并指向 `docs/spec-v3.md`）。已有数据库**启动时自动迁移**：`mode=https`/`http` → 站点（http + https/plain）、`mode=tcp` → 站点（https/tls）、`mode=port` → 端口映射；同域 `https` + `tcp` 两条会合并成一条站点，每条迁移都写日志（按 `settings.schema_version` 只跑一次）。
 
-### 域名分流入口开关（Ingress）
+### 公网入口（Ingress）
 
-- **`public_http_listen` / `public_https_listen`** 是两组公网入口：默认 `0.0.0.0:80`（明文组）与 `0.0.0.0:443`（TLS 组），按 Host/SNI 把请求转发到对应站点；端口可改可加。
+- **`public_listen`** 是唯一的公网入口列表：默认 `0.0.0.0:80` 与 `0.0.0.0:443`，按 Host/SNI 把请求转发到对应站点；每个端口同时接 HTTP 与 HTTPS（按首字节判定），端口可改可加。
 - 把某个地址从列表里删掉就停止监听（热生效）；整个列表留空 = 纯隧道服务器，80/443 可给端口映射。
-- 绑定是尽力而为：若 80/443 被其他服务占用，不会阻断其它配置，控制台概览会显示绑定失败原因（`ingress.http/https.error`）。
-- 入口端口（控制台 `listen` + `tunnel_listen` / 两个公网入口组的全部地址）保留，端口映射申请会返回 `400 port_reserved`。
+- 绑定是尽力而为：若 80/443 被其他服务占用，不会阻断其它配置，控制台概览会显示绑定失败原因（`server.entry[].error`）。
+- 入口端口（控制台 `listen` + `tunnel_listen` / `public_listen` 的全部地址）保留，端口映射申请会返回 `400 port_reserved`。
 
 ### 自动更新（v1.4 / v1.5）
 
@@ -163,7 +164,7 @@ docker build -f Dockerfile.client -t pierce-client:local .
 > Portainer 里没有 shell 的 `$PWD`，请把 `-v` 左边写成宿主机绝对路径（如 `/opt/pierce-server/data:/data`、`/opt/pierce-client:/etc/pierce`），或改用命名卷。
 
 服务端镜像里：`/usr/local/bin/pierce-server-init`（ENTRYPOINT，拉起并守护 `pierced`）、`/usr/local/bin/pierced`、`/usr/local/bin/pierce-server`、`/app/web`（控制台产物），配置 `/etc/pierce/pierced.toml`，数据卷 `/data`。
-端口：`80` + `443` 公网入口（`public_http_listen` / `public_https_listen`）/ `5000` 客户端接入（tunnel_listen）/ `8080` 控制台 / 客户端 `8081` 本地配置 WebUI；端口映射的独占端口按需再映射（如 `-p 2222:2222`）。
+端口：`80` + `443` 公网入口（`public_listen`）/ `5000` 客户端接入（tunnel_listen）/ `8080` 控制台 / 客户端 `8081` 本地配置 WebUI；端口映射的独占端口按需再映射（如 `-p 2222:2222`）。
 
 ### 二进制发布版（两个包）
 
@@ -213,10 +214,8 @@ web_dir         = "./web"
 admin_user      = "admin"           # 仅首次启动写入 SQLite（bcrypt）；改密码走 POST /api/auth/password
 admin_password  = "admin123"
 
-# 公网入口分两组（旧平铺 public_listen 仍兼容：:443→https，其它→http）
-[public]
-http  = ["0.0.0.0:80"]    # 明文入口
-https = ["0.0.0.0:443"]   # TLS 入口
+# 公网入口：同一端口 http/https 都接（按首字节判定）
+public_listen = ["0.0.0.0:80", "0.0.0.0:443"]
 
 # 更新配置（专用 [update] 表；旧平铺 update_* 键仍向后兼容，[update] 优先）
 [update]
@@ -232,8 +231,8 @@ insecure          = false
 
 > **发布包自包含，路径与 cwd 无关**：不传 `--config` 时配置写到 `<pierced 所在目录>/pierced.toml`；配置里的 `data_dir` / `web_dir` / `rust_bin` 相对路径都按**配置文件所在目录**解析（默认 `./data`、`./web`、`./pierce-server`），所以解压到任意目录、在里面或从任何 cwd 启动，配置/数据/web/数据面二进制都留在解压目录内。绝对路径原样使用；`rust_bin` 写了绝对路径但不存在时，只会去 `pierced` 同目录找同名文件（并 warn），找不到就启动失败并提示放同目录或改 `rust_bin`。
 
-> **配置的唯一入口是服务端控制台**：客户端本地只填「连哪个服务端 + 身份」（`server` / `client_id` / `token`）；连上之后隧道、连接池等全部在服务端控制台操作，通过 `CONFIG` 帧下发到客户端热生效并自动写回客户端本地的 `client.toml`——客户端连上之后就不用再管了。启动后打开 `http://127.0.0.1:8080`，在「**设置**」里改 `tunnel_listen` / `public_http_listen` / `public_https_listen` / `pool_target` / `pool_low` / `pool_max` / `http_idle_per_tunnel` / `port_range` / `heartbeat_sec`（`PUT /api/settings`，写 SQLite 后立刻 `apply` 热生效）；在「隧道 / 客户端 / 证书」页管理对应资源。
-> `pierced.toml` 里的同名运行字段（`tunnel_listen`、`public_http_listen`、`public_https_listen`、`pool_*` 等）只作为**首次启动的默认值**（settings 表为空时采用），不必手改；也可用 REST 等价操作：`GET/PUT /api/settings`、`POST /api/auth/password`。
+> **配置的唯一入口是服务端控制台**：客户端本地只填「连哪个服务端 + 身份」（`server` / `client_id` / `token`）；连上之后隧道、连接池等全部在服务端控制台操作，通过 `CONFIG` 帧下发到客户端热生效并自动写回客户端本地的 `client.toml`——客户端连上之后就不用再管了。启动后打开 `http://127.0.0.1:8080`，在「**设置**」里改 `tunnel_listen` / `public_listen` / `pool_target` / `pool_low` / `pool_max` / `http_idle_per_tunnel` / `port_range` / `heartbeat_sec`（`PUT /api/settings`，写 SQLite 后立刻 `apply` 热生效）；在「隧道 / 客户端 / 证书」页管理对应资源。
+> `pierced.toml` 里的同名运行字段（`tunnel_listen`、`public_listen`、`pool_*` 等）只作为**首次启动的默认值**（settings 表为空时采用），不必手改；也可用 REST 等价操作：`GET/PUT /api/settings`、`POST /api/auth/password`。
 
 `client.toml`（服务端 `CONFIG` 帧优先，这里只是兜底）：
 

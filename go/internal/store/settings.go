@@ -10,11 +10,9 @@ import (
 
 // Settings keys stored in the settings table.
 const (
-	SettingTunnelListen      = "tunnel_listen"
-	SettingPublicHTTPListen  = "public_http_listen"
-	SettingPublicHTTPSListen = "public_https_listen"
-	// SettingPublicListen is the legacy flat key; migrated once into the two
-	// typed groups and deleted.
+	SettingTunnelListen = "tunnel_listen"
+	// SettingPublicListen is the single browser/public entry list. Every entry
+	// accepts both HTTP and HTTPS (first-byte sniff), so there is no typed split.
 	SettingPublicListen      = "public_listen"
 	SettingPoolTarget        = "pool_target"
 	SettingPoolLow           = "pool_low"
@@ -22,6 +20,9 @@ const (
 	SettingHTTPIdlePerTunnel = "http_idle_per_tunnel"
 	SettingPortRange         = "port_range"
 	SettingHeartbeatSec      = "heartbeat_sec"
+	// v3.2 typed public keys; merged into SettingPublicListen once and deleted.
+	legacySettingPublicHTTPListen  = "public_http_listen"
+	legacySettingPublicHTTPSListen = "public_https_listen"
 	// Self-hosted update sources; all three fall back to the TOML defaults.
 	SettingUpdateDir     = "update_dir"
 	SettingUpdateBaseURL = "update_base_url"
@@ -46,8 +47,7 @@ const (
 // RuntimeSettings are the data-plane settings editable from the console.
 type RuntimeSettings struct {
 	TunnelListen      []string
-	PublicHTTPListen  []string
-	PublicHTTPSListen []string
+	PublicListen      []string
 	PoolTarget        int
 	PoolLow           int
 	PoolMax           int
@@ -185,6 +185,29 @@ func legacySettingKeys() []string {
 	}
 }
 
+// appendEntryUnique appends entry addresses that are not already present,
+// skipping blanks, so a migrated list is a de-duplicated union that preserves
+// first-seen order.
+func appendEntryUnique(dst []string, items []string) []string {
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		dup := false
+		for _, existing := range dst {
+			if existing == item {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			dst = append(dst, item)
+		}
+	}
+	return dst
+}
+
 // EffectiveSettings resolves runtime settings with SQLite settings overriding
 // the provided TOML defaults. Stored pre-2.1 entry keys are migrated into
 // tunnel_listen/public_listen once (idempotent) so existing deployments keep
@@ -196,53 +219,30 @@ func (s *Store) EffectiveSettings(defaults RuntimeSettings) (RuntimeSettings, er
 	}
 	out := defaults
 	_, hasTunnelKey := vals[SettingTunnelListen]
-	_, hasHTTPKey := vals[SettingPublicHTTPListen]
-	_, hasHTTPSKey := vals[SettingPublicHTTPSListen]
-	_, hasLegacyPublic := vals[SettingPublicListen]
+	_, hasPublicKey := vals[SettingPublicListen]
 	if hasTunnelKey {
 		out.TunnelListen = config.SplitEntryList(vals[SettingTunnelListen])
 	}
-	if hasHTTPKey {
-		out.PublicHTTPListen = config.SplitEntryList(vals[SettingPublicHTTPListen])
+	publicSet := false
+	if hasPublicKey {
+		out.PublicListen = config.SplitEntryList(vals[SettingPublicListen])
+		publicSet = true
 	}
-	if hasHTTPSKey {
-		out.PublicHTTPSListen = config.SplitEntryList(vals[SettingPublicHTTPSListen])
-	}
-	// Legacy flat public_listen: split once into the typed groups, persist the
-	// missing group(s), then drop the old key.
-	if hasLegacyPublic {
-		httpList, httpsList := config.SplitPublicAddresses(config.SplitEntryList(vals[SettingPublicListen]))
-		updates := map[string]string{}
-		if !hasHTTPKey {
-			out.PublicHTTPListen = httpList
-			updates[SettingPublicHTTPListen] = JoinEntryList(httpList)
-		}
-		if !hasHTTPSKey {
-			out.PublicHTTPSListen = httpsList
-			updates[SettingPublicHTTPSListen] = JoinEntryList(httpsList)
-		}
-		if len(updates) > 0 {
-			if err := s.SaveSettings(updates); err != nil {
-				return out, fmt.Errorf("migrate public_listen settings: %w", err)
-			}
-		}
-		if err := s.DeleteSettings(SettingPublicListen); err != nil {
-			return out, fmt.Errorf("drop legacy public_listen setting: %w", err)
-		}
-	}
+
+	// Pre-2.1 rows: the stored tunnel_listen is abandoned for the new
+	// 0.0.0.0:5000 default; gateway/ingress become public entries once. A
+	// migration replaces the TOML default list unless public_listen was stored
+	// explicitly, in which case the two are unioned.
 	if tunnel, public, legacy, oldTunnel := legacyEntrySettings(vals); legacy {
-		// Pre-2.1 rows: the stored tunnel_listen is abandoned for the new
-		// 0.0.0.0:5000 default; gateway/ingress become public entries once.
 		out.TunnelListen = tunnel
-		updates := map[string]string{SettingTunnelListen: JoinEntryList(tunnel)}
-		httpList, httpsList := config.SplitPublicAddresses(public)
-		if !hasHTTPKey {
-			out.PublicHTTPListen = httpList
-			updates[SettingPublicHTTPListen] = JoinEntryList(httpList)
+		if !publicSet {
+			out.PublicListen = nil
 		}
-		if !hasHTTPSKey {
-			out.PublicHTTPSListen = httpsList
-			updates[SettingPublicHTTPSListen] = JoinEntryList(httpsList)
+		out.PublicListen = appendEntryUnique(out.PublicListen, public)
+		publicSet = true
+		updates := map[string]string{
+			SettingTunnelListen: JoinEntryList(out.TunnelListen),
+			SettingPublicListen: JoinEntryList(out.PublicListen),
 		}
 		if err := s.SaveSettings(updates); err != nil {
 			return out, fmt.Errorf("migrate entry settings: %w", err)
@@ -251,6 +251,30 @@ func (s *Store) EffectiveSettings(defaults RuntimeSettings) (RuntimeSettings, er
 			return out, fmt.Errorf("drop legacy entry settings: %w", err)
 		}
 		_ = oldTunnel
+	}
+
+	// v3.2 typed public keys: merge both into public_listen (union, order
+	// preserved), persist the merged list, then delete the old keys.
+	legacyHTTP, hasLegacyHTTP := vals[legacySettingPublicHTTPListen]
+	legacyHTTPS, hasLegacyHTTPS := vals[legacySettingPublicHTTPSListen]
+	if hasLegacyHTTP || hasLegacyHTTPS {
+		merged := []string(nil)
+		if publicSet {
+			merged = append([]string(nil), out.PublicListen...)
+		}
+		if hasLegacyHTTP {
+			merged = appendEntryUnique(merged, config.SplitEntryList(legacyHTTP))
+		}
+		if hasLegacyHTTPS {
+			merged = appendEntryUnique(merged, config.SplitEntryList(legacyHTTPS))
+		}
+		out.PublicListen = merged
+		if err := s.SaveSettings(map[string]string{SettingPublicListen: JoinEntryList(merged)}); err != nil {
+			return out, fmt.Errorf("migrate typed public settings: %w", err)
+		}
+		if err := s.DeleteSettings(legacySettingPublicHTTPListen, legacySettingPublicHTTPSListen); err != nil {
+			return out, fmt.Errorf("drop legacy public settings: %w", err)
+		}
 	}
 	if v, ok := vals[SettingPortRange]; ok {
 		out.PortRange = v

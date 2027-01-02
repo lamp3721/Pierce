@@ -149,7 +149,8 @@ type RelayDTO struct {
 }
 
 // EntryDTO is one entry listener state in Overview.server.entry. Role is
-// "tunnel" (Pierce clients only), "public_http" or "public_https".
+// "tunnel" (Pierce clients only) or "public" (browser/public traffic, both
+// HTTP and HTTPS on the same port).
 type EntryDTO struct {
 	Addr      string `json:"addr"`
 	Role      string `json:"role"`

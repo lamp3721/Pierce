@@ -8,7 +8,7 @@ import (
 	"pierce/pierced/internal/store"
 )
 
-func TestBuildConfigExpandsEmptyPortsToEntryGroups(t *testing.T) {
+func TestBuildConfigExpandsEmptyPortsToPublicListen(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -25,8 +25,7 @@ func TestBuildConfigExpandsEmptyPortsToEntryGroups(t *testing.T) {
 	}
 	cfg := config.Default()
 	cfg.DataDir = st.DataDir()
-	cfg.PublicHTTPListen = []string{"0.0.0.0:18080", "0.0.0.0:18081"}
-	cfg.PublicHTTPSListen = []string{"0.0.0.0:18443"}
+	cfg.PublicListen = []string{"0.0.0.0:18080", "0.0.0.0:18081", "0.0.0.0:18443"}
 	sc, err := BuildConfig(st, cfg)
 	if err != nil {
 		t.Fatalf("build config: %v", err)
@@ -35,18 +34,21 @@ func TestBuildConfigExpandsEmptyPortsToEntryGroups(t *testing.T) {
 		t.Fatalf("tunnels = %+v", sc.Tunnels)
 	}
 	httpSide, httpsSide := sc.Tunnels[0], sc.Tunnels[1]
-	if !reflect.DeepEqual(httpSide.Ports, []int{18080, 18081}) {
-		t.Fatalf("http line ports = %v, want the plaintext group", httpSide.Ports)
+	// Empty ports expand to *every* public_listen port, for both sides; the
+	// entry is no longer grouped by protocol.
+	want := []int{18080, 18081, 18443}
+	if !reflect.DeepEqual(httpSide.Ports, want) {
+		t.Fatalf("http line ports = %v, want %v", httpSide.Ports, want)
 	}
-	if !reflect.DeepEqual(httpsSide.Ports, []int{18443}) {
-		t.Fatalf("https line ports = %v, want the TLS group", httpsSide.Ports)
+	if !reflect.DeepEqual(httpsSide.Ports, want) {
+		t.Fatalf("https line ports = %v, want %v", httpsSide.Ports, want)
 	}
-	if len(sc.PublicHTTPListen) != 2 || len(sc.PublicHTTPSListen) != 1 {
-		t.Fatalf("server config groups = %v / %v", sc.PublicHTTPListen, sc.PublicHTTPSListen)
+	if want := []string{"0.0.0.0:18080", "0.0.0.0:18081", "0.0.0.0:18443"}; !reflect.DeepEqual(sc.PublicListen, want) {
+		t.Fatalf("server config public_listen = %v, want %v", sc.PublicListen, want)
 	}
 }
 
-func TestBuildConfigSkipsSideWithEmptyEntryGroup(t *testing.T) {
+func TestBuildConfigSkipsSidesWhenPublicListenEmpty(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -62,14 +64,15 @@ func TestBuildConfigSkipsSideWithEmptyEntryGroup(t *testing.T) {
 	}
 	cfg := config.Default()
 	cfg.DataDir = st.DataDir()
-	cfg.PublicHTTPListen = nil
-	cfg.PublicHTTPSListen = []string{"0.0.0.0:443"}
+	cfg.PublicListen = nil
 	sc, err := BuildConfig(st, cfg)
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	if len(sc.Tunnels) != 1 || sc.Tunnels[0].Side != "https" {
-		t.Fatalf("empty plaintext group must not produce an http line: %+v", sc.Tunnels)
+	// With no public entry ports there is nothing to bind, so neither side
+	// produces a line.
+	if len(sc.Tunnels) != 0 {
+		t.Fatalf("empty public_listen must not produce site lines: %+v", sc.Tunnels)
 	}
 }
 
@@ -104,7 +107,7 @@ func TestBuildConfigHTTPOutboundTLSWire(t *testing.T) {
 		line.TLSSNI != "backend.internal" || line.Local != "127.0.0.1:8443" {
 		t.Fatalf("http outbound TLS line = %+v", line)
 	}
-	if !reflect.DeepEqual(line.Ports, []int{80}) {
-		t.Fatalf("line ports = %v, want the default plaintext group", line.Ports)
+	if !reflect.DeepEqual(line.Ports, []int{80, 443}) {
+		t.Fatalf("line ports = %v, want every default public_listen port", line.Ports)
 	}
 }

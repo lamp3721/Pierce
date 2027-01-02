@@ -54,13 +54,8 @@ public_listen = ["127.0.0.1:18091"]
 	if want := []string{"127.0.0.1:16000"}; !reflect.DeepEqual(cfg.TunnelListen, want) {
 		t.Fatalf("env tunnel_listen = %v, want %v", cfg.TunnelListen, want)
 	}
-	// Legacy PIERCE_PUBLIC_LISTEN splits by port: 443 -> TLS group, others ->
-	// plaintext group.
-	if want := []string{"127.0.0.1:18444", "127.0.0.1:18445"}; !reflect.DeepEqual(cfg.PublicHTTPListen, want) {
-		t.Fatalf("env public_http_listen = %v, want %v", cfg.PublicHTTPListen, want)
-	}
-	if len(cfg.PublicHTTPSListen) != 0 {
-		t.Fatalf("env public_https_listen = %v, want empty", cfg.PublicHTTPSListen)
+	if want := []string{"127.0.0.1:18444", "127.0.0.1:18445"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("env public_listen = %v, want %v", cfg.PublicListen, want)
 	}
 	if want := filepath.Join(dir, "pierce-server"); cfg.RustBin != want {
 		t.Fatalf("rust_bin = %q, want %q (anchored to the config dir)", cfg.RustBin, want)
@@ -106,13 +101,10 @@ func TestLoadMissingFileUsesDefaults(t *testing.T) {
 	if want := []string{"0.0.0.0:5000"}; !reflect.DeepEqual(cfg.TunnelListen, want) {
 		t.Fatalf("default tunnel_listen = %v, want %v", cfg.TunnelListen, want)
 	}
-	if want := []string{"0.0.0.0:80"}; !reflect.DeepEqual(cfg.PublicHTTPListen, want) {
-		t.Fatalf("default public_http_listen = %v, want %v", cfg.PublicHTTPListen, want)
+	if want := []string{"0.0.0.0:80", "0.0.0.0:443"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("default public_listen = %v, want %v", cfg.PublicListen, want)
 	}
-	if want := []string{"0.0.0.0:443"}; !reflect.DeepEqual(cfg.PublicHTTPSListen, want) {
-		t.Fatalf("default public_https_listen = %v, want %v", cfg.PublicHTTPSListen, want)
-	}
-	for _, addr := range append(append(append([]string{}, cfg.TunnelListen...), cfg.PublicHTTPListen...), cfg.PublicHTTPSListen...) {
+	for _, addr := range append(append([]string{}, cfg.TunnelListen...), cfg.PublicListen...) {
 		if strings.Contains(addr, ":8443") || strings.Contains(addr, ":7000") {
 			t.Fatalf("default lists must not contain 8443/7000: %v", addr)
 		}
@@ -198,15 +190,15 @@ func TestEntryListValidation(t *testing.T) {
 			t.Fatalf("%s must be rejected", name)
 		}
 	}
-	// The public entry groups may be empty (tunnel-only server).
+	// The public entry list may be empty (tunnel-only server).
 	cfg, err := config.Load(write("tunnel-only.toml", "tunnel_listen = [\"127.0.0.1:15000\"]\npublic_listen = []"))
 	if err != nil {
 		t.Fatalf("tunnel-only server rejected: %v", err)
 	}
-	if len(cfg.PublicHTTPListen) != 0 || len(cfg.PublicHTTPSListen) != 0 {
-		t.Fatalf("public groups = %v / %v, want empty", cfg.PublicHTTPListen, cfg.PublicHTTPSListen)
+	if len(cfg.PublicListen) != 0 {
+		t.Fatalf("public_listen = %v, want empty", cfg.PublicListen)
 	}
-	// Typed [public] table groups are accepted.
+	// The v3.2 typed [public] table merges into one public_listen.
 	cfg, err = config.Load(write("ok.toml", "tunnel_listen = [\"127.0.0.1:15000\"]\n[public]\nhttp = [\"127.0.0.1:18091\"]\nhttps = [\"127.0.0.1:18444\"]"))
 	if err != nil {
 		t.Fatalf("valid lists rejected: %v", err)
@@ -214,11 +206,8 @@ func TestEntryListValidation(t *testing.T) {
 	if want := []string{"127.0.0.1:15000"}; !reflect.DeepEqual(cfg.TunnelListen, want) {
 		t.Fatalf("tunnel_listen = %v, want %v", cfg.TunnelListen, want)
 	}
-	if want := []string{"127.0.0.1:18091"}; !reflect.DeepEqual(cfg.PublicHTTPListen, want) {
-		t.Fatalf("public_http_listen = %v, want %v", cfg.PublicHTTPListen, want)
-	}
-	if want := []string{"127.0.0.1:18444"}; !reflect.DeepEqual(cfg.PublicHTTPSListen, want) {
-		t.Fatalf("public_https_listen = %v, want %v", cfg.PublicHTTPSListen, want)
+	if want := []string{"127.0.0.1:18091", "127.0.0.1:18444"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("public_listen = %v, want %v", cfg.PublicListen, want)
 	}
 }
 
@@ -244,13 +233,10 @@ ingress_https_listen = "127.0.0.1:18444"
 	if want := []string{"0.0.0.0:5000"}; !reflect.DeepEqual(cfg.TunnelListen, want) {
 		t.Fatalf("legacy tunnel_listen should fall back to 5000: %v", cfg.TunnelListen)
 	}
-	// gateway + ingress move to the plaintext group (only :443 becomes TLS).
+	// gateway + ingress move into the single public_listen list.
 	want := []string{"127.0.0.1:18443", "127.0.0.1:18091", "127.0.0.1:18444"}
-	if !reflect.DeepEqual(cfg.PublicHTTPListen, want) {
-		t.Fatalf("migrated public_http_listen = %v, want %v", cfg.PublicHTTPListen, want)
-	}
-	if len(cfg.PublicHTTPSListen) != 0 {
-		t.Fatalf("migrated public_https_listen = %v, want empty", cfg.PublicHTTPSListen)
+	if !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("migrated public_listen = %v, want %v", cfg.PublicListen, want)
 	}
 
 	// ingress_enabled = false keeps 80/443 out of public_listen.
@@ -266,8 +252,8 @@ ingress_enabled = false
 	if err != nil {
 		t.Fatalf("load legacy off: %v", err)
 	}
-	if want := []string{"127.0.0.1:18443"}; !reflect.DeepEqual(cfg.PublicHTTPListen, want) {
-		t.Fatalf("ingress-disabled migration = %v, want %v", cfg.PublicHTTPListen, want)
+	if want := []string{"127.0.0.1:18443"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("ingress-disabled migration = %v, want %v", cfg.PublicListen, want)
 	}
 
 	// An explicit new-style list wins over the removed keys.
@@ -287,8 +273,8 @@ public_listen  = ["127.0.0.1:18444"]
 	if want := []string{"127.0.0.1:19443"}; !reflect.DeepEqual(cfg.TunnelListen, want) {
 		t.Fatalf("explicit tunnel_listen overwritten: %v", cfg.TunnelListen)
 	}
-	if want := []string{"127.0.0.1:18444"}; !reflect.DeepEqual(cfg.PublicHTTPListen, want) {
-		t.Fatalf("explicit public_listen overwritten: %v", cfg.PublicHTTPListen)
+	if want := []string{"127.0.0.1:18444"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("explicit public_listen overwritten: %v", cfg.PublicListen)
 	}
 }
 
@@ -303,8 +289,8 @@ func TestLoadMigratesLegacyEnv(t *testing.T) {
 	if want := []string{"0.0.0.0:5000"}; !reflect.DeepEqual(cfg.TunnelListen, want) {
 		t.Fatalf("env migrated tunnel_listen = %v, want %v", cfg.TunnelListen, want)
 	}
-	if want := []string{"127.0.0.1:18443"}; !reflect.DeepEqual(cfg.PublicHTTPListen, want) {
-		t.Fatalf("env migrated public_http_listen = %v, want %v", cfg.PublicHTTPListen, want)
+	if want := []string{"127.0.0.1:18443"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("env migrated public_listen = %v, want %v", cfg.PublicListen, want)
 	}
 }
 
@@ -344,7 +330,7 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 		t.Fatalf("read generated config: %v", err)
 	}
 	text := string(data)
-	for _, want := range []string{"# pierced", "listen = ", "tunnel_listen = ", "[public]", "http  = ", "https = ", "[update]", "url = ", "dir = ", "base_url = ", "interval_sec = ", "timeout_sec = ", "stall_timeout_sec = ", "keep_backups = ", "insecure = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
+	for _, want := range []string{"# pierced", "listen = ", "tunnel_listen = ", "public_listen = ", "[update]", "url = ", "dir = ", "base_url = ", "interval_sec = ", "timeout_sec = ", "stall_timeout_sec = ", "keep_backups = ", "insecure = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("generated config missing %q:\n%s", want, text)
 		}
@@ -367,8 +353,7 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 	want.UpdateDir = filepath.Join(cfgDir, "./update")
 	if cfg.Listen != want.Listen || cfg.DataDir != want.DataDir || cfg.RustBin != want.RustBin ||
 		!reflect.DeepEqual(cfg.TunnelListen, want.TunnelListen) ||
-		!reflect.DeepEqual(cfg.PublicHTTPListen, want.PublicHTTPListen) ||
-		!reflect.DeepEqual(cfg.PublicHTTPSListen, want.PublicHTTPSListen) ||
+		!reflect.DeepEqual(cfg.PublicListen, want.PublicListen) ||
 		cfg.AdminUser != want.AdminUser ||
 		cfg.AdminPassword != want.AdminPassword || cfg.PoolTarget != want.PoolTarget ||
 		cfg.PoolLow != want.PoolLow || cfg.PoolMax != want.PoolMax ||
@@ -603,50 +588,41 @@ bogus = 1
 	}
 }
 
-func TestLoadPublicTableGroups(t *testing.T) {
+func TestLoadPublicListenList(t *testing.T) {
 	dir := t.TempDir()
-	path := writeConfigFile(t, dir, "public.toml", `
-[public]
-http  = ["0.0.0.0:80", "0.0.0.0:18080"]
-https = ["0.0.0.0:443", "0.0.0.0:18443"]
-`)
-	cfg, err := config.Load(path)
-	if err != nil {
-		t.Fatalf("load [public] table: %v", err)
-	}
-	if want := []string{"0.0.0.0:80", "0.0.0.0:18080"}; !reflect.DeepEqual(cfg.PublicHTTPListen, want) {
-		t.Fatalf("public_http_listen = %v, want %v", cfg.PublicHTTPListen, want)
-	}
-	if want := []string{"0.0.0.0:443", "0.0.0.0:18443"}; !reflect.DeepEqual(cfg.PublicHTTPSListen, want) {
-		t.Fatalf("public_https_listen = %v, want %v", cfg.PublicHTTPSListen, want)
-	}
-}
-
-func TestLoadPublicFlatCompatibilitySplitsByPort(t *testing.T) {
-	dir := t.TempDir()
-	path := writeConfigFile(t, dir, "flat.toml", `
+	path := writeConfigFile(t, dir, "list.toml", `
 public_listen = ["0.0.0.0:80", "0.0.0.0:443", "0.0.0.0:18443"]
 `)
 	cfg, err := config.Load(path)
 	if err != nil {
-		t.Fatalf("load flat public_listen: %v", err)
+		t.Fatalf("load public_listen: %v", err)
 	}
-	if want := []string{"0.0.0.0:80", "0.0.0.0:18443"}; !reflect.DeepEqual(cfg.PublicHTTPListen, want) {
-		t.Fatalf("public_http_listen = %v, want %v", cfg.PublicHTTPListen, want)
-	}
-	if want := []string{"0.0.0.0:443"}; !reflect.DeepEqual(cfg.PublicHTTPSListen, want) {
-		t.Fatalf("public_https_listen = %v, want %v", cfg.PublicHTTPSListen, want)
+	if want := []string{"0.0.0.0:80", "0.0.0.0:443", "0.0.0.0:18443"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("public_listen = %v, want %v", cfg.PublicListen, want)
 	}
 }
 
-func TestLoadPublicTableWinsOverFlatAndWarns(t *testing.T) {
+func TestLoadPublicTableListenAlias(t *testing.T) {
 	dir := t.TempDir()
-	path := writeConfigFile(t, dir, "both-public.toml", `
-public_listen = ["0.0.0.0:18080"]
-
+	path := writeConfigFile(t, dir, "public-listen.toml", `
 [public]
-http  = ["0.0.0.0:80"]
-https = ["0.0.0.0:443"]
+listen = ["0.0.0.0:18080", "0.0.0.0:18443"]
+`)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load [public] listen: %v", err)
+	}
+	if want := []string{"0.0.0.0:18080", "0.0.0.0:18443"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("public_listen = %v, want %v", cfg.PublicListen, want)
+	}
+}
+
+func TestLoadPublicTypedGroupsMergeAndDedup(t *testing.T) {
+	dir := t.TempDir()
+	path := writeConfigFile(t, dir, "public.toml", `
+[public]
+http  = ["0.0.0.0:80", "0.0.0.0:18080"]
+https = ["0.0.0.0:443", "0.0.0.0:18080", "0.0.0.0:18443"]
 `)
 	var logs bytes.Buffer
 	old := slog.Default()
@@ -655,16 +631,41 @@ https = ["0.0.0.0:443"]
 
 	cfg, err := config.Load(path)
 	if err != nil {
-		t.Fatalf("load mixed public config: %v", err)
+		t.Fatalf("load [public] table: %v", err)
 	}
-	if want := []string{"0.0.0.0:80"}; !reflect.DeepEqual(cfg.PublicHTTPListen, want) {
-		t.Fatalf("table must win over flat public_listen: %v", cfg.PublicHTTPListen)
+	// Union of http then https, de-duplicated, order preserved; v3.3 has no
+	// cross-group port conflict rule.
+	want := []string{"0.0.0.0:80", "0.0.0.0:18080", "0.0.0.0:443", "0.0.0.0:18443"}
+	if !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("public_listen = %v, want %v", cfg.PublicListen, want)
 	}
-	if want := []string{"0.0.0.0:443"}; !reflect.DeepEqual(cfg.PublicHTTPSListen, want) {
-		t.Fatalf("table must win over flat public_listen: %v", cfg.PublicHTTPSListen)
+	if !strings.Contains(logs.String(), "public_listen") {
+		t.Fatalf("missing [public] merge warning: %s", logs.String())
 	}
-	if !strings.Contains(logs.String(), "[public]") || !strings.Contains(logs.String(), "public_listen") {
-		t.Fatalf("missing [public] migration warning: %s", logs.String())
+}
+
+func TestLoadLegacyTypedPublicKeysMerge(t *testing.T) {
+	dir := t.TempDir()
+	path := writeConfigFile(t, dir, "typed.toml", `
+public_listen = ["127.0.0.1:18091"]
+public_http_listen  = ["127.0.0.1:18080"]
+public_https_listen = ["127.0.0.1:18443"]
+`)
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(old)
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load legacy typed keys: %v", err)
+	}
+	want := []string{"127.0.0.1:18091", "127.0.0.1:18080", "127.0.0.1:18443"}
+	if !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("public_listen = %v, want %v", cfg.PublicListen, want)
+	}
+	if !strings.Contains(logs.String(), "public_listen") {
+		t.Fatalf("missing legacy typed-key warning: %s", logs.String())
 	}
 }
 
@@ -679,44 +680,35 @@ tls  = ["0.0.0.0:443"]
 	if err == nil {
 		t.Fatal("[public] unknown key must be rejected")
 	}
-	for _, want := range []string{"unknown key", "tls", "http", "https"} {
+	for _, want := range []string{"unknown key", "tls", "listen", "http", "https"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error missing %q: %v", want, err)
 		}
 	}
 }
 
-func TestLoadPublicGroupsRejectCrossGroupPortReuse(t *testing.T) {
-	dir := t.TempDir()
-	path := writeConfigFile(t, dir, "public-dup.toml", `
-[public]
-http  = ["127.0.0.1:8080"]
-https = ["127.0.0.1:8080"]
-`)
-	_, err := config.Load(path)
-	if err == nil {
-		t.Fatal("same port in both public groups must be rejected")
-	}
-	for _, want := range []string{"127.0.0.1:8080", "8080"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("error missing %q: %v", want, err)
-		}
-	}
-}
-
-func TestPublicEnvGroupsOverrideLegacy(t *testing.T) {
+func TestPublicTypedEnvMergesIntoPublicListen(t *testing.T) {
 	clearPierceEnv(t)
 	t.Setenv("PIERCE_PUBLIC_HTTP_LISTEN", "127.0.0.1:18080")
-	t.Setenv("PIERCE_PUBLIC_HTTPS_LISTEN", "127.0.0.1:18443")
-	t.Setenv("PIERCE_PUBLIC_LISTEN", "127.0.0.1:19090")
+	t.Setenv("PIERCE_PUBLIC_HTTPS_LISTEN", "127.0.0.1:18443,127.0.0.1:18080")
 	cfg, err := config.Load(filepath.Join(t.TempDir(), "missing.toml"))
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if want := []string{"127.0.0.1:18080"}; !reflect.DeepEqual(cfg.PublicHTTPListen, want) {
-		t.Fatalf("public_http_listen = %v, want %v", cfg.PublicHTTPListen, want)
+	want := []string{"127.0.0.1:18080", "127.0.0.1:18443"}
+	if !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("public_listen = %v, want %v", cfg.PublicListen, want)
 	}
-	if want := []string{"127.0.0.1:18443"}; !reflect.DeepEqual(cfg.PublicHTTPSListen, want) {
-		t.Fatalf("public_https_listen = %v, want %v", cfg.PublicHTTPSListen, want)
+
+	// The canonical variable wins over the legacy typed pair.
+	clearPierceEnv(t)
+	t.Setenv("PIERCE_PUBLIC_LISTEN", "127.0.0.1:19090")
+	t.Setenv("PIERCE_PUBLIC_HTTP_LISTEN", "127.0.0.1:18080")
+	cfg, err = config.Load(filepath.Join(t.TempDir(), "missing.toml"))
+	if err != nil {
+		t.Fatalf("load canonical: %v", err)
+	}
+	if want := []string{"127.0.0.1:19090"}; !reflect.DeepEqual(cfg.PublicListen, want) {
+		t.Fatalf("canonical public_listen = %v, want %v", cfg.PublicListen, want)
 	}
 }

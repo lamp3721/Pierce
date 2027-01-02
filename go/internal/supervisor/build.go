@@ -43,12 +43,10 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	if len(tunnelListen) == 0 {
 		tunnelListen = append([]string(nil), config.DefaultTunnelListen...)
 	}
-	publicHTTP := config.NormalizeEntryList(cfg.PublicHTTPListen)
-	publicHTTPS := config.NormalizeEntryList(cfg.PublicHTTPSListen)
+	publicListen := config.NormalizeEntryList(cfg.PublicListen)
 	defaults := store.RuntimeSettings{
 		TunnelListen:      tunnelListen,
-		PublicHTTPListen:  publicHTTP,
-		PublicHTTPSListen: publicHTTPS,
+		PublicListen:      publicListen,
 		PoolTarget:        poolTarget,
 		PoolLow:           poolLow,
 		PoolMax:           poolMax,
@@ -64,15 +62,12 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	if len(tunnelEntries) == 0 {
 		tunnelEntries = append([]string(nil), config.DefaultTunnelListen...)
 	}
-	publicHTTPEntries := config.NormalizeEntryList(rs.PublicHTTPListen)
-	publicHTTPPorts := entryPorts(publicHTTPEntries)
-	publicHTTPSEntries := config.NormalizeEntryList(rs.PublicHTTPSListen)
-	publicHTTPSPorts := entryPorts(publicHTTPSEntries)
+	publicEntries := config.NormalizeEntryList(rs.PublicListen)
+	publicPorts := entryPorts(publicEntries)
 
 	sc := ServerConfig{
 		TunnelListen:      tunnelEntries,
-		PublicHTTPListen:  publicHTTPEntries,
-		PublicHTTPSListen: publicHTTPSEntries,
+		PublicListen:      publicEntries,
 		PoolTarget:        rs.PoolTarget,
 		PoolLow:           rs.PoolLow,
 		PoolMax:           rs.PoolMax,
@@ -150,8 +145,8 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 		}
 		domains := make([]string, len(t.Domains))
 		copy(domains, t.Domains)
-		if t.HTTP != nil && len(publicHTTPPorts) > 0 {
-			ports := linePorts(t.HTTP.Ports, publicHTTPPorts)
+		if t.HTTP != nil && len(publicPorts) > 0 {
+			ports := linePorts(t.HTTP.Ports, publicPorts)
 			if len(ports) > 0 {
 				paths := make([]TunnelPathCfg, 0, len(t.HTTP.Paths))
 				for _, p := range t.HTTP.Paths {
@@ -179,8 +174,8 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 				sc.Tunnels = append(sc.Tunnels, tc)
 			}
 		}
-		if t.HTTPS != nil && len(publicHTTPSPorts) > 0 {
-			ports := linePorts(t.HTTPS.Ports, publicHTTPSPorts)
+		if t.HTTPS != nil && len(publicPorts) > 0 {
+			ports := linePorts(t.HTTPS.Ports, publicPorts)
 			if len(ports) > 0 {
 				paths := make([]TunnelPathCfg, 0, len(t.HTTPS.Paths))
 				for _, p := range t.HTTPS.Paths {
@@ -205,7 +200,7 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	return sc, nil
 }
 
-// entryPorts extracts the explicit port numbers of one public entry group, in
+// entryPorts extracts the explicit port numbers of the public entry list, in
 // order, dropping invalid/duplicate ports.
 func entryPorts(entries []string) []int {
 	out := make([]int, 0, len(entries))
@@ -224,7 +219,7 @@ func entryPorts(entries []string) []int {
 	return out
 }
 
-// linePorts expands a site block's empty port list to the whole entry group;
+// linePorts expands a site block's empty port list to every public entry port;
 // explicit lists are passed through (same values as GET /api/tunnels).
 func linePorts(explicit []int, group []int) []int {
 	if len(explicit) > 0 {

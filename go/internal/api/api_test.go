@@ -524,7 +524,7 @@ func TestOverviewWithoutRustProcess(t *testing.T) {
 	if ov.Server.Entry[0].Role != "tunnel" || ov.Server.Entry[0].Addr != e.cfg.TunnelListen[0] {
 		t.Fatalf("overview tunnel entry = %+v", ov.Server.Entry[0])
 	}
-	if ov.Server.Entry[1].Role != "public_http" || ov.Server.Entry[2].Role != "public_https" {
+	if ov.Server.Entry[1].Role != "public" || ov.Server.Entry[2].Role != "public" {
 		t.Fatalf("overview public entries = %+v", ov.Server.Entry[1:])
 	}
 	for _, en := range ov.Server.Entry {
@@ -865,10 +865,9 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 		t.Fatalf("decode settings: %v", err)
 	}
 	want := api.SettingsDTO{
-		TunnelListen:      []string{"0.0.0.0:5000"},
-		PublicHTTPListen:  []string{"0.0.0.0:80"},
-		PublicHTTPSListen: []string{"0.0.0.0:443"},
-		PoolTarget:        32, PoolLow: 8, PoolMax: 128,
+		TunnelListen: []string{"0.0.0.0:5000"},
+		PublicListen: []string{"0.0.0.0:80", "0.0.0.0:443"},
+		PoolTarget:   32, PoolLow: 8, PoolMax: 128,
 		HTTPIdlePerTunnel: 32, PortRange: "", HeartbeatSec: 15,
 		// update_url falls back to the TOML default; the self-hosted pair is
 		// empty in the test env.
@@ -911,8 +910,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 		t.Fatalf("PUT response update policy not updated: %+v", envelope.Settings)
 	}
 	if !reflect.DeepEqual(envelope.Settings.TunnelListen, []string{"0.0.0.0:5000"}) ||
-		!reflect.DeepEqual(envelope.Settings.PublicHTTPListen, []string{"0.0.0.0:80"}) ||
-		!reflect.DeepEqual(envelope.Settings.PublicHTTPSListen, []string{"0.0.0.0:443"}) ||
+		!reflect.DeepEqual(envelope.Settings.PublicListen, []string{"0.0.0.0:80", "0.0.0.0:443"}) ||
 		envelope.Settings.PoolMax != 128 ||
 		envelope.Settings.HTTPIdlePerTunnel != 32 {
 		t.Fatalf("PUT changed unspecified fields: %+v", envelope.Settings)
@@ -952,8 +950,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	// Change entry lists and other fields; apply and overview must follow.
 	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
 		"tunnel_listen":        []string{"127.0.0.1:15000"},
-		"public_http_listen":   []string{"127.0.0.1:18091"},
-		"public_https_listen":  []string{"127.0.0.1:18444"},
+		"public_listen":        []string{"127.0.0.1:18091", "127.0.0.1:18444"},
 		"pool_max":             96,
 		"http_idle_per_tunnel": 48,
 	}, token)
@@ -965,8 +962,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 		t.Fatalf("build config: %v", err)
 	}
 	if !reflect.DeepEqual(sc.TunnelListen, []string{"127.0.0.1:15000"}) ||
-		!reflect.DeepEqual(sc.PublicHTTPListen, []string{"127.0.0.1:18091"}) ||
-		!reflect.DeepEqual(sc.PublicHTTPSListen, []string{"127.0.0.1:18444"}) ||
+		!reflect.DeepEqual(sc.PublicListen, []string{"127.0.0.1:18091", "127.0.0.1:18444"}) ||
 		sc.PoolMax != 96 || sc.HTTPIdlePerTunnel != 48 {
 		t.Fatalf("apply config entry/pool fields not updated: %+v", sc)
 	}
@@ -980,7 +976,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	}
 	if len(ov.Server.Entry) != 3 || ov.Server.Entry[0].Role != "tunnel" ||
 		ov.Server.Entry[0].Addr != "127.0.0.1:15000" ||
-		ov.Server.Entry[1].Role != "public_http" || ov.Server.Entry[2].Role != "public_https" {
+		ov.Server.Entry[1].Role != "public" || ov.Server.Entry[2].Role != "public" {
 		t.Fatalf("overview entry not from settings: %+v", ov.Server.Entry)
 	}
 }
@@ -993,11 +989,10 @@ func TestSettingsValidationRejected(t *testing.T) {
 		{"tunnel_listen": []string{"not-host-port"}},
 		{"tunnel_listen": []string{}},
 		{"tunnel_listen": []string{"0.0.0.0:5000", "0.0.0.0:5000"}},
-		{"tunnel_listen": []string{"0.0.0.0:5000"}, "public_http_listen": []string{"0.0.0.0:5000"}},
-		{"public_http_listen": []string{"127.0.0.1:18080"}, "public_https_listen": []string{"127.0.0.1:18080"}},
+		{"tunnel_listen": []string{"0.0.0.0:5000"}, "public_listen": []string{"0.0.0.0:5000"}},
+		{"public_listen": []string{"127.0.0.1:18080", "127.0.0.1:18080"}},
 		{"tunnel_listen": []string{"0.0.0.0:8080"}}, // console port
-		{"public_http_listen": []string{"not-host-port"}},
-		{"public_https_listen": []string{"not-host-port"}},
+		{"public_listen": []string{"not-host-port"}},
 		{"pool_target": 0},
 		{"pool_low": 0},
 		{"pool_max": 16}, // less than default pool_target=32
@@ -1051,8 +1046,7 @@ func TestSettingsValidationRejected(t *testing.T) {
 func TestEntryListsAndReservedPorts(t *testing.T) {
 	e := newTestEnvWith(t, func(c *config.Config) {
 		c.TunnelListen = []string{"127.0.0.1:15000"}
-		c.PublicHTTPListen = []string{"127.0.0.1:18091"}
-		c.PublicHTTPSListen = []string{"127.0.0.1:18444"}
+		c.PublicListen = []string{"127.0.0.1:18091", "127.0.0.1:18444"}
 	})
 	token := e.login("admin", "admin123")
 
@@ -1080,16 +1074,16 @@ func TestEntryListsAndReservedPorts(t *testing.T) {
 	if ov.Server.Entry[0].Role != "tunnel" || ov.Server.Entry[0].Addr != "127.0.0.1:15000" {
 		t.Fatalf("tunnel entry = %+v", ov.Server.Entry[0])
 	}
-	if ov.Server.Entry[1].Role != "public_http" || ov.Server.Entry[2].Role != "public_https" {
+	if ov.Server.Entry[1].Role != "public" || ov.Server.Entry[2].Role != "public" {
 		t.Fatalf("public entry roles = %+v", ov.Server.Entry[1:])
 	}
 
-	// Removing an address from the plaintext group releases its port.
+	// Removing an address from public_listen releases its port.
 	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
-		"public_http_listen": []string{},
+		"public_listen": []string{"127.0.0.1:18444"},
 	}, token)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT public_http_listen: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("PUT public_listen: status %d body %s", resp.StatusCode, body)
 	}
 	resp, body = e.do(http.MethodPost, "/api/tunnels", portBody("p-freed", "home", 18091, "127.0.0.1:8080"), token)
 	if resp.StatusCode != http.StatusCreated {
@@ -1113,20 +1107,19 @@ func TestEntryListsAndReservedPorts(t *testing.T) {
 		t.Fatalf("tunnel port must stay reserved: status %d body %s", resp.StatusCode, body)
 	}
 
-	// Both groups may be emptied entirely (tunnel-only server).
+	// The public list may be emptied entirely (tunnel-only server).
 	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
-		"public_http_listen":  []string{},
-		"public_https_listen": []string{},
+		"public_listen": []string{},
 	}, token)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT empty public groups: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("PUT empty public_listen: status %d body %s", resp.StatusCode, body)
 	}
 	sc, err := supervisor.BuildConfig(e.st, e.cfg)
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	if len(sc.PublicHTTPListen) != 0 || len(sc.PublicHTTPSListen) != 0 {
-		t.Fatalf("public groups should be empty: %v / %v", sc.PublicHTTPListen, sc.PublicHTTPSListen)
+	if len(sc.PublicListen) != 0 {
+		t.Fatalf("public_listen should be empty: %v", sc.PublicListen)
 	}
 }
 

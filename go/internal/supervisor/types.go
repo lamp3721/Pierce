@@ -5,12 +5,12 @@ package supervisor
 // ServerConfig is the full configuration pushed with the `apply` op.
 //
 // TunnelListen only accepts Pierce clients (plaintext frames or TLS with ALPN
-// pierce/1); PublicHTTPListen / PublicHTTPSListen are the typed browser/public
-// entry groups. The groups are disjoint by contract.
+// pierce/1); PublicListen is the single browser/public entry list. Each public
+// entry accepts both HTTP and HTTPS by first-byte sniff, so there is no typed
+// plaintext/TLS split.
 type ServerConfig struct {
 	TunnelListen      []string     `json:"tunnel_listen"`
-	PublicHTTPListen  []string     `json:"public_http_listen"`
-	PublicHTTPSListen []string     `json:"public_https_listen"`
+	PublicListen      []string     `json:"public_listen"`
 	PoolTarget        int          `json:"pool_target"`
 	PoolLow           int          `json:"pool_low"`
 	PoolMax           int          `json:"pool_max"`
@@ -106,8 +106,8 @@ type TunnelPathCfg struct {
 	Local  string `json:"local"`
 }
 
-// EntryStatus is one entry listener's runtime state. Role is "tunnel",
-// "public_http" or "public_https" and tells which contract the address follows.
+// EntryStatus is one entry listener's runtime state. Role is "tunnel" or
+// "public" and tells which contract the address follows.
 type EntryStatus struct {
 	Addr      string `json:"addr"`
 	Role      string `json:"role"`

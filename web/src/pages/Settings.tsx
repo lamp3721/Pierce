@@ -14,13 +14,12 @@ import type { EntryStatus, Settings } from '../lib/types';
 import { useLoader } from '../lib/useLoader';
 
 /** 走底部保存条的普通字段（两个地址列表单独存放在 draft 中） */
-type FieldKey = Exclude<keyof Settings, 'tunnel_listen' | 'public_http_listen' | 'public_https_listen'>;
+type FieldKey = Exclude<keyof Settings, 'tunnel_listen' | 'public_listen'>;
 
 interface Draft {
   fields: Record<FieldKey, string>;
   tunnels: string[];
-  publicHttp: string[];
-  publicHttps: string[];
+  publics: string[];
 }
 
 /** 控制台自身监听端口（不在地址列表里）；本页直接由它访问时才能拿到 */
@@ -134,7 +133,7 @@ const LIMIT_FIELDS: FieldDef[] = [
     key: 'port_range',
     kind: 'text',
     example: '10000-20000（留空 = 不限制）',
-    hint: 'port 模式的 bind_port 必须落在该范围；80/443 与各入口端口永远保留，port 模式不能占用',
+    hint: 'port 模式的 bind_port 必须落在该范围；入口端口与控制台端口永远保留，port 模式不能占用',
     validate: portRangeErr,
   },
 ];
@@ -242,8 +241,7 @@ const UPDATE_FIELD_KEYS = UPDATE_FIELDS.map((f) => f.key as string);
 const ALL_FIELDS: FieldDef[] = [...POOL_FIELDS, ...LIMIT_FIELDS, ...HEARTBEAT_FIELDS, ...UPDATE_FIELDS];
 
 const TUNNEL_QUICK = ['5000'];
-const PUBLIC_HTTP_QUICK = ['80'];
-const PUBLIC_HTTPS_QUICK = ['443'];
+const PUBLIC_QUICK = ['80', '443'];
 
 const toDraft = (s: Settings): Draft => ({
   fields: {
@@ -263,8 +261,7 @@ const toDraft = (s: Settings): Draft => ({
     update_check_insecure: s.update_check_insecure ? '1' : '0',
   },
   tunnels: [...(s.tunnel_listen ?? [])],
-  publicHttp: Array.isArray(s.public_http_listen) ? [...s.public_http_listen] : ['0.0.0.0:80'],
-  publicHttps: Array.isArray(s.public_https_listen) ? [...s.public_https_listen] : ['0.0.0.0:443'],
+  publics: Array.isArray(s.public_listen) ? [...s.public_listen] : ['0.0.0.0:80', '0.0.0.0:443'],
 });
 
 function SettingRow({
@@ -460,8 +457,7 @@ export function SettingsPage() {
 
   const liveEntries = overview?.server.entry ?? [];
   const liveTunnels = liveEntries.filter((e) => e.role === 'tunnel');
-  const livePublicHttp = liveEntries.filter((e) => e.role === 'public_http');
-  const livePublicHttps = liveEntries.filter((e) => e.role === 'public_https');
+  const livePublics = liveEntries.filter((e) => e.role === 'public');
 
   const errors = useMemo(() => {
     const out: Record<string, string> = {};
@@ -476,33 +472,17 @@ export function SettingsPage() {
   }, [draft]);
 
   const entryErrors = useMemo(() => {
-    if (!draft) return { tunnels: [], publicHttp: [], publicHttps: [] };
+    if (!draft) return { tunnels: [], publics: [] };
     return {
       tunnels: draft.tunnels.map((v, i) =>
-        addrErr(v, i, draft.tunnels, [
-          { list: draft.publicHttp, label: '明文入口列表', byPort: true },
-          { list: draft.publicHttps, label: 'TLS 入口列表', byPort: true },
-        ]),
+        addrErr(v, i, draft.tunnels, [{ list: draft.publics, label: '公网入口列表', byPort: true }]),
       ),
-      publicHttp: draft.publicHttp.map((v, i) =>
-        addrErr(v, i, draft.publicHttp, [
-          { list: draft.tunnels, label: '客户端接入列表', byPort: true },
-          { list: draft.publicHttps, label: 'TLS 入口列表', byPort: true },
-        ]),
-      ),
-      publicHttps: draft.publicHttps.map((v, i) =>
-        addrErr(v, i, draft.publicHttps, [
-          { list: draft.tunnels, label: '客户端接入列表', byPort: true },
-          { list: draft.publicHttp, label: '明文入口列表', byPort: true },
-        ]),
+      publics: draft.publics.map((v, i) =>
+        addrErr(v, i, draft.publics, [{ list: draft.tunnels, label: '客户端接入列表', byPort: true }]),
       ),
     };
   }, [draft]);
-  const entriesInvalid =
-    entryErrors.tunnels.some(Boolean) ||
-    entryErrors.publicHttp.some(Boolean) ||
-    entryErrors.publicHttps.some(Boolean) ||
-    draft?.tunnels.length === 0;
+  const entriesInvalid = entryErrors.tunnels.some(Boolean) || entryErrors.publics.some(Boolean) || draft?.tunnels.length === 0;
 
   const patchRaw = useMemo(() => {
     const out: Partial<Settings> = {};
@@ -524,12 +504,9 @@ export function SettingsPage() {
     const prevTunnels = saved.tunnel_listen ?? [];
     const nextTunnels = draft.tunnels.map((v) => v.trim());
     if (nextTunnels.length !== prevTunnels.length || nextTunnels.some((v, i) => v !== prevTunnels[i])) out.tunnel_listen = nextTunnels;
-    const prevHttp = Array.isArray(saved.public_http_listen) ? saved.public_http_listen : ['0.0.0.0:80'];
-    const nextHttp = draft.publicHttp.map((v) => v.trim());
-    if (nextHttp.length !== prevHttp.length || nextHttp.some((v, i) => v !== prevHttp[i])) out.public_http_listen = nextHttp;
-    const prevHttps = Array.isArray(saved.public_https_listen) ? saved.public_https_listen : ['0.0.0.0:443'];
-    const nextHttps = draft.publicHttps.map((v) => v.trim());
-    if (nextHttps.length !== prevHttps.length || nextHttps.some((v, i) => v !== prevHttps[i])) out.public_https_listen = nextHttps;
+    const prevPublics = Array.isArray(saved.public_listen) ? saved.public_listen : ['0.0.0.0:80', '0.0.0.0:443'];
+    const nextPublics = draft.publics.map((v) => v.trim());
+    if (nextPublics.length !== prevPublics.length || nextPublics.some((v, i) => v !== prevPublics[i])) out.public_listen = nextPublics;
     return out;
   }, [draft, saved]);
 
@@ -583,7 +560,7 @@ export function SettingsPage() {
     if (serverFieldError?.key === key) setServerFieldError(null);
   };
 
-  type EntryListKey = 'tunnels' | 'publicHttp' | 'publicHttps';
+  type EntryListKey = 'tunnels' | 'publics';
   const patchList = (which: EntryListKey, fn: (list: string[]) => string[]) => {
     setDraft((prev) => (prev ? { ...prev, [which]: fn(prev[which]) } : prev));
     setSaveError('');
@@ -662,37 +639,19 @@ export function SettingsPage() {
 
         <div className={cellClass('entries')} data-group="entries">
           <EntryListCard
-            title="明文入口"
-            subtitle="浏览器用 http:// 访问的端口；只给浏览器和外部访问用，按域名分到你配的隧道；不需要就删掉"
+            title="公网入口"
+            subtitle="浏览器用 http:// 或 https:// 访问的端口都走这里；同一个端口两种协议都能接（按连接自动识别）"
             icon={<Network size={16} />}
-            list={draft?.publicHttp ?? []}
-            errors={entryErrors.publicHttp}
-            live={livePublicHttp}
-            quickPorts={PUBLIC_HTTP_QUICK}
+            list={draft?.publics ?? []}
+            errors={entryErrors.publics}
+            live={livePublics}
+            quickPorts={PUBLIC_QUICK}
             placeholder="0.0.0.0:80"
-            dirty={dirty(['public_http_listen'])}
-            onChange={(i, v) => changeEntry('publicHttp', i, v)}
-            onRemove={(i) => removeEntry('publicHttp', i)}
-            onAdd={() => addEntry('publicHttp')}
-            onQuick={(port) => addQuickEntry('publicHttp', port)}
-          />
-        </div>
-
-        <div className={cellClass('entries')} data-group="entries">
-          <EntryListCard
-            title="TLS 入口"
-            subtitle="浏览器用 https:// 访问的端口；只给浏览器和外部访问用，按域名分到你配的隧道；不需要就删掉"
-            icon={<Network size={16} />}
-            list={draft?.publicHttps ?? []}
-            errors={entryErrors.publicHttps}
-            live={livePublicHttps}
-            quickPorts={PUBLIC_HTTPS_QUICK}
-            placeholder="0.0.0.0:443"
-            dirty={dirty(['public_https_listen'])}
-            onChange={(i, v) => changeEntry('publicHttps', i, v)}
-            onRemove={(i) => removeEntry('publicHttps', i)}
-            onAdd={() => addEntry('publicHttps')}
-            onQuick={(port) => addQuickEntry('publicHttps', port)}
+            dirty={dirty(['public_listen'])}
+            onChange={(i, v) => changeEntry('publics', i, v)}
+            onRemove={(i) => removeEntry('publics', i)}
+            onAdd={() => addEntry('publics')}
+            onQuick={(port) => addQuickEntry('publics', port)}
           />
         </div>
 
@@ -836,15 +795,7 @@ export function SettingsPage() {
                 <span className="error-text">有字段校验未通过，修正后才能保存</span>
               ) : dirtyKeys.length > 0 ? (
                 `有 ${dirtyKeys.length} 项未保存的改动：${dirtyKeys
-                  .map((k) =>
-                    k === 'tunnel_listen'
-                      ? '客户端接入地址'
-                      : k === 'public_http_listen'
-                        ? '明文入口'
-                        : k === 'public_https_listen'
-                          ? 'TLS 入口'
-                          : k,
-                  )
+                  .map((k) => (k === 'tunnel_listen' ? '客户端接入地址' : k === 'public_listen' ? '公网入口' : k))
                   .join('、')}`
               ) : (
                 '当前没有未保存的改动'

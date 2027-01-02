@@ -42,7 +42,7 @@ export interface SitePath {
 /** 站点 80 侧（明文 HTTP 入口）；upstream 为空表示该侧不开启 */
 export interface SiteHttp {
   upstream: string;
-  /** 只在这些公网明文入口端口生效；空/缺省 = 全部明文入口端口 */
+  /** 只在这些公网入口端口生效；空/缺省 = 全部入口端口 */
   ports?: number[];
   /** 有 paths 才做 L7；paths 只对明文/终止后的明文生效 */
   paths?: SitePath[];
@@ -54,12 +54,12 @@ export interface SiteHttp {
   tls_sni?: string;
 }
 
-/** 站点 TLS 入口侧：backend=plain 边缘终止，tls = SNI 直通 */
+/** 站点 TLS 侧：backend=plain 边缘终止，tls = SNI 直通 */
 export interface SiteHttps {
   upstream: string;
   /** 出站协议：plain 边缘终止（需托管证书），tls SNI 透传 */
   backend: SiteBackend;
-  /** 只在这些公网 TLS 入口端口生效；空/缺省 = 全部 TLS 入口端口 */
+  /** 只在这些公网入口端口生效；空/缺省 = 全部入口端口 */
   ports?: number[];
   paths?: SitePath[];
 }
@@ -177,10 +177,8 @@ export interface Cert {
 export interface Settings {
   /** 客户端接入地址列表：只给内网 pierce-client 连进来用 */
   tunnel_listen: string[];
-  /** 明文入口地址列表：浏览器用 http:// 访问的端口，默认 ["0.0.0.0:80"] */
-  public_http_listen?: string[];
-  /** TLS 入口地址列表：浏览器用 https:// 访问的端口，默认 ["0.0.0.0:443"] */
-  public_https_listen?: string[];
+  /** 公网入口地址列表：同一端口按首字节同时接 http/https */
+  public_listen: string[];
   pool_target: number;
   pool_low: number;
   pool_max: number;
@@ -208,8 +206,8 @@ export interface Settings {
 /** 单个入口地址的监听状态（Overview.server.entry[]） */
 export interface EntryStatus {
   addr: string;
-  /** tunnel = 客户端接入；public_http = 明文入口；public_https = TLS 入口 */
-  role: 'tunnel' | 'public_http' | 'public_https';
+  /** tunnel = 客户端接入；public = 公网入口 */
+  role: 'tunnel' | 'public';
   listening: boolean;
   /** 非空表示绑定失败原因，例如 "address in use" */
   error: string;

@@ -130,6 +130,56 @@ where
     (gw, tun, resp)
 }
 
+/// Apply a config with `count` freshly probed public entry ports plus one
+/// tunnel port. `stable_port()` probes then releases the port, so a concurrent
+/// process can still steal it before the server binds; that specific
+/// `bind_failed: Address already in use` is retried with new ports instead of
+/// being reported as a product failure.
+async fn apply_with_public_ports<F>(
+    control: &Path,
+    count: usize,
+    mut build: F,
+) -> (Vec<u16>, u16, Value)
+where
+    F: FnMut(&[u16], u16) -> Value,
+{
+    let entry_race = |s: &Value, addr: &str| {
+        s["entry"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|e| e["addr"] == addr))
+            .and_then(|e| e["error"].as_str())
+            .is_some_and(|m| m.starts_with("bind_failed") && m.contains("Address already in use"))
+    };
+    for attempt in 1..=3 {
+        let mut ports = Vec::with_capacity(count);
+        while ports.len() < count {
+            let p = stable_port();
+            if !ports.contains(&p) {
+                ports.push(p);
+            }
+        }
+        let tun = loop {
+            let p = stable_port();
+            if !ports.contains(&p) {
+                break p;
+            }
+        };
+        let cfg = build(&ports, tun);
+        let resp = control_call(control, json!({"op":"apply","config": cfg})).await;
+        assert_eq!(resp["ok"], true, "apply failed: {resp}");
+        let s = stats(control).await;
+        let raced = ports
+            .iter()
+            .any(|p| entry_race(&s, &format!("127.0.0.1:{p}")))
+            || entry_race(&s, &format!("127.0.0.1:{tun}"));
+        if !raced || attempt == 3 {
+            return (ports, tun, resp);
+        }
+        eprintln!("apply_with_public_ports: bind race on attempt {attempt}; retrying");
+    }
+    unreachable!("apply_with_public_ports loop always returns")
+}
+
 struct TempDir {
     path: PathBuf,
 }
@@ -871,6 +921,185 @@ async fn tls_termination_http1_and_h2() {
     let st = stats(&server.control).await;
     assert_eq!(st["tunnels"]["web1"]["errors"], 0, "{st}");
     assert_eq!(st["tunnels"]["web1"]["busy"], 0, "{st}");
+}
+
+// ---------------------------------------------------------------------------
+// (b2) v3.3 entry behaviour: one port serves both protocols, TLS falls back to
+// the http block by Host when no https block exists, and `ports` filters both.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn http_only_site_serves_tls_via_managed_cert_and_host_fallback() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("tlsfallback");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let cert = make_cert(&["fallback.test.example"]);
+    let (cert_file, key_file) = write_cert(&dir.path, "fallback", &cert);
+    let local = format!("127.0.0.1:{}", backend.port);
+
+    let (ports, tun_port, _) = apply_with_public_ports(&server.control, 1, |ports, tun| {
+        let gw = ports[0];
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [format!("127.0.0.1:{gw}")],
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "certs": [{"domain":"fallback.test.example","cert_file":cert_file,"key_file":key_file}],
+            "clients": [{"id":"home","token":"tok-fb"}],
+            "tunnels": [{
+                "kind":"site","name":"web1","client_id":"home","enabled":true,
+                "domains":["fallback.test.example"],"side":"http","backend":"plain",
+                "ports":[gw],"local":local,
+                "paths":[{"prefix":"/","local":local}]
+            }]
+        })
+    })
+    .await;
+    let gw_port = ports[0];
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-fb",
+        2,
+        &[("web1", "http", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+
+    // No https block exists: TLS is terminated with the domain certificate and
+    // the decrypted request is routed by Host to the http block.
+    let tls = tls_connect(
+        gw_port,
+        "fallback.test.example",
+        &cert.der,
+        vec![b"http/1.1".to_vec()],
+    )
+    .await
+    .expect("managed cert should terminate tls");
+    let (status, head, body) = raw_http_on(tls, "fallback.test.example", "/fallback").await;
+    assert_eq!(status, 200, "head={head}");
+    assert_eq!(body, "hello from backend: /fallback");
+}
+
+#[tokio::test]
+async fn plaintext_request_on_any_entry_port_routes_by_host() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("anyport");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let local = format!("127.0.0.1:{}", backend.port);
+
+    // Both ports are plain `public_listen` entries: neither carries a protocol
+    // label, so a plaintext request on either one routes by Host.
+    let (ports, tun_port, _) = apply_with_public_ports(&server.control, 2, |ports, tun| {
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [
+                format!("127.0.0.1:{}", ports[0]),
+                format!("127.0.0.1:{}", ports[1])
+            ],
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "clients": [{"id":"home","token":"tok-any"}],
+            "tunnels": [{
+                "kind":"site","name":"web1","client_id":"home","enabled":true,
+                "domains":["any.test.example"],"side":"http","backend":"plain",
+                "ports":[ports[0], ports[1]],"local":local,
+                "paths":[{"prefix":"/","local":local}]
+            }]
+        })
+    })
+    .await;
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-any",
+        2,
+        &[("web1", "http", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+
+    for (i, port) in ports.iter().enumerate() {
+        let (status, head, body) = plain_http(*port, "any.test.example", "/any").await;
+        assert_eq!(status, 200, "port {port} ({i}): head={head}");
+        assert_eq!(body, "hello from backend: /any");
+    }
+}
+
+#[tokio::test]
+async fn site_selected_ports_404_on_other_entry_ports_for_http_and_https() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("portfilter");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let cert = make_cert(&["partial.test.example"]);
+    let (cert_file, key_file) = write_cert(&dir.path, "partial", &cert);
+    let local = format!("127.0.0.1:{}", backend.port);
+
+    // The site only selects the first of the two public entry ports.
+    let (ports, tun_port, _) = apply_with_public_ports(&server.control, 2, |ports, tun| {
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [
+                format!("127.0.0.1:{}", ports[0]),
+                format!("127.0.0.1:{}", ports[1])
+            ],
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "certs": [{"domain":"partial.test.example","cert_file":cert_file,"key_file":key_file}],
+            "clients": [{"id":"home","token":"tok-pf"}],
+            "tunnels": [{
+                "kind":"site","name":"web1","client_id":"home","enabled":true,
+                "domains":["partial.test.example"],"side":"http","backend":"plain",
+                "ports":[ports[0]],"local":local,
+                "paths":[{"prefix":"/","local":local}]
+            }]
+        })
+    })
+    .await;
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-pf",
+        2,
+        &[("web1", "http", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+
+    // Selected port: plaintext 200, TLS (fallback via the managed cert + Host)
+    // 200.
+    let (status, head, body) = plain_http(ports[0], "partial.test.example", "/sel").await;
+    assert_eq!(status, 200, "head={head}");
+    assert_eq!(body, "hello from backend: /sel");
+    let tls = tls_connect(
+        ports[0],
+        "partial.test.example",
+        &cert.der,
+        vec![b"http/1.1".to_vec()],
+    )
+    .await
+    .expect("managed cert should terminate tls");
+    let (status, head, body) = raw_http_on(tls, "partial.test.example", "/sel-tls").await;
+    assert_eq!(status, 200, "head={head}");
+    assert_eq!(body, "hello from backend: /sel-tls");
+
+    // Unselected port: both protocols 404 (ports filter uses the accepted port
+    // even on the TLS termination -> Host fallback path).
+    let (status, _, _) = plain_http(ports[1], "partial.test.example", "/other").await;
+    assert_eq!(status, 404);
+    let tls = tls_connect(
+        ports[1],
+        "partial.test.example",
+        &cert.der,
+        vec![b"http/1.1".to_vec()],
+    )
+    .await
+    .expect("managed cert should terminate tls");
+    let (status, _, _) = raw_http_on(tls, "partial.test.example", "/other-tls").await;
+    assert_eq!(status, 404);
 }
 
 // ---------------------------------------------------------------------------
@@ -2543,8 +2772,8 @@ async fn multiple_addresses_same_role_are_equivalent() {
     };
     assert_eq!(role_of(t1), "tunnel");
     assert_eq!(role_of(t2), "tunnel");
-    assert_eq!(role_of(p1), "public_http");
-    assert_eq!(role_of(p2), "public_http");
+    assert_eq!(role_of(p1), "public");
+    assert_eq!(role_of(p2), "public");
 }
 
 #[tokio::test]
@@ -2616,7 +2845,7 @@ async fn tunnel_and_public_addresses_hot_apply_add_and_remove() {
     let entries = s["entry"].as_array().unwrap();
     assert_eq!(entries.len(), 2, "{s}");
     // Sorted by role then addr: public p2 before tunnel t2.
-    assert_eq!(entries[0]["role"], "public_http", "{s}");
+    assert_eq!(entries[0]["role"], "public", "{s}");
     assert_eq!(entries[0]["addr"], format!("127.0.0.1:{p2}").as_str());
     assert_eq!(entries[0]["listening"], true);
     assert_eq!(entries[1]["role"], "tunnel", "{s}");
@@ -2716,7 +2945,7 @@ async fn entry_bind_failure_is_best_effort_and_reported_in_snapshot() {
         .iter()
         .find(|e| e["addr"] == bad_addr.as_str())
         .unwrap_or_else(|| panic!("failed entry missing from snapshot: {s}"));
-    assert_eq!(bad["role"], "public_http", "{s}");
+    assert_eq!(bad["role"], "public", "{s}");
     assert_eq!(bad["listening"], false, "{s}");
     assert!(
         bad["error"]
@@ -2729,7 +2958,7 @@ async fn entry_bind_failure_is_best_effort_and_reported_in_snapshot() {
         .iter()
         .find(|e| e["addr"] == ok_pub_addr.as_str())
         .unwrap_or_else(|| panic!("healthy public entry missing: {s}"));
-    assert_eq!(ok_pub["role"], "public_http", "{s}");
+    assert_eq!(ok_pub["role"], "public", "{s}");
     assert_eq!(ok_pub["listening"], true, "{s}");
     assert_eq!(ok_pub["error"], "", "{s}");
     let ok_tun = entries
@@ -2840,9 +3069,7 @@ async fn empty_public_listen_is_tunnel_only_and_apply_still_ok() {
     assert_eq!(entries[0]["addr"], format!("127.0.0.1:{tun}").as_str());
     assert_eq!(entries[0]["listening"], true, "{s}");
     assert!(
-        !entries
-            .iter()
-            .any(|e| e["role"].as_str().is_some_and(|r| r.starts_with("public"))),
+        !entries.iter().any(|e| e["role"] == "public"),
         "no public entries expected: {s}"
     );
 
@@ -3333,16 +3560,17 @@ async fn l7_outbound_tls_verify_sni_and_reuse() {
     .await;
     assert_eq!(resp["ok"], true, "{resp}");
 
-    // Typed entry groups report their own roles; all three bind.
+    // v3.2 typed groups merge into one public list; all addresses bind.
     let s = stats(&server.control).await;
     let entries = s["entry"].as_array().unwrap();
-    for role in ["public_http", "public_https", "tunnel"] {
-        let e = entries
-            .iter()
-            .find(|e| e["role"] == role)
-            .unwrap_or_else(|| panic!("missing entry role {role}: {s}"));
-        assert_eq!(e["listening"], true, "{s}");
-    }
+    let public: Vec<&Value> = entries.iter().filter(|e| e["role"] == "public").collect();
+    assert_eq!(public.len(), 2, "{s}");
+    assert!(public.iter().all(|e| e["listening"] == true), "{s}");
+    let tun_entry = entries
+        .iter()
+        .find(|e| e["role"] == "tunnel")
+        .unwrap_or_else(|| panic!("missing tunnel entry: {s}"));
+    assert_eq!(tun_entry["listening"], true, "{s}");
 
     let client_cfg = write_client_cfg(
         &dir.path,

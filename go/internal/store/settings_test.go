@@ -10,8 +10,7 @@ import (
 func testDefaults() RuntimeSettings {
 	return RuntimeSettings{
 		TunnelListen:      append([]string(nil), config.DefaultTunnelListen...),
-		PublicHTTPListen:  append([]string(nil), config.DefaultPublicHTTPListen...),
-		PublicHTTPSListen: append([]string(nil), config.DefaultPublicHTTPSListen...),
+		PublicListen:      append([]string(nil), config.DefaultPublicListen...),
 		PoolTarget:        32,
 		PoolLow:           8,
 		PoolMax:           128,
@@ -47,13 +46,10 @@ func TestEffectiveSettingsMigratesLegacyEntryKeys(t *testing.T) {
 	if want := []string{"0.0.0.0:5000"}; !reflect.DeepEqual(rs.TunnelListen, want) {
 		t.Fatalf("migrated tunnel_listen = %v, want %v", rs.TunnelListen, want)
 	}
-	// gateway + ingress become the plaintext group (only :443 becomes TLS).
+	// gateway + ingress become the single public_listen.
 	want := []string{"127.0.0.1:18443", "127.0.0.1:18091", "127.0.0.1:18444"}
-	if !reflect.DeepEqual(rs.PublicHTTPListen, want) {
-		t.Fatalf("migrated public_http_listen = %v, want %v", rs.PublicHTTPListen, want)
-	}
-	if len(rs.PublicHTTPSListen) != 0 {
-		t.Fatalf("migrated public_https_listen = %v, want empty", rs.PublicHTTPSListen)
+	if !reflect.DeepEqual(rs.PublicListen, want) {
+		t.Fatalf("migrated public_listen = %v, want %v", rs.PublicListen, want)
 	}
 
 	// The legacy keys are gone and the new ones are persisted.
@@ -69,12 +65,8 @@ func TestEffectiveSettingsMigratesLegacyEntryKeys(t *testing.T) {
 	if vals[SettingTunnelListen] != JoinEntryList([]string{"0.0.0.0:5000"}) {
 		t.Fatalf("stored tunnel_listen = %q", vals[SettingTunnelListen])
 	}
-
-	if vals[SettingPublicHTTPListen] != JoinEntryList(want) {
-		t.Fatalf("stored public_http_listen = %q", vals[SettingPublicHTTPListen])
-	}
-	if _, ok := vals[SettingPublicListen]; ok {
-		t.Fatalf("legacy public_listen must be deleted: %v", vals)
+	if vals[SettingPublicListen] != JoinEntryList(want) {
+		t.Fatalf("stored public_listen = %q", vals[SettingPublicListen])
 	}
 
 	// Idempotent: a second read changes nothing.
@@ -95,9 +87,8 @@ func TestEffectiveSettingsKeepsNewStyleLists(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	err = st.SaveSettings(map[string]string{
-		SettingTunnelListen:      "127.0.0.1:16000,127.0.0.1:16001",
-		SettingPublicHTTPListen:  "127.0.0.1:18080",
-		SettingPublicHTTPSListen: "127.0.0.1:18444",
+		SettingTunnelListen: "127.0.0.1:16000,127.0.0.1:16001",
+		SettingPublicListen: "127.0.0.1:18080,127.0.0.1:18444",
 	})
 	if err != nil {
 		t.Fatalf("seed settings: %v", err)
@@ -109,43 +100,52 @@ func TestEffectiveSettingsKeepsNewStyleLists(t *testing.T) {
 	if want := []string{"127.0.0.1:16000", "127.0.0.1:16001"}; !reflect.DeepEqual(rs.TunnelListen, want) {
 		t.Fatalf("tunnel_listen = %v, want %v", rs.TunnelListen, want)
 	}
-	if want := []string{"127.0.0.1:18080"}; !reflect.DeepEqual(rs.PublicHTTPListen, want) {
-		t.Fatalf("public_http_listen = %v, want %v", rs.PublicHTTPListen, want)
-	}
-	if want := []string{"127.0.0.1:18444"}; !reflect.DeepEqual(rs.PublicHTTPSListen, want) {
-		t.Fatalf("public_https_listen = %v, want %v", rs.PublicHTTPSListen, want)
+	if want := []string{"127.0.0.1:18080", "127.0.0.1:18444"}; !reflect.DeepEqual(rs.PublicListen, want) {
+		t.Fatalf("public_listen = %v, want %v", rs.PublicListen, want)
 	}
 }
 
-func TestEffectiveSettingsMigratesLegacyPublicListen(t *testing.T) {
+func TestEffectiveSettingsMigratesTypedPublicKeys(t *testing.T) {
 	st, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
 	defer func() { _ = st.Close() }()
 	if err := st.SaveSettings(map[string]string{
-		SettingPublicListen: "127.0.0.1:19090,127.0.0.1:443",
+		legacySettingPublicHTTPListen:  "127.0.0.1:18080,127.0.0.1:18091",
+		legacySettingPublicHTTPSListen: "127.0.0.1:18444,127.0.0.1:18080",
 	}); err != nil {
-		t.Fatalf("seed legacy public_listen: %v", err)
+		t.Fatalf("seed typed public keys: %v", err)
 	}
 	rs, err := st.EffectiveSettings(testDefaults())
 	if err != nil {
 		t.Fatalf("effective settings: %v", err)
 	}
-	if want := []string{"127.0.0.1:19090"}; !reflect.DeepEqual(rs.PublicHTTPListen, want) {
-		t.Fatalf("public_http_listen = %v, want %v", rs.PublicHTTPListen, want)
-	}
-	if want := []string{"127.0.0.1:443"}; !reflect.DeepEqual(rs.PublicHTTPSListen, want) {
-		t.Fatalf("public_https_listen = %v, want %v", rs.PublicHTTPSListen, want)
+	// Union of the two typed groups, de-duplicated, order preserved.
+	want := []string{"127.0.0.1:18080", "127.0.0.1:18091", "127.0.0.1:18444"}
+	if !reflect.DeepEqual(rs.PublicListen, want) {
+		t.Fatalf("public_listen = %v, want %v", rs.PublicListen, want)
 	}
 	vals, err := st.AllSettings()
 	if err != nil {
 		t.Fatalf("all settings: %v", err)
 	}
-	if _, ok := vals[SettingPublicListen]; ok {
-		t.Fatalf("legacy public_listen must be deleted: %v", vals)
+	if _, ok := vals[legacySettingPublicHTTPListen]; ok {
+		t.Fatalf("typed public key must be deleted: %v", vals)
 	}
-	if vals[SettingPublicHTTPListen] == "" || vals[SettingPublicHTTPSListen] == "" {
-		t.Fatalf("new public group keys not persisted: %v", vals)
+	if _, ok := vals[legacySettingPublicHTTPSListen]; ok {
+		t.Fatalf("typed public key must be deleted: %v", vals)
+	}
+	if vals[SettingPublicListen] != JoinEntryList(want) {
+		t.Fatalf("merged public_listen not persisted: %q", vals[SettingPublicListen])
+	}
+
+	// Idempotent: a second read equals the first and does not rewrite.
+	rs2, err := st.EffectiveSettings(testDefaults())
+	if err != nil {
+		t.Fatalf("second effective settings: %v", err)
+	}
+	if !reflect.DeepEqual(rs2, rs) {
+		t.Fatalf("second read differs: %+v vs %+v", rs2, rs)
 	}
 }

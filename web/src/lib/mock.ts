@@ -33,8 +33,7 @@ function seedSeries(): SeriesPoint[] {
 
 const DEFAULT_SETTINGS: Settings = {
   tunnel_listen: ['0.0.0.0:5000'],
-  public_http_listen: ['0.0.0.0:80'],
-  public_https_listen: ['0.0.0.0:443'],
+  public_listen: ['0.0.0.0:80', '0.0.0.0:443'],
   pool_target: 32,
   pool_low: 8,
   pool_max: 128,
@@ -365,18 +364,12 @@ export function mockOverview(): Overview {
           listening: true,
           error: '',
         })),
-        ...(state.settings.public_http_listen ?? []).map((addr) => ({
-          addr,
-          role: 'public_http' as const,
-          listening: true,
-          error: '',
-        })),
-        ...(state.settings.public_https_listen ?? []).map((addr) => {
+        ...state.settings.public_listen.map((addr) => {
           const port = addr.split(':').pop() ?? '';
           if (port === '443') {
-            return { addr, role: 'public_https' as const, listening: false, error: 'bind_failed: address already in use' };
+            return { addr, role: 'public' as const, listening: false, error: 'bind_failed: address already in use' };
           }
-          return { addr, role: 'public_https' as const, listening: true, error: '' };
+          return { addr, role: 'public' as const, listening: true, error: '' };
         }),
       ],
       apply: {
@@ -567,7 +560,7 @@ function initMockLogs() {
     { level: 'info', source: 'rust.stdout', msg: 'pierce-server: listening on 0.0.0.0:5000' },
     { level: 'info', source: 'rust.stdout', msg: 'pierce-server: public entries 0.0.0.0:80 ready, 0.0.0.0:443 bind_failed' },
     { level: 'warn', source: 'pierced', msg: 'public entry 0.0.0.0:443 bind_failed: address already in use' },
-    { level: 'debug', source: 'pierced', msg: 'config loaded: 1 tunnel_listen, public http/https entries, 4 clients' },
+    { level: 'debug', source: 'pierced', msg: 'config loaded: 1 tunnel_listen, 2 public_listen entries, 4 clients' },
     { level: 'info', source: 'rust.stdout', msg: 'client home connected from 203.0.113.24:51422' },
     { level: 'info', source: 'rust.stdout', msg: 'client studio-mac connected from 198.51.100.18:49312' },
     { level: 'info', source: 'pierced', msg: 'tunnel web1 ready: https://app.example.com → 127.0.0.1:8080' },
@@ -647,7 +640,7 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
       for (const key of Object.keys(state.settings) as (keyof Settings)[]) {
         const v = (b as Record<string, unknown>)[key];
         if (v === undefined) continue;
-        if (key === 'tunnel_listen' || key === 'public_http_listen' || key === 'public_https_listen') {
+        if (key === 'tunnel_listen' || key === 'public_listen') {
           if (Array.isArray(v)) next[key] = v.map((x) => String(x).trim()).filter(Boolean);
           continue;
         }

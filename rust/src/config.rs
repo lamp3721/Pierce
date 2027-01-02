@@ -12,16 +12,10 @@ pub fn default_tunnel_listen() -> Vec<String> {
     vec!["0.0.0.0:5000".to_string()]
 }
 
-/// Default plaintext public entry: browser HTTP (Host routing, never a
-/// tunnel client).
-pub fn default_public_http_listen() -> Vec<String> {
-    vec!["0.0.0.0:80".to_string()]
-}
-
-/// Default TLS public entry: browser HTTPS (SNI routing, never a tunnel
-/// client).
-pub fn default_public_https_listen() -> Vec<String> {
-    vec!["0.0.0.0:443".to_string()]
+/// Default public entry addresses: browser traffic only (both HTTP and HTTPS
+/// share these ports; the protocol is sniffed per connection).
+pub fn default_public_listen() -> Vec<String> {
+    vec!["0.0.0.0:80".to_string(), "0.0.0.0:443".to_string()]
 }
 
 pub fn default_heartbeat_sec() -> u64 {
@@ -406,15 +400,10 @@ pub struct ServerConfig {
     /// TLS with ALPN `pierce/1`; everything else is disconnected.
     #[serde(default = "default_tunnel_listen")]
     pub tunnel_listen: Vec<String>,
-    /// Plaintext public entry addresses (browser HTTP). Combined with
-    /// `public_https_listen` for binding; protocol is still sniffed per
-    /// connection.
-    #[serde(default = "default_public_http_listen")]
-    pub public_http_listen: Vec<String>,
-    /// TLS public entry addresses (browser HTTPS). Combined with
-    /// `public_http_listen` for binding.
-    #[serde(default = "default_public_https_listen")]
-    pub public_https_listen: Vec<String>,
+    /// Public entry addresses: browser traffic (both HTTP and HTTPS). The
+    /// protocol is sniffed per connection, so one port serves both.
+    #[serde(default = "default_public_listen")]
+    pub public_listen: Vec<String>,
     /// Idle work connections a client pre-builds and keeps warm.
     #[serde(default = "default_pool_target")]
     pub pool_target: u32,
@@ -446,8 +435,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         ServerConfig {
             tunnel_listen: default_tunnel_listen(),
-            public_http_listen: default_public_http_listen(),
-            public_https_listen: default_public_https_listen(),
+            public_listen: default_public_listen(),
             pool_target: default_pool_target(),
             pool_low: default_pool_low(),
             pool_max: default_pool_max(),
@@ -462,10 +450,9 @@ impl Default for ServerConfig {
     }
 }
 
-/// Wire form of [`ServerConfig`] used to keep the legacy flat `public_listen`
-/// accepted: `:80` -> plaintext group, `:443` -> TLS group, any other port ->
-/// plaintext group (with a warning). When either typed group is present the
-/// legacy key is ignored (with a warning).
+/// Wire form of [`ServerConfig`] that still accepts the v3.2 typed entry
+/// groups. `public_http_listen` / `public_https_listen` are merged into
+/// `public_listen` (union, dedupe, configured order) with one warning.
 #[derive(Deserialize)]
 struct ServerConfigRaw {
     #[serde(default = "default_tunnel_listen")]
@@ -498,45 +485,34 @@ struct ServerConfigRaw {
     port_range: Option<String>,
 }
 
-/// Resolve the two typed public entry groups from new + legacy input.
-fn resolve_public_listens(
+/// Resolve the single public entry list from current + v3.2 input.
+///
+/// The v3.2 groups are merged into `public_listen` (union, dedupe, configured
+/// order) with one warning. Missing everything falls back to the defaults.
+fn resolve_public_listen(
+    public: Option<Vec<String>>,
     http: Option<Vec<String>>,
     https: Option<Vec<String>>,
-    legacy: Option<Vec<String>>,
-) -> (Vec<String>, Vec<String>) {
-    if http.is_some() || https.is_some() {
-        if legacy.is_some() {
-            tracing::warn!(
-                "public entry groups are set; the flat public_listen is ignored, please remove it"
-            );
-        }
-        return (
-            http.unwrap_or_else(default_public_http_listen),
-            https.unwrap_or_else(default_public_https_listen),
-        );
+) -> Vec<String> {
+    if public.is_none() && http.is_none() && https.is_none() {
+        return default_public_listen();
     }
-    let Some(legacy) = legacy else {
-        return (default_public_http_listen(), default_public_https_listen());
-    };
-    let mut http = Vec::new();
-    let mut https = Vec::new();
-    for addr in legacy {
-        match listen_port(&addr) {
-            Some(443) => https.push(addr),
-            Some(80) => http.push(addr),
-            _ => {
-                if !addr.trim().is_empty() {
-                    tracing::warn!(
-                        addr = %addr,
-                        "legacy public_listen entry has no typed group; put it in the http group (confirm it in the console)"
-                    );
-                }
-                http.push(addr);
+    let merged_groups = http.is_some() || https.is_some();
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for list in [public, http, https].into_iter().flatten() {
+        for addr in list {
+            if seen.insert(addr.clone()) {
+                out.push(addr);
             }
         }
     }
-    tracing::warn!("legacy public_listen split into public_http_listen / public_https_listen");
-    (http, https)
+    if merged_groups {
+        tracing::warn!(
+            "v3.2 public_http_listen/public_https_listen merged into public_listen; please migrate"
+        );
+    }
+    out
 }
 
 impl<'de> Deserialize<'de> for ServerConfig {
@@ -545,15 +521,14 @@ impl<'de> Deserialize<'de> for ServerConfig {
         D: serde::Deserializer<'de>,
     {
         let raw = ServerConfigRaw::deserialize(deserializer)?;
-        let (public_http_listen, public_https_listen) = resolve_public_listens(
+        let public_listen = resolve_public_listen(
+            raw.public_listen,
             raw.public_http_listen,
             raw.public_https_listen,
-            raw.public_listen,
         );
         Ok(ServerConfig {
             tunnel_listen: raw.tunnel_listen,
-            public_http_listen,
-            public_https_listen,
+            public_listen,
             pool_target: raw.pool_target,
             pool_low: raw.pool_low,
             pool_max: raw.pool_max,
@@ -652,31 +627,20 @@ pub struct RelaySnapshot {
 }
 
 /// Which protocol boundary an entry address enforces.
-///
-/// The two public roles share the same browser-only boundary in the data
-/// plane (protocol is sniffed per connection); the role reports which typed
-/// settings group the address came from.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "lowercase")]
 pub enum EntryRole {
     #[default]
     Tunnel,
-    PublicHttp,
-    PublicHttps,
+    Public,
 }
 
 impl EntryRole {
     pub fn as_str(self) -> &'static str {
         match self {
             EntryRole::Tunnel => "tunnel",
-            EntryRole::PublicHttp => "public_http",
-            EntryRole::PublicHttps => "public_https",
+            EntryRole::Public => "public",
         }
-    }
-
-    /// Both public roles use the browser-only entry boundary.
-    pub fn is_public(self) -> bool {
-        matches!(self, EntryRole::PublicHttp | EntryRole::PublicHttps)
     }
 }
 
@@ -709,12 +673,7 @@ pub fn listen_port(addr: &str) -> Option<u16> {
 /// tunnel and public alike. An empty/invalid address contributes no port.
 pub fn reserved_ports(cfg: &ServerConfig) -> std::collections::BTreeSet<u16> {
     let mut out = std::collections::BTreeSet::new();
-    for addr in cfg
-        .tunnel_listen
-        .iter()
-        .chain(cfg.public_http_listen.iter())
-        .chain(cfg.public_https_listen.iter())
-    {
+    for addr in cfg.tunnel_listen.iter().chain(cfg.public_listen.iter()) {
         if let Some(p) = listen_port(addr) {
             out.insert(p);
         }
@@ -765,8 +724,7 @@ mod tests {
         }"#;
         let cfg: ServerConfig = serde_json::from_str(raw).unwrap();
         assert_eq!(cfg.tunnel_listen, vec!["0.0.0.0:5000"]);
-        assert_eq!(cfg.public_http_listen, vec!["0.0.0.0:80"]);
-        assert_eq!(cfg.public_https_listen, vec!["0.0.0.0:443"]);
+        assert_eq!(cfg.public_listen, vec!["0.0.0.0:80", "0.0.0.0:443"]);
         assert_eq!(cfg.tunnels.len(), 2);
         assert!(cfg.tunnels[0].is_site());
         assert_eq!(cfg.tunnels[0].side(), Some(Side::Http));
@@ -922,14 +880,9 @@ mod tests {
             "missing tunnel_listen falls back to the single default tunnel entry"
         );
         assert_eq!(
-            cfg.public_http_listen,
-            vec!["0.0.0.0:80"],
-            "missing public_http_listen falls back to the default plaintext entry"
-        );
-        assert_eq!(
-            cfg.public_https_listen,
-            vec!["0.0.0.0:443"],
-            "missing public_https_listen falls back to the default TLS entry"
+            cfg.public_listen,
+            vec!["0.0.0.0:80", "0.0.0.0:443"],
+            "missing public_listen falls back to the default public entries"
         );
         assert_eq!(cfg.pool_target, 32);
         assert_eq!(cfg.pool_low, 8);
@@ -946,8 +899,7 @@ mod tests {
     fn default_tunnel_listen_is_a_single_entry_on_5000() {
         let defaults = ServerConfig::default();
         assert_eq!(defaults.tunnel_listen, vec!["0.0.0.0:5000"]);
-        assert_eq!(defaults.public_http_listen, vec!["0.0.0.0:80"]);
-        assert_eq!(defaults.public_https_listen, vec!["0.0.0.0:443"]);
+        assert_eq!(defaults.public_listen, vec!["0.0.0.0:80", "0.0.0.0:443"]);
         assert!(
             !defaults
                 .tunnel_listen
@@ -958,13 +910,11 @@ mod tests {
         );
         assert!(
             !defaults
-                .public_http_listen
+                .public_listen
                 .iter()
-                .chain(defaults.public_https_listen.iter())
                 .any(|a| a.contains("8443") || a.contains("7000")),
-            "8443/7000 must not appear in defaults: {:?}/{:?}",
-            defaults.public_http_listen,
-            defaults.public_https_listen
+            "8443/7000 must not appear in defaults: {:?}",
+            defaults.public_listen
         );
     }
 
@@ -975,9 +925,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.tunnel_listen, vec!["127.0.0.1:8080", "0.0.0.0:9443"]);
-        // Legacy flat list: a non-80/443 port moves to the plaintext group.
-        assert_eq!(cfg.public_http_listen, vec!["127.0.0.1:8081"]);
-        assert!(cfg.public_https_listen.is_empty());
+        assert_eq!(cfg.public_listen, vec!["127.0.0.1:8081"]);
     }
 
     #[test]
@@ -985,8 +933,7 @@ mod tests {
         // No entry addresses: nothing is reserved.
         let cfg = ServerConfig {
             tunnel_listen: Vec::new(),
-            public_http_listen: Vec::new(),
-            public_https_listen: Vec::new(),
+            public_listen: Vec::new(),
             ..ServerConfig::default()
         };
         let ports = reserved_ports(&cfg);
@@ -999,8 +946,7 @@ mod tests {
         // Public-list ports count too, and empty/invalid ones add nothing.
         let cfg = ServerConfig {
             tunnel_listen: vec!["127.0.0.1:9000".into(), "".into(), "nonsense".into()],
-            public_http_listen: vec!["0.0.0.0:8443".into(), "".into()],
-            public_https_listen: vec!["0.0.0.0:9443".into()],
+            public_listen: vec!["0.0.0.0:8443".into(), "".into(), "0.0.0.0:9443".into()],
             ..ServerConfig::default()
         };
         let ports = reserved_ports(&cfg);
@@ -1022,38 +968,32 @@ mod tests {
     }
 
     #[test]
-    fn typed_public_groups_parse_and_legacy_split_rules() {
+    fn public_listen_merges_v32_typed_groups() {
+        // v3.2 input only: both groups merge into the single list.
         let cfg: ServerConfig = serde_json::from_str(
             r#"{"public_http_listen":["0.0.0.0:8080"],"public_https_listen":["0.0.0.0:8443"]}"#,
         )
         .unwrap();
-        assert_eq!(cfg.public_http_listen, vec!["0.0.0.0:8080"]);
-        assert_eq!(cfg.public_https_listen, vec!["0.0.0.0:8443"]);
+        assert_eq!(cfg.public_listen, vec!["0.0.0.0:8080", "0.0.0.0:8443"]);
 
-        // Legacy flat list: :80 -> http, :443 -> https, others -> http.
+        // Current + v3.2: union, dedupe, configured order.
         let cfg: ServerConfig = serde_json::from_str(
-            r#"{"public_listen":["0.0.0.0:80","0.0.0.0:443","0.0.0.0:8080","127.0.0.1:443"]}"#,
+            r#"{"public_listen":["0.0.0.0:80"],"public_http_listen":["0.0.0.0:8080","0.0.0.0:80"],"public_https_listen":["0.0.0.0:443","0.0.0.0:8080"]}"#,
         )
         .unwrap();
-        assert_eq!(cfg.public_http_listen, vec!["0.0.0.0:80", "0.0.0.0:8080"]);
         assert_eq!(
-            cfg.public_https_listen,
-            vec!["0.0.0.0:443", "127.0.0.1:443"]
+            cfg.public_listen,
+            vec!["0.0.0.0:80", "0.0.0.0:8080", "0.0.0.0:443"]
         );
 
-        // Typed groups present: the flat key is ignored.
-        let cfg: ServerConfig = serde_json::from_str(
-            r#"{"public_listen":["0.0.0.0:9999"],"public_http_listen":["0.0.0.0:8080"]}"#,
-        )
-        .unwrap();
-        assert_eq!(cfg.public_http_listen, vec!["0.0.0.0:8080"]);
-        assert_eq!(cfg.public_https_listen, vec!["0.0.0.0:443"]);
+        // One v3.2 group only: no implicit default for the other.
+        let cfg: ServerConfig =
+            serde_json::from_str(r#"{"public_https_listen":["0.0.0.0:8443"]}"#).unwrap();
+        assert_eq!(cfg.public_listen, vec!["0.0.0.0:8443"]);
 
         // Explicit empty list is preserved (tunnel-only public).
-        let cfg: ServerConfig =
-            serde_json::from_str(r#"{"public_http_listen":[],"public_https_listen":[]}"#).unwrap();
-        assert!(cfg.public_http_listen.is_empty());
-        assert!(cfg.public_https_listen.is_empty());
+        let cfg: ServerConfig = serde_json::from_str(r#"{"public_listen":[]}"#).unwrap();
+        assert!(cfg.public_listen.is_empty());
     }
 
     #[test]
@@ -1102,7 +1042,7 @@ mod tests {
             entry: vec![
                 EntrySnapshot {
                     addr: "0.0.0.0:443".into(),
-                    role: EntryRole::PublicHttps,
+                    role: EntryRole::Public,
                     listening: true,
                     error: String::new(),
                 },
@@ -1178,7 +1118,7 @@ mod tests {
         );
         // Shape mirror: entry[].addr / role / listening / error.
         assert_eq!(v["entry"][0]["addr"], "0.0.0.0:443");
-        assert_eq!(v["entry"][0]["role"], "public_https");
+        assert_eq!(v["entry"][0]["role"], "public");
         assert_eq!(v["entry"][0]["listening"], true);
         assert_eq!(v["entry"][0]["error"], "");
         assert_eq!(v["entry"][1]["addr"], "0.0.0.0:5000");

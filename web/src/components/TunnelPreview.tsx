@@ -18,7 +18,7 @@ interface TunnelPreviewProps {
   clientOnline?: boolean;
 }
 
-/** v3 链路预览：站点按 80 / 443 两侧展示，端口映射展示独占端口 */
+/** v3 链路预览：站点按明文/TLS 两侧展示，端口映射展示独占端口 */
 export function TunnelPreview({
   kind,
   domains,

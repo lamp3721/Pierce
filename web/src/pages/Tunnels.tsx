@@ -19,7 +19,7 @@ import { useLoader } from '../lib/useLoader';
 import { useEvents } from '../lib/events';
 
 const KIND_HINT = {
-  site: '站点：同一域名管 80 / 443 两个入口，一条记录就够',
+  site: '站点：同一域名同时管明文与 TLS 两侧，一条记录就够',
   port: '端口映射：独占一个端口，原样转发',
 };
 
@@ -52,11 +52,11 @@ function portLine(t: PortTunnel) {
   return `${pub}/${t.proto} → ${t.upstream}`;
 }
 
-function siteLines(t: SiteTunnel, httpGroupPorts: number[], httpsGroupPorts: number[]) {
+function siteLines(t: SiteTunnel, publicPorts: number[]) {
   const lines: { key: string; text: string; title?: string }[] = [];
   if (t.http) {
     const paths = t.http.paths ?? [];
-    const ports = portTokens(t.http.ports, httpGroupPorts, '全部明文入口');
+    const ports = portTokens(t.http.ports, publicPorts, '全部入口');
     lines.push({
       key: 'http',
       text: `${ports}${t.http.backend === 'tls' ? '（TLS 出站）' : ''} → ${t.http.upstream}${
@@ -66,7 +66,7 @@ function siteLines(t: SiteTunnel, httpGroupPorts: number[], httpsGroupPorts: num
     });
   }
   if (t.https) {
-    const ports = portTokens(t.https.ports, httpsGroupPorts, '全部 TLS 入口');
+    const ports = portTokens(t.https.ports, publicPorts, '全部入口');
     lines.push({
       key: 'https',
       text: `${ports} ${t.https.backend === 'tls' ? '透传' : '终止'} → ${t.https.upstream}`,
@@ -113,8 +113,7 @@ export function Tunnels() {
   const tunnels = data?.tunnels ?? [];
   const clients = data?.clients ?? [];
   const settings: Settings | null = data?.settings ?? null;
-  const httpGroupPorts = listenPorts(settings?.public_http_listen);
-  const httpsGroupPorts = listenPorts(settings?.public_https_listen);
+  const publicPorts = listenPorts(settings?.public_listen);
 
   useEffect(() => {
     tunnelsRef.current = tunnels;
@@ -228,7 +227,7 @@ export function Tunnels() {
             </span>
           );
         }
-        const lines = siteLines(t, httpGroupPorts, httpsGroupPorts);
+        const lines = siteLines(t, publicPorts);
         return (
           <div className="cell-stack site-entry-cell">
             <div className="chips-inline">
@@ -349,7 +348,7 @@ export function Tunnels() {
     <>
       <PageHeader
         title="隧道"
-        desc={`一条站点管明文 / TLS 两个入口，一条端口映射管一个独占端口 · 共 ${tunnels.length} 条 · 启用 ${tunnels.filter((t) => t.enabled).length} 条 · 在线 ${onlineCount} 条，状态每 4.5 秒自动刷新`}
+        desc={`一条站点管域名与入口端口，一条端口映射管一个独占端口 · 共 ${tunnels.length} 条 · 启用 ${tunnels.filter((t) => t.enabled).length} 条 · 在线 ${onlineCount} 条，状态每 4.5 秒自动刷新`}
         actions={
           <>
             <RefreshButton onClick={() => void reload()} loading={loading} />
@@ -394,7 +393,7 @@ export function Tunnels() {
             确认删除隧道 <b className="mono">{pendingDelete?.name}</b>？
             {pendingDelete?.kind === 'port'
               ? `公网端口 ${pendingDelete.bind_port} 的独占监听将立即释放。`
-              : '对应域名的 80 / 443 入口将立即停止转发。'}
+              : '对应域名的明文与 TLS 入口将立即停止转发。'}
           </>
         }
         busy={deleting}
