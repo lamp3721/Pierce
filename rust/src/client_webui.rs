@@ -6,6 +6,7 @@
 //! `CONFIG` — the client applies them hot and writes them back into this file.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+use hyper::header::CONTENT_LENGTH;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -86,6 +88,21 @@ pub fn resolve_config_path(arg: &str) -> PathBuf {
     resolve_config_at(&exe_dir(), arg)
 }
 
+/// Executable to replace: the running binary, or `<config dir>/pierce-client`.
+fn update_exe(config_path: &Path) -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| {
+        config_path
+            .parent()
+            .map(|d| d.join("pierce-client"))
+            .unwrap_or_else(|| PathBuf::from("pierce-client"))
+    })
+}
+
+/// Reuse the current command line for the replacement process.
+fn update_args() -> Vec<std::ffi::OsString> {
+    std::env::args_os().skip(1).collect()
+}
+
 pub struct Webui {
     config_path: PathBuf,
     config: RwLock<Option<ClientFileConfig>>,
@@ -99,6 +116,11 @@ pub struct Webui {
         std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<ClientUpdateDirective>>>,
     /// Wakes the control loop so update states go out on `STATS` at once.
     update_kick: Arc<tokio::sync::Notify>,
+    /// One runner per process, so the local upload and the directive worker
+    /// share the same install lock and executable path.
+    runner: Arc<UpdateRunner>,
+    /// Set by a supervised local upload: exit 76 after the 202 response.
+    exit_76: AtomicBool,
     tx: watch::Sender<Option<ClientFileConfig>>,
     shutdown: CancellationToken,
 }
@@ -139,6 +161,14 @@ impl Webui {
             client_update::load_status(&config_path).unwrap_or_default(),
         ));
         let (directive_tx, directive_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let runner = Arc::new(UpdateRunner::new(
+            update_status.clone(),
+            config_path.clone(),
+            update_exe(&config_path),
+            update_args(),
+            shutdown.clone(),
+        ));
         Arc::new(Webui {
             config_path,
             config: RwLock::new(initial),
@@ -148,8 +178,10 @@ impl Webui {
             directive_tx,
             directive_rx: std::sync::Mutex::new(Some(directive_rx)),
             update_kick: Arc::new(tokio::sync::Notify::new()),
+            runner,
+            exit_76: AtomicBool::new(false),
             tx,
-            shutdown: CancellationToken::new(),
+            shutdown,
         })
     }
 
@@ -217,24 +249,9 @@ impl Webui {
         }
     }
 
-    /// Build the update runner: replace/restart the current executable, reusing
-    /// the current command line for the replacement process.
+    /// The process-wide update runner (shared with the directive worker).
     pub fn update_runner(&self) -> Arc<UpdateRunner> {
-        let exe = std::env::current_exe().unwrap_or_else(|_| {
-            // Fallback: the config dir's `pierce-client`.
-            self.config_path
-                .parent()
-                .map(|d| d.join("pierce-client"))
-                .unwrap_or_else(|| PathBuf::from("pierce-client"))
-        });
-        let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-        Arc::new(UpdateRunner::new(
-            self.update_status.clone(),
-            self.config_path.clone(),
-            exe,
-            args,
-            self.shutdown.clone(),
-        ))
+        self.runner.clone()
     }
 
     async fn supervise(self: Arc<Self>) {
@@ -324,7 +341,18 @@ impl Webui {
             tokio::spawn(async move {
                 let svc = service_fn(move |req| {
                     let me = me.clone();
-                    async move { Ok::<_, std::convert::Infallible>(me.handle(req).await) }
+                    async move {
+                        let resp = me.clone().handle(req).await;
+                        if me.exit_76.swap(false, Ordering::SeqCst) {
+                            // Let hyper flush the 202 before the supervised
+                            // process hands the restart to its launcher.
+                            tokio::spawn(async {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                std::process::exit(client_update::EXIT_RESTART_FOR_UPDATE);
+                            });
+                        }
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
                 });
                 let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
                     .serve_connection(TokioIo::new(stream), svc)
@@ -347,7 +375,61 @@ impl Webui {
                 };
                 self.save(&body)
             }
+            (Method::POST, "/api/update/upload") => self.handle_upload(req).await,
             _ => err_json(404, "not found"),
+        }
+    }
+
+    /// Raw-body local upload (`POST /api/update/upload?name=<file>`).
+    async fn handle_upload(self: &Arc<Self>, req: Request<Incoming>) -> Response<Full<Bytes>> {
+        let Some(len) = req
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            return upload_err(400, "bad_request", "Content-Length 必须存在");
+        };
+        if let Some((status, code, message)) = upload_limit_error(len) {
+            return upload_err(status, code, &message);
+        }
+        let filename = query_param(req.uri().query(), "name")
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "upload.tar.gz".to_string());
+        let body = match req.into_body().collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(e) => return upload_err(400, "bad_request", &format!("读取上传内容失败: {e}")),
+        };
+        if let Some((status, code, message)) = upload_limit_error(body.len() as u64) {
+            return upload_err(status, code, &message);
+        }
+        let runner = self.update_runner();
+        let guard = match runner.install_lock.clone().try_lock_owned() {
+            Ok(g) => g,
+            Err(_) => return upload_err(409, "update_in_progress", "已有更新正在执行"),
+        };
+        let result =
+            client_update::install_local_archive(&runner, &body, &filename, &self.update_kick)
+                .await;
+        drop(guard);
+        match result {
+            Ok(outcome) => {
+                if outcome.exit_for_launcher {
+                    self.exit_76.store(true, Ordering::SeqCst);
+                }
+                json_resp(
+                    202,
+                    &json!({"upload": {
+                        "version": outcome.version,
+                        "target": outcome.target,
+                        "sha256": outcome.sha256,
+                        "size": outcome.size,
+                        "filename": filename,
+                        "restarting": outcome.restarting,
+                    }}),
+                )
+            }
+            Err(e) => upload_err(400, e.code(), e.message()),
         }
     }
 
@@ -602,6 +684,61 @@ fn err_json(status: u16, msg: &str) -> Response<Full<Bytes>> {
     json_resp(status, &json!({"ok": false, "error": msg}))
 }
 
+fn upload_err(status: u16, code: &str, message: &str) -> Response<Full<Bytes>> {
+    json_resp(
+        status,
+        &json!({"error": {"code": code, "message": message}}),
+    )
+}
+
+/// `Some(413 payload_too_large)` when the upload exceeds the client limit.
+fn upload_limit_error(len: u64) -> Option<(u16, &'static str, String)> {
+    if len > client_update::MAX_UPLOAD {
+        Some((
+            413,
+            "payload_too_large",
+            format!("更新包超过 {} MiB", client_update::MAX_UPLOAD / 1024 / 1024),
+        ))
+    } else {
+        None
+    }
+}
+
+/// First value of `key` in a raw query string, percent-decoded.
+fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+    for pair in query.unwrap_or("").split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            return Some(decode_component(v));
+        }
+    }
+    None
+}
+
+fn decode_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(hi), Some(lo)) = (hi, lo) {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod path_tests {
     use super::*;
@@ -751,6 +888,25 @@ mod config_tests {
         assert_eq!(cfg.auth, "hmac");
         // Server-managed fields survive.
         assert_eq!(cfg.pool, Some(16));
+    }
+
+    #[test]
+    fn upload_limit_is_413_and_page_has_the_upload_controls() {
+        assert!(upload_limit_error(client_update::MAX_UPLOAD).is_none());
+        let (status, code, message) =
+            upload_limit_error(client_update::MAX_UPLOAD + 1).expect("over the cap");
+        assert_eq!(status, 413);
+        assert_eq!(code, "payload_too_large");
+        assert!(message.contains("MiB"), "{message}");
+
+        let html = INDEX_HTML;
+        assert!(html.contains("id=\"update_file\""), "missing file input");
+        assert!(html.contains("id=\"upload\""), "missing upload button");
+        assert!(html.contains("id=\"upload_result\""), "missing result area");
+        assert!(
+            html.contains("/api/update/upload?name="),
+            "page must call the local upload endpoint"
+        );
     }
 
     #[test]

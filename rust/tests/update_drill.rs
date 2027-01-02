@@ -377,6 +377,73 @@ pool_max  = 4
     path
 }
 
+/// One raw HTTP request on the local WebUI; returns `(status, body)`.
+async fn web_call(port: u16, request: &[u8]) -> (u16, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect webui");
+    stream.write_all(request).await.unwrap();
+    let mut out = Vec::new();
+    timeout(Duration::from_secs(10), stream.read_to_end(&mut out))
+        .await
+        .expect("webui response timeout")
+        .unwrap();
+    let pos = out
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(out.len());
+    let head = String::from_utf8_lossy(&out[..pos]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    (status, out.get(pos + 4..).unwrap_or(&[]).to_vec())
+}
+
+async fn wait_webui(port: u16) {
+    let deadline = tokio::time::Instant::now() + T;
+    loop {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            // Let the listener enter its accept loop before the first request.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "client webui never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn upload_body(port: u16, filename: &str, body: &[u8]) -> (u16, Value) {
+    let head = format!(
+        "POST /api/update/upload?name={} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        filename,
+        body.len()
+    );
+    let mut req = head.into_bytes();
+    req.extend_from_slice(body);
+    let (status, raw) = web_call(port, &req).await;
+    let value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, value)
+}
+
+async fn upload_oversize(port: u16) -> u16 {
+    let head = format!(
+        "POST /api/update/upload?name=x.tar.gz HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        pierce_core::client_update::MAX_UPLOAD + 1
+    );
+    let (status, _) = web_call(port, head.as_bytes()).await;
+    status
+}
+
 /// CA + leaf for the local HTTPS server (the client trusts it through
 /// `PIERCE_UPDATE_CA_FILE`, exactly like a private release mirror).
 fn tls_material() -> (String, TlsAcceptor) {
@@ -533,6 +600,66 @@ async fn config_directive_rejects_a_server_package_for_the_client() {
         !dir.join("client_update.json").exists(),
         "a rejected package must not write the restart marker"
     );
+    drop(client);
+}
+
+/// Local page upload: the raw-body endpoint installs a valid client package and
+/// hands off to the launcher exactly like a server directive.
+#[tokio::test]
+async fn webui_upload_installs_a_client_package_and_restarts() {
+    let dir = tmp_dir("upload");
+    let exe = dir.join("pierce-client");
+    std::fs::copy(env!("CARGO_BIN_EXE_pierce-client"), &exe).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let original = std::fs::read(&exe).unwrap();
+    let webui_port = free_port();
+    let cfg = client_toml(&dir, free_port());
+    let client = Command::new(&exe)
+        .args([
+            "--config",
+            &cfg.to_string_lossy(),
+            "--webui-listen",
+            &format!("127.0.0.1:{webui_port}"),
+        ])
+        .env("PIERCE_SUPERVISED", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn client");
+    wait_webui(webui_port).await;
+
+    // Oversized Content-Length is rejected before reading the body.
+    assert_eq!(upload_oversize(webui_port).await, 413);
+
+    let body = b"#!/bin/sh\nexit 0\n";
+    let archive = tgz("pierce-client", body);
+    let expected_sha = sha256_hex(&archive);
+    let (status, resp) = upload_body(webui_port, "pierce-client-v9.9.9.tar.gz", &archive).await;
+    assert_eq!(status, 202, "{resp}");
+    let upload = &resp["upload"];
+    assert_eq!(upload["version"], "v9.9.9", "{resp}");
+    assert_eq!(upload["target"], target_id(), "{resp}");
+    assert_eq!(upload["sha256"], expected_sha, "{resp}");
+    assert_eq!(upload["size"], archive.len() as u64, "{resp}");
+    assert_eq!(upload["filename"], "pierce-client-v9.9.9.tar.gz");
+    assert_eq!(upload["restarting"], true, "{resp}");
+
+    // Supervised install: binary replaced + backup + pending marker, then the
+    // process exits 76 so the launcher owns the restart.
+    assert_eq!(std::fs::read(&exe).unwrap(), body);
+    assert_eq!(
+        std::fs::read(dir.join("pierce-client.bak0")).unwrap(),
+        original
+    );
+    let deadline = tokio::time::Instant::now() + T;
+    while !dir.join("client_update.json").exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "supervised upload never wrote the restart marker"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     drop(client);
 }
 

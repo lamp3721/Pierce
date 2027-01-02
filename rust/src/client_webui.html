@@ -82,6 +82,16 @@
   .server-err { display: none; min-height: 14px; color: var(--danger); font-size: 11.5px; }
   .server-err.show { display: block; }
 
+  .upload-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+  .upload-row input[type=file] { flex: 1 1 220px; min-width: 0; max-width: 100%; font-size: 12.5px; color: var(--text-dim); }
+  .upload-row button { flex: none; }
+  .upload-result { display: none; gap: 5px; padding-top: 2px; min-width: 0; }
+  .upload-result.show { display: grid; }
+  .upload-result .main { font-size: 12.5px; color: var(--text); }
+  .upload-result .meta { font-family: var(--mono); font-size: 11.5px; color: var(--text-dim); word-break: break-all; }
+  .upload-result .raw { font-family: var(--mono); font-size: 11.5px; color: var(--text-faint); word-break: break-all; }
+  .upload-result .err { color: var(--danger); }
+
   .actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding-top: 2px; }
   button { height: 38px; padding: 0 20px; border-radius: 9px; border: 1px solid transparent; font: inherit; font-weight: 600;
     cursor: pointer; transition: filter .15s, background .15s; }
@@ -174,6 +184,16 @@
             <b>客户端更新</b>
             <span class="hint">更新由服务端控制台下发：收到指令后下载、校验 sha256 与包类型、原子替换并重启。客户端不再主动拉取清单，这里只保留备份数量</span>
           </div>
+        </div>
+
+        <div class="field full">
+          <span class="lbl">上传更新包</span>
+          <span class="upload-row">
+            <input id="update_file" type="file" accept=".tar.gz,.tgz,application/gzip">
+            <button id="upload" type="button" class="primary">上传并更新</button>
+          </span>
+          <span class="hint">只接受 tar.gz / tgz，≤ 256 MiB；包内清单必须是 client 包且平台匹配</span>
+          <div id="upload_result" class="upload-result"></div>
         </div>
 
         <label class="field">
@@ -285,6 +305,85 @@ async function loadConfig() {
     showBanner('读取配置失败：' + e, 'err');
   }
 }
+
+function uploadLine(text, cls) {
+  const el = document.createElement('div');
+  el.className = cls || 'main';
+  el.textContent = text;
+  return el;
+}
+
+function showUploadResult(lines) {
+  const box = $('upload_result');
+  box.innerHTML = '';
+  for (const [text, cls] of lines) box.appendChild(uploadLine(text, cls));
+  box.classList.add('show');
+}
+
+function uploadErrorMessage(code, message) {
+  switch (code) {
+    case 'wrong_package_kind': return '这是服务端包，不能用于更新客户端';
+    case 'wrong_target': return '更新包平台与本机不匹配';
+    case 'version_not_newer': return '更新包版本不比当前版本新';
+    case 'bad_package': return '更新包无法使用';
+    case 'update_in_progress': return '已有更新正在执行，请稍后再试';
+    case 'payload_too_large': return '更新包超过 256 MiB';
+    default: return '上传失败';
+  }
+}
+
+async function uploadUpdate() {
+  const file = $('update_file').files[0];
+  const btn = $('upload');
+  if (!file) {
+    showUploadResult([['请选择 .tar.gz 或 .tgz 更新包', 'main err']]);
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = '上传中…';
+  showUploadResult([['正在上传并校验更新包…', 'main']]);
+  try {
+    const r = await fetch('/api/update/upload?name=' + encodeURIComponent(file.name), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    });
+    const raw = await r.text();
+    let data = {};
+    try { data = JSON.parse(raw); } catch (_) {}
+    if (!r.ok) {
+      const err = data.error || {};
+      showUploadResult([
+        [uploadErrorMessage(err.code, err.message), 'main err'],
+        [err.message || raw || ('HTTP ' + r.status), 'raw'],
+      ]);
+      return;
+    }
+    const u = data.upload || {};
+    const kb = Math.max(1, Math.round((u.size || 0) / 1024));
+    const sha = (u.sha256 || '').slice(0, 12);
+    showUploadResult([
+      [u.restarting ? '更新已安装，正在重启客户端…' : '更新已安装，但替换进程未确认启动', u.restarting ? 'main' : 'main err'],
+      [`版本 ${u.version || '—'} · 平台 ${u.target || '—'} · ${kb} KiB`, 'meta'],
+      [`SHA-256 ${sha}${sha ? '…' : ''}`, 'meta'],
+    ]);
+  } catch (e) {
+    showUploadResult([
+      ['上传失败，请检查客户端是否在线', 'main err'],
+      [String(e), 'raw'],
+    ]);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '上传并更新';
+  }
+}
+
+$('upload').addEventListener('click', uploadUpdate);
+$('update_file').addEventListener('change', () => {
+  const box = $('upload_result');
+  box.classList.remove('show');
+  box.innerHTML = '';
+});
 
 async function pollStatus() {
   try {
