@@ -12,7 +12,8 @@ import { useToast } from '../components/Toast';
 import { TunnelDrawer } from '../components/TunnelDrawer';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
-import type { PortTunnel, SiteTunnel, Tunnel, TunnelInput } from '../lib/types';
+import type { PortTunnel, Settings, SiteTunnel, Tunnel, TunnelInput } from '../lib/types';
+import { listenPorts, portTokens } from '../lib/entryPorts';
 import { formatBytes, formatNumber } from '../lib/format';
 import { useLoader } from '../lib/useLoader';
 import { useEvents } from '../lib/events';
@@ -51,20 +52,24 @@ function portLine(t: PortTunnel) {
   return `${pub}/${t.proto} → ${t.upstream}`;
 }
 
-function siteLines(t: SiteTunnel) {
+function siteLines(t: SiteTunnel, httpGroupPorts: number[], httpsGroupPorts: number[]) {
   const lines: { key: string; text: string; title?: string }[] = [];
   if (t.http) {
     const paths = t.http.paths ?? [];
+    const ports = portTokens(t.http.ports, httpGroupPorts, '全部明文入口');
     lines.push({
       key: 'http',
-      text: `:80 → ${t.http.upstream}${paths.length ? ` · ${paths.length} 条路径` : ''}`,
+      text: `${ports}${t.http.backend === 'tls' ? '（TLS 出站）' : ''} → ${t.http.upstream}${
+        paths.length ? ` · ${paths.length} 条路径` : ''
+      }`,
       title: paths.length ? paths.map((p) => `${p.prefix} → ${p.upstream}`).join('\n') : undefined,
     });
   }
   if (t.https) {
+    const ports = portTokens(t.https.ports, httpsGroupPorts, '全部 TLS 入口');
     lines.push({
       key: 'https',
-      text: `:443 ${t.https.backend === 'tls' ? '透传' : '终止'} → ${t.https.upstream}`,
+      text: `${ports} ${t.https.backend === 'tls' ? '透传' : '终止'} → ${t.https.upstream}`,
     });
   }
   return lines;
@@ -82,7 +87,11 @@ export function Tunnels() {
   const recentRef = useRef<Map<string, number>>(new Map());
 
   const loadAll = useCallback(async () => {
-    const [t, c] = await Promise.all([api.tunnels(), api.clients()]);
+    const [t, c, st] = await Promise.all([
+      api.tunnels(),
+      api.clients(),
+      api.settings().catch(() => null),
+    ]);
     const nowMs = Date.now();
     const local = tunnelsRef.current;
     const remoteIds = new Set(t.tunnels.map((x) => x.id));
@@ -98,11 +107,14 @@ export function Tunnels() {
       const savedAt = recentRef.current.get(localRow.id) ?? 0;
       if (!remoteIds.has(localRow.id) && nowMs - savedAt < RECENT_MS) merged.push(localRow);
     }
-    return { tunnels: merged, clients: c.clients };
+    return { tunnels: merged, clients: c.clients, settings: st?.settings ?? null };
   }, []);
   const { data, loading, error, reload, setData } = useLoader(loadAll, '加载隧道失败', POLL_MS);
   const tunnels = data?.tunnels ?? [];
   const clients = data?.clients ?? [];
+  const settings: Settings | null = data?.settings ?? null;
+  const httpGroupPorts = listenPorts(settings?.public_http_listen);
+  const httpsGroupPorts = listenPorts(settings?.public_https_listen);
 
   useEffect(() => {
     tunnelsRef.current = tunnels;
@@ -216,7 +228,7 @@ export function Tunnels() {
             </span>
           );
         }
-        const lines = siteLines(t);
+        const lines = siteLines(t, httpGroupPorts, httpsGroupPorts);
         return (
           <div className="cell-stack site-entry-cell">
             <div className="chips-inline">
@@ -337,7 +349,7 @@ export function Tunnels() {
     <>
       <PageHeader
         title="隧道"
-        desc={`一条站点管 80 / 443，一条端口映射管一个独占端口 · 共 ${tunnels.length} 条 · 启用 ${tunnels.filter((t) => t.enabled).length} 条 · 在线 ${onlineCount} 条，状态每 4.5 秒自动刷新`}
+        desc={`一条站点管明文 / TLS 两个入口，一条端口映射管一个独占端口 · 共 ${tunnels.length} 条 · 启用 ${tunnels.filter((t) => t.enabled).length} 条 · 在线 ${onlineCount} 条，状态每 4.5 秒自动刷新`}
         actions={
           <>
             <RefreshButton onClick={() => void reload()} loading={loading} />
@@ -369,6 +381,7 @@ export function Tunnels() {
         editing={editing}
         clients={clients}
         tunnels={tunnels}
+        settings={settings}
         onClose={() => setDrawerOpen(false)}
         onSaved={handleSaved}
       />

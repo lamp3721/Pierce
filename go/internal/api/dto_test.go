@@ -59,6 +59,9 @@ func TestTunnelDTOMergesHTTPSSideStats(t *testing.T) {
 		dto.HTTPS.Upstream != "127.0.0.1:443" || dto.HTTPS.Backend != store.HTTPSBackendTLS {
 		t.Fatalf("site blocks not rendered: %+v", dto)
 	}
+	if dto.HTTP.Backend != store.HTTPSBackendPlain || dto.HTTP.TLSVerify == nil || !*dto.HTTP.TLSVerify {
+		t.Fatalf("http block defaults must be plain/verify=true: %+v", dto.HTTP)
+	}
 	if dto.BindPort != nil || dto.Upstream != "" {
 		t.Fatalf("site must not expose port fields: %+v", dto)
 	}

@@ -16,18 +16,27 @@ type tunnelPathInput struct {
 	Upstream string `json:"upstream"`
 }
 
-// tunnelHTTPInput is a site's plaintext entry (spec-v3 §2.1).
+// tunnelHTTPInput is a site's plaintext entry (spec-v3 §2.1). Backend selects
+// the outbound protocol: plain (default) or tls (re-encrypt at the edge).
 type tunnelHTTPInput struct {
-	Upstream string            `json:"upstream"`
-	Ports    []int             `json:"ports"`
-	Paths    []tunnelPathInput `json:"paths"`
+	Upstream  string            `json:"upstream"`
+	Ports     []int             `json:"ports"`
+	Paths     []tunnelPathInput `json:"paths"`
+	Backend   string            `json:"backend"`
+	TLSVerify *bool             `json:"tls_verify"`
+	TLSSNI    string            `json:"tls_sni"`
 }
 
-// tunnelHTTPSInput is a site's TLS entry (spec-v3 §2.1).
+// tunnelHTTPSInput is a site's TLS entry (spec-v3 §2.1). tls_verify/tls_sni are
+// accepted as fields only so the handler can reject them: passthrough never
+// opens a new TLS connection.
 type tunnelHTTPSInput struct {
-	Upstream string `json:"upstream"`
-	Backend  string `json:"backend"`
-	Ports    []int  `json:"ports"`
+	Upstream  string            `json:"upstream"`
+	Backend   string            `json:"backend"`
+	Ports     []int             `json:"ports"`
+	Paths     []tunnelPathInput `json:"paths"`
+	TLSVerify *bool             `json:"tls_verify"`
+	TLSSNI    string            `json:"tls_sni"`
 }
 
 // tunnelInput is the v3 POST/PUT body. The v2 fields (mode/local/path_prefix)
@@ -175,6 +184,24 @@ func normalizeDomains(in []string) ([]string, error) {
 	return out, nil
 }
 
+func normalizeSitePaths(field string, in []tunnelPathInput) ([]store.SitePath, error) {
+	out := make([]store.SitePath, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, p := range in {
+		prefix := store.NormalizeSitePathPrefix(p.Prefix)
+		pathUpstream := strings.TrimSpace(p.Upstream)
+		if pathUpstream == "" {
+			return nil, fmt.Errorf("%s[%s].upstream is required", field, prefix)
+		}
+		if _, ok := seen[prefix]; ok {
+			return nil, fmt.Errorf("%s 中 %s 重复", field, prefix)
+		}
+		seen[prefix] = struct{}{}
+		out = append(out, store.SitePath{Prefix: prefix, Upstream: pathUpstream})
+	}
+	return out, nil
+}
+
 func normalizeHTTPBlock(in *tunnelHTTPInput) (*store.SiteHTTP, error) {
 	upstream := strings.TrimSpace(in.Upstream)
 	if upstream == "" {
@@ -184,27 +211,48 @@ func normalizeHTTPBlock(in *tunnelHTTPInput) (*store.SiteHTTP, error) {
 	if err != nil {
 		return nil, fmt.Errorf("http.ports: %w", err)
 	}
-	block := &store.SiteHTTP{Upstream: upstream, Ports: ports}
-	seen := make(map[string]struct{}, len(in.Paths))
-	for _, p := range in.Paths {
-		prefix := store.NormalizeSitePathPrefix(p.Prefix)
-		pathUpstream := strings.TrimSpace(p.Upstream)
-		if pathUpstream == "" {
-			return nil, fmt.Errorf("http.paths[%s].upstream is required", prefix)
-		}
-		if _, ok := seen[prefix]; ok {
-			return nil, fmt.Errorf("http.paths 中 %s 重复", prefix)
-		}
-		seen[prefix] = struct{}{}
-		block.Paths = append(block.Paths, store.SitePath{Prefix: prefix, Upstream: pathUpstream})
+	paths, err := normalizeSitePaths("http.paths", in.Paths)
+	if err != nil {
+		return nil, err
 	}
-	return block, nil
+	backend := strings.ToLower(strings.TrimSpace(in.Backend))
+	if backend == "" {
+		backend = store.HTTPSBackendPlain
+	}
+	switch backend {
+	case store.HTTPSBackendPlain:
+		if strings.TrimSpace(in.TLSSNI) != "" {
+			return nil, errors.New("http.tls_sni is only valid with http.backend=tls")
+		}
+		if in.TLSVerify != nil && !*in.TLSVerify {
+			return nil, errors.New("http.tls_verify=false is only valid with http.backend=tls")
+		}
+		return &store.SiteHTTP{Upstream: upstream, Ports: ports, Paths: paths, Backend: backend}, nil
+	case store.HTTPSBackendTLS:
+	default:
+		return nil, errors.New(`http.backend must be "tls" or "plain"`)
+	}
+	sni := strings.ToLower(strings.TrimSpace(in.TLSSNI))
+	if sni != "" && !validTLSHostname(sni) {
+		return nil, fmt.Errorf("http.tls_sni %q is not a valid hostname", sni)
+	}
+	verify := true
+	if in.TLSVerify != nil {
+		verify = *in.TLSVerify
+	}
+	return &store.SiteHTTP{
+		Upstream: upstream, Ports: ports, Paths: paths,
+		Backend: backend, TLSVerify: &verify, TLSSNI: sni,
+	}, nil
 }
 
 func normalizeHTTPSBlock(in *tunnelHTTPSInput) (*store.SiteHTTPS, error) {
 	upstream := strings.TrimSpace(in.Upstream)
 	if upstream == "" {
 		return nil, errors.New("https.upstream is required")
+	}
+	if in.TLSVerify != nil || strings.TrimSpace(in.TLSSNI) != "" {
+		return nil, errors.New("https 块不接受 tls_verify / tls_sni（透传不会发起新的 TLS 连接）")
 	}
 	backend := strings.ToLower(strings.TrimSpace(in.Backend))
 	switch backend {
@@ -218,7 +266,32 @@ func normalizeHTTPSBlock(in *tunnelHTTPSInput) (*store.SiteHTTPS, error) {
 	if err != nil {
 		return nil, fmt.Errorf("https.ports: %w", err)
 	}
-	return &store.SiteHTTPS{Upstream: upstream, Backend: backend, Ports: ports}, nil
+	paths, err := normalizeSitePaths("https.paths", in.Paths)
+	if err != nil {
+		return nil, err
+	}
+	return &store.SiteHTTPS{Upstream: upstream, Backend: backend, Ports: ports, Paths: paths}, nil
+}
+
+func validTLSHostname(host string) bool {
+	host = strings.TrimSuffix(host, ".")
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func normalizePorts(in []int) ([]int, error) {

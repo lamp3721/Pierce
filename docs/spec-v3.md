@@ -2,6 +2,8 @@
 
 状态：已实施（v3.0.0）· 本文是 v3 的唯一契约来源，`contracts.md` 在实施时按本文改写
 
+> **v3.2 起**：公网入口拆成明文组（`public_http_listen`）与 TLS 组（`public_https_listen`）；站点 `http` 块增加出站 TLS（`backend=tls` + `tls_verify`/`tls_sni`）。入口与出站的完整设计见 `docs/spec-entry-2x2.md`，本文相关段落以该设计稿与 `contracts.md` 为准。
+
 ## 0. 一句话
 
 把「隧道」从**边缘动作 + 一个上游**（v2 的四档 mode）重构成**一个对外暴露单元**：域名站点（一条记录同时管 80 与 443）与端口映射（独占端口）。用户只说要暴露什么、内网在哪，边缘怎么处理由「入口协议 × 内网协议」推导，不再让人选模式。
@@ -76,9 +78,9 @@ upstream  = "127.0.0.1:22"
 2. **TLS**：ClientHello 取 SNI → 找该域名的 site（精确域 > 通配）：
    - `https.backend=tls` → 直通（不终止）
    - `https.backend=plain` → 该域名托管证书终止 → 明文转发（有 `paths` 则 L7）
-   - 只有 `http` 块 → `default_cert`（或该域名证书）终止后按 `Host` 走明文路径
-   - 无 site → `default_cert` 兜底；再不行断开
-3. **明文**：读 `Host` + path → 找 site 的 `http` 块 → 有 `paths` 按最长前缀 L7，否则原样转发；**该域名只有 https 块 → 404**（不再「回落 tcp」）。
+   - 站点只在它选中的入口端口上生效：TLS 入口要能访问必须配 `https` 块；只有 `http` 块的站点在 TLS 入口 → 404（TLS 入口端口不在该 http 线路的 `ports` 里）
+   - 无 site（或未选该 TLS 入口端口）→ `default_cert` 兜底与按 `Host` 回落仅对未限定端口的 legacy 线路有效；再不行断开
+3. **明文**：读 `Host` + path → 找 site 的 `http` 块（且只在其所选明文入口端口生效）→ 有 `paths` 按最长前缀 L7，否则原样转发；**该域名只有 https 块 → 404**（不再「回落 tcp」）；**明文请求打到 TLS 入口端口 → 404**。
 4. 一个域名一条 site，同域不同路径在 `paths` 里表达 → v2 那套「同域同类重复占路」冲突在模型里不存在。
 
 ## 4. 迁移（v2 → v3，自动、幂等、留痕）
@@ -123,9 +125,11 @@ upstream  = "127.0.0.1:22"
 
 ## 8. 线格式（apply 与帧），实施前必须先对齐
 
-### 8.1 控制面 → 数据面（`apply` 的 `ServerConfig.tunnels[]`）
+### 8.1 控制面 → 数据面（`apply` 的 `ServerConfig` 与 `tunnels[]`）
 
-site 在控制面**展开**成一到两条「线路由条目」：80 侧与 443 侧各一条，`side` 与 `backend` 显式给出，数据面不需要再猜。
+公共入口分为两组带类型的地址（`public_http_listen` 默认 `["0.0.0.0:80"]`，`public_https_listen` 默认 `["0.0.0.0:443"]`；旧平铺 `public_listen` 仍兼容，`:80→明文`、`:443→TLS`、其它→明文并告警）。数据面绑定两组并集，协议仍按连接首字节嗅探；快照 `entry[].role` 为 `tunnel` / `public_http` / `public_https`。保留端口 = `tunnel_listen ∪ public_http_listen ∪ public_https_listen ∪ 控制台 listen`。
+
+site 在控制面**展开**成一到两条「线路由条目」：明文侧与 TLS 侧各一条，`side` 与 `backend` 显式给出，数据面不需要再猜。入口（公网是否加密）× 出站（内网是否加密）构成 2×2 矩阵：`http+plain`（明文解析转发）、`http+tls`（L7 向内网重新加密）、`https+plain`（边缘终止）、`https+tls`（SNI 透传）。
 
 ```json
 [
@@ -133,6 +137,10 @@ site 在控制面**展开**成一到两条「线路由条目」：80 侧与 443 
    "domains":["nas.example.com"],"side":"http","backend":"plain",
    "ports":[80],
    "local":"127.0.0.1:80","paths":[{"prefix":"/api","local":"127.0.0.1:8080"}]},
+
+  {"kind":"site","name":"app","client_id":"home","enabled":true,
+   "domains":["app.example.com"],"side":"http","backend":"tls",
+   "ports":[80],"local":"10.0.0.5:8443","tls_sni":"app.internal","tls_verify":true},
 
   {"kind":"site","name":"nas#https","client_id":"home","enabled":true,
    "domains":["nas.example.com"],"side":"https","backend":"tls",
@@ -144,9 +152,9 @@ site 在控制面**展开**成一到两条「线路由条目」：80 侧与 443 
 ]
 ```
 
-- `side=http`：只服务明文入口；`paths` 可选，每项带自己的 `local`；`paths` 为空时用条目自身的 `local`。
-- `ports`：只在这些**公网入口端口**上生效；空/缺省 = 该 side 的全部入口端口。数据面按「accept 到这条连接的本机端口」过滤，不匹配即不回应该条目（TLS 侧不匹配视为该域名在此端口无站点，走 default_cert/断开）。
-- `side=https`：只服务 TLS 入口；`backend=plain` 需该域名托管证书，`backend=tls` 直接透传（`paths` 在此侧无意义，忽略）。
+- `side=http`：只服务明文入口，始终是 L7 线路；`backend` 可选 `plain`（默认：明文到内网）或 `tls`（边缘用 rustls 客户端向内网重新加密，转发 HTTP/1.1）。`paths` 可选，每项带自己的 `local`；`paths` 为空时用条目自身的 `local`。`backend=tls` 时 `tls_sni` 覆盖握手 SNI（默认取上游 host/IP），`tls_verify` 默认 `true`（用内置 `webpki-roots` 根证书校验；`false` 接受任意证书，仅测试/自签内网）；握手失败 502 + `errors`，坏连接不入复用池；成功的 TLS 上游连接照常进复用池（键仍 `tunnel\0upstream`）。
+- `ports`：只在这些**公网入口端口**上生效；空/缺省 = 该 side 的全部入口端口。控制面 build 时把「空 = 该组全部」展开成显式端口列表；数据面 `serves_port` 语义不变，按「accept 到这条连接的本机端口」过滤，不匹配即不回应该条目（TLS 侧不匹配视为该域名在此端口无站点，走 default_cert/断开）。
+- `side=https`：只服务 TLS 入口；`backend=plain` 需该域名托管证书，`backend=tls` 直接透传（`paths` 在此侧无意义，忽略）。透传不接受 `tls_verify`/`tls_sni`，出现即 `invalid_config`。
 - 线路由条目名 = 站点名（http 侧）与 `站点名#https`（https 侧）。统计、快照按线路由条目名回报，控制台按去掉 `#https` 后缀归并成一条站点展示。
 
 ### 8.2 控制面 → 客户端（客户端视图）

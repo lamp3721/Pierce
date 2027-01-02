@@ -4,8 +4,11 @@ interface TunnelPreviewProps {
   kind: TunnelKind;
   domains: string[];
   httpUpstream: string;
+  httpPortLabel: string;
+  httpBackend: SiteBackend;
   httpPaths: { prefix: string; upstream: string }[];
   httpsUpstream: string;
+  httpsPortLabel: string;
   httpsBackend: SiteBackend;
   bindPort: string;
   bindAddr: string;
@@ -20,8 +23,11 @@ export function TunnelPreview({
   kind,
   domains,
   httpUpstream,
+  httpPortLabel,
+  httpBackend,
   httpPaths,
   httpsUpstream,
+  httpsPortLabel,
   httpsBackend,
   bindPort,
   bindAddr,
@@ -56,8 +62,8 @@ export function TunnelPreview({
           </div>
           <div className="tv-rows">
             <div className={`tv-row${httpUpstream.trim() ? '' : ' is-off'}`}>
-              <span className="tv-port">:80</span>
-              <span className="tv-tag">明文</span>
+              <span className="tv-port">{httpPortLabel}</span>
+              <span className="tv-tag">{httpBackend === 'tls' ? '明文 → TLS' : '明文'}</span>
               <span className="tv-arrow" aria-hidden>
                 →
               </span>
@@ -65,7 +71,7 @@ export function TunnelPreview({
             </div>
             {paths.map((p, i) => (
               <div className="tv-row tv-row--path" key={`${p.prefix}-${i}`}>
-                <span className="tv-port">:80</span>
+                <span className="tv-port">{httpPortLabel}</span>
                 <span className="tv-tag">{p.prefix.trim() || '<路径>'}</span>
                 <span className="tv-arrow" aria-hidden>
                   →
@@ -74,7 +80,7 @@ export function TunnelPreview({
               </div>
             ))}
             <div className={`tv-row${httpsUpstream.trim() ? '' : ' is-off'}`}>
-              <span className="tv-port">:443</span>
+              <span className="tv-port">{httpsPortLabel}</span>
               <span className={`tv-tag${httpsBackend === 'tls' ? ' is-tls' : ''}`}>{httpsBackend === 'tls' ? '透传' : '终止'}</span>
               <span className="tv-arrow" aria-hidden>
                 →

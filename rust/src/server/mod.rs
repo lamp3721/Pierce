@@ -21,8 +21,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    reserved_ports, EntryRole, EntrySnapshot, RelaySnapshot, ServerConfig, Side, StatsSnapshot,
-    TunnelCfg,
+    listen_port, reserved_ports, Backend, EntryRole, EntrySnapshot, RelaySnapshot, ServerConfig,
+    Side, StatsSnapshot, TunnelCfg,
 };
 use crate::error::PierceError;
 use crate::proto::{ConfigPayload, ConfigTunnel, Frame, FrameType, NeedWorkPayload};
@@ -158,8 +158,10 @@ struct EntryListener {
 struct Listeners {
     /// Tunnel-only entry listeners keyed by their listen address.
     tunnels: HashMap<String, EntryListener>,
-    /// Public-only entry listeners keyed by their listen address.
-    publics: HashMap<String, EntryListener>,
+    /// Plaintext public entry listeners keyed by their listen address.
+    public_http: HashMap<String, EntryListener>,
+    /// TLS public entry listeners keyed by their listen address.
+    public_https: HashMap<String, EntryListener>,
     /// `mode=port` exclusive listeners keyed by tunnel name.
     ports: HashMap<String, PortListener>,
 }
@@ -367,11 +369,40 @@ impl ServerState {
                         format!("site {}: https side needs backend", t.name),
                     ));
                 }
+                if side == Side::Https
+                    && matches!(t.backend, Some(Backend::Tls))
+                    && (t.tls_verify.is_some() || t.tls_sni.is_some())
+                {
+                    return Err(ApplyError::new(
+                        "invalid_config",
+                        format!(
+                            "site {}: https passthrough does not accept tls_verify/tls_sni",
+                            t.name
+                        ),
+                    ));
+                }
             } else if !t.is_port() {
                 return Err(ApplyError::new(
                     "invalid_config",
                     format!("tunnel {}: unknown kind", t.name),
                 ));
+            }
+        }
+        let http_ports: std::collections::BTreeSet<u16> = cfg
+            .public_http_listen
+            .iter()
+            .filter_map(|a| listen_port(a))
+            .collect();
+        for addr in &cfg.public_https_listen {
+            if let Some(p) = listen_port(addr) {
+                if http_ports.contains(&p) {
+                    return Err(ApplyError::new(
+                        "invalid_config",
+                        format!(
+                            "port {p} is listed in both public_http_listen and public_https_listen"
+                        ),
+                    ));
+                }
             }
         }
         let certs =
@@ -572,43 +603,73 @@ impl ServerState {
         // group does its own "bind new before stopping old" diff; one address
         // failing to bind only lands in the snapshot, the rest still applies.
         let tunnel_addrs = normalize_addrs(&cfg.tunnel_listen);
-        let mut public_addrs = normalize_addrs(&cfg.public_listen);
+        let mut http_addrs = normalize_addrs(&cfg.public_http_listen);
+        let mut https_addrs = normalize_addrs(&cfg.public_https_listen);
         // Same address in both lists: the tunnel group (declared first) wins.
         let tunnel_set: std::collections::HashSet<&String> = tunnel_addrs.iter().collect();
-        let mut duplicates = Vec::new();
-        public_addrs.retain(|addr| {
-            if tunnel_set.contains(addr) {
-                duplicates.push(addr.clone());
+        for public_addrs in [&mut http_addrs, &mut https_addrs] {
+            let mut duplicates = Vec::new();
+            public_addrs.retain(|addr| {
+                if tunnel_set.contains(addr) {
+                    duplicates.push(addr.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for addr in duplicates {
+                tracing::warn!(
+                    listen = %addr,
+                    "address appears in both tunnel_listen and a public entry group; using tunnel role"
+                );
+                self.log_event(
+                    "warn",
+                    &format!("entry {addr} listed in both roles; using tunnel"),
+                );
+            }
+        }
+        // One address can only be bound once. If it is listed in both public
+        // groups, the plaintext group owns it (protocol is sniffed anyway).
+        let http_set: std::collections::HashSet<&String> = http_addrs.iter().collect();
+        let mut both_public = Vec::new();
+        https_addrs.retain(|addr| {
+            if http_set.contains(addr) {
+                both_public.push(addr.clone());
                 false
             } else {
                 true
             }
         });
-        for addr in duplicates {
+        for addr in both_public {
             tracing::warn!(
                 listen = %addr,
-                "address appears in both tunnel_listen and public_listen; using tunnel role"
+                "address listed in both public_http_listen and public_https_listen; using public_http role"
             );
             self.log_event(
                 "warn",
-                &format!("entry {addr} listed in both roles; using tunnel"),
+                &format!("entry {addr} listed in both public groups; using public_http"),
             );
         }
 
-        let (old_tunnels, old_publics) = {
+        let (old_tunnels, old_http, old_https) = {
             let mut l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
             (
                 std::mem::take(&mut l.tunnels),
-                std::mem::take(&mut l.publics),
+                std::mem::take(&mut l.public_http),
+                std::mem::take(&mut l.public_https),
             )
         };
         let (tunnels, mut entry_snapshot) = self
             .sync_entry_group(EntryRole::Tunnel, old_tunnels, &tunnel_addrs)
             .await;
-        let (publics, public_snapshot) = self
-            .sync_entry_group(EntryRole::Public, old_publics, &public_addrs)
+        let (public_http, http_snapshot) = self
+            .sync_entry_group(EntryRole::PublicHttp, old_http, &http_addrs)
             .await;
-        entry_snapshot.extend(public_snapshot);
+        entry_snapshot.extend(http_snapshot);
+        let (public_https, https_snapshot) = self
+            .sync_entry_group(EntryRole::PublicHttps, old_https, &https_addrs)
+            .await;
+        entry_snapshot.extend(https_snapshot);
         // Snapshot ordering contract: by role, then by address.
         entry_snapshot.sort_by(|a, b| {
             (a.role.as_str(), a.addr.as_str()).cmp(&(b.role.as_str(), b.addr.as_str()))
@@ -616,7 +677,8 @@ impl ServerState {
         {
             let mut l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
             l.tunnels = tunnels;
-            l.publics = publics;
+            l.public_http = public_http;
+            l.public_https = public_https;
         }
         *self.entry_state.lock().unwrap_or_else(|e| e.into_inner()) = entry_snapshot;
 
@@ -734,9 +796,10 @@ impl ServerState {
             let st = self.clone();
             let c = cancel.clone();
             handles.push(tokio::spawn(async move {
-                match role {
-                    EntryRole::Tunnel => gateway::run_tunnel_entry(listener, st, c).await,
-                    EntryRole::Public => gateway::run_public_entry(listener, st, c).await,
+                if role.is_public() {
+                    gateway::run_public_entry(listener, st, c).await;
+                } else {
+                    gateway::run_tunnel_entry(listener, st, c).await;
                 }
             }));
         }
@@ -1154,6 +1217,8 @@ mod tests {
             local: "127.0.0.1:80".into(),
             paths: Vec::new(),
             ports: Vec::new(),
+            tls_verify: None,
+            tls_sni: None,
             enabled: true,
             bind_port: None,
             bind_addr: None,

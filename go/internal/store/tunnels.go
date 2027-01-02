@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Tunnel kinds (docs/spec-v3.md §2).
@@ -34,13 +35,43 @@ type SiteHTTP struct {
 	Upstream string     `json:"upstream"`
 	Ports    []int      `json:"ports,omitempty"`
 	Paths    []SitePath `json:"paths,omitempty"`
+	// Backend selects the outbound protocol to the intranet: "" / "plain"
+	// (default) forwards plaintext, "tls" re-encrypts at the edge.
+	Backend string `json:"backend,omitempty"`
+	// TLSVerify scores the intranet certificate for backend=tls; nil means the
+	// default (verify).
+	TLSVerify *bool  `json:"tls_verify,omitempty"`
+	TLSSNI    string `json:"tls_sni,omitempty"`
+}
+
+// EffectiveBackend reports the http block's outbound protocol ("plain" when
+// unset, for old rows and older clients).
+func (h *SiteHTTP) EffectiveBackend() string {
+	if h == nil || strings.TrimSpace(h.Backend) == "" {
+		return HTTPSBackendPlain
+	}
+	return strings.ToLower(strings.TrimSpace(h.Backend))
+}
+
+// VerifyOutboundTLS reports whether the edge validates the intranet cert.
+func (h *SiteHTTP) VerifyOutboundTLS() bool {
+	return h == nil || h.TLSVerify == nil || *h.TLSVerify
+}
+
+// EffectiveBackend reports the https block's behaviour ("plain" when unset).
+func (h *SiteHTTPS) EffectiveBackend() string {
+	if h == nil || strings.TrimSpace(h.Backend) == "" {
+		return HTTPSBackendPlain
+	}
+	return strings.ToLower(strings.TrimSpace(h.Backend))
 }
 
 // SiteHTTPS is the TLS entry of a site.
 type SiteHTTPS struct {
-	Upstream string `json:"upstream"`
-	Backend  string `json:"backend"`
-	Ports    []int  `json:"ports,omitempty"`
+	Upstream string     `json:"upstream"`
+	Backend  string     `json:"backend"`
+	Ports    []int      `json:"ports,omitempty"`
+	Paths    []SitePath `json:"paths,omitempty"`
 }
 
 // Tunnel is a routing rule persisted in SQLite. v3 models one exposed unit:

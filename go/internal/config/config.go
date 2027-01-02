@@ -21,14 +21,22 @@ const DefaultUpdateURL = "https://github.com/lamp3721/Pierce/releases/latest/dow
 
 // Entry roles reported in the stats snapshot (`server.entry[].role`).
 const (
-	RoleTunnel = "tunnel"
-	RolePublic = "public"
+	RoleTunnel      = "tunnel"
+	RolePublicHTTP  = "public_http"
+	RolePublicHTTPS = "public_https"
+	// RolePublic is the legacy alias of the plaintext public group.
+	RolePublic = RolePublicHTTP
 )
 
 // Default entry lists. tunnel_listen only accepts Pierce clients (default one
-// entry, port 5000); public_listen only accepts browser/public traffic.
+// entry, port 5000); public_http_listen / public_https_listen are the typed
+// browser/public entry groups (defaults 80 / 443).
 var (
-	DefaultTunnelListen = []string{"0.0.0.0:5000"}
+	DefaultTunnelListen      = []string{"0.0.0.0:5000"}
+	DefaultPublicHTTPListen  = []string{"0.0.0.0:80"}
+	DefaultPublicHTTPSListen = []string{"0.0.0.0:443"}
+	// DefaultPublicListen is the legacy combined default, kept for callers that
+	// still build the old flat list.
 	DefaultPublicListen = []string{"0.0.0.0:80", "0.0.0.0:443"}
 )
 
@@ -55,7 +63,8 @@ type Config struct {
 	DataDir               string   `toml:"data_dir"`
 	RustBin               string   `toml:"rust_bin"`
 	TunnelListen          []string `toml:"tunnel_listen"`
-	PublicListen          []string `toml:"public_listen"`
+	PublicHTTPListen      []string `toml:"public_http_listen"`
+	PublicHTTPSListen     []string `toml:"public_https_listen"`
 	AdminUser             string   `toml:"admin_user"`
 	AdminPassword         string   `toml:"admin_password"`
 	PoolTarget            int      `toml:"pool_target"`
@@ -176,7 +185,8 @@ func Default() *Config {
 		DataDir:               "./data",
 		RustBin:               "./pierce-server",
 		TunnelListen:          append([]string(nil), DefaultTunnelListen...),
-		PublicListen:          append([]string(nil), DefaultPublicListen...),
+		PublicHTTPListen:      append([]string(nil), DefaultPublicHTTPListen...),
+		PublicHTTPSListen:     append([]string(nil), DefaultPublicHTTPSListen...),
 		AdminUser:             "admin",
 		AdminPassword:         "admin123",
 		PoolTarget:            32,
@@ -295,6 +305,12 @@ func Load(path string) (*Config, error) {
 			if err := expandUpdateTable(raw, path); err != nil {
 				return nil, fmt.Errorf("parse config %s: %w", path, err)
 			}
+			if _, err := expandPublicTable(raw, path); err != nil {
+				return nil, fmt.Errorf("parse config %s: %w", path, err)
+			}
+			if err := splitLegacyPublicListen(raw, path); err != nil {
+				return nil, fmt.Errorf("parse config %s: %w", path, err)
+			}
 			if err := decodeMap(raw, cfg); err != nil {
 				return nil, fmt.Errorf("parse config %s: %w", path, err)
 			}
@@ -318,7 +334,8 @@ func Load(path string) (*Config, error) {
 	}
 	cfg.UpdateBaseURL = strings.TrimRight(strings.TrimSpace(cfg.UpdateBaseURL), "/")
 	cfg.TunnelListen = NormalizeEntryList(cfg.TunnelListen)
-	cfg.PublicListen = NormalizeEntryList(cfg.PublicListen)
+	cfg.PublicHTTPListen = NormalizeEntryList(cfg.PublicHTTPListen)
+	cfg.PublicHTTPSListen = NormalizeEntryList(cfg.PublicHTTPSListen)
 	cfg.UpdateURL = strings.TrimSpace(cfg.UpdateURL)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -382,6 +399,111 @@ func expandUpdateTable(raw map[string]any, path string) error {
 	}
 	delete(raw, "update")
 	return nil
+}
+
+// publicTableKeys maps the keys of the dedicated [public] table to the flat
+// runtime fields.
+var publicTableKeys = []struct{ table, flat string }{
+	{"http", "public_http_listen"},
+	{"https", "public_https_listen"},
+}
+
+// expandPublicTable flattens raw["public"] into public_http_listen /
+// public_https_listen. When the table exists the legacy flat public_listen is
+// ignored (with a warning) and unknown table keys are rejected.
+func expandPublicTable(raw map[string]any, path string) (bool, error) {
+	v, ok := raw["public"]
+	if !ok {
+		return false, nil
+	}
+	table, ok := v.(map[string]any)
+	if !ok {
+		return false, fmt.Errorf("[public] must be a table")
+	}
+	for key := range table {
+		found := false
+		for _, k := range publicTableKeys {
+			if key == k.table {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false, fmt.Errorf("[public] unknown key %q (valid: http, https)", key)
+		}
+	}
+	for _, k := range publicTableKeys {
+		if val, ok := table[k.table]; ok {
+			raw[k.flat] = val
+		}
+	}
+	delete(raw, "public")
+	if _, legacy := raw["public_listen"]; legacy {
+		slog.Default().Warn("[public] table is set; the flat public_listen is ignored, please remove it",
+			"path", path)
+		delete(raw, "public_listen")
+	}
+	return true, nil
+}
+
+// splitLegacyPublicListen migrates a flat public_listen into the two typed
+// groups: :443 -> https, :80 and everything else -> http (with a warning for
+// ports other than 80/443 so the operator can confirm the grouping).
+func splitLegacyPublicListen(raw map[string]any, path string) error {
+	v, ok := raw["public_listen"]
+	if !ok {
+		return nil
+	}
+	addrs := make([]string, 0)
+	switch list := v.(type) {
+	case []any:
+		for _, item := range list {
+			addr, ok := item.(string)
+			if !ok {
+				return fmt.Errorf("public_listen must be an array of strings")
+			}
+			addrs = append(addrs, addr)
+		}
+	case []string:
+		addrs = append(addrs, list...)
+	default:
+		return fmt.Errorf("public_listen must be an array of strings")
+	}
+	httpList, httpsList := SplitPublicAddresses(addrs)
+	raw["public_http_listen"] = toAnyList(httpList)
+	raw["public_https_listen"] = toAnyList(httpsList)
+	delete(raw, "public_listen")
+	slog.Default().Warn("public_listen 已拆分为明文/TLS 两组入口，请在控制台确认分组",
+		"path", path, "public_http_listen", httpList, "public_https_listen", httpsList)
+	return nil
+}
+
+func toAnyList(list []string) []any {
+	out := make([]any, len(list))
+	for i, v := range list {
+		out[i] = v
+	}
+	return out
+}
+
+// SplitPublicAddresses splits a legacy flat public listener list into the
+// typed groups: :443 goes to https, :80 and every other port goes to http.
+func SplitPublicAddresses(addrs []string) (httpList, httpsList []string) {
+	httpList = make([]string, 0, len(addrs))
+	httpsList = make([]string, 0, 1)
+	for _, addr := range addrs {
+		port := ListenPort(addr)
+		if port == 443 {
+			httpsList = append(httpsList, addr)
+			continue
+		}
+		httpList = append(httpList, addr)
+		if port != 80 {
+			slog.Default().Warn("public_listen entry has no explicit type; put it in the http group (use [public] or the console to change it)",
+				"addr", addr)
+		}
+	}
+	return httpList, httpsList
 }
 
 // decodeMap re-encodes the sanitized TOML map and decodes it into cfg. The
@@ -489,16 +611,31 @@ func applyEnv(cfg *Config) error {
 		cfg.UpdateURL = strings.TrimSpace(v)
 	}
 
-	tunnelSet, publicSet := false, false
+	tunnelSet, httpSet, httpsSet := false, false, false
 	if v, ok := os.LookupEnv("PIERCE_TUNNEL_LISTEN"); ok && strings.TrimSpace(v) != "" {
 		cfg.TunnelListen = SplitEntryList(v)
 		tunnelSet = true
 	}
-	if v, ok := os.LookupEnv("PIERCE_PUBLIC_LISTEN"); ok && strings.TrimSpace(v) != "" {
-		cfg.PublicListen = SplitEntryList(v)
-		publicSet = true
+	if v, ok := os.LookupEnv("PIERCE_PUBLIC_HTTP_LISTEN"); ok && strings.TrimSpace(v) != "" {
+		cfg.PublicHTTPListen = SplitEntryList(v)
+		httpSet = true
 	}
-	if err := migrateLegacyEntryEnv(cfg, tunnelSet, publicSet); err != nil {
+	if v, ok := os.LookupEnv("PIERCE_PUBLIC_HTTPS_LISTEN"); ok && strings.TrimSpace(v) != "" {
+		cfg.PublicHTTPSListen = SplitEntryList(v)
+		httpsSet = true
+	}
+	if v, ok := os.LookupEnv("PIERCE_PUBLIC_LISTEN"); ok && strings.TrimSpace(v) != "" {
+		http, https := SplitPublicAddresses(SplitEntryList(v))
+		if !httpSet {
+			cfg.PublicHTTPListen = http
+		}
+		if !httpsSet {
+			cfg.PublicHTTPSListen = https
+		}
+		slog.Default().Warn("PIERCE_PUBLIC_LISTEN 已拆分为明文/TLS 两组入口；请改用 PIERCE_PUBLIC_HTTP_LISTEN / PIERCE_PUBLIC_HTTPS_LISTEN 并在控制台确认分组",
+			"http", cfg.PublicHTTPListen, "https", cfg.PublicHTTPSListen)
+	}
+	if err := migrateLegacyEntryEnv(cfg, tunnelSet, httpSet, httpsSet); err != nil {
 		return err
 	}
 
@@ -538,7 +675,7 @@ func applyEnv(cfg *Config) error {
 // migrateLegacyEntryEnv folds the removed PIERCE_GATEWAY_LISTEN /
 // PIERCE_INGRESS_* variables into public_listen. Explicit
 // PIERCE_TUNNEL_LISTEN / PIERCE_PUBLIC_LISTEN always win.
-func migrateLegacyEntryEnv(cfg *Config, tunnelSet, publicSet bool) error {
+func migrateLegacyEntryEnv(cfg *Config, tunnelSet, httpSet, httpsSet bool) error {
 	gateway, hasGateway := os.LookupEnv("PIERCE_GATEWAY_LISTEN")
 	ingressEnabledRaw, hasIngressEnabled := os.LookupEnv("PIERCE_INGRESS_ENABLED")
 	ingressHTTP, hasIngressHTTP := os.LookupEnv("PIERCE_INGRESS_HTTP_LISTEN")
@@ -562,13 +699,17 @@ func migrateLegacyEntryEnv(cfg *Config, tunnelSet, publicSet bool) error {
 	if !tunnelSet {
 		cfg.TunnelListen = tunnel
 	}
-	if !publicSet {
-		cfg.PublicListen = public
+	http, https := SplitPublicAddresses(public)
+	if !httpSet {
+		cfg.PublicHTTPListen = http
 	}
-	slog.Default().Warn("migrated removed PIERCE_GATEWAY_LISTEN/PIERCE_INGRESS_* into PIERCE_PUBLIC_LISTEN; please update the environment",
-		"tunnel_listen", cfg.TunnelListen, "public_listen", cfg.PublicListen)
+	if !httpsSet {
+		cfg.PublicHTTPSListen = https
+	}
+	slog.Default().Warn("migrated removed PIERCE_GATEWAY_LISTEN/PIERCE_INGRESS_* into the public entry groups; please update the environment",
+		"tunnel_listen", cfg.TunnelListen, "public_http_listen", cfg.PublicHTTPListen, "public_https_listen", cfg.PublicHTTPSListen)
 	if hasGateway {
-		slog.Default().Warn("PIERCE_GATEWAY_LISTEN 已并入 public_listen；若仍有客户端用 tls=true 连该端口，请把它加入 PIERCE_TUNNEL_LISTEN 或把客户端改到 5000")
+		slog.Default().Warn("PIERCE_GATEWAY_LISTEN 已并入明文公网入口；若仍有客户端用 tls=true 连该端口，请把它加入 PIERCE_TUNNEL_LISTEN 或把客户端改到 5000")
 	}
 	return nil
 }
@@ -606,48 +747,68 @@ func ValidateListenAddr(field, addr string) error {
 	return nil
 }
 
-// ValidateEntryLists checks both entry lists: tunnel_listen must not be empty,
-// every item must be host:port, each list must be duplicate-free, no address
-// may appear in both lists, and no port may clash with the console listener.
-func ValidateEntryLists(tunnelListen, publicListen []string, consoleListen string) error {
+// ValidateEntryGroups checks the typed entry groups: tunnel_listen must not
+// be empty; every item must be host:port; no address/port may repeat across
+// the groups; and no port may clash with the console listener. Ports are
+// compared as numbers because they all end up in the reserved-port set.
+func ValidateEntryGroups(tunnelListen, publicHTTPListen, publicHTTPSListen []string, consoleListen string) error {
 	if len(tunnelListen) == 0 {
 		return fmt.Errorf("tunnel_listen must not be empty")
 	}
-	seen := make(map[string]string, len(tunnelListen)+len(publicListen))
-	check := func(field string, list []string) error {
-		for i, addr := range list {
-			if err := ValidateListenAddr(fmt.Sprintf("%s[%d]", field, i), addr); err != nil {
+	type entry struct{ field, addr string }
+	groups := []struct {
+		field string
+		list  []string
+	}{
+		{"tunnel_listen", tunnelListen},
+		{"public_http_listen", publicHTTPListen},
+		{"public_https_listen", publicHTTPSListen},
+	}
+	seenAddr := make(map[string]string, len(tunnelListen)+len(publicHTTPListen)+len(publicHTTPSListen))
+	ports := make(map[int]entry, len(seenAddr))
+	for _, g := range groups {
+		for i, addr := range g.list {
+			if err := ValidateListenAddr(fmt.Sprintf("%s[%d]", g.field, i), addr); err != nil {
 				return err
 			}
 			key := strings.TrimSpace(addr)
-			if prev, dup := seen[key]; dup {
-				if prev == field {
-					return fmt.Errorf("%s contains duplicate address %q", field, key)
+			if prev, dup := seenAddr[key]; dup {
+				if prev == g.field {
+					return fmt.Errorf("%s contains duplicate address %q", g.field, key)
 				}
-				return fmt.Errorf("%s must not contain %q (already in %s)", field, key, prev)
+				return fmt.Errorf("%s must not contain %q (already in %s)", g.field, key, prev)
 			}
-			seen[key] = field
+			seenAddr[key] = g.field
+			port := ListenPort(addr)
+			if port <= 0 {
+				continue
+			}
+			if prev, dup := ports[port]; dup {
+				if prev.field != g.field {
+					return fmt.Errorf("%s %q and %s %q use the same port %d", prev.field, prev.addr, g.field, key, port)
+				}
+				// Same group with different addresses on one port keeps the old
+				// (best-effort bind) behaviour.
+				continue
+			}
+			ports[port] = entry{field: g.field, addr: key}
 		}
-		return nil
-	}
-	if err := check("tunnel_listen", tunnelListen); err != nil {
-		return err
-	}
-	if err := check("public_listen", publicListen); err != nil {
-		return err
 	}
 	consolePort := ListenPort(consoleListen)
 	if consolePort == 0 {
 		return nil
 	}
-	for field, list := range map[string][]string{"tunnel_listen": tunnelListen, "public_listen": publicListen} {
-		for _, addr := range list {
-			if ListenPort(addr) == consolePort {
-				return fmt.Errorf("%s %q clashes with the console listen port %d", field, addr, consolePort)
-			}
-		}
+	if e, ok := ports[consolePort]; ok {
+		return fmt.Errorf("%s %q clashes with the console listen port %d", e.field, e.addr, consolePort)
 	}
 	return nil
+}
+
+// ValidateEntryLists is the legacy flat-list wrapper: :443 goes to the TLS
+// group and everything else to the plaintext group.
+func ValidateEntryLists(tunnelListen, publicListen []string, consoleListen string) error {
+	httpList, httpsList := SplitPublicAddresses(publicListen)
+	return ValidateEntryGroups(tunnelListen, httpList, httpsList, consoleListen)
 }
 
 // Validate checks the invariants required by the data plane.
@@ -658,7 +819,7 @@ func (c *Config) Validate() error {
 	if c.DataDir == "" {
 		return fmt.Errorf("data_dir must not be empty")
 	}
-	if err := ValidateEntryLists(c.TunnelListen, c.PublicListen, c.Listen); err != nil {
+	if err := ValidateEntryGroups(c.TunnelListen, c.PublicHTTPListen, c.PublicHTTPSListen, c.Listen); err != nil {
 		return err
 	}
 	if c.PoolTarget <= 0 {

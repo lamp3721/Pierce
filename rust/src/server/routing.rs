@@ -27,6 +27,10 @@ pub struct RouteEntry {
     /// Public entry ports this line serves; empty = every entry port of the
     /// side (spec v3 §8.1).
     pub ports: Vec<u16>,
+    /// `side=http backend=tls`: SNI override for the upstream TLS handshake.
+    pub tls_sni: Option<String>,
+    /// `side=http backend=tls`: verify the upstream certificate (default true).
+    pub tls_verify: bool,
     /// Line produced from a legacy v2 `mode` (default-cert fallback allowed).
     pub legacy: bool,
     /// The site declares an `https` side but it cannot be served (e.g. a
@@ -37,9 +41,16 @@ pub struct RouteEntry {
 }
 
 impl RouteEntry {
-    /// TLS passthrough: never terminate, never parse HTTP.
+    /// TLS passthrough: never terminate, never parse HTTP. Only the `https`
+    /// side can passthrough; `side=http backend=tls` is an L7 line that opens
+    /// a TLS connection to the intranet.
     pub fn backend_tls(&self) -> bool {
-        matches!(self.backend, Backend::Tls)
+        self.side == Side::Https && matches!(self.backend, Backend::Tls)
+    }
+
+    /// `side=http backend=tls`: L7 forwarding re-encrypted to the intranet.
+    pub fn outbound_tls(&self) -> bool {
+        self.side == Side::Http && matches!(self.backend, Backend::Tls)
     }
 
     /// Does this line split by path (L7)?
@@ -170,6 +181,13 @@ impl RouteTable {
                 reuse_key: Arc::from(format!("{}\u{0}{}", t.name, t.local)),
                 paths,
                 ports: t.ports.clone(),
+                tls_sni: t
+                    .tls_sni
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                tls_verify: t.tls_verify.unwrap_or(true),
                 legacy: t.legacy,
                 tls_unavailable: false,
             };
@@ -218,6 +236,13 @@ impl RouteTable {
                 reuse_key: Arc::from(format!("{}\u{0}{}", t.name, t.local)),
                 paths,
                 ports: t.ports.clone(),
+                tls_sni: t
+                    .tls_sni
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                tls_verify: t.tls_verify.unwrap_or(true),
                 legacy: t.legacy,
                 tls_unavailable: true,
             };
@@ -328,6 +353,8 @@ mod tests {
                 })
                 .collect(),
             ports: Vec::new(),
+            tls_verify: None,
+            tls_sni: None,
             enabled: true,
             bind_port: None,
             bind_addr: None,

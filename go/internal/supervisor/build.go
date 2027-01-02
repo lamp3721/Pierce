@@ -43,10 +43,12 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	if len(tunnelListen) == 0 {
 		tunnelListen = append([]string(nil), config.DefaultTunnelListen...)
 	}
-	publicListen := config.NormalizeEntryList(cfg.PublicListen)
+	publicHTTP := config.NormalizeEntryList(cfg.PublicHTTPListen)
+	publicHTTPS := config.NormalizeEntryList(cfg.PublicHTTPSListen)
 	defaults := store.RuntimeSettings{
 		TunnelListen:      tunnelListen,
-		PublicListen:      publicListen,
+		PublicHTTPListen:  publicHTTP,
+		PublicHTTPSListen: publicHTTPS,
 		PoolTarget:        poolTarget,
 		PoolLow:           poolLow,
 		PoolMax:           poolMax,
@@ -62,11 +64,15 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	if len(tunnelEntries) == 0 {
 		tunnelEntries = append([]string(nil), config.DefaultTunnelListen...)
 	}
-	publicEntries := config.NormalizeEntryList(rs.PublicListen)
+	publicHTTPEntries := config.NormalizeEntryList(rs.PublicHTTPListen)
+	publicHTTPPorts := entryPorts(publicHTTPEntries)
+	publicHTTPSEntries := config.NormalizeEntryList(rs.PublicHTTPSListen)
+	publicHTTPSPorts := entryPorts(publicHTTPSEntries)
 
 	sc := ServerConfig{
 		TunnelListen:      tunnelEntries,
-		PublicListen:      publicEntries,
+		PublicHTTPListen:  publicHTTPEntries,
+		PublicHTTPSListen: publicHTTPSEntries,
 		PoolTarget:        rs.PoolTarget,
 		PoolLow:           rs.PoolLow,
 		PoolMax:           rs.PoolMax,
@@ -125,6 +131,7 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 			tc := TunnelCfg{
 				Kind:     store.TunnelKindPort,
 				Name:     t.Name,
+				Tunnel:   t.Name,
 				ClientID: t.ClientID,
 				Enabled:  t.Enabled,
 				Local:    t.Upstream,
@@ -143,50 +150,90 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 		}
 		domains := make([]string, len(t.Domains))
 		copy(domains, t.Domains)
-		if t.HTTP != nil {
-			paths := make([]TunnelPathCfg, 0, len(t.HTTP.Paths))
-			for _, p := range t.HTTP.Paths {
-				paths = append(paths, TunnelPathCfg{Prefix: p.Prefix, Local: p.Upstream})
+		if t.HTTP != nil && len(publicHTTPPorts) > 0 {
+			ports := linePorts(t.HTTP.Ports, publicHTTPPorts)
+			if len(ports) > 0 {
+				paths := make([]TunnelPathCfg, 0, len(t.HTTP.Paths))
+				for _, p := range t.HTTP.Paths {
+					paths = append(paths, TunnelPathCfg{Prefix: p.Prefix, Local: p.Upstream})
+				}
+				backend := t.HTTP.EffectiveBackend()
+				tc := TunnelCfg{
+					Kind:     store.TunnelKindSite,
+					Name:     t.Name,
+					Tunnel:   t.Name,
+					ClientID: t.ClientID,
+					Enabled:  t.Enabled,
+					Domains:  domains,
+					Side:     "http",
+					Backend:  backend,
+					Ports:    ports,
+					Local:    t.HTTP.Upstream,
+					Paths:    paths,
+				}
+				if backend == store.HTTPSBackendTLS {
+					verify := t.HTTP.VerifyOutboundTLS()
+					tc.TLSVerify = &verify
+					tc.TLSSNI = strings.TrimSpace(t.HTTP.TLSSNI)
+				}
+				sc.Tunnels = append(sc.Tunnels, tc)
 			}
-			sc.Tunnels = append(sc.Tunnels, TunnelCfg{
-				Kind:     store.TunnelKindSite,
-				Name:     t.Name,
-				ClientID: t.ClientID,
-				Enabled:  t.Enabled,
-				Domains:  domains,
-				Side:     "http",
-				Backend:  store.HTTPSBackendPlain,
-				Ports:    copyPorts(t.HTTP.Ports),
-				Local:    t.HTTP.Upstream,
-				Paths:    paths,
-			})
 		}
-		if t.HTTPS != nil {
-			sc.Tunnels = append(sc.Tunnels, TunnelCfg{
-				Kind:     store.TunnelKindSite,
-				Name:     t.Name + store.TunnelHTTPSSuffix,
-				ClientID: t.ClientID,
-				Enabled:  t.Enabled,
-				Domains:  domains,
-				Side:     "https",
-				Backend:  t.HTTPS.Backend,
-				Ports:    copyPorts(t.HTTPS.Ports),
-				Local:    t.HTTPS.Upstream,
-			})
+		if t.HTTPS != nil && len(publicHTTPSPorts) > 0 {
+			ports := linePorts(t.HTTPS.Ports, publicHTTPSPorts)
+			if len(ports) > 0 {
+				paths := make([]TunnelPathCfg, 0, len(t.HTTPS.Paths))
+				for _, p := range t.HTTPS.Paths {
+					paths = append(paths, TunnelPathCfg{Prefix: p.Prefix, Local: p.Upstream})
+				}
+				sc.Tunnels = append(sc.Tunnels, TunnelCfg{
+					Kind:     store.TunnelKindSite,
+					Name:     t.Name + store.TunnelHTTPSSuffix,
+					Tunnel:   t.Name + store.TunnelHTTPSSuffix,
+					ClientID: t.ClientID,
+					Enabled:  t.Enabled,
+					Domains:  domains,
+					Side:     "https",
+					Backend:  t.HTTPS.EffectiveBackend(),
+					Ports:    ports,
+					Local:    t.HTTPS.Upstream,
+					Paths:    paths,
+				})
+			}
 		}
 	}
 	return sc, nil
 }
 
-// copyPorts passes the site's public port filter through verbatim: the same
-// values are exposed by GET /api/tunnels, so the console and the data plane
-// must never disagree. nil means "all entry ports of this side".
-func copyPorts(in []int) []int {
-	if len(in) == 0 {
-		return nil
+// entryPorts extracts the explicit port numbers of one public entry group, in
+// order, dropping invalid/duplicate ports.
+func entryPorts(entries []string) []int {
+	out := make([]int, 0, len(entries))
+	seen := make(map[int]struct{}, len(entries))
+	for _, addr := range entries {
+		port := config.ListenPort(addr)
+		if port <= 0 {
+			continue
+		}
+		if _, ok := seen[port]; ok {
+			continue
+		}
+		seen[port] = struct{}{}
+		out = append(out, port)
 	}
-	out := make([]int, len(in))
-	copy(out, in)
+	return out
+}
+
+// linePorts expands a site block's empty port list to the whole entry group;
+// explicit lists are passed through (same values as GET /api/tunnels).
+func linePorts(explicit []int, group []int) []int {
+	if len(explicit) > 0 {
+		out := make([]int, len(explicit))
+		copy(out, explicit)
+		return out
+	}
+	out := make([]int, len(group))
+	copy(out, group)
 	return out
 }
 

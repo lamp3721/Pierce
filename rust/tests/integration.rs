@@ -2543,8 +2543,8 @@ async fn multiple_addresses_same_role_are_equivalent() {
     };
     assert_eq!(role_of(t1), "tunnel");
     assert_eq!(role_of(t2), "tunnel");
-    assert_eq!(role_of(p1), "public");
-    assert_eq!(role_of(p2), "public");
+    assert_eq!(role_of(p1), "public_http");
+    assert_eq!(role_of(p2), "public_http");
 }
 
 #[tokio::test]
@@ -2616,7 +2616,7 @@ async fn tunnel_and_public_addresses_hot_apply_add_and_remove() {
     let entries = s["entry"].as_array().unwrap();
     assert_eq!(entries.len(), 2, "{s}");
     // Sorted by role then addr: public p2 before tunnel t2.
-    assert_eq!(entries[0]["role"], "public", "{s}");
+    assert_eq!(entries[0]["role"], "public_http", "{s}");
     assert_eq!(entries[0]["addr"], format!("127.0.0.1:{p2}").as_str());
     assert_eq!(entries[0]["listening"], true);
     assert_eq!(entries[1]["role"], "tunnel", "{s}");
@@ -2650,26 +2650,16 @@ async fn entry_bind_failure_is_best_effort_and_reported_in_snapshot() {
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
     let local = format!("127.0.0.1:{}", backend.port);
-    let ok_tunnel = stable_port();
-    let ok_public = stable_port();
-    // Occupy an address so its public entry bind fails.
-    let occupied = loop {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        if l.local_addr().unwrap().port() != ok_tunnel
-            && l.local_addr().unwrap().port() != ok_public
-        {
-            break l;
-        }
-    };
+    // Occupy an address so its public entry bind fails. Keep it for the whole
+    // first half of the test: only this port is expected to fail.
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bad_public = occupied.local_addr().unwrap().port();
     let bad_addr = format!("127.0.0.1:{bad_public}");
-    let ok_pub_addr = format!("127.0.0.1:{ok_public}");
-    let ok_tun_addr = format!("127.0.0.1:{ok_tunnel}");
 
-    let cfg = |bad: u16| {
+    let cfg = |bad: u16, ok_tun_addr: &str, ok_pub_addr: &str| {
         json!({
-            "tunnel_listen": [ok_tun_addr.clone()],
-            "public_listen": [ok_pub_addr.clone(), format!("127.0.0.1:{bad}")],
+            "tunnel_listen": [ok_tun_addr],
+            "public_listen": [ok_pub_addr, format!("127.0.0.1:{bad}")],
             "pool_target": 2, "pool_low": 1, "pool_max": 8,
             "clients": [{"id":"home","token":"tok-fail"}],
             "tunnels": [{
@@ -2679,18 +2669,54 @@ async fn entry_bind_failure_is_best_effort_and_reported_in_snapshot() {
         })
     };
 
-    // Apply must succeed even though one public address cannot bind.
-    let resp = apply(&server.control, cfg(bad_public)).await;
-    assert_eq!(resp["ok"], true, "{resp}");
+    // `stable_port()` probes then releases the port, so another test can steal
+    // it between the probe and the server bind. Treat that specific race as a
+    // retryable bind failure, never as a product failure.
+    let bind_race = |entry: Option<&Value>| {
+        entry
+            .and_then(|e| e["error"].as_str())
+            .is_some_and(|m| m.starts_with("bind_failed") && m.contains("Address already in use"))
+    };
+    let mut attempt = 0;
+    let (ok_tunnel, ok_public, ok_tun_addr, ok_pub_addr, s) = loop {
+        attempt += 1;
+        let ok_tunnel = loop {
+            let p = stable_port();
+            if p != bad_public {
+                break p;
+            }
+        };
+        let ok_public = loop {
+            let p = stable_port();
+            if p != bad_public && p != ok_tunnel {
+                break p;
+            }
+        };
+        let ok_tun_addr = format!("127.0.0.1:{ok_tunnel}");
+        let ok_pub_addr = format!("127.0.0.1:{ok_public}");
 
-    let s = stats(&server.control).await;
+        // Apply must succeed even though one public address cannot bind.
+        let resp = apply(&server.control, cfg(bad_public, &ok_tun_addr, &ok_pub_addr)).await;
+        assert_eq!(resp["ok"], true, "{resp}");
+
+        let s = stats(&server.control).await;
+        let entries = s["entry"].as_array().unwrap();
+        let pub_entry = entries.iter().find(|e| e["addr"] == ok_pub_addr.as_str());
+        let tun_entry = entries.iter().find(|e| e["addr"] == ok_tun_addr.as_str());
+        if (bind_race(pub_entry) || bind_race(tun_entry)) && attempt < 3 {
+            eprintln!("entry bind race on attempt {attempt} ({s}); retrying with new ports");
+            continue;
+        }
+        break (ok_tunnel, ok_public, ok_tun_addr, ok_pub_addr, s);
+    };
+
     let entries = s["entry"].as_array().unwrap();
     assert_eq!(entries.len(), 3, "{s}");
     let bad = entries
         .iter()
         .find(|e| e["addr"] == bad_addr.as_str())
         .unwrap_or_else(|| panic!("failed entry missing from snapshot: {s}"));
-    assert_eq!(bad["role"], "public", "{s}");
+    assert_eq!(bad["role"], "public_http", "{s}");
     assert_eq!(bad["listening"], false, "{s}");
     assert!(
         bad["error"]
@@ -2703,7 +2729,7 @@ async fn entry_bind_failure_is_best_effort_and_reported_in_snapshot() {
         .iter()
         .find(|e| e["addr"] == ok_pub_addr.as_str())
         .unwrap_or_else(|| panic!("healthy public entry missing: {s}"));
-    assert_eq!(ok_pub["role"], "public", "{s}");
+    assert_eq!(ok_pub["role"], "public_http", "{s}");
     assert_eq!(ok_pub["listening"], true, "{s}");
     assert_eq!(ok_pub["error"], "", "{s}");
     let ok_tun = entries
@@ -2729,7 +2755,7 @@ async fn entry_bind_failure_is_best_effort_and_reported_in_snapshot() {
 
     // Once the port is free again the next apply binds it.
     drop(occupied);
-    apply(&server.control, cfg(bad_public)).await;
+    apply(&server.control, cfg(bad_public, &ok_tun_addr, &ok_pub_addr)).await;
     let s = stats(&server.control).await;
     let entries = s["entry"].as_array().unwrap();
     let bad = entries
@@ -2814,7 +2840,9 @@ async fn empty_public_listen_is_tunnel_only_and_apply_still_ok() {
     assert_eq!(entries[0]["addr"], format!("127.0.0.1:{tun}").as_str());
     assert_eq!(entries[0]["listening"], true, "{s}");
     assert!(
-        !entries.iter().any(|e| e["role"] == "public"),
+        !entries
+            .iter()
+            .any(|e| e["role"].as_str().is_some_and(|r| r.starts_with("public"))),
         "no public entries expected: {s}"
     );
 
@@ -3171,4 +3199,200 @@ async fn bound_direct_passes_banner_first_bytes_and_the_request() {
         .expect("request echo timeout")
         .unwrap();
     assert_eq!(&echoed, b"ping");
+}
+
+// ---------------------------------------------------------------------------
+// Entry × outbound 2×2: plaintext entry -> TLS to the intranet (re-encrypt)
+// ---------------------------------------------------------------------------
+
+struct TlsHttpBackend {
+    port: u16,
+    conns: Arc<AtomicUsize>,
+    sni: Arc<Mutex<Vec<String>>>,
+    _handle: tokio::task::JoinHandle<()>,
+}
+
+/// HTTPS backend with a self-signed certificate; records the SNI each client
+/// sends and serves minimal keep-alive HTTP/1.1 responses.
+async fn spawn_tls_http_backend(cert: &TestCert) -> TlsHttpBackend {
+    pierce_core::server::tls::init_crypto_provider();
+    let mut crd = cert.cert_pem.as_bytes();
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> = rustls_pemfile::certs(&mut crd)
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut krd = cert.key_pem.as_bytes();
+    let key = rustls_pemfile::private_key(&mut krd).unwrap().unwrap();
+    #[allow(deprecated)]
+    let mut cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let sni = Arc::new(Mutex::new(Vec::new()));
+    let conns2 = conns.clone();
+    let sni2 = sni.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let (tcp, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let acceptor = acceptor.clone();
+            let conns = conns2.clone();
+            let sni = sni2.clone();
+            tokio::spawn(async move {
+                let accepted = match timeout(T, acceptor.accept(tcp)).await {
+                    Ok(Ok(s)) => s,
+                    _ => return,
+                };
+                conns.fetch_add(1, Ordering::Relaxed);
+                if let Some(name) = accepted.get_ref().1.server_name() {
+                    sni.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(name.to_string());
+                }
+                let mut sock = accepted;
+                let mut buf: Vec<u8> = Vec::new();
+                let mut tmp = [0u8; 8192];
+                loop {
+                    while find(&buf, b"\r\n\r\n").is_none() {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let pos = find(&buf, b"\r\n\r\n").unwrap();
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                    buf.drain(..pos + 4);
+                    let path = head
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let body = format!("hello tls: {path}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    if sock.write_all(resp.as_bytes()).await.is_err() || sock.flush().await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    TlsHttpBackend {
+        port,
+        conns,
+        sni,
+        _handle: handle,
+    }
+}
+
+#[tokio::test]
+async fn l7_outbound_tls_verify_sni_and_reuse() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("outtls");
+    let server = start_server(&dir.path).await;
+    let cert = make_cert(&["upstream.test"]);
+    let backend = spawn_tls_http_backend(&cert).await;
+    let local = format!("127.0.0.1:{}", backend.port);
+
+    let mut gw = 0u16;
+    let mut tun = 0u16;
+    let mut https_port = 0u16;
+    let resp = apply_retrying(&server.control, || {
+        gw = stable_port();
+        tun = stable_port();
+        https_port = stable_port();
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_http_listen": [format!("127.0.0.1:{gw}")],
+            "public_https_listen": [format!("127.0.0.1:{https_port}")],
+            "pool_target": 4, "pool_low": 2, "pool_max": 16,
+            "clients": [{"id":"home","token":"tok-tls"}],
+            "tunnels": [
+                {"kind":"site","name":"tlsok","client_id":"home","enabled":true,
+                 "domains":["ok.tls.example"],"side":"http","backend":"tls",
+                 "ports":[gw],"local":local,"tls_sni":"upstream.test","tls_verify":false},
+                {"kind":"site","name":"tlsbad","client_id":"home","enabled":true,
+                 "domains":["bad.tls.example"],"side":"http","backend":"tls",
+                 "ports":[gw],"local":local,"tls_sni":"upstream.test","tls_verify":true}
+            ]
+        })
+    })
+    .await;
+    assert_eq!(resp["ok"], true, "{resp}");
+
+    // Typed entry groups report their own roles; all three bind.
+    let s = stats(&server.control).await;
+    let entries = s["entry"].as_array().unwrap();
+    for role in ["public_http", "public_https", "tunnel"] {
+        let e = entries
+            .iter()
+            .find(|e| e["role"] == role)
+            .unwrap_or_else(|| panic!("missing entry role {role}: {s}"));
+        assert_eq!(e["listening"], true, "{s}");
+    }
+
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun,
+        "home",
+        "tok-tls",
+        4,
+        &[("tlsok", "http", &local), ("tlsbad", "http", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+
+    // verify=false + explicit SNI override: 200 and SNI recorded.
+    let (st, _, body) = plain_http(gw, "ok.tls.example", "/a").await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body, "hello tls: /a");
+    assert_eq!(
+        backend.sni.lock().unwrap().as_slice(),
+        &["upstream.test".to_string()],
+        "outbound TLS must use tls_sni"
+    );
+    assert_eq!(backend.conns.load(Ordering::Relaxed), 1);
+
+    // Second request reuses the TLS upstream connection (same tunnel+upstream).
+    let (st, _, body) = plain_http(gw, "ok.tls.example", "/b").await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body, "hello tls: /b");
+    assert_eq!(
+        backend.conns.load(Ordering::Relaxed),
+        1,
+        "the TLS upstream connection must be pooled and reused"
+    );
+
+    // verify=true against a self-signed upstream: 502 + errors, bad connection
+    // never cached.
+    let (st, _, body) = plain_http(gw, "bad.tls.example", "/x").await;
+    assert_eq!(st, 502, "{body}");
+    assert!(
+        body.contains("upstream tls handshake failed"),
+        "unexpected body: {body}"
+    );
+    let s = stats(&server.control).await;
+    assert!(
+        s["tunnels"]["tlsbad"]["errors"].as_u64().unwrap_or(0) >= 1,
+        "{s}"
+    );
+
+    // The good tunnel still works after the failed handshake.
+    let (st, _, body) = plain_http(gw, "ok.tls.example", "/c").await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body, "hello tls: /c");
+    assert_eq!(backend.conns.load(Ordering::Relaxed), 1);
 }

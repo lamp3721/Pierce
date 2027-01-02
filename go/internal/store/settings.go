@@ -11,6 +11,10 @@ import (
 // Settings keys stored in the settings table.
 const (
 	SettingTunnelListen      = "tunnel_listen"
+	SettingPublicHTTPListen  = "public_http_listen"
+	SettingPublicHTTPSListen = "public_https_listen"
+	// SettingPublicListen is the legacy flat key; migrated once into the two
+	// typed groups and deleted.
 	SettingPublicListen      = "public_listen"
 	SettingPoolTarget        = "pool_target"
 	SettingPoolLow           = "pool_low"
@@ -42,7 +46,8 @@ const (
 // RuntimeSettings are the data-plane settings editable from the console.
 type RuntimeSettings struct {
 	TunnelListen      []string
-	PublicListen      []string
+	PublicHTTPListen  []string
+	PublicHTTPSListen []string
 	PoolTarget        int
 	PoolLow           int
 	PoolMax           int
@@ -191,21 +196,53 @@ func (s *Store) EffectiveSettings(defaults RuntimeSettings) (RuntimeSettings, er
 	}
 	out := defaults
 	_, hasTunnelKey := vals[SettingTunnelListen]
-	_, hasPublicKey := vals[SettingPublicListen]
+	_, hasHTTPKey := vals[SettingPublicHTTPListen]
+	_, hasHTTPSKey := vals[SettingPublicHTTPSListen]
+	_, hasLegacyPublic := vals[SettingPublicListen]
 	if hasTunnelKey {
 		out.TunnelListen = config.SplitEntryList(vals[SettingTunnelListen])
 	}
-	if hasPublicKey {
-		out.PublicListen = config.SplitEntryList(vals[SettingPublicListen])
+	if hasHTTPKey {
+		out.PublicHTTPListen = config.SplitEntryList(vals[SettingPublicHTTPListen])
+	}
+	if hasHTTPSKey {
+		out.PublicHTTPSListen = config.SplitEntryList(vals[SettingPublicHTTPSListen])
+	}
+	// Legacy flat public_listen: split once into the typed groups, persist the
+	// missing group(s), then drop the old key.
+	if hasLegacyPublic {
+		httpList, httpsList := config.SplitPublicAddresses(config.SplitEntryList(vals[SettingPublicListen]))
+		updates := map[string]string{}
+		if !hasHTTPKey {
+			out.PublicHTTPListen = httpList
+			updates[SettingPublicHTTPListen] = JoinEntryList(httpList)
+		}
+		if !hasHTTPSKey {
+			out.PublicHTTPSListen = httpsList
+			updates[SettingPublicHTTPSListen] = JoinEntryList(httpsList)
+		}
+		if len(updates) > 0 {
+			if err := s.SaveSettings(updates); err != nil {
+				return out, fmt.Errorf("migrate public_listen settings: %w", err)
+			}
+		}
+		if err := s.DeleteSettings(SettingPublicListen); err != nil {
+			return out, fmt.Errorf("drop legacy public_listen setting: %w", err)
+		}
 	}
 	if tunnel, public, legacy, oldTunnel := legacyEntrySettings(vals); legacy {
 		// Pre-2.1 rows: the stored tunnel_listen is abandoned for the new
-		// 0.0.0.0:5000 default; gateway/ingress become public_listen once.
+		// 0.0.0.0:5000 default; gateway/ingress become public entries once.
 		out.TunnelListen = tunnel
 		updates := map[string]string{SettingTunnelListen: JoinEntryList(tunnel)}
-		if !hasPublicKey {
-			out.PublicListen = public
-			updates[SettingPublicListen] = JoinEntryList(public)
+		httpList, httpsList := config.SplitPublicAddresses(public)
+		if !hasHTTPKey {
+			out.PublicHTTPListen = httpList
+			updates[SettingPublicHTTPListen] = JoinEntryList(httpList)
+		}
+		if !hasHTTPSKey {
+			out.PublicHTTPSListen = httpsList
+			updates[SettingPublicHTTPSListen] = JoinEntryList(httpsList)
 		}
 		if err := s.SaveSettings(updates); err != nil {
 			return out, fmt.Errorf("migrate entry settings: %w", err)

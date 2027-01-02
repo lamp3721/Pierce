@@ -116,7 +116,7 @@ export function Overview() {
   const onlineTunnels = tunnels.filter((t) => t.stats?.online).length;
   const entries = server.entry ?? [];
   const tunnelEntries = entries.filter((e) => e.role === 'tunnel');
-  const publicEntries = entries.filter((e) => e.role === 'public');
+  const publicEntries = entries.filter((e) => e.role === 'public_http' || e.role === 'public_https');
   const entryAddr = (tunnelEntries.find((e) => e.listening) ?? tunnelEntries[0])?.addr ?? '';
 
   // 数据面配置生效状态（server.apply 可选，旧后端没有时显示 —）

@@ -21,7 +21,8 @@ import (
 // update_* fields are the self-hosted update sources.
 type SettingsDTO struct {
 	TunnelListen      []string `json:"tunnel_listen"`
-	PublicListen      []string `json:"public_listen"`
+	PublicHTTPListen  []string `json:"public_http_listen"`
+	PublicHTTPSListen []string `json:"public_https_listen"`
 	PoolTarget        int      `json:"pool_target"`
 	PoolLow           int      `json:"pool_low"`
 	PoolMax           int      `json:"pool_max"`
@@ -41,7 +42,8 @@ type SettingsDTO struct {
 
 type settingsPatch struct {
 	TunnelListen          *[]string `json:"tunnel_listen"`
-	PublicListen          *[]string `json:"public_listen"`
+	PublicHTTPListen      *[]string `json:"public_http_listen"`
+	PublicHTTPSListen     *[]string `json:"public_https_listen"`
 	PoolTarget            *int      `json:"pool_target"`
 	PoolLow               *int      `json:"pool_low"`
 	PoolMax               *int      `json:"pool_max"`
@@ -69,7 +71,8 @@ func entryListOrEmpty(list []string) []string {
 func settingsDTO(rs store.RuntimeSettings) SettingsDTO {
 	return SettingsDTO{
 		TunnelListen:          entryListOrEmpty(rs.TunnelListen),
-		PublicListen:          entryListOrEmpty(rs.PublicListen),
+		PublicHTTPListen:      entryListOrEmpty(rs.PublicHTTPListen),
+		PublicHTTPSListen:     entryListOrEmpty(rs.PublicHTTPSListen),
 		PoolTarget:            rs.PoolTarget,
 		PoolLow:               rs.PoolLow,
 		PoolMax:               rs.PoolMax,
@@ -95,7 +98,8 @@ func (s *Server) settingsDefaults() store.RuntimeSettings {
 	}
 	rs := store.RuntimeSettings{
 		TunnelListen:          config.NormalizeEntryList(cfg.TunnelListen),
-		PublicListen:          config.NormalizeEntryList(cfg.PublicListen),
+		PublicHTTPListen:      config.NormalizeEntryList(cfg.PublicHTTPListen),
+		PublicHTTPSListen:     config.NormalizeEntryList(cfg.PublicHTTPSListen),
 		PoolTarget:            cfg.PoolTarget,
 		PoolLow:               cfg.PoolLow,
 		PoolMax:               cfg.PoolMax,
@@ -148,13 +152,17 @@ func (s *Server) settingsDefaults() store.RuntimeSettings {
 // used when the data plane cannot report its own snapshot.
 func (s *Server) configuredEntries() []EntryDTO {
 	tunnel := config.NormalizeEntryList(s.settingsTunnelListen())
-	public := config.NormalizeEntryList(s.settingsPublicListen())
-	out := make([]EntryDTO, 0, len(tunnel)+len(public))
+	publicHTTP := config.NormalizeEntryList(s.settingsPublicHTTPListen())
+	publicHTTPS := config.NormalizeEntryList(s.settingsPublicHTTPSListen())
+	out := make([]EntryDTO, 0, len(tunnel)+len(publicHTTP)+len(publicHTTPS))
 	for _, addr := range tunnel {
 		out = append(out, EntryDTO{Addr: addr, Role: config.RoleTunnel, Listening: false})
 	}
-	for _, addr := range public {
-		out = append(out, EntryDTO{Addr: addr, Role: config.RolePublic, Listening: false})
+	for _, addr := range publicHTTP {
+		out = append(out, EntryDTO{Addr: addr, Role: config.RolePublicHTTP, Listening: false})
+	}
+	for _, addr := range publicHTTPS {
+		out = append(out, EntryDTO{Addr: addr, Role: config.RolePublicHTTPS, Listening: false})
 	}
 	return out
 }
@@ -173,14 +181,24 @@ func (s *Server) settingsTunnelListen() []string {
 	return append([]string(nil), config.DefaultTunnelListen...)
 }
 
-func (s *Server) settingsPublicListen() []string {
+func (s *Server) settingsPublicHTTPListen() []string {
 	if rs, err := s.effectiveSettings(); err == nil {
-		return config.NormalizeEntryList(rs.PublicListen)
+		return config.NormalizeEntryList(rs.PublicHTTPListen)
 	}
 	if s.cfg != nil {
-		return config.NormalizeEntryList(s.cfg.PublicListen)
+		return config.NormalizeEntryList(s.cfg.PublicHTTPListen)
 	}
-	return append([]string(nil), config.DefaultPublicListen...)
+	return append([]string(nil), config.DefaultPublicHTTPListen...)
+}
+
+func (s *Server) settingsPublicHTTPSListen() []string {
+	if rs, err := s.effectiveSettings(); err == nil {
+		return config.NormalizeEntryList(rs.PublicHTTPSListen)
+	}
+	if s.cfg != nil {
+		return config.NormalizeEntryList(s.cfg.PublicHTTPSListen)
+	}
+	return append([]string(nil), config.DefaultPublicHTTPSListen...)
 }
 
 // consoleListen returns the control-plane console/API address, whose port is
@@ -227,10 +245,15 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		cur.TunnelListen = entries
 		updates[store.SettingTunnelListen] = store.JoinEntryList(entries)
 	}
-	if patch.PublicListen != nil {
-		entries := config.NormalizeEntryList(*patch.PublicListen)
-		cur.PublicListen = entries
-		updates[store.SettingPublicListen] = store.JoinEntryList(entries)
+	if patch.PublicHTTPListen != nil {
+		entries := config.NormalizeEntryList(*patch.PublicHTTPListen)
+		cur.PublicHTTPListen = entries
+		updates[store.SettingPublicHTTPListen] = store.JoinEntryList(entries)
+	}
+	if patch.PublicHTTPSListen != nil {
+		entries := config.NormalizeEntryList(*patch.PublicHTTPSListen)
+		cur.PublicHTTPSListen = entries
+		updates[store.SettingPublicHTTPSListen] = store.JoinEntryList(entries)
 	}
 	if patch.PoolTarget != nil {
 		cur.PoolTarget = *patch.PoolTarget
@@ -335,9 +358,10 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func validateRuntimeSettings(rs store.RuntimeSettings, consoleListen string) error {
-	if err := config.ValidateEntryLists(
+	if err := config.ValidateEntryGroups(
 		config.NormalizeEntryList(rs.TunnelListen),
-		config.NormalizeEntryList(rs.PublicListen),
+		config.NormalizeEntryList(rs.PublicHTTPListen),
+		config.NormalizeEntryList(rs.PublicHTTPSListen),
 		consoleListen,
 	); err != nil {
 		return err

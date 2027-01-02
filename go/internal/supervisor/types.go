@@ -5,11 +5,12 @@ package supervisor
 // ServerConfig is the full configuration pushed with the `apply` op.
 //
 // TunnelListen only accepts Pierce clients (plaintext frames or TLS with ALPN
-// pierce/1); PublicListen only accepts browser/public traffic. The two lists are
-// disjoint by contract.
+// pierce/1); PublicHTTPListen / PublicHTTPSListen are the typed browser/public
+// entry groups. The groups are disjoint by contract.
 type ServerConfig struct {
 	TunnelListen      []string     `json:"tunnel_listen"`
-	PublicListen      []string     `json:"public_listen"`
+	PublicHTTPListen  []string     `json:"public_http_listen"`
+	PublicHTTPSListen []string     `json:"public_https_listen"`
 	PoolTarget        int          `json:"pool_target"`
 	PoolLow           int          `json:"pool_low"`
 	PoolMax           int          `json:"pool_max"`
@@ -73,8 +74,11 @@ type ClientCred struct {
 // port mapping stays a single entry. The data plane never has to guess the
 // edge action: side + backend are explicit.
 type TunnelCfg struct {
-	Kind     string `json:"kind"`
-	Name     string `json:"name"`
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+	// Tunnel is the v3.2 line-route name (same value as Name); older readers
+	// still use Name, new ones may read Tunnel.
+	Tunnel   string `json:"tunnel,omitempty"`
 	ClientID string `json:"client_id"`
 	Enabled  bool   `json:"enabled"`
 
@@ -87,6 +91,9 @@ type TunnelCfg struct {
 	Ports []int           `json:"ports,omitempty"`
 	Local string          `json:"local"`
 	Paths []TunnelPathCfg `json:"paths,omitempty"`
+	// TLS outbound (side=http, backend=tls): re-encrypt to the intranet.
+	TLSSNI    string `json:"tls_sni,omitempty"`
+	TLSVerify *bool  `json:"tls_verify,omitempty"`
 
 	BindPort *int   `json:"bind_port,omitempty"`
 	BindAddr string `json:"bind_addr,omitempty"`
@@ -99,8 +106,8 @@ type TunnelPathCfg struct {
 	Local  string `json:"local"`
 }
 
-// EntryStatus is one entry listener's runtime state. Role is "tunnel" or
-// "public" and tells which contract the address follows.
+// EntryStatus is one entry listener's runtime state. Role is "tunnel",
+// "public_http" or "public_https" and tells which contract the address follows.
 type EntryStatus struct {
 	Addr      string `json:"addr"`
 	Role      string `json:"role"`

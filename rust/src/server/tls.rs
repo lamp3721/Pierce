@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -130,6 +130,107 @@ fn self_signed() -> Result<CertPair> {
         base.ticketer = t;
     }
     Ok(profiles(base))
+}
+
+/// Client config for `side=http backend=tls` upstream connections.
+///
+/// Trust anchors are the bundled Mozilla set (`webpki-roots`) so the server
+/// needs no OS trust-store integration; `verify=false` accepts any certificate
+/// (self-signed labs). Cached for the two modes: per-connection setup is just
+/// a `TlsConnector::from` clone.
+pub fn upstream_client_config(verify: bool) -> Arc<rustls::ClientConfig> {
+    static VERIFY: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    static NO_VERIFY: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if verify {
+        VERIFY.get_or_init(build_verify_client).clone()
+    } else {
+        NO_VERIFY.get_or_init(build_no_verify_client).clone()
+    }
+}
+
+#[allow(deprecated)] // `ClientConfig::builder()` resolves the installed provider
+fn build_verify_client() -> Arc<rustls::ClientConfig> {
+    init_crypto_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(cfg)
+}
+
+#[allow(deprecated)] // `ClientConfig::builder()` resolves the installed provider
+fn build_no_verify_client() -> Arc<rustls::ClientConfig> {
+    init_crypto_provider();
+    let mut cfg = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerifier::new()))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(cfg)
+}
+
+/// Accepts any server certificate (only used when verification is disabled).
+#[derive(Debug)]
+pub(crate) struct NoVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+#[allow(deprecated)] // ring provider, see `init_crypto_provider`
+impl NoVerifier {
+    pub(crate) fn new() -> NoVerifier {
+        NoVerifier {
+            provider: Arc::new(rustls::crypto::ring::default_provider()),
+        }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for NoVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 #[derive(Default, Clone)]

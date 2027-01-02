@@ -154,7 +154,6 @@ listen          = "127.0.0.1:18080"
 data_dir        = "$WORK/data"
 rust_bin        = "$BIN/pierce-server"
 tunnel_listen   = ["127.0.0.1:15000"]
-public_listen   = ["127.0.0.1:18091", "127.0.0.1:18444"]
 admin_user      = "admin"
 admin_password  = "admin123"
 pool_target     = 32
@@ -168,6 +167,10 @@ update_interval_sec = 60
 update_timeout_sec  = 60
 update_keep_backups = 1
 update_check_insecure = true
+
+[public]
+http  = ["127.0.0.1:18091"]
+https = ["127.0.0.1:18444"]
 EOF
 "$BIN/pierce-server-init" --config "$WORK/pierced.toml" > "$WORK/pierced.log" 2>&1 &
 LAUNCHER_PID=$!
@@ -217,7 +220,14 @@ then
 else
   bad "自动更新未成功（state=$STATE）: $VER"
 fi
-NEW_PID=$(pgrep -P "$LAUNCHER_PID" | head -n1 || true)
+# updater 在 selfReplace 前就写了 state=updated，轮询到 updated 时旧进程可能
+# 还没退出、launcher 还没拉起新进程；PID 变化要单独轮询（最多 12s）。
+NEW_PID=""
+for i in $(seq 1 60); do
+  NEW_PID=$(pgrep -P "$LAUNCHER_PID" | head -n1 || true)
+  [ -n "$NEW_PID" ] && [ "$NEW_PID" != "$OLD_PID" ] && break
+  sleep 0.2
+done
 if [ -n "$NEW_PID" ] && [ "$NEW_PID" != "$OLD_PID" ]; then
   ok "新版落地后 pierced PID 变化（$OLD_PID → $NEW_PID）"
 else
@@ -343,6 +353,11 @@ python3 -c 'import json,sys;print(json.dumps({"domain":"app.example.com","cert_p
   "$WORK/certs/app.crt" "$WORK/certs/app.key" > "$WORK/cert.json"
 curl -s -o "$WORK/cert.out" -w '%{http_code}' -X POST "$API/api/certs" -H "$AUTH" -H 'Content-Type: application/json' --data-binary @"$WORK/cert.json" | grep -q 201 \
   && ok "上传证书 app.example.com" || bad "上传证书失败: $(cat "$WORK/cert.out")"
+# 同一张证书（SAN *.example.com）也给 api.example.com 用，后面验证「给只有 http 块的站点补 https 块就通」。
+python3 -c 'import json,sys;print(json.dumps({"domain":"api.example.com","cert_pem":open(sys.argv[1]).read(),"key_pem":open(sys.argv[2]).read()}))' \
+  "$WORK/certs/app.crt" "$WORK/certs/app.key" > "$WORK/cert-api.json"
+curl -s -o "$WORK/cert-api.out" -w '%{http_code}' -X POST "$API/api/certs" -H "$AUTH" -H 'Content-Type: application/json' --data-binary @"$WORK/cert-api.json" | grep -q 201 \
+  && ok "上传证书 api.example.com" || bad "上传 api 证书失败: $(cat "$WORK/cert-api.out")"
 
 mk() { curl -s -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' -d "$1"; }
 # v3 站点（spec-v3 §2）：一条记录同时管 80 与 443。app.example.com 已上传证书 → 443 由边缘终止后转明文到 19002。
@@ -538,8 +553,37 @@ check "paths 分流：/ → 19002 → WEB2" "WEB2-OK" "$R"
 R=$(curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18091/api/")
 check "paths 分流：/api → 19001 → WEB1-API-OK" "WEB1-API-OK" "$R"
 
-R=$(curl -sk --max-time 5 --resolve "api.example.com:18444:127.0.0.1" "https://api.example.com:18444/")
-check "只有 http 块的站点：TLS 用 default_cert 终止后按 Host 走明文 → WEB2" "WEB2-OK" "$R"
+# 语义收紧（v3.2）：线路由按显式入口端口下发，api 只有 http 块 → TLS 入口 18444
+# 不在它的线路 ports 里，不再用 default_cert 终止后按 Host 回落到明文线路 → 404。
+R=$(curl -sk --max-time 5 -o /dev/null -w '%{http_code}' --resolve "api.example.com:18444:127.0.0.1" "https://api.example.com:18444/")
+if [ "$R" = "404" ]; then
+  ok "未配 TLS 侧 → TLS 入口 404（按所选入口端口生效）"
+else
+  bad "只有 http 块的站点在 TLS 入口应 404，实际 $R"
+fi
+# 给 api 站点补上 https 块（终止 TLS → 19002）就通，证明不是 TLS 入口本身坏了。
+API_ID=$(curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c '
+import sys,json
+for t in json.load(sys.stdin)["tunnels"]:
+    if t.get("name")=="api":
+        print(t["id"]); break
+else:
+    sys.exit(1)
+')
+R=$(curl -s -o "$WORK/api-add-https.out" -w '%{http_code}' -X PUT "$API/api/tunnels/$API_ID" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"kind\":\"site\",\"name\":\"api\",\"client_id\":\"$CID\",\"domains\":[\"api.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19002\",\"paths\":[{\"prefix\":\"/\",\"upstream\":\"127.0.0.1:19002\"},{\"prefix\":\"/api\",\"upstream\":\"127.0.0.1:19001\"}]},\"https\":{\"upstream\":\"127.0.0.1:19002\",\"backend\":\"plain\",\"ports\":[18444]},\"enabled\":true}")
+if [ "$R" = "200" ]; then
+  ok "给 api 站点补上 https 块（backend=plain, ports=[18444]）"
+else
+  bad "给 api 站点补 https 块失败：$R $(cat "$WORK/api-add-https.out")"
+fi
+R=""
+for i in $(seq 1 30); do
+  sleep 0.2
+  R=$(curl -sk --max-time 5 --resolve "api.example.com:18444:127.0.0.1" "https://api.example.com:18444/")
+  printf '%s' "$R" | grep -q "WEB2-OK" && break
+done
+check "补上 TLS 侧后 TLS 入口 18444 就通（终止 TLS → 19002 → WEB2）" "WEB2-OK" "$R"
 
 # ③ TLS 直通：ssh.example.com backend=tls → 内网 19003；同域明文 404
 R=$(curl -sk --max-time 5 --resolve "ssh.example.com:18444:127.0.0.1" "https://ssh.example.com:18444/" | head -c 200)
@@ -598,7 +642,7 @@ for i in $(seq 1 20); do
 import sys,json
 entries=json.load(sys.stdin)["server"]["entry"]
 tun=[e for e in entries if e.get("role")=="tunnel"]
-pub=[e for e in entries if e.get("role")=="public"]
+pub=[e for e in entries if e.get("role","").startswith("public")]
 sys.exit(0 if len(tun)==1 and len(pub)==2 and all(e.get("listening") for e in entries) else 1)
 '; then ENTRY_OK=1; break; fi
   sleep 0.3
@@ -839,7 +883,8 @@ start_auto_pierced() {
     PIERCE_RUST_BIN="$BIN/pierce-server" \
     PIERCE_WEB_DIR="$ROOT/web/dist" \
     PIERCE_TUNNEL_LISTEN="127.0.0.1:18191" \
-    PIERCE_PUBLIC_LISTEN="127.0.0.1:18190" \
+    PIERCE_PUBLIC_HTTP_LISTEN="127.0.0.1:18190" \
+    PIERCE_PUBLIC_HTTPS_LISTEN="127.0.0.1:18192" \
     PIERCE_UPDATE_URL="" \
     "$BIN/pierced" > "$1" 2>&1 &
   echo $!
@@ -906,9 +951,9 @@ R=$(curl -s -o "$WORK/push-bad.out" -w '%{http_code}' -X PUT "$API/api/clients/$
   -d '{"pool_target":100,"pool_max":10,"direct":null}')
 if [ "$R" = "400" ] && grep -q "pool_max must be" "$WORK/push-bad.out"; then ok "下发配置校验：pool_max < pool_target 被拒（400）"; else bad "非法下发配置应被拒，实际 $R $(cat "$WORK/push-bad.out")"; fi
 
-say "9c. 入口热生效：改 public_listen 增删地址"
+say "9c. 入口热生效：改 public_https_listen 增删地址"
 R=$(curl -s -o "$WORK/entry-add.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"public_listen":["127.0.0.1:18091","127.0.0.1:18444","127.0.0.1:18445"]}')
+  -d '{"public_http_listen":["127.0.0.1:18091"],"public_https_listen":["127.0.0.1:18444","127.0.0.1:18445"]}')
 if [ "$R" = "200" ]; then ok "PUT /api/settings 新增 public 地址 18445"; else bad "新增 public 地址失败：$R $(cat "$WORK/entry-add.out")"; fi
 WEB1_ID=$(curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c '
 import sys,json
@@ -949,7 +994,7 @@ for i in $(seq 1 20); do
   if curl -s "$API/api/overview" -H "$AUTH" | python3 -c '
 import sys,json
 entries=json.load(sys.stdin)["server"]["entry"]
-pub=[e for e in entries if e.get("role")=="public"]
+pub=[e for e in entries if e.get("role","").startswith("public")]
 sys.exit(0 if len(pub)==3 and all(e.get("listening") for e in pub) else 1)
 '; then GROW_OK=1; break; fi
   sleep 0.3
@@ -961,7 +1006,7 @@ else
 fi
 
 R=$(curl -s -o "$WORK/entry-del.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"public_listen":["127.0.0.1:18091","127.0.0.1:18444"]}')
+  -d '{"public_https_listen":["127.0.0.1:18444"]}')
 if [ "$R" = "200" ]; then ok "PUT /api/settings 移除 public 地址 18445"; else bad "移除 public 地址失败：$R $(cat "$WORK/entry-del.out")"; fi
 GONE=0
 for i in $(seq 1 20); do
@@ -976,7 +1021,7 @@ for i in $(seq 1 20); do
   if curl -s "$API/api/overview" -H "$AUTH" | python3 -c '
 import sys,json
 entries=json.load(sys.stdin)["server"]["entry"]
-pub=[e for e in entries if e.get("role")=="public"]
+pub=[e for e in entries if e.get("role","").startswith("public")]
 sys.exit(0 if len(pub)==2 and all(e.get("listening") for e in pub) else 1)
 '; then SHRINK_OK=1; break; fi
   sleep 0.3
@@ -1033,6 +1078,50 @@ else
   bad "更新设置恢复失败：$R $(cat "$WORK/updset-restore.out")"
 fi
 
+say "9e. 自定义入口端口 + 端口选择 + 明文入口→TLS 出站"
+R=$(curl -s -o "$WORK/entry-custom.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"public_http_listen":["127.0.0.1:18091","127.0.0.1:18082"],"public_https_listen":["127.0.0.1:18444","127.0.0.1:18443"]}')
+if [ "$R" = "200" ]; then ok "新增自定义入口端口（明文 18082 / TLS 18443）"; else bad "新增自定义入口端口失败：$R $(cat "$WORK/entry-custom.out")"; fi
+# Site only listens on the explicitly selected plaintext port 18082.
+mk "{\"kind\":\"site\",\"name\":\"only80\",\"client_id\":\"$CID\",\"domains\":[\"only.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19001\",\"ports\":[18082]},\"enabled\":true}" >/dev/null
+OK=0
+for i in $(seq 1 30); do
+  sleep 0.2
+  R=$(curl -s --max-time 3 -H 'Host: only.example.com' "http://127.0.0.1:18082/")
+  printf '%s' "$R" | grep -q "WEB1-OK" && { OK=1; break; }
+done
+[ "$OK" = "1" ] && ok "站点只在选定的明文入口 18082 生效 → WEB1" || bad "选定入口 18082 未生效: ${R:-}"
+R=$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H 'Host: only.example.com' "http://127.0.0.1:18091/")
+[ "$R" = "404" ] && ok "未选中的明文入口 18091 → 404（ports 过滤）" || bad "未选中入口应 404，实际 $R"
+# 明文入口 -> TLS 出站（2x2 的新格）：边缘向 19003 重新发起 TLS。
+mk "{\"kind\":\"site\",\"name\":\"tlsout\",\"client_id\":\"$CID\",\"domains\":[\"tlsout.example.com\"],\"http\":{\"upstream\":\"127.0.0.1:19003\",\"ports\":[18082],\"backend\":\"tls\",\"tls_verify\":false,\"tls_sni\":\"app.example.com\"},\"enabled\":true}" >/dev/null
+OUT_OK=0
+for i in $(seq 1 30); do
+  sleep 0.2
+  R=$(curl -s --max-time 4 -H 'Host: tlsout.example.com' "http://127.0.0.1:18082/" | head -c 300)
+  printf '%s' "$R" | grep -q "s_server" && { OUT_OK=1; break; }
+done
+[ "$OUT_OK" = "1" ] && ok "明文入口 → TLS 出站（tls_verify=false）→ 内网 s_server" || bad "明文入口→TLS 出站失败: ${R:-}"
+# Cross-group duplicate port and invalid address are rejected with 400.
+R=$(curl -s -o "$WORK/entry-dup.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"public_http_listen":["127.0.0.1:18082"],"public_https_listen":["127.0.0.1:18082"]}')
+if [ "$R" = "400" ] && grep -q '18082' "$WORK/entry-dup.out" && grep -q 'public_http_listen' "$WORK/entry-dup.out"; then
+  ok "跨组重复端口 18082 被拒（400，点名两组）"
+else
+  bad "跨组重复端口应 400 并点名，实际 $R $(cat "$WORK/entry-dup.out")"
+fi
+R=$(curl -s -o "$WORK/entry-bad.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"public_http_listen":["127.0.0.1:99999"]}')
+if [ "$R" = "400" ] && grep -q 'public_http_listen' "$WORK/entry-bad.out"; then
+  ok "非法入口地址被拒（400，点名 public_http_listen）"
+else
+  bad "非法入口地址应 400，实际 $R $(cat "$WORK/entry-bad.out")"
+fi
+# Restore the original groups.
+R=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"public_http_listen":["127.0.0.1:18091"],"public_https_listen":["127.0.0.1:18444"]}')
+[ "$R" = "200" ] && ok "入口分组已恢复（18091 / 18444）" || bad "恢复入口分组失败：$R"
+
 say "10. 端口占用 → port_errors 只影响该隧道"
 curl -s -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
   -d "{\"kind\":\"port\",\"name\":\"clash\",\"client_id\":\"$CID\",\"bind_port\":18081,\"upstream\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
@@ -1044,7 +1133,7 @@ for t in json.load(sys.stdin)["tunnels"]:
         s=t.get("stats") or {}
         print("  clash online=%s error=%r"%(s.get("online"), s.get("error","")))
 '
-curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18444/" | grep -q WEB2-OK && ok "冲突隧道不影响其它隧道（api 仍 200）" || bad "冲突影响了其它隧道"
+curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18091/" | grep -q WEB2-OK && ok "冲突隧道不影响其它隧道（api 仍 200）" || bad "冲突影响了其它隧道"
 
 say "12. 性能（环回，仅供参考）"
 dd if=/dev/zero of="$WORK/www1/big.bin" bs=1M count=200 2>/dev/null
@@ -1121,12 +1210,15 @@ listen = "127.0.0.1:18280"
 data_dir = "$MIG/data"
 rust_bin = "$BIN/pierce-server"
 tunnel_listen = ["127.0.0.1:15100"]
-public_listen = ["127.0.0.1:15092"]
 admin_user = "admin"
 admin_password = "admin123"
 web_dir = "$ROOT/web/dist"
 update_url = ""
 update_dir = ""
+
+[public]
+http  = ["127.0.0.1:15092"]
+https = []
 EOF
 "$BIN/pierced" --config "$MIG/pierced.toml" > "$MIG/run1.log" 2>&1 &
 MIG_PID=$!

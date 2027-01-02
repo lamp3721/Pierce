@@ -17,7 +17,8 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 	provider := func() (ServerConfig, error) {
 		return ServerConfig{
 			TunnelListen:      []string{"0.0.0.0:5000"},
-			PublicListen:      []string{"0.0.0.0:80", "0.0.0.0:443"},
+			PublicHTTPListen:  []string{"0.0.0.0:80"},
+			PublicHTTPSListen: []string{"0.0.0.0:443"},
 			PoolTarget:        32,
 			PoolLow:           8,
 			PoolMax:           128,
@@ -95,8 +96,11 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 	if tl, ok := cfg["tunnel_listen"].([]any); !ok || len(tl) != 1 || tl[0] != "0.0.0.0:5000" {
 		t.Fatalf("apply config tunnel_listen: %v", cfg["tunnel_listen"])
 	}
-	if pl, ok := cfg["public_listen"].([]any); !ok || len(pl) != 2 || pl[0] != "0.0.0.0:80" || pl[1] != "0.0.0.0:443" {
-		t.Fatalf("apply config public_listen: %v", cfg["public_listen"])
+	if pl, ok := cfg["public_http_listen"].([]any); !ok || len(pl) != 1 || pl[0] != "0.0.0.0:80" {
+		t.Fatalf("apply config public_http_listen: %v", cfg["public_http_listen"])
+	}
+	if pl, ok := cfg["public_https_listen"].([]any); !ok || len(pl) != 1 || pl[0] != "0.0.0.0:443" {
+		t.Fatalf("apply config public_https_listen: %v", cfg["public_https_listen"])
 	}
 	if _, ok := cfg["entry_listen"]; ok {
 		t.Fatalf("apply config must not contain entry_listen: %v", cfg)
@@ -285,7 +289,8 @@ func TestApplySendsLatestProviderConfig(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	current := ServerConfig{
 		TunnelListen:      []string{"0.0.0.0:5000"},
-		PublicListen:      []string{"0.0.0.0:80", "0.0.0.0:443"},
+		PublicHTTPListen:  []string{"0.0.0.0:80"},
+		PublicHTTPSListen: []string{"0.0.0.0:443"},
 		PoolTarget:        32,
 		PoolLow:           8,
 		PoolMax:           128,
@@ -348,7 +353,8 @@ func TestApplySendsLatestProviderConfig(t *testing.T) {
 
 	// Settings changed in SQLite -> provider returns new values -> Apply pushes them.
 	current.TunnelListen = []string{"127.0.0.1:15000"}
-	current.PublicListen = []string{"127.0.0.1:18091", "127.0.0.1:18444"}
+	current.PublicHTTPListen = []string{"127.0.0.1:18091"}
+	current.PublicHTTPSListen = []string{"127.0.0.1:18444"}
 	current.PoolTarget = 64
 	current.PoolLow = 16
 	current.PoolMax = 192
@@ -360,8 +366,9 @@ func TestApplySendsLatestProviderConfig(t *testing.T) {
 		t.Fatalf("apply missing config: %v", line)
 	}
 	tl, _ := cfg["tunnel_listen"].([]any)
-	pl, _ := cfg["public_listen"].([]any)
-	if len(tl) != 1 || tl[0] != "127.0.0.1:15000" || len(pl) != 2 ||
+	pl, _ := cfg["public_http_listen"].([]any)
+	ps, _ := cfg["public_https_listen"].([]any)
+	if len(tl) != 1 || tl[0] != "127.0.0.1:15000" || len(pl) != 1 || len(ps) != 1 ||
 		cfg["pool_target"] != float64(64) ||
 		cfg["pool_low"] != float64(16) || cfg["pool_max"] != float64(192) ||
 		cfg["http_idle_per_tunnel"] != float64(48) || cfg["heartbeat_sec"] != float64(20) {

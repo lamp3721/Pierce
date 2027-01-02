@@ -204,6 +204,13 @@ pub fn upstream_permit_wait() -> Duration {
     ms.unwrap_or(UPSTREAM_PERMIT_WAIT)
 }
 
+/// Handshake budget for `side=http backend=tls` upstream connections.
+///
+/// Mirrors the client's local dial timeout (5 s) plus TLS headroom: a hung
+/// intranet endpoint must become a 502, never hold a per-tunnel upstream quota
+/// permit forever.
+pub const UPSTREAM_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Background sweep interval for the `mode=http` reuse pool.
 ///
 /// Idle upstream connections are only known to be stale when someone next

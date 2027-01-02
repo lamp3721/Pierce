@@ -168,19 +168,21 @@ func (s *Server) portAllowed(port int) bool {
 	return config.PortRangeAllows(s.effectivePortRange(), port)
 }
 
-// reservedPorts returns the ports `mode=port` tunnels may never bind: every
-// tunnel_listen and public_listen address plus the console listen port. It is
-// derived from the effective settings, so adding or removing an entry releases
-// or reserves its port without any extra switch.
+// reservedPorts returns the ports port-mapping tunnels may never bind: every
+// tunnel_listen / public_http_listen / public_https_listen address plus the
+// console listen port. It is derived from the effective settings, so adding or
+// removing an entry releases or reserves its port without any extra switch.
 func (s *Server) reservedPorts() map[int]bool {
 	entries := make([]string, 0, 8)
 	consoleListen := ""
 	if rs, err := s.effectiveSettings(); err == nil {
 		entries = append(entries, rs.TunnelListen...)
-		entries = append(entries, rs.PublicListen...)
+		entries = append(entries, rs.PublicHTTPListen...)
+		entries = append(entries, rs.PublicHTTPSListen...)
 	} else if s.cfg != nil {
 		entries = append(entries, s.cfg.TunnelListen...)
-		entries = append(entries, s.cfg.PublicListen...)
+		entries = append(entries, s.cfg.PublicHTTPListen...)
+		entries = append(entries, s.cfg.PublicHTTPSListen...)
 	}
 	if s.cfg != nil {
 		consoleListen = s.cfg.Listen

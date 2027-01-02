@@ -382,7 +382,7 @@ async fn dispatch(
     let route = active.routes.lookup_plain(&host, &path, local_port);
     let public = PrefixedStream::new(buf.freeze(), io);
     match route {
-        Some(r) if r.entry.has_paths() => {
+        Some(r) if r.entry.has_paths() || r.entry.outbound_tls() => {
             forward::serve_l7(public, state, r.entry, sni, tls_scheme, peer_ip).await
         }
         Some(r) => passthrough(public, r.entry, state, true).await,

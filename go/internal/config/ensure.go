@@ -29,7 +29,8 @@ func EnsureFile(path string) (created bool, err error) {
 		return false, fmt.Errorf("resolve default config: %w", err)
 	}
 	cfg.TunnelListen = NormalizeEntryList(cfg.TunnelListen)
-	cfg.PublicListen = NormalizeEntryList(cfg.PublicListen)
+	cfg.PublicHTTPListen = NormalizeEntryList(cfg.PublicHTTPListen)
+	cfg.PublicHTTPSListen = NormalizeEntryList(cfg.PublicHTTPSListen)
 	cfg.UpdateURL = strings.TrimSpace(cfg.UpdateURL)
 	if err := cfg.Validate(); err != nil {
 		return false, fmt.Errorf("default config is invalid: %w", err)
@@ -74,7 +75,6 @@ func renderDefaultConfig(c *Config) string {
 		{"data_dir", str(c.DataDir), "SQLite、证书、JWT 密钥、控制口 socket 的目录；相对路径按本配置文件所在目录解析（默认 ./data，留在解压目录内）"},
 		{"rust_bin", str(c.RustBin), "数据面 pierce-server 路径；相对路径按 pierced 所在目录解析（默认 ./pierce-server，发布包与 pierced 同目录）"},
 		{"tunnel_listen", list(c.TunnelListen), "客户端接入口：只接受 pierce 客户端（明文帧，或 TLS + ALPN pierce/1），不接受任何浏览器流量；默认只开 5000"},
-		{"public_listen", list(c.PublicListen), "公网接入口：只接受浏览器/公网流量（按 Host/SNI 路由到隧道）；不需要公网访问就留空 []"},
 		{"admin_user", str(c.AdminUser), "首次启动写入 SQLite 的管理员用户名，之后改密码走控制台"},
 		{"admin_password", str(c.AdminPassword), "首次启动以 bcrypt 写入 SQLite，之后改密码走 POST /api/auth/password"},
 		{"pool_target", intv(c.PoolTarget), "每个客户端预建 work 连接目标数"},
@@ -97,6 +97,17 @@ func renderDefaultConfig(c *Config) string {
 		b = append(b, l.comment...)
 		b = append(b, '\n')
 	}
+
+	// Public entries are typed: plaintext (HTTP) and TLS (HTTPS) groups. The
+	// legacy flat public_listen is still accepted and split by port.
+	b = append(b, "\n\n# 公网入口（两组：明文入口 / TLS 入口；可改端口、可加地址；不需要就留空 []）\n"...)
+	b = append(b, "[public]\n"...)
+	b = append(b, "http  = "...)
+	b = append(b, list(c.PublicHTTPListen)...)
+	b = append(b, "   # 明文入口（按 Host 路由）\n"...)
+	b = append(b, "https = "...)
+	b = append(b, list(c.PublicHTTPSListen)...)
+	b = append(b, "   # TLS 入口（按 SNI 路由）\n"...)
 
 	// Update policy lives in its own [update] table (the flat update_* keys are
 	// still accepted for backward compatibility).

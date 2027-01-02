@@ -14,12 +14,13 @@ import type { EntryStatus, Settings } from '../lib/types';
 import { useLoader } from '../lib/useLoader';
 
 /** 走底部保存条的普通字段（两个地址列表单独存放在 draft 中） */
-type FieldKey = Exclude<keyof Settings, 'tunnel_listen' | 'public_listen'>;
+type FieldKey = Exclude<keyof Settings, 'tunnel_listen' | 'public_http_listen' | 'public_https_listen'>;
 
 interface Draft {
   fields: Record<FieldKey, string>;
   tunnels: string[];
-  publics: string[];
+  publicHttp: string[];
+  publicHttps: string[];
 }
 
 /** 控制台自身监听端口（不在地址列表里）；本页直接由它访问时才能拿到 */
@@ -33,8 +34,19 @@ const CONSOLE_PORT = (() => {
 
 const ADDR_RE = /^([^\s:]+):(\d{1,5})$/;
 
-/** 校验单个地址；peers 是另一张卡的地址，用于跨卡重复检查 */
-function addrErr(raw: string, index: number, list: string[], peers: string[], peerLabel: string): string {
+/** 校验单个地址；peers 是其它列表，用于跨列表重复（地址与端口）检查 */
+interface PeerList {
+  list: string[];
+  label: string;
+  byPort?: boolean;
+}
+
+function addrPort(v: string): string {
+  const m = /^(\S+):(\d{1,5})$/.exec(v.trim());
+  return m ? m[2] : '';
+}
+
+function addrErr(raw: string, index: number, list: string[], peers: PeerList[]): string {
   const v = raw.trim();
   if (!v) return '地址不能为空';
   const m = ADDR_RE.exec(v);
@@ -45,7 +57,14 @@ function addrErr(raw: string, index: number, list: string[], peers: string[], pe
   const key = v.toLowerCase();
   const first = list.findIndex((x) => x.trim().toLowerCase() === key);
   if (first !== -1 && first !== index) return `与第 ${first + 1} 行重复`;
-  if (peers.some((x) => x.trim().toLowerCase() === key)) return `该地址已在${peerLabel}里`;
+  for (const peer of peers) {
+    if (peer.list.some((x) => x.trim().toLowerCase() === key)) return `该地址已在${peer.label}里`;
+  }
+  const p = addrPort(v);
+  for (const peer of peers) {
+    if (!peer.byPort || !p) continue;
+    if (peer.list.some((x) => addrPort(x) === p)) return `端口 ${p} 已在${peer.label}里使用`;
+  }
   return '';
 }
 
@@ -223,7 +242,8 @@ const UPDATE_FIELD_KEYS = UPDATE_FIELDS.map((f) => f.key as string);
 const ALL_FIELDS: FieldDef[] = [...POOL_FIELDS, ...LIMIT_FIELDS, ...HEARTBEAT_FIELDS, ...UPDATE_FIELDS];
 
 const TUNNEL_QUICK = ['5000'];
-const PUBLIC_QUICK = ['80', '443'];
+const PUBLIC_HTTP_QUICK = ['80'];
+const PUBLIC_HTTPS_QUICK = ['443'];
 
 const toDraft = (s: Settings): Draft => ({
   fields: {
@@ -243,7 +263,8 @@ const toDraft = (s: Settings): Draft => ({
     update_check_insecure: s.update_check_insecure ? '1' : '0',
   },
   tunnels: [...(s.tunnel_listen ?? [])],
-  publics: [...(s.public_listen ?? [])],
+  publicHttp: Array.isArray(s.public_http_listen) ? [...s.public_http_listen] : ['0.0.0.0:80'],
+  publicHttps: Array.isArray(s.public_https_listen) ? [...s.public_https_listen] : ['0.0.0.0:443'],
 });
 
 function SettingRow({
@@ -439,7 +460,8 @@ export function SettingsPage() {
 
   const liveEntries = overview?.server.entry ?? [];
   const liveTunnels = liveEntries.filter((e) => e.role === 'tunnel');
-  const livePublics = liveEntries.filter((e) => e.role === 'public');
+  const livePublicHttp = liveEntries.filter((e) => e.role === 'public_http');
+  const livePublicHttps = liveEntries.filter((e) => e.role === 'public_https');
 
   const errors = useMemo(() => {
     const out: Record<string, string> = {};
@@ -454,13 +476,33 @@ export function SettingsPage() {
   }, [draft]);
 
   const entryErrors = useMemo(() => {
-    if (!draft) return { tunnels: [], publics: [] };
+    if (!draft) return { tunnels: [], publicHttp: [], publicHttps: [] };
     return {
-      tunnels: draft.tunnels.map((v, i) => addrErr(v, i, draft.tunnels, draft.publics, '公网访问列表')),
-      publics: draft.publics.map((v, i) => addrErr(v, i, draft.publics, draft.tunnels, '客户端接入列表')),
+      tunnels: draft.tunnels.map((v, i) =>
+        addrErr(v, i, draft.tunnels, [
+          { list: draft.publicHttp, label: '明文入口列表', byPort: true },
+          { list: draft.publicHttps, label: 'TLS 入口列表', byPort: true },
+        ]),
+      ),
+      publicHttp: draft.publicHttp.map((v, i) =>
+        addrErr(v, i, draft.publicHttp, [
+          { list: draft.tunnels, label: '客户端接入列表', byPort: true },
+          { list: draft.publicHttps, label: 'TLS 入口列表', byPort: true },
+        ]),
+      ),
+      publicHttps: draft.publicHttps.map((v, i) =>
+        addrErr(v, i, draft.publicHttps, [
+          { list: draft.tunnels, label: '客户端接入列表', byPort: true },
+          { list: draft.publicHttp, label: '明文入口列表', byPort: true },
+        ]),
+      ),
     };
   }, [draft]);
-  const entriesInvalid = entryErrors.tunnels.some(Boolean) || entryErrors.publics.some(Boolean) || draft?.tunnels.length === 0;
+  const entriesInvalid =
+    entryErrors.tunnels.some(Boolean) ||
+    entryErrors.publicHttp.some(Boolean) ||
+    entryErrors.publicHttps.some(Boolean) ||
+    draft?.tunnels.length === 0;
 
   const patchRaw = useMemo(() => {
     const out: Partial<Settings> = {};
@@ -482,9 +524,12 @@ export function SettingsPage() {
     const prevTunnels = saved.tunnel_listen ?? [];
     const nextTunnels = draft.tunnels.map((v) => v.trim());
     if (nextTunnels.length !== prevTunnels.length || nextTunnels.some((v, i) => v !== prevTunnels[i])) out.tunnel_listen = nextTunnels;
-    const prevPublics = saved.public_listen ?? [];
-    const nextPublics = draft.publics.map((v) => v.trim());
-    if (nextPublics.length !== prevPublics.length || nextPublics.some((v, i) => v !== prevPublics[i])) out.public_listen = nextPublics;
+    const prevHttp = Array.isArray(saved.public_http_listen) ? saved.public_http_listen : ['0.0.0.0:80'];
+    const nextHttp = draft.publicHttp.map((v) => v.trim());
+    if (nextHttp.length !== prevHttp.length || nextHttp.some((v, i) => v !== prevHttp[i])) out.public_http_listen = nextHttp;
+    const prevHttps = Array.isArray(saved.public_https_listen) ? saved.public_https_listen : ['0.0.0.0:443'];
+    const nextHttps = draft.publicHttps.map((v) => v.trim());
+    if (nextHttps.length !== prevHttps.length || nextHttps.some((v, i) => v !== prevHttps[i])) out.public_https_listen = nextHttps;
     return out;
   }, [draft, saved]);
 
@@ -538,25 +583,26 @@ export function SettingsPage() {
     if (serverFieldError?.key === key) setServerFieldError(null);
   };
 
-  const patchList = (which: 'tunnels' | 'publics', fn: (list: string[]) => string[]) => {
+  type EntryListKey = 'tunnels' | 'publicHttp' | 'publicHttps';
+  const patchList = (which: EntryListKey, fn: (list: string[]) => string[]) => {
     setDraft((prev) => (prev ? { ...prev, [which]: fn(prev[which]) } : prev));
     setSaveError('');
   };
 
-  const addEntry = (which: 'tunnels' | 'publics') => {
+  const addEntry = (which: EntryListKey) => {
     patchList(which, (list) => [...list, '']);
   };
 
-  const addQuickEntry = (which: 'tunnels' | 'publics', port: string) => {
+  const addQuickEntry = (which: EntryListKey, port: string) => {
     const addr = `0.0.0.0:${port}`;
     patchList(which, (list) => (list.some((v) => v.trim().toLowerCase() === addr) ? list : [...list, addr]));
   };
 
-  const changeEntry = (which: 'tunnels' | 'publics', index: number, v: string) => {
+  const changeEntry = (which: EntryListKey, index: number, v: string) => {
     patchList(which, (list) => list.map((x, i) => (i === index ? v : x)));
   };
 
-  const removeEntry = (which: 'tunnels' | 'publics', index: number) => {
+  const removeEntry = (which: EntryListKey, index: number) => {
     patchList(which, (list) => list.filter((_, i) => i !== index));
   };
 
@@ -616,19 +662,37 @@ export function SettingsPage() {
 
         <div className={cellClass('entries')} data-group="entries">
           <EntryListCard
-            title="公网访问地址"
-            subtitle="只给浏览器和外部访问用，按域名分到你配的隧道；不想要 80/443 就把它们删掉"
+            title="明文入口"
+            subtitle="浏览器用 http:// 访问的端口；只给浏览器和外部访问用，按域名分到你配的隧道；不需要就删掉"
             icon={<Network size={16} />}
-            list={draft?.publics ?? []}
-            errors={entryErrors.publics}
-            live={livePublics}
-            quickPorts={PUBLIC_QUICK}
+            list={draft?.publicHttp ?? []}
+            errors={entryErrors.publicHttp}
+            live={livePublicHttp}
+            quickPorts={PUBLIC_HTTP_QUICK}
             placeholder="0.0.0.0:80"
-            dirty={dirty(['public_listen'])}
-            onChange={(i, v) => changeEntry('publics', i, v)}
-            onRemove={(i) => removeEntry('publics', i)}
-            onAdd={() => addEntry('publics')}
-            onQuick={(port) => addQuickEntry('publics', port)}
+            dirty={dirty(['public_http_listen'])}
+            onChange={(i, v) => changeEntry('publicHttp', i, v)}
+            onRemove={(i) => removeEntry('publicHttp', i)}
+            onAdd={() => addEntry('publicHttp')}
+            onQuick={(port) => addQuickEntry('publicHttp', port)}
+          />
+        </div>
+
+        <div className={cellClass('entries')} data-group="entries">
+          <EntryListCard
+            title="TLS 入口"
+            subtitle="浏览器用 https:// 访问的端口；只给浏览器和外部访问用，按域名分到你配的隧道；不需要就删掉"
+            icon={<Network size={16} />}
+            list={draft?.publicHttps ?? []}
+            errors={entryErrors.publicHttps}
+            live={livePublicHttps}
+            quickPorts={PUBLIC_HTTPS_QUICK}
+            placeholder="0.0.0.0:443"
+            dirty={dirty(['public_https_listen'])}
+            onChange={(i, v) => changeEntry('publicHttps', i, v)}
+            onRemove={(i) => removeEntry('publicHttps', i)}
+            onAdd={() => addEntry('publicHttps')}
+            onQuick={(port) => addQuickEntry('publicHttps', port)}
           />
         </div>
 
@@ -772,7 +836,15 @@ export function SettingsPage() {
                 <span className="error-text">有字段校验未通过，修正后才能保存</span>
               ) : dirtyKeys.length > 0 ? (
                 `有 ${dirtyKeys.length} 项未保存的改动：${dirtyKeys
-                  .map((k) => (k === 'tunnel_listen' ? '客户端接入地址' : k === 'public_listen' ? '公网访问地址' : k))
+                  .map((k) =>
+                    k === 'tunnel_listen'
+                      ? '客户端接入地址'
+                      : k === 'public_http_listen'
+                        ? '明文入口'
+                        : k === 'public_https_listen'
+                          ? 'TLS 入口'
+                          : k,
+                  )
                   .join('、')}`
               ) : (
                 '当前没有未保存的改动'
