@@ -368,6 +368,19 @@ pub async fn install_local_archive(
     filename: &str,
     kick: &Arc<Notify>,
 ) -> Result<LocalInstallOutcome, UploadError> {
+    let result = install_local_archive_inner(runner, archive, filename, kick).await;
+    if let Err(e) = &result {
+        record_update_failure(runner, None, e.message());
+    }
+    result
+}
+
+async fn install_local_archive_inner(
+    runner: &Arc<UpdateRunner>,
+    archive: &[u8],
+    filename: &str,
+    kick: &Arc<Notify>,
+) -> Result<LocalInstallOutcome, UploadError> {
     let (manifest, binary) = validate_upload_package(archive, filename)?;
     if !exe_dir_writable(&runner.exe) {
         return Err(UploadError::BadPackage(
@@ -417,7 +430,6 @@ pub async fn install_local_archive(
                 if let Err(e) = rollback_binary(&runner.exe) {
                     tracing::error!(error = %format!("{e:#}"), "rollback failed");
                 }
-                runner.set(UpdateState::Failed, Some(err.clone()));
                 Err(UploadError::BadPackage(err))
             }
         }
@@ -426,7 +438,6 @@ pub async fn install_local_archive(
             if let Err(rb) = rollback_binary(&runner.exe) {
                 tracing::error!(error = %format!("{rb:#}"), "rollback failed");
             }
-            runner.set(UpdateState::Failed, Some(err.clone()));
             Err(UploadError::BadPackage(err))
         }
     }
@@ -628,6 +639,10 @@ impl UpdateState {
 pub struct UpdateStatus {
     pub state: UpdateState,
     pub current_version: String,
+    /// Version this update targeted (or the running version when a preflight
+    /// validation failed and no target was known yet).
+    #[serde(default)]
+    pub version: Option<String>,
     #[serde(default)]
     pub latest_version: Option<String>,
     #[serde(default)]
@@ -641,6 +656,7 @@ impl UpdateStatus {
         Self {
             state: UpdateState::Idle,
             current_version: CLIENT_VERSION.to_string(),
+            version: None,
             latest_version: None,
             last_error: None,
             last_updated_at: None,
@@ -659,6 +675,51 @@ impl Default for UpdateStatus {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn persist_status(runner: &UpdateRunner, status: &UpdateStatus) {
+    if let Err(e) = save_status(&runner.config_path, status) {
+        tracing::warn!(error = %e, "cannot persist update status");
+    }
+}
+
+/// Record a successful install before the process hands off to the launcher
+/// (or before the replacement is spawned). The new page reads this line.
+pub fn record_update_success(runner: &UpdateRunner) {
+    runner.with_status(|s| {
+        s.version = s
+            .latest_version
+            .clone()
+            .or_else(|| Some(CLIENT_VERSION.to_string()));
+        s.last_error = None;
+        s.set_state(UpdateState::Updated);
+    });
+    let st = runner
+        .status
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    persist_status(runner, &st);
+}
+
+/// Record a failed install. `version` is the target when known, otherwise the
+/// running version (the page always has a version to show).
+pub fn record_update_failure(runner: &UpdateRunner, version: Option<&str>, error: &str) {
+    runner.with_status(|s| {
+        s.version = Some(
+            version
+                .map(str::to_string)
+                .unwrap_or_else(|| CLIENT_VERSION.to_string()),
+        );
+        s.last_error = Some(error.to_string());
+        s.set_state(UpdateState::Failed);
+    });
+    let st = runner
+        .status
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    persist_status(runner, &st);
 }
 
 pub type SharedUpdateStatus = Arc<RwLock<UpdateStatus>>;
@@ -830,6 +891,7 @@ pub enum UpdateHandoff {
 /// (the caller exits 76); unsupervised keeps the legacy self-spawn path.
 pub async fn finish_update_with(runner: &UpdateRunner, supervised: bool) -> Result<UpdateHandoff> {
     if finish_mode(supervised) == FinishMode::ExitForLauncher {
+        record_update_success(runner);
         let marker = write_pending_handoff(runner)?;
         return Ok(UpdateHandoff::ExitForLauncher(marker));
     }
@@ -907,12 +969,14 @@ fn apply_terminal_marker(
         MARKER_HEALTHY => {
             st.set_state(UpdateState::Updated);
             st.current_version = CLIENT_VERSION.to_string();
+            st.version = Some(m.to_version.clone());
             st.latest_version = Some(m.to_version.clone());
             st.last_error = None;
             tracing::info!(from = %m.from_version, to = %m.to_version, "update confirmed healthy");
         }
         MARKER_ROLLED_BACK => {
             st.set_state(UpdateState::RolledBack);
+            st.version = Some(m.to_version.clone());
             st.latest_version = Some(m.to_version.clone());
             st.last_error = Some(if m.error.is_empty() {
                 format!("{} failed its health check; rolled back", m.to_version)
@@ -1273,7 +1337,7 @@ pub async fn spawn_replacement(runner: &UpdateRunner) -> Result<bool> {
 pub async fn restart_self(runner: &UpdateRunner) -> Result<bool> {
     let alive = spawn_replacement(runner).await?;
     if alive {
-        runner.set(UpdateState::Updated, None);
+        record_update_success(runner);
     }
     Ok(alive)
 }
@@ -1439,7 +1503,7 @@ pub async fn apply_directive(
     if let Err(e) = &outcome {
         let text = format!("{e:#}");
         tracing::warn!(version = %d.version, error = %text, "server-directed update failed");
-        runner.set(UpdateState::Failed, Some(text));
+        record_update_failure(runner, Some(&d.version), &text);
         kick.notify_one();
     }
     outcome
@@ -1875,6 +1939,32 @@ mod tests {
     }
 
     #[test]
+    fn update_result_success_and_failure_round_trip_on_disk() {
+        let (dir, cfg) = temp_cfg("result");
+        let r = UpdateRunner::new(
+            Arc::new(RwLock::new(UpdateStatus::default())),
+            cfg.clone(),
+            dir.join("pierce-client"),
+            Vec::new(),
+            CancellationToken::new(),
+        );
+        r.status.write().unwrap().latest_version = Some("v9.9.9".into());
+        record_update_success(&r);
+        let st = load_status(&cfg).expect("success status");
+        assert_eq!(st.state, UpdateState::Updated);
+        assert_eq!(st.version.as_deref(), Some("v9.9.9"));
+        assert!(st.last_updated_at.is_some());
+
+        record_update_failure(&r, Some("v8.0.0"), "download failed");
+        let st = load_status(&cfg).expect("failure status");
+        assert_eq!(st.state, UpdateState::Failed);
+        assert_eq!(st.version.as_deref(), Some("v8.0.0"));
+        assert_eq!(st.last_error.as_deref(), Some("download failed"));
+        assert!(st.last_updated_at.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn status_moves_through_its_states_and_round_trips_on_disk() {
         let dir = std::env::temp_dir().join(format!("pierce-status-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2044,6 +2134,9 @@ mod tests {
             }
             UpdateHandoff::Restarted(_) => panic!("supervised mode must exit 76, not spawn"),
         }
+        let st = load_status(&cfg).expect("success recorded before hand-off");
+        assert_eq!(st.state, UpdateState::Updated);
+        assert_eq!(st.version.as_deref(), Some("v9.9.9"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

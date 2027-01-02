@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ArrowRight, RefreshCw, Rocket, Upload } from 'lucide-react';
-import type { VersionInfo, VersionState } from '../lib/types';
+import type { UpdateStage, VersionInfo, VersionState } from '../lib/types';
 import { formatDate } from '../lib/format';
+import { api } from '../lib/api';
 import { Modal } from './Modal';
 import { UpdateUploadPanel } from './UpdateUpload';
 
@@ -19,49 +20,91 @@ const STATE_META: Record<VersionState, StateMeta> = {
   rolled_back: { text: '已回滚', tone: 'pill--err', note: '新版本启动失败，已回滚到旧版本' },
 };
 
+const STAGE_META: Record<Exclude<UpdateStage, ''>, StateMeta> = {
+  validating: { text: '正在校验安装包', tone: 'pill--warn', note: '正在校验上传的更新包' },
+  installing: { text: '正在安装', tone: 'pill--warn', note: '正在替换程序文件，请勿重启' },
+  restarting: { text: '正在重启，等待新版本就绪', tone: 'pill--warn', note: '控制台会短暂断开，自动重连' },
+  pushing: { text: '正在向客户端下发', tone: 'pill--warn', note: '正在向在线客户端推送更新指令' },
+};
+
 interface VersionStripProps {
   version: VersionInfo | null;
 }
 
-/** 概览页顶部版本条：当前版本 + 本地可用包 + 「上传更新包」入口（更新只来自控制台上传） */
+/** 概览页顶部版本条：当前版本 + 本地可用包 + 「上传更新包」入口；更新进行中按阶段展示并轮询兜底 */
 export function VersionStrip({ version }: VersionStripProps) {
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadMounted, setUploadMounted] = useState(false);
+  const [live, setLive] = useState<VersionInfo | null>(version);
 
-  if (!version) return null;
+  // SSE / 全局轮询推来新值时以它为准
+  useEffect(() => {
+    setLive(version);
+  }, [version]);
 
-  const meta = STATE_META[version.state] ?? STATE_META.idle;
-  const busy = version.state === 'installing';
-  const error = (version.last_error ?? '').trim();
+  const active = !!live && (live.state === 'installing' || !!live.stage);
 
-  const localRaw = (version.latest_version ?? '').trim();
+  // 更新进行中：约 1s 轮询 /api/version，直到进入终态
+  useEffect(() => {
+    if (!active) return;
+    let alive = true;
+    const tick = () => {
+      api
+        .version()
+        .then((res) => {
+          if (alive) setLive(res.version);
+        })
+        .catch(() => {
+          if (!alive) return;
+          // 服务端更新重启控制台时接口会短暂不可达：切到重启阶段继续等恢复
+          setLive((prev) =>
+            prev && prev.state === 'installing' && prev.stage !== 'pushing'
+              ? { ...prev, stage: 'restarting' }
+              : prev,
+          );
+        });
+    };
+    const timer = window.setInterval(tick, 1000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [active]);
+
+  if (!live) return null;
+
+  const meta = live.stage ? STAGE_META[live.stage] : (STATE_META[live.state] ?? STATE_META.idle);
+  const busy = live.state === 'installing' || !!live.stage;
+  const error = (live.last_error ?? '').trim();
+
+  const localRaw = (live.latest_version ?? '').trim();
   const localVersion = localRaw && !/^v/i.test(localRaw) ? `v${localRaw}` : localRaw;
   const hasLocal = !!localVersion;
-  const isNew = hasLocal && localVersion !== version.current_version;
+  const isNew = hasLocal && localVersion !== live.current_version;
 
-  const clientRaw = (version.latest_client_version ?? '').trim();
+  const clientRaw = (live.latest_client_version ?? '').trim();
   const clientVersion = clientRaw && !/^v/i.test(clientRaw) ? `v${clientRaw}` : clientRaw;
 
   const title = [
     `状态：${meta.text}`,
-    `当前版本：${version.current_version || '—'}`,
+    `当前版本：${live.current_version || '—'}`,
     localVersion ? `本地可用包：${localVersion}` : '',
     clientVersion ? `客户端最新：${clientVersion}` : '',
-    `最近更新：${version.last_updated_at ? formatDate(version.last_updated_at) : '—'}`,
+    `最近更新：${live.last_updated_at ? formatDate(live.last_updated_at) : '—'}`,
     error ? `错误：${error}` : '',
   ]
     .filter(Boolean)
     .join('\n');
 
   return (
-    <div className={`ver-strip${isNew ? ' is-new' : ''}`} title={title}>
+    <div className={`ver-strip${isNew ? ' is-new' : ''}${busy ? ' is-busy' : ''}`} title={title}>
       <span className="ver-icon" aria-hidden>
         {busy ? <RefreshCw size={13} className="ver-spin" /> : <Rocket size={13} />}
       </span>
 
       <span className="ver-main">
         <span className="ver-label">当前版本</span>
-        <b className="ver-num mono">{version.current_version || '—'}</b>
+        <b className="ver-num mono">{live.current_version || '—'}</b>
         {hasLocal ? (
           <>
             <ArrowRight size={12} className="ver-arrow" />
@@ -79,7 +122,7 @@ export function VersionStrip({ version }: VersionStripProps) {
         </span>
       )}
 
-      <span className="ver-note">{meta.note}</span>
+      <span className={`ver-note${live.stage ? ' is-stage' : ''}`}>{meta.note}</span>
 
       <button
         type="button"

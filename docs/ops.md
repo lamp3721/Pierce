@@ -74,13 +74,13 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
    - 校验 sha256/size → 替换 `pierce-server`（旧文件留 `.bak`）→ 包内有 `web/` 时原子切换控制台静态产物 → 重启数据面；
    - 包内带 `pierced` 时备份旧控制面、原子替换、写 `<data_dir>/update_pending.json` 并以**退出码 76** 退出 → `pierce-server-init` 重启 `pierced` 并做健康检查；
    - 健康通过记 `updated` 并清理备份；失败还原 `pierced` 与 `web` 记 `rolled_back`。
-4. 状态看 `GET /api/version` 或 SSE `event: version`：`state` ∈ `idle | installing | updated | failed | rolled_back`，带 `current_version` / `latest_version` / `latest_client_version` / `last_error` / `note`。
+4. 状态看 `GET /api/version` 或 SSE `event: version`：`state` ∈ `idle | installing | updated | failed | rolled_back`，`stage` ∈ `validating | installing | restarting | pushing`（进行中才有，终态清空），带 `current_version` / `latest_version` / `latest_client_version` / `last_error` / `note`。
 
 > 不再有 `POST /api/version/check`；`latest_version` 只来自 `update_dir` 里的本地包。
 
 ### 2.3 客户端更新（上传 client 包并下发）
 
-1. 上传 `kind=client` 的包（校验同上）；落盘后**自动对当前在线客户端批量下发一次**，响应带 `pushed` / `skipped`（离线）与可选 `warning`。
+1. 上传 `kind=client` 的包（校验同上）；落盘后**自动对当前在线客户端批量下发一次**，下发期间 `stage=pushing`，完成后清空；响应带 `pushed` / `skipped`（离线）与可选 `warning`。
 2. 也可手动：`POST /api/clients/{id}/update`、`POST /api/clients/update`（默认只发在线；显式 `ids` 可离线保存）、`DELETE /api/clients/{id}/update`（取消未开始，已开始 409 `update_in_progress`）。
 3. 指令经 `apply` 的 `clients[].update` 下发（`url = <base>/update/<包名>`，sha/size 本地算，`timeout_sec` 基值 600 s、每 MiB +1 s、上限 3600 s）；客户端下载 → sha256 → 备份轮转 → 原子替换 → 重启 → 5 s 存活判定 → 失败回滚，经 `STATS.update` 回报 `updating/updated/failed`，超 15 分钟记 `timeout`。
 4. 自托管下载源：`GET /update/manifest.json`（实时生成，无包 404）、`GET /update/<name>`（公开免 JWT，仅 `.tar.gz`/`.json`/`.txt`，拒绝 `..`）。
@@ -98,7 +98,7 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 | 总览 | `GET /api/overview` | `server.entry[]`（`addr`/`role`/`listening`/`error`）、`server.apply.{ok,pending,error,port_errors}`、`server.relay.{splice_enabled,pipe_capacity}`、`server.rejected`、`totals`、`tunnels[]` |
 | 隧道 | `GET /api/tunnels` | 每条 `stats.{online,error,errors,busy,active_streams,reuse_hits,reuse_misses}` |
 | 客户端 | `GET /api/clients` | `online`、`work_conns`/`idle_conns`/`ready_conns`/`reuse_conns`、`borrow_hits`/`borrow_waits`/`borrow_timeouts`、`wait_ms_avg`/`wait_ms_max`、`version`、`update` |
-| 更新 | `GET /api/version` + SSE `event: version` | `state`、`current_version`、`latest_version`、`last_error` |
+| 更新 | `GET /api/version` + SSE `event: version` | `state`、`stage`（进行中阶段）、`current_version`、`latest_version`、`last_error` |
 | 日志（受保护） | `GET /api/logs?limit=&level=&since=` | `{lines:[{ts,level,source,msg}]}`，正序；`level` 按 ≥ 过滤（debug/info/warn/error）；limit 默认 200、上限 2000 |
 | 实时日志 | `GET /api/logs/follow?level=` | SSE `event: log`：先回放最近 200 行，之后实时推，20 s 一次注释心跳 |
 | 实时统计 | `GET /api/events` | SSE `event: stats`（Overview，每 2 s）与 `event: version` |
@@ -164,6 +164,11 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 | `state=rolled_back` | 新控制面/数据面健康检查失败已回滚；看 `last_error` 与 `/api/logs`（含子进程 `source=rust.stderr`） |
 | 客户端 `update.state=failed` | 看客户端 `error` 字段（下载/校验/重启存活判定）；15 分钟未完成记 `timeout`，可重新下发 |
 | 上传 409 `update_in_progress` | 上一次上传/安装还没结束，等它完成 |
+| `stage=validating` 不走 | 上传包正在解包/校验；多半是包损坏或磁盘 IO 慢，看 `/api/logs` 与包大小 |
+| `stage=installing` 不走 | 正在替换二进制/web；检查 `update_dir`、二进制目录与 `web_dir` 的写权限和磁盘空间 |
+| `stage=restarting` 不走 | 已替换完在等启动器拉起与健康闸门；看 `pierce-server-init` 日志与 `GET /api/health`，超时会回滚为 `rolled_back` |
+| `stage=pushing` 不走 | 正在向在线客户端下发；多为数据面 `apply` 卡住或客户端不可达，看 `server.apply` 与 `/api/clients` |
+| 更新结束后 `stage` 消失 | 正常：终态（`updated`/`failed`/`rolled_back`/`idle`）会清空 `stage`；以 `state` + `last_error` 判断结果 |
 
 ## 4. 相关文档
 

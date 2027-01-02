@@ -1,16 +1,51 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, FileArchive, Upload } from 'lucide-react';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
 import { formatBytes } from '../lib/format';
-import type { UpdateUpload, UpdateUploadKind } from '../lib/types';
+import type { UpdateStage, UpdateUpload, UpdateUploadKind, VersionInfo, VersionState } from '../lib/types';
 
 const MAX_BYTES = 256 * 1024 * 1024;
 const ACCEPT = '.zip,.tar.gz,.tgz,.tar';
 
-type Phase = 'idle' | 'uploading' | 'validating' | 'done';
+type Phase = 'idle' | 'uploading' | 'tracking';
 
 type UploadError = { message: string; status: number; code: string };
+
+type Outcome =
+  | { kind: 'updated'; version?: string }
+  | { kind: 'rolled_back'; reason: string }
+  | { kind: 'failed'; reason: string };
+
+interface Track {
+  kind: UpdateUploadKind;
+  state: VersionState;
+  stage: UpdateStage;
+  reconnecting: boolean;
+}
+
+const STAGE_TEXT: Record<Exclude<UpdateStage, ''>, string> = {
+  validating: '正在校验安装包',
+  installing: '正在安装',
+  restarting: '正在重启，等待新版本就绪',
+  pushing: '正在向客户端下发',
+};
+
+const STEPS_SERVER = ['上传', '校验', '安装', '重启', '就绪'];
+const STEPS_CLIENT = ['上传', '校验', '下发'];
+
+function stepsFor(kind: UpdateUploadKind) {
+  return kind === 'server' ? STEPS_SERVER : STEPS_CLIENT;
+}
+
+function stepIndex(kind: UpdateUploadKind, stage: UpdateStage) {
+  if (stage === 'validating') return 1;
+  if (stage === 'pushing') return 2;
+  if (kind === 'client') return 1;
+  if (stage === 'installing') return 2;
+  if (stage === 'restarting') return 3;
+  return 1;
+}
 
 /** 接口 message 是英文排障原文；主文案按错误码映射中文，英文降为次要行 */
 function describeUploadError(err: UploadError): { title: string; detail?: string } {
@@ -43,27 +78,52 @@ function describeUploadError(err: UploadError): { title: string; detail?: string
   }
 }
 
-/** 设置页「从文件更新」：选择服务端/客户端目标并上传 zip / tar.gz 包 */
+/** 设置页「从文件更新」：选择服务端/客户端目标并上传 zip / tar.gz 包，随后跟踪更新阶段 */
 export function UpdateUploadPanel() {
   const [kind, setKind] = useState<UpdateUploadKind>('server');
   const [file, setFile] = useState<File | null>(null);
   const [phase, setPhase] = useState<Phase>('idle');
   const [dragging, setDragging] = useState(false);
   const [result, setResult] = useState<UpdateUpload | null>(null);
-  const [error, setError] = useState<{ message: string; status: number; code: string } | null>(null);
+  const [error, setError] = useState<UploadError | null>(null);
+  const [track, setTrack] = useState<Track | null>(null);
+  const [outcome, setOutcome] = useState<Outcome | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const pollRef = useRef<number | undefined>(undefined);
+  const runRef = useRef(0);
+
+  const stopPolling = () => {
+    if (pollRef.current) {
+      window.clearTimeout(pollRef.current);
+      pollRef.current = undefined;
+    }
+  };
+
+  useEffect(
+    () => () => {
+      runRef.current += 1;
+      stopPolling();
+    },
+    [],
+  );
 
   const resetResult = () => {
+    runRef.current += 1;
+    stopPolling();
     setResult(null);
     setError(null);
+    setOutcome(null);
+    setTrack(null);
     setPhase('idle');
   };
 
   const acceptFile = (next: File | null | undefined) => {
     if (!next) return;
+    if (phase !== 'idle') return;
     if (!/\.(zip|tar\.gz|tgz|tar)$/i.test(next.name)) {
       setFile(null);
       setResult(null);
+      setOutcome(null);
       setPhase('idle');
       setError({ message: '只接受 .zip / .tar.gz / .tgz / .tar 包', status: 0, code: 'bad_extension' });
       return;
@@ -71,34 +131,99 @@ export function UpdateUploadPanel() {
     if (next.size > MAX_BYTES) {
       setFile(null);
       setResult(null);
+      setOutcome(null);
       setPhase('idle');
       setError({ message: '更新包超过 256 MiB', status: 413, code: 'payload_too_large' });
       return;
     }
     setFile(next);
-    resetResult();
   };
 
   const switchKind = (next: UpdateUploadKind) => {
     setKind(next);
-    setResult(null);
-    setError(null);
+    resetResult();
+  };
+
+  const finishTracking = (trackKind: UpdateUploadKind, v: VersionInfo) => {
+    stopPolling();
+    setTrack(null);
     setPhase('idle');
+    if (v.state === 'rolled_back') {
+      setOutcome({ kind: 'rolled_back', reason: (v.last_error || '').trim() || '新版本启动失败，已回滚到旧版本' });
+    } else if (v.state === 'failed') {
+      setOutcome({ kind: 'failed', reason: (v.last_error || '').trim() || '更新失败，保留当前版本运行' });
+    } else {
+      setOutcome({ kind: 'updated', version: v.current_version || undefined });
+    }
+    void trackKind;
+  };
+
+  const startTracking = (run: number, trackKind: UpdateUploadKind, state: VersionState, stage: UpdateStage) => {
+    setPhase('tracking');
+    setTrack({ kind: trackKind, state, stage, reconnecting: false });
+    const tick = async () => {
+      if (run !== runRef.current) return;
+      try {
+        const res = await api.version();
+        if (run !== runRef.current) return;
+        const v = res.version;
+        if (v.state === 'installing' || v.stage !== '') {
+          setTrack({ kind: trackKind, state: v.state, stage: v.stage, reconnecting: false });
+          pollRef.current = window.setTimeout(tick, 1000);
+          return;
+        }
+        finishTracking(trackKind, v);
+      } catch (e) {
+        if (run !== runRef.current) return;
+        const err = e instanceof ApiError ? e : null;
+        const transient = !err || err.status === 0 || err.status >= 500;
+        if (transient) {
+          // 服务端更新会重启控制台：轮询失败不报红，切到重启重连态继续重试
+          setTrack((t) =>
+            t
+              ? { ...t, reconnecting: true, stage: t.kind === 'server' ? 'restarting' : t.stage }
+              : t,
+          );
+          pollRef.current = window.setTimeout(tick, 1000);
+          return;
+        }
+        stopPolling();
+        setTrack(null);
+        setPhase('idle');
+        setError({ message: err.message, status: err.status, code: err.code });
+      }
+    };
+    pollRef.current = window.setTimeout(tick, 1000);
   };
 
   const upload = async () => {
-    if (!file || phase === 'uploading' || phase === 'validating') return;
+    if (!file || phase !== 'idle') return;
+    stopPolling();
+    const run = ++runRef.current;
     setResult(null);
     setError(null);
+    setOutcome(null);
+    setTrack(null);
     setPhase('uploading');
-    const timer = window.setTimeout(() => {
-      setPhase((p) => (p === 'uploading' ? 'validating' : p));
-    }, 650);
     try {
       const res = await api.uploadUpdate(kind, file);
-      setResult(res.upload);
-      setPhase('done');
+      if (run !== runRef.current) return;
+      const up = res.upload;
+      setResult(up);
+      if (up.triggered === false && up.warning) {
+        setPhase('idle');
+        return;
+      }
+      if (up.stage || up.state === 'installing') {
+        startTracking(run, kind, up.state, up.stage);
+        return;
+      }
+      setPhase('idle');
+      if (up.state === 'rolled_back') setOutcome({ kind: 'rolled_back', reason: up.note || '新版本启动失败，已回滚到旧版本' });
+      else if (up.state === 'failed') setOutcome({ kind: 'failed', reason: up.note || '更新失败，保留当前版本运行' });
+      else setOutcome({ kind: 'updated', version: up.version });
     } catch (e) {
+      if (run !== runRef.current) return;
       const err = e instanceof ApiError ? e : null;
       setError({
         message: err?.message || '上传失败，请稍后再试',
@@ -106,14 +231,38 @@ export function UpdateUploadPanel() {
         code: err?.code ?? 'unknown',
       });
       setPhase('idle');
-    } finally {
-      window.clearTimeout(timer);
     }
   };
 
-  const busy = phase === 'uploading' || phase === 'validating';
+  const busy = phase === 'uploading' || phase === 'tracking';
   const errorCopy = error ? describeUploadError(error) : null;
   const hasPush = result !== null && (result.pushed !== undefined || result.skipped !== undefined);
+  const isWarningResult = result !== null && result.triggered === false && !!result.warning;
+  const toneClass =
+    outcome?.kind === 'failed' ? ' is-error' : outcome?.kind === 'rolled_back' || isWarningResult ? ' is-warning' : '';
+  const resultVersion = outcome?.kind === 'updated' && outcome.version ? outcome.version : result?.version;
+
+  const steps = stepsFor(track?.kind ?? kind);
+  const activeStep = phase === 'tracking' && track ? stepIndex(track.kind, track.stage) : 0;
+  const showProgress = phase === 'uploading' || phase === 'tracking';
+
+  let headIcon = <CheckCircle2 size={15} />;
+  let headText = '已触发更新';
+  if (outcome?.kind === 'updated') {
+    headText =
+      result?.kind === 'client'
+        ? '已下发更新'
+        : `已更新${outcome.version ? `到 ${outcome.version}` : ''}`;
+  } else if (outcome?.kind === 'rolled_back') {
+    headIcon = <AlertTriangle size={15} />;
+    headText = '已回滚';
+  } else if (outcome?.kind === 'failed') {
+    headIcon = <AlertTriangle size={15} />;
+    headText = '更新失败';
+  } else if (isWarningResult) {
+    headIcon = <AlertTriangle size={15} />;
+    headText = '包已保存，暂未触发更新';
+  }
 
   return (
     <div className="upload-panel">
@@ -141,7 +290,7 @@ export function UpdateUploadPanel() {
           </div>
 
           <div
-            className={`upload-drop${dragging ? ' is-dragging' : ''}`}
+            className={`upload-drop${dragging ? ' is-dragging' : ''}${busy ? ' is-disabled' : ''}`}
             role="button"
             tabIndex={0}
             onClick={() => fileRef.current?.click()}
@@ -183,18 +332,45 @@ export function UpdateUploadPanel() {
           <div className="upload-actions">
             <button type="button" className="btn btn-primary btn-sm" onClick={() => void upload()} disabled={!file || busy}>
               {busy && <span className="spinner" />}
-              {phase === 'uploading' ? '上传中…' : phase === 'validating' ? '校验中…' : '上传并校验'}
+              {phase === 'uploading' ? '上传中…' : phase === 'tracking' ? '处理中…' : '上传并校验'}
             </button>
             <span className="upload-hint">服务端只能用服务端包，客户端只能用客户端包；传错会当场拒绝。</span>
           </div>
         </div>
 
         <div className="upload-side" aria-live="polite">
-          {busy && (
-            <div className="upload-steps">
-              <span className={`upload-step${phase === 'uploading' ? ' is-active' : ' is-done'}`}>1 上传</span>
-              <span className={`upload-step${phase === 'validating' ? ' is-active' : ''}`}>2 校验</span>
-              <span className="upload-step">3 已触发</span>
+          {showProgress && (
+            <div className="upload-progress">
+              <div className="upload-steps">
+                {steps.map((label, i) => (
+                  <span
+                    key={label}
+                    className={`upload-step${i < activeStep ? ' is-done' : i === activeStep ? ' is-active' : ''}`}
+                  >
+                    {label}
+                  </span>
+                ))}
+              </div>
+              {phase === 'tracking' && track?.reconnecting ? (
+                <div className="upload-restarting" role="status">
+                  <span className="spinner" />
+                  <b>
+                    {track.kind === 'server'
+                      ? 'Server 端正在重启，页面会短暂断开，自动重连中…'
+                      : '控制台连接中断，正在重试…'}
+                  </b>
+                </div>
+              ) : phase === 'tracking' && track?.stage ? (
+                <p className="upload-stage-text">
+                  <span className="spinner" />
+                  {STAGE_TEXT[track.stage]}
+                </p>
+              ) : phase === 'uploading' ? (
+                <p className="upload-stage-text">
+                  <span className="spinner" />
+                  正在上传安装包
+                </p>
+              ) : null}
             </div>
           )}
 
@@ -208,11 +384,11 @@ export function UpdateUploadPanel() {
             </div>
           )}
 
-          {result && (
-            <div className={`upload-result${result.triggered === false && result.warning ? ' is-warning' : ''}`}>
+          {result && !busy && (
+            <div className={`upload-result${toneClass}`}>
               <div className="upload-result-head">
-                {result.triggered === false && result.warning ? <AlertTriangle size={15} /> : <CheckCircle2 size={15} />}
-                {result.triggered === false && result.warning ? '包已保存，暂未触发更新' : '已触发更新'}
+                {headIcon}
+                {headText}
               </div>
               <dl className="upload-facts">
                 <div>
@@ -221,7 +397,7 @@ export function UpdateUploadPanel() {
                 </div>
                 <div>
                   <dt>版本</dt>
-                  <dd className="mono">{result.version}</dd>
+                  <dd className="mono">{resultVersion}</dd>
                 </div>
                 <div>
                   <dt>目标平台</dt>
@@ -238,11 +414,16 @@ export function UpdateUploadPanel() {
               </dl>
               {result.kind === 'client' && hasPush && (
                 <p className="upload-push">
-                  已推给 {result.pushed ?? 0} 台在线客户端
-                  {(result.skipped ?? 0) > 0 ? `，${result.skipped} 台离线（上线后可再点一次）` : ''}
+                  已推给 {result.pushed ?? 0} 台在线客户端，{result.skipped ?? 0} 台离线
                 </p>
               )}
-              {result.triggered === false && result.warning ? (
+              {outcome?.kind === 'rolled_back' && (
+                <p className="upload-result-reason">原因：{outcome.reason}</p>
+              )}
+              {outcome?.kind === 'failed' && (
+                <p className="upload-result-reason">原因：{outcome.reason}</p>
+              )}
+              {isWarningResult && (
                 <>
                   <p className="upload-warning">update_base_url 不可达，客户端暂时收不到更新指令，包已保存。</p>
                   <small className="upload-warning-raw">{result.warning}</small>
@@ -250,11 +431,19 @@ export function UpdateUploadPanel() {
                     请到「更新」里把 update_base_url 改成客户端能访问的地址（例如 http://192.168.x.x:8080）后重新上传或下发；包本身没问题。
                   </p>
                 </>
-              ) : result.kind === 'server' ? (
+              )}
+              {outcome?.kind === 'updated' && result.kind === 'server' && (
+                <p className="upload-result-note">新版本已生效，控制台已恢复连接。</p>
+              )}
+              {outcome?.kind === 'updated' && result.kind === 'client' && (
+                <p className="upload-result-note">已向在线客户端下发更新指令。</p>
+              )}
+              {!outcome && !isWarningResult && result.kind === 'server' && (
                 <p className="upload-result-note">已触发服务端更新，控制台会短暂断开后自动恢复</p>
-              ) : !hasPush ? (
+              )}
+              {!outcome && !isWarningResult && result.kind === 'client' && !hasPush && (
                 <p className="upload-result-note">已向在线客户端下发更新指令</p>
-              ) : null}
+              )}
             </div>
           )}
 

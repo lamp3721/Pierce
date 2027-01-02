@@ -285,7 +285,9 @@ export function subscribeEvents(
       onStats(mockEvents());
       onVersion?.(mockVersion());
       mockTimer = window.setInterval(() => {
-        if (!stopped) onStats(mockEvents());
+        if (stopped) return;
+        onStats(mockEvents());
+        onVersion?.(mockVersion());
       }, 2000);
       return;
     }

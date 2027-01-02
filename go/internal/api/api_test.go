@@ -1641,3 +1641,31 @@ func TestSettingsLegacyReuseMaxAndRemovedPoolLow(t *testing.T) {
 		t.Fatalf("reuse_max = %v, want 24 (new key wins)", env.Settings["reuse_max"])
 	}
 }
+
+func TestVersionEndpointReportsStage(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+	up := updater.New(updater.Options{
+		CurrentVersion: "v1.0.0",
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	e.apiSrv.SetUpdater(up)
+
+	up.SetStage(updater.StageRestarting)
+	resp, body := e.do(http.MethodGet, "/api/version", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET version: status %d body %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), `"stage":"restarting"`) {
+		t.Fatalf("version response missing stage: %s", body)
+	}
+
+	up.SetStage("")
+	resp, body = e.do(http.MethodGet, "/api/version", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET version: status %d body %s", resp.StatusCode, body)
+	}
+	if strings.Contains(string(body), `"stage"`) {
+		t.Fatalf("cleared stage must be omitted (omitempty): %s", body)
+	}
+}

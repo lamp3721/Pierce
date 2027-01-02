@@ -27,6 +27,16 @@ const (
 	StateRolledBack = "rolled_back"
 )
 
+// Update stages expose where an update currently is. They are informational
+// (the authoritative outcome is State) and are cleared whenever State reaches a
+// terminal value (idle / updated / failed / rolled_back).
+const (
+	StageValidating = "validating" // uploaded package is being unpacked/checked
+	StageInstalling = "installing" // binary/web is being swapped
+	StageRestarting = "restarting" // swapped; waiting for restart + health gate
+	StagePushing    = "pushing"    // client package stored; pushing to clients
+)
+
 // Client directive timeouts: 600s base, scaled linearly with package size
 // (about 1 MiB/s), capped at 3600s.
 const (
@@ -72,6 +82,7 @@ type Options struct {
 // Status is the update status exposed by /api/version and SSE.
 type Status struct {
 	State               string `json:"state"`
+	Stage               string `json:"stage,omitempty"`
 	CurrentVersion      string `json:"current_version"`
 	LatestVersion       string `json:"latest_version"`
 	LatestClientVersion string `json:"latest_client_version"`
@@ -241,6 +252,16 @@ func (u *Updater) Status() Status {
 	return u.status
 }
 
+// SetStage records the current update stage; an empty string clears it. It is a
+// no-op when no updater is attached. Terminal transitions clear Stage on their
+// own, so callers only need this for the in-flight phases.
+func (u *Updater) SetStage(stage string) {
+	if u == nil {
+		return
+	}
+	u.updateStatus(func(s *Status) { s.Stage = strings.TrimSpace(stage) })
+}
+
 // Subscribe returns a channel receiving status changes and an unsubscribe func.
 func (u *Updater) Subscribe() (<-chan Status, func()) {
 	ch := make(chan Status, 8)
@@ -324,6 +345,7 @@ func (u *Updater) InstallLocal(ctx context.Context) bool {
 			if s.State == "" {
 				s.State = StateIdle
 			}
+			s.Stage = ""
 			s.Note = "no server package for this target in update_dir"
 			s.LastError = ""
 		})
@@ -334,6 +356,7 @@ func (u *Updater) InstallLocal(ctx context.Context) bool {
 	case 0:
 		u.updateStatus(func(s *Status) {
 			s.State = StateIdle
+			s.Stage = ""
 			s.LatestVersion = latest
 			s.LastError = ""
 			s.Note = "already up to date"
@@ -342,6 +365,7 @@ func (u *Updater) InstallLocal(ctx context.Context) bool {
 	case -1:
 		u.updateStatus(func(s *Status) {
 			s.State = StateIdle
+			s.Stage = ""
 			s.LatestVersion = latest
 			s.LastError = ""
 			s.Note = fmt.Sprintf("local package %s is older than current %s", latest, cur)
@@ -358,6 +382,7 @@ func (u *Updater) InstallLocal(ctx context.Context) bool {
 	u.mu.Unlock()
 	u.updateStatus(func(s *Status) {
 		s.State = StateInstalling
+		s.Stage = StageInstalling
 		s.LatestVersion = latest
 		s.LastError = ""
 		s.Note = ""
@@ -405,6 +430,10 @@ func (u *Updater) install(ctx context.Context, newVersion string, asset *Asset, 
 	}
 
 	start := time.Now()
+	u.updateStatus(func(s *Status) {
+		s.State = StateInstalling
+		s.Stage = StageInstalling
+	})
 	var (
 		backupPath string
 		newSelf    string
@@ -442,6 +471,8 @@ func (u *Updater) install(ctx context.Context, newVersion string, asset *Asset, 
 	}
 
 	healthCtx, cancel := context.WithTimeout(ctx, u.opts.HealthTimeout)
+	// Binary/web are in place; now wait for the restart + health gate.
+	u.updateStatus(func(s *Status) { s.Stage = StageRestarting })
 	restartErr := u.opts.Supervisor.Restart(healthCtx, u.opts.HealthTimeout)
 	cancel()
 	if restartErr == nil {
@@ -458,6 +489,7 @@ func (u *Updater) install(ctx context.Context, newVersion string, asset *Asset, 
 		note := fmt.Sprintf("updated %s -> %s in %s", oldVersion, newVersion, elapsed)
 		u.updateStatus(func(s *Status) {
 			s.State = StateUpdated
+			s.Stage = ""
 			s.CurrentVersion = newVersion
 			s.LatestVersion = newVersion
 			s.LastUpdatedAt = now
@@ -476,12 +508,16 @@ func (u *Updater) install(ctx context.Context, newVersion string, asset *Asset, 
 				}
 				u.updateStatus(func(s *Status) {
 					s.State = StateFailed
+					s.Stage = ""
 					s.LastError = err.Error()
 					s.Note = note + "; pierce-server updated but control-plane replace failed"
 				})
 				u.log.Error("control-plane self-update failed", "err", err)
 				return
 			}
+			// selfReplace normally exits the process for the launcher. If
+			// ExitFunc returns (tests), clear the in-flight restart stage.
+			u.updateStatus(func(s *Status) { s.Stage = "" })
 		}
 		return
 	}
@@ -491,6 +527,7 @@ func (u *Updater) install(ctx context.Context, newVersion string, asset *Asset, 
 		msg := fmt.Sprintf("rollback failed: %v (new health check: %v)", err, restartErr)
 		u.updateStatus(func(s *Status) {
 			s.State = StateFailed
+			s.Stage = ""
 			s.CurrentVersion = oldVersion
 			s.LatestVersion = newVersion
 			s.LastUpdatedAt = time.Now().Unix()
@@ -504,6 +541,7 @@ func (u *Updater) install(ctx context.Context, newVersion string, asset *Asset, 
 	msg := fmt.Sprintf("health check failed: %v; rolled back to %s", restartErr, oldVersion)
 	u.updateStatus(func(s *Status) {
 		s.State = StateRolledBack
+		s.Stage = ""
 		s.CurrentVersion = oldVersion
 		s.LatestVersion = newVersion
 		s.LastUpdatedAt = now
@@ -516,6 +554,7 @@ func (u *Updater) install(ctx context.Context, newVersion string, asset *Asset, 
 func (u *Updater) failUpdate(latestVersion string, err error) {
 	u.updateStatus(func(s *Status) {
 		s.State = StateFailed
+		s.Stage = ""
 		if latestVersion != "" {
 			s.LatestVersion = latestVersion
 		}

@@ -614,7 +614,7 @@ async fn webui_upload_installs_a_client_package_and_restarts() {
     let original = std::fs::read(&exe).unwrap();
     let webui_port = free_port();
     let cfg = client_toml(&dir, free_port());
-    let client = Command::new(&exe)
+    let mut client = Command::new(&exe)
         .args([
             "--config",
             &cfg.to_string_lossy(),
@@ -660,6 +660,43 @@ async fn webui_upload_installs_a_client_package_and_restarts() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // Supervised upload exits 76 after flushing the 202.
+    while client.try_wait().expect("poll client").is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "client did not exit 76 after the supervised upload"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The result is durable before restart, and a fresh page/process reads it.
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("update_state.json")).unwrap())
+            .expect("update_state.json");
+    assert_eq!(recorded["state"], "updated", "{recorded}");
+    assert_eq!(recorded["version"], "v9.9.9", "{recorded}");
+
+    let verify_port = free_port();
+    let fresh = Command::new(env!("CARGO_BIN_EXE_pierce-client"))
+        .args([
+            "--config",
+            &cfg.to_string_lossy(),
+            "--webui-listen",
+            &format!("127.0.0.1:{verify_port}"),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn fresh client");
+    wait_webui(verify_port).await;
+    let req = b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    let (status, raw) = web_call(verify_port, req).await;
+    assert_eq!(status, 200);
+    let value: Value = serde_json::from_slice(&raw).expect("status json");
+    assert_eq!(value["update"]["state"], "updated", "{value}");
+    assert_eq!(value["update"]["version"], "v9.9.9", "{value}");
+    drop(fresh);
     drop(client);
 }
 

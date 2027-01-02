@@ -5,7 +5,11 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -168,6 +172,8 @@ type uploadEnvelope struct {
 		Size      int64  `json:"size"`
 		Filename  string `json:"filename"`
 		Triggered bool   `json:"triggered"`
+		State     string `json:"state"`
+		Stage     string `json:"stage"`
 		Note      string `json:"note"`
 		Warning   string `json:"warning"`
 		Pushed    *int   `json:"pushed"`
@@ -391,5 +397,195 @@ func TestUpdateUploadClientUnreachableBaseIsWarning(t *testing.T) {
 	// The package is still stored for a later retry.
 	if _, err := os.Stat(filepath.Join(e.cfg.DataDir, "update", env.Filename)); err != nil {
 		t.Fatalf("package not stored on warning: %v", err)
+	}
+}
+
+// stageSupervisor holds the restart step open so the installing/restarting
+// stages can be observed from the REST layer.
+type stageSupervisor struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *stageSupervisor) Restart(ctx context.Context, _ time.Duration) error {
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-s.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *stageSupervisor) Stop(context.Context) error { return nil }
+
+func TestUpdateUploadServerReportsInstallingStage(t *testing.T) {
+	sup := &stageSupervisor{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	e := newTestEnvWith(t, nil)
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "pierce-server")
+	if err := os.WriteFile(binPath, []byte("old-server"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	selfPath := filepath.Join(binDir, "pierced")
+	if err := os.WriteFile(selfPath, []byte("old-self"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	up := updater.New(updater.Options{
+		CurrentVersion: "v3.4.0",
+		TargetID:       "linux-x86_64",
+		BinaryPath:     binPath,
+		SelfPath:       selfPath,
+		DataDir:        e.cfg.DataDir,
+		KeepBackups:    1,
+		HealthTimeout:  2 * time.Second,
+		Supervisor:     sup,
+		ExitFunc:       func(int) {},
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	e.apiSrv.SetUpdater(up)
+	token := e.login("admin", "admin123")
+
+	data := buildTarGzPackage(t, pkgarchive.Manifest{
+		Package: "pierce", Kind: pkgarchive.KindServer, Version: "v3.5.0",
+		Target: "linux-x86_64", Files: []string{"pierce-server", "pierced"},
+	}, serverPkgFiles())
+	resp, body := uploadPackage(t, e, token, "server", "server.tar.gz", data)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("upload status %d body %s", resp.StatusCode, body)
+	}
+	env := decodeUpload(t, body).Upload
+	if !env.Triggered {
+		t.Fatalf("server upload not triggered: %+v", env)
+	}
+	if env.State != updater.StateInstalling {
+		t.Fatalf("upload state = %q, want installing", env.State)
+	}
+	if env.Stage != updater.StageInstalling && env.Stage != updater.StageRestarting {
+		t.Fatalf("upload stage = %q, want installing or restarting", env.Stage)
+	}
+
+	// Let the restart finish; the terminal update must clear the stage.
+	close(sup.release)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st := up.Status()
+		if st.State == updater.StateUpdated && st.Stage == "" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("update did not reach a clean terminal state: %+v", up.Status())
+}
+
+func TestUpdateUploadClientReportsPushingStage(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	sup := &fakeSupervisor{
+		state: supervisor.State{Stats: supervisor.StatsSnapshot{Clients: map[string]supervisor.ClientStats{
+			"c1": {Online: true},
+		}}},
+		applyFn: func() error {
+			close(entered)
+			<-release
+			return nil
+		},
+	}
+	e, token := newUploadEnv(t, func(c *config.Config) {
+		c.UpdateBaseURL = "http://203.0.113.10:8080"
+	}, withSupervisor(sup))
+	if err := e.st.CreateClient(store.Client{ID: "c1", Name: "c1", Token: "tok", CreatedAt: 1}); err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+
+	data := buildTarGzPackage(t, pkgarchive.Manifest{
+		Package: "pierce", Kind: pkgarchive.KindClient, Version: "v3.5.0",
+		Target: "linux-x86_64", Files: []string{"pierce-client"},
+	}, clientPkgFiles())
+
+	errCh := make(chan error, 1)
+	go func() {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		if err := mw.WriteField("kind", "client"); err != nil {
+			errCh <- err
+			return
+		}
+		fw, err := mw.CreateFormFile("file", "client.tar.gz")
+		if err != nil {
+			errCh <- err
+			return
+		}
+		if _, err := fw.Write(data); err != nil {
+			errCh <- err
+			return
+		}
+		if err := mw.Close(); err != nil {
+			errCh <- err
+			return
+		}
+		req, err := http.NewRequest(http.MethodPost, e.srv.URL+"/api/update/upload", &buf)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			errCh <- fmt.Errorf("upload status %d", resp.StatusCode)
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("client push never reached apply")
+	}
+	// While the push is held open /api/version must report stage=pushing.
+	resp, body := e.do(http.MethodGet, "/api/version", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET version: status %d body %s", resp.StatusCode, body)
+	}
+	var ver struct {
+		Version struct {
+			Stage string `json:"stage"`
+		} `json:"version"`
+	}
+	if err := json.Unmarshal(body, &ver); err != nil {
+		t.Fatalf("decode version: %v body %s", err, body)
+	}
+	if ver.Version.Stage != updater.StagePushing {
+		t.Fatalf("stage during push = %q, want pushing", ver.Version.Stage)
+	}
+
+	close(release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("client upload: %v", err)
+	}
+	resp, body = e.do(http.MethodGet, "/api/version", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET version after push: status %d body %s", resp.StatusCode, body)
+	}
+	var after struct {
+		Version struct {
+			Stage string `json:"stage"`
+		} `json:"version"`
+	}
+	if err := json.Unmarshal(body, &after); err != nil {
+		t.Fatalf("decode version: %v body %s", err, body)
+	}
+	if after.Version.Stage != "" {
+		t.Fatalf("stage after push = %q, want cleared", after.Version.Stage)
 	}
 }

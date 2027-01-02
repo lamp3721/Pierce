@@ -32,10 +32,21 @@ type uploadResult struct {
 	Size      int64  `json:"size"`
 	Filename  string `json:"filename"`
 	Triggered bool   `json:"triggered"`
-	Note      string `json:"note,omitempty"`
-	Warning   string `json:"warning,omitempty"`
-	Pushed    *int   `json:"pushed,omitempty"`
-	Skipped   *int   `json:"skipped,omitempty"`
+	// State/Stage are the updater's values at response time so the console can
+	// show "triggered, installing/restarting/pushing" immediately.
+	State   string `json:"state"`
+	Stage   string `json:"stage,omitempty"`
+	Note    string `json:"note,omitempty"`
+	Warning string `json:"warning,omitempty"`
+	Pushed  *int   `json:"pushed,omitempty"`
+	Skipped *int   `json:"skipped,omitempty"`
+}
+
+// setUpdateStage records the updater's in-flight phase; a no-op without one.
+func (s *Server) setUpdateStage(stage string) {
+	if s.updater != nil {
+		s.updater.SetStage(stage)
+	}
 }
 
 // handleUpdateUpload handles POST /api/update/upload (multipart kind + file).
@@ -72,8 +83,11 @@ func (s *Server) handleUpdateUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// From here on the package is being unpacked and validated.
+	s.setUpdateStage(updater.StageValidating)
 	pkg, err := pkgarchive.Open(tmpPath)
 	if err != nil {
+		s.setUpdateStage("")
 		s.writePackageError(w, err)
 		return
 	}
@@ -96,6 +110,7 @@ func (s *Server) handleUpdateUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := pkg.Validate(kind, localTarget, current); err != nil {
 		s.log.Warn("update package rejected", "kind", kind, "err", err)
+		s.setUpdateStage("")
 		s.writePackageError(w, err)
 		return
 	}
@@ -103,6 +118,7 @@ func (s *Server) handleUpdateUpload(w http.ResponseWriter, r *http.Request) {
 	dir, note, err := s.prepareUploadDir()
 	if err != nil {
 		s.log.Error("prepare update_dir for upload failed", "err", err)
+		s.setUpdateStage("")
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to prepare update_dir")
 		return
 	}
@@ -112,12 +128,14 @@ func (s *Server) handleUpdateUpload(w http.ResponseWriter, r *http.Request) {
 	dest := filepath.Join(dir, filename)
 	if err := pkg.ConvertToTarGz(dest); err != nil {
 		s.log.Error("normalise uploaded package failed", "err", err)
+		s.setUpdateStage("")
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to store package")
 		return
 	}
 	sum, size, err := fileDigest(dest)
 	if err != nil {
 		s.log.Error("hash uploaded package failed", "err", err)
+		s.setUpdateStage("")
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to store package")
 		return
 	}
@@ -129,6 +147,11 @@ func (s *Server) handleUpdateUpload(w http.ResponseWriter, r *http.Request) {
 	if kind == pkgarchive.KindServer {
 		if s.updater != nil {
 			res.Triggered = s.updater.InstallLocal(r.Context())
+			if !res.Triggered {
+				// Already up to date / older package / another install running:
+				// no install will progress, so drop the validating stage.
+				s.setUpdateStage("")
+			}
 		}
 		if !res.Triggered {
 			res.Warning = "package stored, but no installation was started (already up to date, older package, or an install is in progress)"
@@ -139,7 +162,11 @@ func (s *Server) handleUpdateUpload(w http.ResponseWriter, r *http.Request) {
 			s.updater.SetUpdateDir(dir)
 			s.updater.RefreshLocal()
 		}
+		// Client packages are pushed synchronously; the stage is observable via
+		// /api/version + SSE while the push runs and cleared when it finishes.
+		s.setUpdateStage(updater.StagePushing)
 		pushed, skipped, warning := s.pushUploadedClient(r)
+		s.setUpdateStage("")
 		res.Pushed, res.Skipped = &pushed, &skipped
 		if warning != "" {
 			res.Warning = warning
@@ -147,6 +174,10 @@ func (s *Server) handleUpdateUpload(w http.ResponseWriter, r *http.Request) {
 			res.Triggered = true
 		}
 	}
+	// Report the in-flight state/stage so the console can show what happens next.
+	st := s.versionStatus()
+	res.State = st.State
+	res.Stage = st.Stage
 	writeJSON(w, http.StatusAccepted, struct {
 		Upload uploadResult `json:"upload"`
 	}{Upload: res})

@@ -262,9 +262,12 @@ export interface Overview {
 
 /** 版本 / 更新状态（GET /api/version 与 SSE version 事件同形状）；更新只来自控制台上传 */
 export type VersionState = 'idle' | 'installing' | 'updated' | 'failed' | 'rolled_back';
+/** 更新进行中的阶段；终态时为空串 */
+export type UpdateStage = '' | 'validating' | 'installing' | 'restarting' | 'pushing';
 
 export interface VersionInfo {
   state: VersionState;
+  stage: UpdateStage;
   current_version: string;
   /** 本地可用的更新包版本（上传后写入）；空串表示暂无 */
   latest_version: string;
@@ -302,6 +305,9 @@ export type UpdateUploadKind = 'server' | 'client';
 
 export interface UpdateUpload {
   kind: UpdateUploadKind;
+  /** 202 返回时刻的版本状态与阶段 */
+  state: VersionState;
+  stage: UpdateStage;
   version: string;
   target: string;
   sha256: string;

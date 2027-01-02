@@ -400,6 +400,7 @@ Settings = { tunnel_listen:string[], public_listen:string[],
              update_base_url:string,   // 对外基础 URL，可空（空 = 按请求 scheme+Host 推导）
              update_keep_backups:number }  // 二进制备份个数，0–10
 VersionStatus = { state:"idle"|"installing"|"updated"|"failed"|"rolled_back",
+                  stage?:"validating"|"installing"|"restarting"|"pushing",  // 进行中阶段；终态清空
                   current_version:string,
                   latest_version:string,          // update_dir 里本 target 的最新 server 包
                   latest_client_version:string,   // update_dir 里最新的 client 包
@@ -602,8 +603,11 @@ local = "127.0.0.1:8080"
 ```json
 {"upload":{"kind":"server","version":"v3.5.0","target":"linux-x86_64",
            "sha256":"<hex>","size":12345,"filename":"pierce-server-v3.5.0-linux-x86_64.tar.gz",
-           "triggered":true,"note":"update_dir was empty; stored packages in /data/update"}}
+           "triggered":true,"state":"installing","stage":"installing",
+           "note":"update_dir was empty; stored packages in /data/update"}}
 ```
+
+`state` / `stage` 是**响应返回时刻**更新器的当前值，让控制台立刻显示「已触发，正在安装/重启/下发」，随后再用 `/api/version` 或 SSE `event: version` 刷新。
 
 client 包额外带 `pushed`（成功下发数）与 `skipped`（离线数）；`warning` 在 base 不可达等「包已保存但未下发」时出现。
 
@@ -613,6 +617,7 @@ client 包额外带 `pushed`（成功下发数）与 `skipped`（离线数）；
 
 ```json
 {"state":"idle|installing|updated|failed|rolled_back",
+ "stage":"validating|installing|restarting|pushing",   // 仅进行中出现；终态省略
  "current_version":"v3.5.0",
  "latest_version":"v3.6.0",
  "latest_client_version":"v3.5.0",
@@ -621,6 +626,12 @@ client 包额外带 `pushed`（成功下发数）与 `skipped`（离线数）；
  "note":""}
 ```
 
+- `stage` 说明当前卡在哪一步，取值：
+  - `validating`：上传包正在解包/校验（上传请求处理期间）；
+  - `installing`：正在替换二进制 / web；
+  - `restarting`：已替换完、请求重启，等待启动器拉起与健康闸门；
+  - `pushing`：客户端包已落盘，正在向在线客户端下发。
+  到达终态（`idle` / `updated` / `failed` / `rolled_back`）时清空（JSON 中省略）。
 - `latest_version` / `latest_client_version` 只来自 `update_dir` 的本地包；没有则为空串。
 - 已删除 `check_url`、`last_checked_at`、`checking` 状态；也删除了 `POST /api/version/check`（更新只由上传触发）。
 

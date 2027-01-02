@@ -18,9 +18,17 @@ import (
 type fakeSupervisor struct {
 	applyErr error
 	state    supervisor.State
+	// applyFn, when set, replaces the default Apply behavior (used to hold an
+	// apply open so in-flight stages can be observed).
+	applyFn func() error
 }
 
-func (f *fakeSupervisor) Apply() error { return f.applyErr }
+func (f *fakeSupervisor) Apply() error {
+	if f.applyFn != nil {
+		return f.applyFn()
+	}
+	return f.applyErr
+}
 
 func (f *fakeSupervisor) State() supervisor.State { return f.state }
 

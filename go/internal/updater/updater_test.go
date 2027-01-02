@@ -316,3 +316,48 @@ func TestConfigureUpdatesDirAndKeepBackups(t *testing.T) {
 		t.Fatalf("keep_backups = %d, want 0", got)
 	}
 }
+
+func TestInstallLocalExposesStages(t *testing.T) {
+	dir := t.TempDir()
+	updateDir := t.TempDir()
+	binPath := filepath.Join(dir, "pierce-server")
+	if err := os.WriteFile(binPath, []byte("old-server"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeLocalServerPackage(t, updateDir, "v2.0.0", "linux-x86_64", []byte("new-server"))
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	sup := &fakeSupervisor{onRestart: func(call int) error {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return nil
+	}}
+	up := testUpdater(t, binPath, updateDir, sup)
+	if !up.InstallLocal(context.Background()) {
+		t.Fatal("InstallLocal returned false")
+	}
+
+	// Once the restart is requested the binary/web are already swapped, so the
+	// stage must be "restarting" (state stays installing until the gate passes).
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("update never reached the restart step")
+	}
+	if st := up.Status(); st.Stage != StageRestarting || st.State != StateInstalling {
+		t.Fatalf("status during restart = %+v, want stage=%s state=%s", st, StageRestarting, StateInstalling)
+	}
+
+	// Terminal state clears the stage.
+	close(release)
+	waitFor(t, "updated terminal state", 3*time.Second, func() bool {
+		return up.Status().State == StateUpdated
+	})
+	if st := up.Status(); st.Stage != "" {
+		t.Fatalf("stage after terminal update = %q, want cleared", st.Stage)
+	}
+}

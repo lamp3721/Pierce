@@ -206,6 +206,7 @@ impl Webui {
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
                 live.state = st.state;
+                live.version = st.version;
                 live.latest_version = st.latest_version;
                 live.last_error = st.last_error;
                 live.last_updated_at = st.last_updated_at;
@@ -493,6 +494,7 @@ impl Webui {
         json!({
             "state": st.state.as_str(),
             "current_version": st.current_version,
+            "version": st.version,
             "latest_version": st.latest_version,
             "last_error": st.last_error,
             "last_updated_at": st.last_updated_at,
@@ -907,6 +909,11 @@ mod config_tests {
             html.contains("/api/update/upload?name="),
             "page must call the local upload endpoint"
         );
+        assert!(
+            html.contains("id=\"last_update\""),
+            "missing last-update line"
+        );
+        assert!(html.contains("上次更新：成功"), "missing success wording");
     }
 
     #[test]

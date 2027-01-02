@@ -48,6 +48,7 @@ func (u *Updater) WatchUpdateMarker(ctx context.Context) {
 	}
 	// Pending: the launcher is still verifying the new binary; wait for it to
 	// flip the marker to healthy or rolled_back.
+	u.updateStatus(func(s *Status) { s.Stage = StageRestarting })
 	go func() {
 		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
@@ -87,6 +88,7 @@ func (u *Updater) applyHealthyMarker(m *UpdateMarker) {
 	}
 	u.updateStatus(func(s *Status) {
 		s.State = StateUpdated
+		s.Stage = ""
 		s.CurrentVersion = cur
 		s.LatestVersion = m.NewVersion
 		s.LastUpdatedAt = now
@@ -104,6 +106,7 @@ func (u *Updater) applyRolledBackMarker(m *UpdateMarker) {
 	}
 	u.updateStatus(func(s *Status) {
 		s.State = StateRolledBack
+		s.Stage = ""
 		s.CurrentVersion = cur
 		s.LatestVersion = m.NewVersion
 		s.LastUpdatedAt = now
@@ -271,6 +274,7 @@ func (u *Updater) selfReplace(newBin, oldVersion, newVersion, webBackup string) 
 	}
 	marker := NewMarker(oldVersion, newVersion, backupPath)
 	marker.WebBackup = webBackup
+	u.updateStatus(func(s *Status) { s.Stage = StageRestarting })
 	if err := WriteMarker(MarkerPath(u.opts.DataDir), marker); err != nil {
 		return fmt.Errorf("write update marker: %w", err)
 	}

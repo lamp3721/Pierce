@@ -3185,14 +3185,25 @@ async fn entry_bind_failure_is_best_effort_and_reported_in_snapshot() {
     // Once the port is free again the next apply binds it.
     drop(occupied);
     apply(&server.control, cfg(bad_public, &ok_tun_addr, &ok_pub_addr)).await;
-    let s = stats(&server.control).await;
-    let entries = s["entry"].as_array().unwrap();
-    let bad = entries
-        .iter()
-        .find(|e| e["addr"] == bad_addr.as_str())
-        .unwrap();
-    assert_eq!(bad["listening"], true, "{s}");
-    assert_eq!(bad["error"], "", "{s}");
+    // The bind happens asynchronously after `apply` returns; poll briefly for
+    // the entry to report listening before asserting.
+    let mut s = Value::Null;
+    let mut bound = false;
+    for _ in 0..100 {
+        s = stats(&server.control).await;
+        let entries = s["entry"].as_array().cloned().unwrap_or_default();
+        if let Some(bad) = entries.iter().find(|e| e["addr"] == bad_addr.as_str()) {
+            if bad["listening"] == true && bad["error"] == "" {
+                bound = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        bound,
+        "entry never became listening after the port was freed: {s}"
+    );
     let (status, _, _) = plain_http(bad_public, "f.test.example", "/ok2").await;
     assert_eq!(status, 200);
 }

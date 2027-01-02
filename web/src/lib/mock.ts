@@ -9,7 +9,9 @@ import type {
   Settings,
   Tunnel,
   TunnelInput,
+  UpdateStage,
   VersionInfo,
+  VersionState,
 } from './types';
 
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
@@ -252,6 +254,7 @@ function createState(): MockState {
     active_streams: 3,
     version: {
       state: 'idle',
+      stage: '',
       current_version: 'v1.0.0',
       latest_version: '',
       latest_client_version: '',
@@ -263,6 +266,9 @@ function createState(): MockState {
 
 let state: MockState = createState();
 let mockPassword = 'admin123';
+/** 模拟服务端重启期间 /api/version 不可达 */
+let restartUntil = 0;
+let updateSeq = 0;
 
 let mockPromise: Promise<boolean> | null = null;
 
@@ -596,7 +602,12 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
   if (m === 'GET' && path === '/api/auth/me') return { user: { username: state.username } } as T;
   if (m === 'GET' && path === '/api/overview') return mockOverview() as T;
   if (m === 'GET' && path === '/api/health') return { ok: true } as T;
-  if (m === 'GET' && path === '/api/version') return { version: { ...state.version } } as T;
+  if (m === 'GET' && path === '/api/version') {
+    if (Date.now() < restartUntil) {
+      throw new ApiError(0, 'network_error', 'failed to fetch');
+    }
+    return { version: { ...state.version } } as T;
+  }
 
   if (m === 'GET' && path === '/api/logs') {
     ensureMockLogs();
@@ -645,27 +656,83 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
     }
     const size = b.size && b.size > 0 ? b.size : 18_234_567;
     const version = 'v3.5.0';
-    // 让 mock 的版本状态与上传结果同步：服务端包写入本地可用版本并进入安装态，客户端包更新客户端版本
-    if (kind === 'server') {
-      state.version = { ...state.version, state: 'installing', latest_version: version, last_error: '' };
+    const seq = ++updateSeq;
+    restartUntil = 0;
+    const clientWarn = kind === 'client' && /unreachable|warn/i.test(fileName);
+    const willRollback = kind === 'server' && /rollback/i.test(fileName);
+    const willFail = kind === 'server' && /crash/i.test(fileName);
+    let uploadState: VersionState = 'idle';
+    let uploadStage: UpdateStage = '';
+    const later = (ms: number, fn: () => void) =>
       window.setTimeout(() => {
-        state.version = { ...state.version, state: 'updated', last_updated_at: now() };
-      }, 1500);
-    } else {
-      state.version = { ...state.version, latest_client_version: version };
+        if (seq === updateSeq) fn();
+      }, ms);
+
+    // 让 mock 的版本状态与上传结果同步，并模拟分阶段推进（校验 → 安装 → 重启/下发）
+    if (kind === 'server') {
+      uploadState = 'installing';
+      uploadStage = 'validating';
+      state.version = { ...state.version, state: 'installing', stage: 'validating', latest_version: version, last_error: '' };
+      later(1200, () => {
+        state.version = { ...state.version, stage: 'installing' };
+      });
+      later(2400, () => {
+        restartUntil = Date.now() + 2400;
+        state.version = { ...state.version, stage: 'restarting' };
+      });
+      later(4800, () => {
+        restartUntil = 0;
+        if (willRollback) {
+          state.version = {
+            ...state.version,
+            state: 'rolled_back',
+            stage: '',
+            last_error: 'new version failed to start: health check timeout',
+          };
+        } else if (willFail) {
+          state.version = {
+            ...state.version,
+            state: 'failed',
+            stage: '',
+            last_error: 'install failed: permission denied writing binary',
+          };
+        } else {
+          state.version = {
+            ...state.version,
+            state: 'updated',
+            stage: '',
+            current_version: version,
+            last_updated_at: now(),
+            last_error: '',
+          };
+        }
+      });
+    } else if (!clientWarn) {
+      uploadState = 'installing';
+      uploadStage = 'validating';
+      state.version = { ...state.version, state: 'installing', stage: 'validating' };
+      later(800, () => {
+        state.version = { ...state.version, stage: 'pushing' };
+      });
+      later(2400, () => {
+        state.version = { ...state.version, state: 'idle', stage: '', latest_client_version: version };
+      });
     }
+
     return {
       upload: {
         kind,
+        state: uploadState,
+        stage: uploadStage,
         version,
         target: 'linux-x86_64',
         sha256: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
         size,
         filename: `pierce-${kind}-${version}-linux-x86_64.tar.gz`,
-        triggered: kind === 'server' || !/unreachable|warn/i.test(fileName),
+        triggered: kind === 'server' || !clientWarn,
         ...(kind === 'server'
           ? {}
-          : /unreachable|warn/i.test(fileName)
+          : clientWarn
             ? {
                 pushed: 3,
                 skipped: 2,

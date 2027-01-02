@@ -91,6 +91,10 @@
   .upload-result .meta { font-family: var(--mono); font-size: 11.5px; color: var(--text-dim); word-break: break-all; }
   .upload-result .raw { font-family: var(--mono); font-size: 11.5px; color: var(--text-faint); word-break: break-all; }
   .upload-result .err { color: var(--danger); }
+  .last-update { display: none; font-size: 12.5px; color: var(--text-dim); }
+  .last-update.show { display: block; }
+  .last-update.ok { color: var(--ok); }
+  .last-update.bad { color: var(--danger); }
 
   .actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding-top: 2px; }
   button { height: 38px; padding: 0 20px; border-radius: 9px; border: 1px solid transparent; font: inherit; font-weight: 600;
@@ -194,6 +198,7 @@
           </span>
           <span class="hint">只接受 tar.gz / tgz，≤ 256 MiB；包内清单必须是 client 包且平台匹配</span>
           <div id="upload_result" class="upload-result"></div>
+          <div id="last_update" class="last-update"></div>
         </div>
 
         <label class="field">
@@ -306,6 +311,68 @@ async function loadConfig() {
   }
 }
 
+function formatAgo(unixSec) {
+  if (!unixSec) return '';
+  const sec = Math.max(0, Math.floor(Date.now() / 1000 - unixSec));
+  if (sec < 60) return `${sec} 秒前`;
+  if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时前`;
+  return `${Math.floor(sec / 86400)} 天前`;
+}
+
+function updateStateLabel(u) {
+  switch (u.state) {
+    case 'updating':
+      return u.latest_version ? `正在更新（updating）→ ${u.latest_version}` : '正在更新（updating）';
+    case 'updated':
+      return u.latest_version ? `已更新至 ${u.latest_version}` : '已更新';
+    case 'failed':
+      return '更新失败';
+    case 'rolled_back':
+      return '已回滚';
+    default:
+      return '空闲';
+  }
+}
+
+function renderLastUpdate(u) {
+  const box = $('last_update');
+  const version = u.version || u.latest_version || u.current_version || '—';
+  const when = formatAgo(u.last_updated_at);
+  if ((u.state === 'updated' || u.state === 'failed' || u.state === 'rolled_back') && when) {
+    if (u.state === 'updated') {
+      box.className = 'last-update show ok';
+      box.textContent = `上次更新：成功 → ${version}（${when}）`;
+    } else {
+      box.className = 'last-update show bad';
+      box.textContent = `上次更新失败：${u.last_error || '未知原因'}（${when}）`;
+    }
+  } else {
+    box.className = 'last-update';
+    box.textContent = '';
+  }
+}
+
+let uploadTimer = null;
+function stopUploadStages() {
+  if (uploadTimer) { clearInterval(uploadTimer); uploadTimer = null; }
+}
+function beginUploadStages() {
+  const stages = ['上传中…', '校验中…', '安装中…'];
+  let i = 0;
+  const btn = $('upload');
+  btn.textContent = stages[0];
+  showUploadResult([['正在上传更新包…', 'main']]);
+  stopUploadStages();
+  uploadTimer = setInterval(() => {
+    if (i < stages.length - 1) {
+      i += 1;
+      btn.textContent = stages[i];
+      showUploadResult([[stages[i], 'main']]);
+    }
+  }, 700);
+}
+
 function uploadLine(text, cls) {
   const el = document.createElement('div');
   el.className = cls || 'main';
@@ -340,8 +407,8 @@ async function uploadUpdate() {
     return;
   }
   btn.disabled = true;
-  btn.textContent = '上传中…';
-  showUploadResult([['正在上传并校验更新包…', 'main']]);
+  beginUploadStages();
+  let restarting = false;
   try {
     const r = await fetch('/api/update/upload?name=' + encodeURIComponent(file.name), {
       method: 'POST',
@@ -351,6 +418,7 @@ async function uploadUpdate() {
     const raw = await r.text();
     let data = {};
     try { data = JSON.parse(raw); } catch (_) {}
+    stopUploadStages();
     if (!r.ok) {
       const err = data.error || {};
       showUploadResult([
@@ -360,21 +428,26 @@ async function uploadUpdate() {
       return;
     }
     const u = data.upload || {};
+    restarting = !!u.restarting;
     const kb = Math.max(1, Math.round((u.size || 0) / 1024));
     const sha = (u.sha256 || '').slice(0, 12);
+    if (restarting) btn.textContent = '正在重启…';
     showUploadResult([
-      [u.restarting ? '更新已安装，正在重启客户端…' : '更新已安装，但替换进程未确认启动', u.restarting ? 'main' : 'main err'],
+      [restarting ? '更新已安装，正在重启客户端…' : '更新已安装，但替换进程未确认启动', restarting ? 'main' : 'main err'],
       [`版本 ${u.version || '—'} · 平台 ${u.target || '—'} · ${kb} KiB`, 'meta'],
       [`SHA-256 ${sha}${sha ? '…' : ''}`, 'meta'],
     ]);
   } catch (e) {
+    stopUploadStages();
     showUploadResult([
       ['上传失败，请检查客户端是否在线', 'main err'],
       [String(e), 'raw'],
     ]);
   } finally {
-    btn.disabled = false;
-    btn.textContent = '上传并更新';
+    if (!restarting) {
+      btn.disabled = false;
+      btn.textContent = '上传并更新';
+    }
   }
 }
 
@@ -391,10 +464,8 @@ async function pollStatus() {
     const s = await r.json();
     const u = s.update || {};
     $('curVer').textContent = u.current_version || '—';
-    let line = u.state || 'idle';
-    if (u.latest_version && u.latest_version !== u.current_version) line += ' → ' + u.latest_version;
-    if (u.last_error) line += '（' + u.last_error + '）';
-    $('updState').textContent = line;
+    $('updState').textContent = updateStateLabel(u);
+    renderLastUpdate(u);
     const pill = $('pill');
     if (s.online) {
       pill.className = 'pill ok'; $('pillText').textContent = '已连接';

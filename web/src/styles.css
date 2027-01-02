@@ -4819,6 +4819,12 @@ table.data-table tbody tr:hover td:first-child {
   line-height: 1.5;
 }
 
+.upload-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .upload-steps {
   display: flex;
   flex-wrap: wrap;
@@ -4840,7 +4846,53 @@ table.data-table tbody tr:hover td:first-child {
 }
 
 .upload-step.is-done {
-  color: var(--text-dim);
+  border-color: rgba(52, 211, 153, 0.3);
+  color: #8bf0cd;
+}
+
+.upload-stage-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.upload-stage-text .spinner,
+.upload-restarting .spinner {
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+  border-width: 1.5px;
+}
+
+.upload-restarting {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  border-radius: var(--r-control);
+  background: var(--warn-soft);
+  color: #fde68a;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.upload-restarting .spinner {
+  margin-top: 2px;
+}
+
+.upload-restarting b {
+  font-weight: 600;
+}
+
+.upload-drop.is-disabled {
+  opacity: 0.6;
+  pointer-events: none;
 }
 
 .upload-error {
@@ -4947,6 +4999,32 @@ table.data-table tbody tr:hover td:first-child {
 
 .upload-result.is-warning .upload-result-head {
   color: #fcd34d;
+}
+
+.upload-result.is-error {
+  border-color: rgba(248, 113, 113, 0.38);
+  background: var(--danger-soft);
+}
+
+.upload-result.is-error .upload-result-head {
+  color: #fca5a5;
+}
+
+.upload-result-reason {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.upload-result.is-warning .upload-result-reason {
+  color: #fde68a;
+}
+
+.upload-result.is-error .upload-result-reason {
+  color: #fecaca;
 }
 
 .upload-warning {
