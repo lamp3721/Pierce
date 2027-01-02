@@ -164,6 +164,9 @@ domain 字段：
 - **保留端口**：`tunnel_listen`、`public_listen` 里的**所有**地址端口 + 控制台 `listen` 端口，自动推导；`kind=port` 不能占用——API 创建/修改直接 `400 port_reserved`。从列表里删掉某地址，它的端口立刻释放。若绕过 API 下发，`port_errors` 回报 `port_reserved: <port> 是入口地址或控制台端口（tunnel_listen/public_listen/listen 保留），port 模式不能占用`。
 - `upstream` 是客户端拨号目标，支持 `host:port`（如 `127.0.0.1:80`、`127.0.0.1:22`）或 `unix:/path`（客户端侧用 UnixStream 连接本地 Unix socket）。
 - `proto`（可选，默认 `tcp`）：`tcp` 走 TCP 1:1 端口映射；`udp` 走 UDP 中继。
+  - UDP 中继帧：写侧一律用 **`0x41 UDP_DATAGRAM_BIN`**，payload = `[u16 addr_len BE][addr "ip:port"][原始字节]`（server→client 的 `addr` 是公网 peer `src`，client→server 是回包目标 `dst`），不再走 base64/JSON 信封。
+  - 读侧兼容旧 `0x40 UDP_DATAGRAM`（`{src|dst, data(base64)}`）；旧客户端不发新帧也能被新端读取，新端写侧只用新帧。
+  - 客户端按公网 peer 各建一条 connected UDP socket，收发彻底解耦（不再 send 后等第一个回包）；peer socket 上限 4096，超限丢新 peer 并打日志计数；peer 会话仍随服务端 60 s idle 回收。
 - `apply` 热生效：新增/删除隧道或改 `bind_port` → 关旧监听、开新监听，**在途连接不断**。
 - 绑定失败（端口占用 / 无权限 <1024 / 非法端口）→ `apply` 仍返回 `ok:true`，但在 `port_errors` 里回报；该隧道统计 `online:false, error:"bind_failed: ..."`（见 §3）。
 - 统计：字节、并发连接数；`requests` 记 0。
