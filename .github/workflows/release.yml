@@ -176,9 +176,20 @@ jobs:
             exit 1
           fi
           echo "server_version=${SERVER_VERSION} client_version=${CLIENT_VERSION}"
+          # Rust target triple -> release manifest target id (contract §7.1).
+          manifest_target_for() {
+            case "$1" in
+              x86_64-unknown-linux-gnu)  echo "linux-x86_64" ;;
+              aarch64-unknown-linux-gnu) echo "linux-aarch64" ;;
+              x86_64-apple-darwin)       echo "darwin-x86_64" ;;
+              aarch64-apple-darwin)      echo "darwin-aarch64" ;;
+              *)                         echo "$1" ;;
+            esac
+          }
           mkdir -p out dist
           for d in artifacts/bin-*; do
             target="${d#artifacts/bin-}"
+            manifest_target="$(manifest_target_for "$target")"
             # 客户端包：先打出来，服务端包要把它放进 update/ 一起发布。
             cli="out/pierce-client-${CLIENT_VERSION}-${target}"
             mkdir -p "$cli"
@@ -186,6 +197,9 @@ jobs:
             cp README.md "$cli/"
             cp deploy/client.toml.example "$cli/client.toml.example"
             chmod 0755 "$cli/pierce-client" "$cli/pierce-client-init"
+            # In-package manifest (upload/install validation contract).
+            printf '{"package":"pierce","kind":"client","version":"%s","target":"%s","files":["pierce-client","pierce-client-init"]}\n' \
+              "${CLIENT_VERSION}" "${manifest_target}" > "$cli/manifest.json"
             tar -czf "dist/pierce-client-${CLIENT_VERSION}-${target}.tar.gz" -C out "$(basename "$cli")"
             # 服务端包：pierce-server-init + pierced + pierce-server + 控制台产物 + 服务端配置 + 当前 client_version 的客户端包。
             # update/ 里自带客户端包：解压后 ./pierced 默认 update_dir=./update 即可自托管，
@@ -200,6 +214,10 @@ jobs:
             # upload-artifact/download-artifact 不保留执行位（一律还原成 644），
             # 这里显式补 +x，否则用户解包后还要手动 chmod 才能运行。
             chmod 0755 "$srv/pierce-server-init" "$srv/pierced" "$srv/pierce-server"
+            # In-package manifest (upload/install validation contract). The
+            # embedded client package under update/ keeps its own manifest.
+            printf '{"package":"pierce","kind":"server","version":"%s","target":"%s","files":["pierce-server","pierced","pierce-server-init"]}\n' \
+              "${SERVER_VERSION}" "${manifest_target}" > "$srv/manifest.json"
             tar -czf "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" -C out "$(basename "$srv")"
             # 回归断言：解包后的二进制必须可执行，避免 artifact 再次剥掉权限时静默发布。
             assert_x() {
@@ -227,11 +245,26 @@ jobs:
               fi
               rm -rf "$tmp"
             }
+            assert_manifest_kind() {
+              local pkg="$1" name="$2" member="$3" want="$4"
+              local tmp; tmp="$(mktemp -d)"
+              tar -xzf "$pkg" -C "$tmp"
+              local got
+              got="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["kind"])' "$tmp/$member" 2>/dev/null || true)"
+              if [ "$got" != "$want" ]; then
+                echo "ERR: $name manifest kind=${got:-<missing>} want=$want ($member)" >&2
+                rm -rf "$tmp"
+                exit 1
+              fi
+              rm -rf "$tmp"
+            }
             assert_x "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierce-server-init"
             assert_x "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierced"
             assert_x "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/pierce-server"
             assert_x "dist/pierce-client-${CLIENT_VERSION}-${target}.tar.gz" "客户端包" "$(basename "$cli")/pierce-client"
             assert_x "dist/pierce-client-${CLIENT_VERSION}-${target}.tar.gz" "客户端包" "$(basename "$cli")/pierce-client-init"
+            assert_manifest_kind "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/manifest.json" "server"
+            assert_manifest_kind "dist/pierce-client-${CLIENT_VERSION}-${target}.tar.gz" "客户端包" "$(basename "$cli")/manifest.json" "client"
             # 服务端包必须自带当前 client_version 的客户端包（解压后 update/ 就是开箱即用的自托管源）。
             assert_file "dist/pierce-server-${SERVER_VERSION}-${target}.tar.gz" "服务端包" "$(basename "$srv")/update/pierce-client-${CLIENT_VERSION}-${target}.tar.gz"
           done
@@ -252,13 +285,7 @@ jobs:
             client_sha=$(sha256sum "dist/${client_pkg}" | awk '{print $1}')
             client_size=$(stat -c %s "dist/${client_pkg}")
             # Manifest target id 与 pierced / pierce-client 的解析规则一致（docs/contracts.md §7.1）
-            case "$target" in
-              x86_64-unknown-linux-gnu)  manifest_target="linux-x86_64" ;;
-              aarch64-unknown-linux-gnu) manifest_target="linux-aarch64" ;;
-              x86_64-apple-darwin)       manifest_target="darwin-x86_64" ;;
-              aarch64-apple-darwin)      manifest_target="darwin-aarch64" ;;
-              *)                         manifest_target="$target" ;;
-            esac
+            manifest_target="$(manifest_target_for "$target")"
             entry=$(printf '{"id":"%s","server":{"name":"%s","sha256":"%s","size":%s},"client":{"name":"%s","sha256":"%s","size":%s},"docker":{"server_image":"ghcr.io/%s/pierce-server","client_image":"ghcr.io/%s/pierce-client","tag":"%s"}}' \
               "$manifest_target" "$server_pkg" "$server_sha" "$server_size" "$client_pkg" "$client_sha" "$client_size" "$GITHUB_REPOSITORY_OWNER" "$GITHUB_REPOSITORY_OWNER" "$SERVER_VERSION")
             if [ -z "$TARGETS_JSON" ]; then

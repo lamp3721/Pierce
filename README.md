@@ -60,27 +60,18 @@ v3 只有两类隧道（`kind`），不再选「边缘模式」——边缘行�
 - 绑定是尽力而为：若 80/443 被其他服务占用，不会阻断其它配置，控制台概览会显示绑定失败原因（`server.entry[].error`）。
 - 入口端口（控制台 `listen` + `tunnel_listen` / `public_listen` 的全部地址）保留，端口映射申请会返回 `400 port_reserved`。
 
-### 自动更新（v1.4 / v1.5）
+### 更新（控制台上传包，不再从 GitHub 自动下载）
 
-- **双版本号**：服务端版本 = 发布 tag（`v*`，驱动 `pierce-server` 自更新）；客户端版本 = `go/internal/version.ClientVersion`（只有客户端代码变化才 bump，驱动客户端下发指令）。清单为 **schema 2**（`server_version` / `client_version`；解析端兼容 schema 1 仅 `version` 与 schema 1 双字段，便于回滚/读旧清单），两条升级路径各看自己的字段；`/api/version` 的 `current_version` 是服务端版本，`latest_client_version` 是当前可下发的客户端版本。
-- **服务端**：`pierce-server-init` 常驻启动器拉起 `pierced`（**生命绑定**：主体退出码 76 → 启动器立即重启；其它退出码含崩溃 → 启动器同码跟退，由 systemd/docker 重拉，启动器自身无崩溃计数/退避），`pierced` 定时检查更新，**优先用 `update_dir` 里的 `pierce-server-<版本>-<target>.tar.gz`（直接读磁盘，离线可用）**，没有才拉 release 的 `manifest.json`；有新版时先替换 `pierce-server`（sha256 校验、保留 `.bak`、重启失败自动回滚），再原子替换同目录的 `pierced`（备份 `pierced.bak-<旧版本>`）并退出码 76 交给 `pierce-server-init` 立即重启；启动器只在“因 76 重启”这条路径上轮询 `/api/health`，新控制面不健康会自动还原 `.bak` 并写 `rolled_back` 标记，健康则记 `updated` 并清理多余备份。目录只读（如只读挂载）时只更新 `pierce-server`，`note` 提示控制面需重建镜像/手动替换。远程下载支持 `Range` 断点续传 + 3 次重试。
-- **客户端**：服务端可经 `CONFIG.update` 主动下发客户端更新（客户端页「更新」/「全部更新」），客户端下载 → 校验 sha256 → 原子替换 → 重启存活判定 → 失败回滚，并用 `STATS.update` 回报状态；客户端自检定时兜底。
-  传输口径：**清单必须 `https://`**（`update_url` 是信任根）；**发布包可走 `http://` 或 `https://`**——自托管时 `<update_base_url>/update/<包名>` 常是 HTTP（控制台本身也多为 HTTP），客户端同样能下载。放宽 scheme 不降级完整性：下载后仍强制校验清单/指令里的 `sha256`，失败不替换。
-- 完整配置项（`update_*`）、接口、状态机与失败语义以 **`docs/contracts.md` §7** 为准（本文不重复）。
+更新只剩一个入口：在控制台「更新」页上传一个包。服务端校验包的种类/目标/版本，归一化后放进 `update_dir`，然后安装 server 包或把 client 包下发给客户端。发布流水线仍会生成 GitHub release 资产与 `manifest.json`，但那只供人工下载，产品不读取。
 
-#### 自托管更新包（不依赖 GitHub）
-
-release 的服务端包解压后 `update/` 里**已经带了当前 `client_version` 的客户端包**（`pierce-client-<client_version>-<target>.tar.gz`；服务端版本与客户端版本可以不同），直接 `./pierce-server-init` 就能把客户端更新从本机提供，控制台直接点「更新」即可，完全不碰 GitHub。也可以自己往 `update_dir`（默认 `./update`，相对配置目录）里补包，`pierced` 就自己对外提供清单与文件，境内客户端从本机拉：
-
-```bash
-cp pierce-client-v2.2.1-x86_64-unknown-linux-gnu.tar.gz update/   # 发布包已自带，可替换为新版本
-curl -s http://127.0.0.1:8080/update/manifest.json | head -c 300   # 实时生成，不落盘
-```
-
-- 下发客户端更新时**优先用本地包**（url = `<base>/update/<name>`，sha256/大小本地算），本地没有该 target 才回落 `update_url`；`update_url = ""` 即纯本地。
-- `update_base_url` 留空按请求 Host 推导；**客户端在别的机器时请把它设成客户端可达的公网地址**（如 `http://<公网IP或域名>:8080`）并放行该端口。若推导/配置出的是回环地址（`127.0.0.1` / `localhost` / `0.0.0.0` / `::1`），清单与客户端下发会直接返回 409 `update_base_unreachable`，而不是下发一个客户端永远连不上的地址。
-- **服务端也能离线自更新（含控制面）**：把新版服务端包原样放进 `update/`（例如 `cp pierce-server-v2.4.0-x86_64-unknown-linux-gnu.tar.gz update/`），`pierced` 会直接从磁盘读取并同时替换 `pierce-server` 与同目录的 `pierced`（`/api/version` 的 `check_url` 显示为 `local:<update_dir>`），全程不联网；`pierced` 换盘后以退出码 76 退出，常驻启动器 `pierce-server-init` 立即重启并做健康检查，失败自动回滚到 `pierced.bak-<旧版本>` 并把 `/api/version` 记为 `rolled_back` + `last_error`。
-- **启动链路与一次性迁移**：服务端进程链是 `pierce-server-init → pierced → pierce-server`；`pierced` 只能作为 `pierce-server-init` 的子进程运行。启动器是**生命绑定**的：只负责在 `pierced` 退出码 76（二进制已换好）时立即重启，其它任何退出码都原样跟退，崩溃重拉交给 systemd/docker（`deploy/pierce.service` 的 `Restart=on-failure`）。已有部署把启动命令从 `./pierced --config ...` 改成 `./pierce-server-init --config ...`（容器镜像 ENTRYPOINT 已是 `pierce-server-init`），只需迁移这一次；之后 `pierced` 与 `pierce-server` 都由启动器自动升级/重启/回滚。
+- **包内清单**：压缩包根目录（或唯一顶层目录）放 `manifest.json`：`{"package":"pierce","kind":"server|client","version":"v3.5.0","target":"linux-x86_64","files":[...]}`。`kind` 决定它能更新谁；`target` 必须与本机一致；版本必须比当前新。
+- **服务端包**：`pierce-server` + `pierced`（`pierce-server-init` 可选）。上传后 `InstallLocal` 从 `update_dir` 安装：替换 `pierce-server`、安装包内 `web/`（旧目录进 `.bak`）、原子替换 `pierced`，由 `pierce-server-init` 重启并做健康检查；失败自动回滚二进制与 `web_backup`。
+- **客户端包**：`pierce-client`（`pierce-client-init` 可选）。上传后对**当前在线**客户端批量下发一次（离线客户端可再用「客户端 → 更新」补发）。指令 URL 固定为 `<update_base_url>/update/<包名>`，没有 GitHub 回落；`timeout_sec` 基值 600s、按包大小每 MiB +1s、上限 3600s。
+- 支持 `.zip` / `.tar.gz` / `.tgz` / `.tar`，≤ 256 MiB；zip 会转成 `.tar.gz` 落盘。错误区分 `wrong_package_kind` / `wrong_target` / `version_not_newer` / `bad_package`。
+- `update_base_url` 留空按请求 Host 推导；**客户端在别的机器时请把它设成客户端可达的公网地址**（如 `http://<公网IP或域名>:8080`）并放行该端口。若推导/配置出回环地址（`127.0.0.1` / `localhost` / `0.0.0.0` / `::1`），客户端下发会返回 `update_base_unreachable`，而不是下发一个客户端永远连不上的地址。
+- **状态**：`/api/version` 返回 `state`（`idle|installing|updated|failed|rolled_back`）、`current_version`、`latest_version`（`update_dir` 里本 target 的最新 server 包）、`latest_client_version`、`last_updated_at`、`last_error`、`note`；不再有 `check_url` / `last_checked_at` / 手动检查接口。
+- **自托管下载**：`update_dir` 同时作为下载源，`GET /update/manifest.json` 实时扫描生成清单，`GET /update/<包名>` 提供文件；release 服务端包解压后的 `update/` 已自带客户端包，可完全离线。
+- **启动链路与一次性迁移**：服务端进程链是 `pierce-server-init → pierced → pierce-server`；启动器是**生命绑定**的：只在 `pierced` 退出码 76（二进制已换好）时立即重启，其它退出码原样跟退，崩溃重拉交给 systemd/docker（`deploy/pierce.service` 的 `Restart=on-failure`）。已有部署把启动命令从 `./pierced --config ...` 改成 `./pierce-server-init --config ...`（容器镜像 ENTRYPOINT 已是 `pierce-server-init`），只需迁移这一次；之后 `pierced`、`pierce-server` 与控制台 `web/` 都由启动器自动升级/重启/回滚。
 
 ### 日志页
 

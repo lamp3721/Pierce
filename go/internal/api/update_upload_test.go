@@ -1,0 +1,395 @@
+package api_test
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"pierce/pierced/internal/config"
+	"pierce/pierced/internal/pkgarchive"
+	"pierce/pierced/internal/store"
+	"pierce/pierced/internal/supervisor"
+	"pierce/pierced/internal/updater"
+)
+
+type pkgFile struct {
+	name string
+	data []byte
+	mode os.FileMode
+}
+
+func newUploadEnv(t *testing.T, mutate func(*config.Config), opts ...envOption) (*testEnv, string) {
+	t.Helper()
+	e := newTestEnvWith(t, mutate, opts...)
+	up := updater.New(updater.Options{
+		CurrentVersion: "v3.4.0",
+		ClientVersion:  "v3.4.0",
+		TargetID:       "linux-x86_64",
+		DataDir:        e.cfg.DataDir,
+		UpdateDir:      "",
+	})
+	e.apiSrv.SetUpdater(up)
+	return e, e.login("admin", "admin123")
+}
+
+func manifestJSON(t *testing.T, m pkgarchive.Manifest) []byte {
+	t.Helper()
+	b, err := pkgarchive.MarshalManifest(m)
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	return b
+}
+
+func buildTarGzPackage(t *testing.T, m pkgarchive.Manifest, files []pkgFile) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	write := func(name string, data []byte, mode os.FileMode) {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: int64(mode.Perm()), Size: int64(len(data)), ModTime: time.Unix(1700000000, 0)}); err != nil {
+			t.Fatalf("tar header %s: %v", name, err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatalf("tar write %s: %v", name, err)
+		}
+	}
+	write("manifest.json", manifestJSON(t, m), 0o644)
+	for _, f := range files {
+		write(f.name, f.data, f.mode)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar close: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func buildTarGzWithoutManifest(t *testing.T, files []pkgFile) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, f := range files {
+		if err := tw.WriteHeader(&tar.Header{Name: f.name, Mode: int64(f.mode.Perm()), Size: int64(len(f.data)), ModTime: time.Unix(1700000000, 0)}); err != nil {
+			t.Fatalf("tar header %s: %v", f.name, err)
+		}
+		if _, err := tw.Write(f.data); err != nil {
+			t.Fatalf("tar write %s: %v", f.name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar close: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func buildZipPackage(t *testing.T, m pkgarchive.Manifest, files []pkgFile) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	write := func(name string, data []byte, mode os.FileMode) {
+		hdr := &zip.FileHeader{Name: name, Method: zip.Deflate}
+		hdr.SetMode(mode)
+		hdr.Modified = time.Unix(1700000000, 0)
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatalf("zip header %s: %v", name, err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	write("manifest.json", manifestJSON(t, m), 0o644)
+	for _, f := range files {
+		write(f.name, f.data, f.mode)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func uploadPackage(t *testing.T, e *testEnv, token, kind, filename string, data []byte) (*http.Response, []byte) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if err := mw.WriteField("kind", kind); err != nil {
+		t.Fatalf("write kind: %v", err)
+	}
+	fw, err := mw.CreateFormFile("file", filename)
+	if err != nil {
+		t.Fatalf("create file field: %v", err)
+	}
+	if _, err := fw.Write(data); err != nil {
+		t.Fatalf("write file field: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, e.srv.URL+"/api/update/upload", &buf)
+	if err != nil {
+		t.Fatalf("new upload request: %v", err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	defer resp.Body.Close()
+	var out bytes.Buffer
+	if _, err := out.ReadFrom(resp.Body); err != nil {
+		t.Fatalf("read upload response: %v", err)
+	}
+	return resp, out.Bytes()
+}
+
+type uploadEnvelope struct {
+	Upload struct {
+		Kind      string `json:"kind"`
+		Version   string `json:"version"`
+		Target    string `json:"target"`
+		SHA256    string `json:"sha256"`
+		Size      int64  `json:"size"`
+		Filename  string `json:"filename"`
+		Triggered bool   `json:"triggered"`
+		Note      string `json:"note"`
+		Warning   string `json:"warning"`
+		Pushed    *int   `json:"pushed"`
+		Skipped   *int   `json:"skipped"`
+	} `json:"upload"`
+}
+
+func decodeUpload(t *testing.T, body []byte) uploadEnvelope {
+	t.Helper()
+	var env uploadEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("decode upload response %s: %v", body, err)
+	}
+	return env
+}
+
+func serverPkgFiles() []pkgFile {
+	return []pkgFile{
+		{"pierce-server", []byte("server"), 0o755},
+		{"pierced", []byte("self"), 0o755},
+	}
+}
+
+func clientPkgFiles() []pkgFile {
+	return []pkgFile{{"pierce-client", []byte("client"), 0o755}}
+}
+
+func TestUpdateUploadServerPackageStoresAndTriggers(t *testing.T) {
+	e, token := newUploadEnv(t, nil)
+	data := buildTarGzPackage(t, pkgarchive.Manifest{
+		Package: "pierce", Kind: pkgarchive.KindServer, Version: "v3.5.0",
+		Target: "linux-x86_64", Files: []string{"pierce-server", "pierced"},
+	}, serverPkgFiles())
+
+	resp, body := uploadPackage(t, e, token, "server", "server.tar.gz", data)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("upload status %d body %s", resp.StatusCode, body)
+	}
+	env := decodeUpload(t, body).Upload
+	if env.Kind != "server" || env.Version != "v3.5.0" || env.Target != "linux-x86_64" ||
+		!env.Triggered || env.Filename != "pierce-server-v3.5.0-linux-x86_64.tar.gz" {
+		t.Fatalf("upload response = %+v", env)
+	}
+	if env.Note == "" {
+		t.Fatalf("auto update_dir fallback must be explained in note: %+v", env)
+	}
+	if env.SHA256 == "" || env.Size <= 0 {
+		t.Fatalf("digest/size missing: %+v", env)
+	}
+
+	dir := filepath.Join(e.cfg.DataDir, "update")
+	stored := filepath.Join(dir, env.Filename)
+	info, err := os.Stat(stored)
+	if err != nil {
+		t.Fatalf("stored package missing: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("stored package mode = %o, want 600", info.Mode().Perm())
+	}
+	pkg, err := pkgarchive.Open(stored)
+	if err != nil {
+		t.Fatalf("open stored package: %v", err)
+	}
+	if pkg.Manifest.Kind != pkgarchive.KindServer || pkg.Manifest.Version != "v3.5.0" {
+		t.Fatalf("stored manifest = %+v", pkg.Manifest)
+	}
+	if got, ok, err := e.st.GetSetting(store.SettingUpdateDir); err != nil || !ok || got != dir {
+		t.Fatalf("persisted update_dir = %q ok=%v err=%v, want %q", got, ok, err, dir)
+	}
+}
+
+func TestUpdateUploadRejectsWrongKindAndTarget(t *testing.T) {
+	e, token := newUploadEnv(t, nil)
+
+	// A client package cannot update the server.
+	clientPkg := buildTarGzPackage(t, pkgarchive.Manifest{
+		Package: "pierce", Kind: pkgarchive.KindClient, Version: "v3.5.0",
+		Target: "linux-x86_64", Files: []string{"pierce-client"},
+	}, clientPkgFiles())
+	resp, body := uploadPackage(t, e, token, "server", "client.tar.gz", clientPkg)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "wrong_package_kind") ||
+		!strings.Contains(string(body), "client package cannot update the server") {
+		t.Fatalf("client-as-server = %d %s", resp.StatusCode, body)
+	}
+
+	// A server package cannot update a client.
+	serverPkg := buildTarGzPackage(t, pkgarchive.Manifest{
+		Package: "pierce", Kind: pkgarchive.KindServer, Version: "v3.5.0",
+		Target: "linux-x86_64", Files: []string{"pierce-server", "pierced"},
+	}, serverPkgFiles())
+	resp, body = uploadPackage(t, e, token, "client", "server.tar.gz", serverPkg)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "wrong_package_kind") ||
+		!strings.Contains(string(body), "server package cannot update a client") {
+		t.Fatalf("server-as-client = %d %s", resp.StatusCode, body)
+	}
+
+	// Server package for another target.
+	wrongTarget := buildTarGzPackage(t, pkgarchive.Manifest{
+		Package: "pierce", Kind: pkgarchive.KindServer, Version: "v3.5.0",
+		Target: "linux-aarch64", Files: []string{"pierce-server", "pierced"},
+	}, serverPkgFiles())
+	resp, body = uploadPackage(t, e, token, "server", "arm.tar.gz", wrongTarget)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "wrong_target") {
+		t.Fatalf("wrong target = %d %s", resp.StatusCode, body)
+	}
+
+	// Client packages must match this server's target too.
+	wrongClientTarget := buildTarGzPackage(t, pkgarchive.Manifest{
+		Package: "pierce", Kind: pkgarchive.KindClient, Version: "v3.5.0",
+		Target: "linux-aarch64", Files: []string{"pierce-client"},
+	}, clientPkgFiles())
+	resp, body = uploadPackage(t, e, token, "client", "arm-client.tar.gz", wrongClientTarget)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "wrong_target") {
+		t.Fatalf("client wrong target = %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestUpdateUploadRejectsOldVersionAndBadPackage(t *testing.T) {
+	e, token := newUploadEnv(t, nil)
+
+	// Use the running version as the package version so the "not newer" check
+	// stays stable when the compiled-in version changes.
+	resp, verBody := e.do(http.MethodGet, "/api/version", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/version: status %d body %s", resp.StatusCode, verBody)
+	}
+	var verEnv struct {
+		Version struct {
+			CurrentVersion string `json:"current_version"`
+		} `json:"version"`
+	}
+	if err := json.Unmarshal(verBody, &verEnv); err != nil {
+		t.Fatalf("decode version: %v body %s", err, verBody)
+	}
+	current := verEnv.Version.CurrentVersion
+	if current == "" {
+		t.Fatalf("current_version is empty: %s", verBody)
+	}
+	old := buildTarGzPackage(t, pkgarchive.Manifest{
+		Package: "pierce", Kind: pkgarchive.KindServer, Version: current,
+		Target: "linux-x86_64", Files: []string{"pierce-server", "pierced"},
+	}, serverPkgFiles())
+	resp, body := uploadPackage(t, e, token, "server", "old.tar.gz", old)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "version_not_newer") {
+		t.Fatalf("old version = %d %s", resp.StatusCode, body)
+	}
+
+	noManifest := buildTarGzWithoutManifest(t, serverPkgFiles())
+	resp, body = uploadPackage(t, e, token, "server", "nomani.tar.gz", noManifest)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "bad_package") ||
+		!strings.Contains(string(body), "manifest.json") {
+		t.Fatalf("missing manifest = %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestUpdateUploadClientZipPushesWithLocalSource(t *testing.T) {
+	sup := &fakeSupervisor{state: supervisor.State{
+		Stats: supervisor.StatsSnapshot{Clients: map[string]supervisor.ClientStats{
+			"c1": {Online: true},
+		}},
+	}}
+	e, token := newUploadEnv(t, func(c *config.Config) {
+		c.UpdateBaseURL = "http://203.0.113.10:8080"
+	}, withSupervisor(sup))
+	if err := e.st.CreateClient(store.Client{ID: "c1", Name: "c1", Token: "tok", CreatedAt: 1}); err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+
+	zipData := buildZipPackage(t, pkgarchive.Manifest{
+		Package: "pierce", Kind: pkgarchive.KindClient, Version: "v3.5.0",
+		Target: "linux-x86_64", Files: []string{"pierce-client"},
+	}, clientPkgFiles())
+	resp, body := uploadPackage(t, e, token, "client", "client.zip", zipData)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("client upload status %d body %s", resp.StatusCode, body)
+	}
+	env := decodeUpload(t, body).Upload
+	if !env.Triggered || env.Pushed == nil || *env.Pushed != 1 || env.Skipped == nil || *env.Skipped != 0 {
+		t.Fatalf("client upload push result = %+v", env)
+	}
+	if env.Filename != "pierce-client-v3.5.0-linux-x86_64.tar.gz" {
+		t.Fatalf("filename = %q", env.Filename)
+	}
+	stored := filepath.Join(e.cfg.DataDir, "update", env.Filename)
+	pkg, err := pkgarchive.Open(stored)
+	if err != nil {
+		t.Fatalf("converted zip package: %v", err)
+	}
+	if pkg.Manifest.Kind != pkgarchive.KindClient {
+		t.Fatalf("converted manifest = %+v", pkg.Manifest)
+	}
+	st, ok := e.updates.Status("c1")
+	if !ok || st.State != supervisor.ClientUpdateRequested || st.TargetVersion != "v3.5.0" {
+		t.Fatalf("client directive = %+v ok=%v", st, ok)
+	}
+}
+
+func TestUpdateUploadClientUnreachableBaseIsWarning(t *testing.T) {
+	e, token := newUploadEnv(t, nil)
+	if err := e.st.CreateClient(store.Client{ID: "c1", Name: "c1", Token: "tok", CreatedAt: 1}); err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	data := buildTarGzPackage(t, pkgarchive.Manifest{
+		Package: "pierce", Kind: pkgarchive.KindClient, Version: "v3.5.0",
+		Target: "linux-x86_64", Files: []string{"pierce-client"},
+	}, clientPkgFiles())
+	resp, body := uploadPackage(t, e, token, "client", "client.tar.gz", data)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("client upload status %d body %s", resp.StatusCode, body)
+	}
+	env := decodeUpload(t, body).Upload
+	if env.Triggered {
+		t.Fatalf("loopback update_base_url must not be reported as triggered: %+v", env)
+	}
+	if !strings.Contains(env.Warning, "update_base_url") {
+		t.Fatalf("warning = %q, want update_base_url hint", env.Warning)
+	}
+	if env.Pushed == nil || *env.Pushed != 0 || env.Skipped == nil || *env.Skipped != 1 {
+		t.Fatalf("pushed/skipped = %+v", env)
+	}
+	// The package is still stored for a later retry.
+	if _, err := os.Stat(filepath.Join(e.cfg.DataDir, "update", env.Filename)); err != nil {
+		t.Fatalf("package not stored on warning: %v", err)
+	}
+}

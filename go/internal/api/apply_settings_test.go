@@ -205,19 +205,15 @@ func TestSettingsUpdateSourceFields(t *testing.T) {
 	}
 
 	before := readSettings()
-	for _, key := range []string{"update_dir", "update_base_url", "update_url"} {
+	for _, key := range []string{"update_dir", "update_base_url", "update_keep_backups"} {
 		if _, ok := before[key]; !ok {
 			t.Fatalf("settings missing %q: %v", key, before)
 		}
-	}
-	if before["update_url"] != config.DefaultUpdateURL {
-		t.Fatalf("update_url default = %v", before["update_url"])
 	}
 
 	resp, body := e.do(http.MethodPut, "/api/settings", map[string]any{
 		"update_dir":      "selfhosted",
 		"update_base_url": "https://pierce.example.com/",
-		"update_url":      "https://example.com/manifest.json",
 	}, token)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("put settings: status %d body %s", resp.StatusCode, body)
@@ -231,13 +227,8 @@ func TestSettingsUpdateSourceFields(t *testing.T) {
 	if got["update_base_url"] != "https://pierce.example.com" {
 		t.Fatalf("update_base_url = %v (trailing slash must be trimmed)", got["update_base_url"])
 	}
-	if got["update_url"] != "https://example.com/manifest.json" {
-		t.Fatalf("update_url = %v", got["update_url"])
-	}
-
 	// Invalid values are rejected and leave the stored settings untouched.
 	for _, bad := range []map[string]any{
-		{"update_url": "http://example.com/manifest.json"},
 		{"update_base_url": "ftp://example.com"},
 	} {
 		resp, body = e.do(http.MethodPut, "/api/settings", bad, token)
@@ -245,7 +236,7 @@ func TestSettingsUpdateSourceFields(t *testing.T) {
 			t.Fatalf("put %v: status %d body %s, want 400", bad, resp.StatusCode, body)
 		}
 	}
-	if after := readSettings(); after["update_url"] != "https://example.com/manifest.json" || after["update_dir"] != wantDir {
+	if after := readSettings(); after["update_dir"] != wantDir {
 		t.Fatalf("rejected patch changed settings: %v", after)
 	}
 

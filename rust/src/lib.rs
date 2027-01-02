@@ -36,7 +36,7 @@ pub const SERVER_VERSION: &str = match option_env!("PIERCE_SERVER_VERSION") {
 /// Client release version: `PIERCE_CLIENT_VERSION` → legacy `PIERCE_VERSION`
 /// → workspace crate version. Reported to the control plane
 /// (`StatsSnapshot.clients.*.version`), shown in the local WebUI, and compared
-/// against the manifest's `client_version` by the self-update loop.
+/// against a server-pushed update version before it is installed.
 pub const CLIENT_VERSION: &str = match option_env!("PIERCE_CLIENT_VERSION") {
     Some(v) => v,
     None => match option_env!("PIERCE_VERSION") {

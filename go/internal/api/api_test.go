@@ -869,14 +869,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 		PublicListen: []string{"0.0.0.0:80", "0.0.0.0:443"},
 		PoolTarget:   32, PoolLow: 8, PoolMax: 128,
 		HTTPIdlePerTunnel: 32, PortRange: "", HeartbeatSec: 15,
-		// update_url falls back to the TOML default; the self-hosted pair is
-		// empty in the test env.
-		UpdateURL:             config.DefaultUpdateURL,
-		UpdateIntervalSec:     3600,
-		UpdateTimeoutSec:      300,
-		UpdateStallTimeoutSec: 60,
-		UpdateKeepBackups:     1,
-		UpdateCheckInsecure:   false,
+		UpdateKeepBackups: 1,
 	}
 	if !reflect.DeepEqual(envelope.Settings, want) {
 		t.Fatalf("GET settings = %+v, want %+v", envelope.Settings, want)
@@ -884,15 +877,11 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 
 	// PUT a subset: unspecified fields stay unchanged.
 	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
-		"pool_target":              64,
-		"pool_low":                 16,
-		"port_range":               "10000-20000",
-		"heartbeat_sec":            20,
-		"update_interval_sec":      120,
-		"update_timeout_sec":       90,
-		"update_stall_timeout_sec": 30,
-		"update_keep_backups":      3,
-		"update_check_insecure":    true,
+		"pool_target":         64,
+		"pool_low":            16,
+		"port_range":          "10000-20000",
+		"heartbeat_sec":       20,
+		"update_keep_backups": 3,
 	}, token)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT settings: status %d body %s", resp.StatusCode, body)
@@ -904,9 +893,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 		envelope.Settings.PortRange != "10000-20000" || envelope.Settings.HeartbeatSec != 20 {
 		t.Fatalf("PUT response not updated: %+v", envelope.Settings)
 	}
-	if envelope.Settings.UpdateIntervalSec != 120 || envelope.Settings.UpdateTimeoutSec != 90 ||
-		envelope.Settings.UpdateStallTimeoutSec != 30 || envelope.Settings.UpdateKeepBackups != 3 ||
-		!envelope.Settings.UpdateCheckInsecure {
+	if envelope.Settings.UpdateKeepBackups != 3 {
 		t.Fatalf("PUT response update policy not updated: %+v", envelope.Settings)
 	}
 	if !reflect.DeepEqual(envelope.Settings.TunnelListen, []string{"0.0.0.0:5000"}) ||
@@ -928,9 +915,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 		envelope.Settings.PortRange != "10000-20000" || envelope.Settings.HeartbeatSec != 20 {
 		t.Fatalf("GET settings after PUT = %+v", envelope.Settings)
 	}
-	if envelope.Settings.UpdateIntervalSec != 120 || envelope.Settings.UpdateTimeoutSec != 90 ||
-		envelope.Settings.UpdateStallTimeoutSec != 30 || envelope.Settings.UpdateKeepBackups != 3 ||
-		!envelope.Settings.UpdateCheckInsecure {
+	if envelope.Settings.UpdateKeepBackups != 3 {
 		t.Fatalf("GET settings update policy after PUT = %+v", envelope.Settings)
 	}
 	if v, ok, err := e.st.GetSetting("pool_target"); err != nil || !ok || v != "64" {
@@ -1000,12 +985,6 @@ func TestSettingsValidationRejected(t *testing.T) {
 		{"heartbeat_sec": -1},
 		{"port_range": "bad"},
 		{"pool_target": 200}, // greater than default pool_max=128
-		{"update_interval_sec": 59},
-		{"update_interval_sec": 86401},
-		{"update_timeout_sec": 0},
-		{"update_timeout_sec": 3601},
-		{"update_stall_timeout_sec": 0},
-		{"update_stall_timeout_sec": 601},
 		{"update_keep_backups": -1},
 		{"update_keep_backups": 11},
 	}
@@ -1137,10 +1116,15 @@ func TestVersionEndpoint(t *testing.T) {
 	}
 	for _, key := range []string{
 		`"version"`, `"state"`, `"current_version"`, `"latest_version"`, `"latest_client_version"`,
-		`"last_checked_at"`, `"last_updated_at"`, `"last_error"`, `"note"`, `"check_url"`,
+		`"last_updated_at"`, `"last_error"`, `"note"`,
 	} {
 		if !strings.Contains(string(body), key) {
 			t.Fatalf("version response missing %s: %s", key, body)
+		}
+	}
+	for _, gone := range []string{`"last_checked_at"`, `"check_url"`, `"checking"`} {
+		if strings.Contains(string(body), gone) {
+			t.Fatalf("version response must not contain %s: %s", gone, body)
 		}
 	}
 	var env struct {
@@ -1154,7 +1138,6 @@ func TestVersionEndpoint(t *testing.T) {
 	}
 
 	up := updater.New(updater.Options{
-		URL:            "",
 		CurrentVersion: "v9.0.0",
 		BinaryPath:     filepath.Join(t.TempDir(), "pierce-server"),
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -1167,59 +1150,11 @@ func TestVersionEndpoint(t *testing.T) {
 	if err := json.Unmarshal(body, &env); err != nil {
 		t.Fatalf("decode version: %v", err)
 	}
-	if env.Version.CurrentVersion != "v9.0.0" || env.Version.CheckURL != "" ||
-		!strings.Contains(env.Version.Note, "disabled") {
-		t.Fatalf("unexpected disabled updater status: %+v", env.Version)
+	if env.Version.CurrentVersion != "v9.0.0" || env.Version.State != updater.StateIdle {
+		t.Fatalf("unexpected updater status: %+v", env.Version)
 	}
-	// The client version channel is always present, empty when unknown.
-	if env.Version.LatestClientVersion != "" {
-		t.Fatalf("latest_client_version = %q, want empty without an update source", env.Version.LatestClientVersion)
-	}
-	// Disabled updater -> POST /api/version/check 409 update_disabled.
-	resp, body = e.do(http.MethodPost, "/api/version/check", nil, token)
-	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), `"update_disabled"`) {
-		t.Fatalf("POST version/check disabled: status %d body %s", resp.StatusCode, body)
-	}
-
-	// No updater attached at all -> 409 too.
-	e.apiSrv.SetUpdater(nil)
-	resp, body = e.do(http.MethodPost, "/api/version/check", nil, token)
-	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), `"update_disabled"`) {
-		t.Fatalf("POST version/check nil updater: status %d body %s", resp.StatusCode, body)
-	}
-
-	// Enabled updater (not started): first trigger 202 accepted=true, second 202 accepted=false.
-	up2 := updater.New(updater.Options{
-		URL:            "https://example.com/manifest.json",
-		CurrentVersion: "v9.0.0",
-		BinaryPath:     filepath.Join(t.TempDir(), "pierce-server"),
-		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	e.apiSrv.SetUpdater(up2)
-	resp, body = e.do(http.MethodPost, "/api/version/check", nil, token)
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("POST version/check: status %d body %s", resp.StatusCode, body)
-	}
-	var checkResp struct {
-		Version  updater.Status `json:"version"`
-		Accepted bool           `json:"accepted"`
-	}
-	if err := json.Unmarshal(body, &checkResp); err != nil {
-		t.Fatalf("decode version/check: %v", err)
-	}
-	if !checkResp.Accepted || checkResp.Version.CurrentVersion != "v9.0.0" ||
-		checkResp.Version.CheckURL != "https://example.com/manifest.json" {
-		t.Fatalf("unexpected version/check response: %+v", checkResp)
-	}
-	resp, body = e.do(http.MethodPost, "/api/version/check", nil, token)
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("second POST version/check: status %d body %s", resp.StatusCode, body)
-	}
-	if err := json.Unmarshal(body, &checkResp); err != nil {
-		t.Fatalf("decode second version/check: %v", err)
-	}
-	if checkResp.Accepted {
-		t.Fatalf("second POST version/check should be coalesced (accepted=false): %s", body)
+	if env.Version.LatestVersion != "" || env.Version.LatestClientVersion != "" {
+		t.Fatalf("latest versions = %q/%q, want empty without packages", env.Version.LatestVersion, env.Version.LatestClientVersion)
 	}
 }
 
@@ -1407,7 +1342,9 @@ func makeSelfSignedCert(t *testing.T, domain string) (certPEM, keyPEM string) {
 }
 
 func TestClientUpdateEndpoints(t *testing.T) {
-	e := newTestEnv(t)
+	e := newTestEnvWith(t, func(c *config.Config) {
+		c.UpdateBaseURL = "http://203.0.113.10:8080"
+	})
 	token := e.login("admin", "admin123")
 
 	createClient := func(name string) string {
@@ -1439,11 +1376,11 @@ func TestClientUpdateEndpoints(t *testing.T) {
 		t.Fatalf("bulk update without updater: status %d body %s", resp.StatusCode, body)
 	}
 
-	// Empty update_url -> 409 update_disabled.
+	// No update_dir -> 409 update_disabled.
 	disabled := updater.New(updater.Options{
-		URL: "", CurrentVersion: "v1.0.0",
-		BinaryPath: filepath.Join(t.TempDir(), "pierce-server"),
-		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		CurrentVersion: "v1.0.0",
+		BinaryPath:     filepath.Join(t.TempDir(), "pierce-server"),
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	e.apiSrv.SetUpdater(disabled)
 	resp, body = e.do(http.MethodPost, "/api/clients/"+a+"/update", nil, token)
@@ -1451,45 +1388,27 @@ func TestClientUpdateEndpoints(t *testing.T) {
 		t.Fatalf("single update disabled: status %d body %s", resp.StatusCode, body)
 	}
 
-	// Manifest fetch failure -> 502 manifest_failed with reason.
-	bad := updater.New(updater.Options{
-		URL: "https://127.0.0.1:1/manifest.json", Timeout: time.Second,
-		Insecure: true, CurrentVersion: "v1.0.0",
-		BinaryPath: filepath.Join(t.TempDir(), "pierce-server"),
-		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	e.apiSrv.SetUpdater(bad)
-	resp, body = e.do(http.MethodPost, "/api/clients/"+a+"/update", nil, token)
-	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), `"manifest_failed"`) ||
-		!strings.Contains(string(body), `"message"`) {
-		t.Fatalf("single update manifest failure: status %d body %s", resp.StatusCode, body)
-	}
-
-	// Fake manifest served over TLS (insecure skip verify as configured).
+	// A local client package is the only source for the directive.
 	assetName := "pierce-client-v1.5.0-linux-x86_64.tar.gz"
-	sha := strings.Repeat("c", 64)
-	manifest := map[string]any{
-		"schema": 1, "version": "v1.5.0", "url_base": "https://example.com/download/v1.5.0",
-		"targets": []map[string]any{{
-			"id": updater.CurrentTargetID(),
-			"client": map[string]any{
-				"name": assetName, "sha256": sha, "size": 1234,
-			},
-		}},
+	updateDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(updateDir, assetName), []byte("pkg"), 0o644); err != nil {
+		t.Fatalf("write local client package: %v", err)
 	}
-	manifestSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/manifest.json" {
-			http.NotFound(w, r)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(manifest)
-	}))
-	defer manifestSrv.Close()
+	index, err := updater.ScanLocal(updateDir)
+	if err != nil {
+		t.Fatalf("scan update dir: %v", err)
+	}
+	asset, ok := index.Client("linux-x86_64")
+	if !ok {
+		t.Fatal("local client package not indexed")
+	}
+	sha, size := asset.SHA256, asset.Size
 	up := updater.New(updater.Options{
-		URL: manifestSrv.URL + "/manifest.json", Timeout: 5 * time.Second,
-		Insecure: true, CurrentVersion: "v1.0.0", TargetID: updater.CurrentTargetID(),
-		BinaryPath: filepath.Join(t.TempDir(), "pierce-server"),
-		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		UpdateDir:      updateDir,
+		CurrentVersion: "v1.0.0",
+		TargetID:       "linux-x86_64",
+		BinaryPath:     filepath.Join(t.TempDir(), "pierce-server"),
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	e.apiSrv.SetUpdater(up)
 
@@ -1563,8 +1482,8 @@ func TestClientUpdateEndpoints(t *testing.T) {
 		t.Fatalf("apply config missing merged update directive")
 	}
 	got := sc.Clients[0].Update
-	if got.Version != "v1.5.0" || got.URL != "https://example.com/download/v1.5.0/"+assetName ||
-		got.SHA256 != sha || got.Size != 1234 || got.TimeoutSec != 5 {
+	if got.Version != "v1.5.0" || got.URL != "http://203.0.113.10:8080/update/"+assetName ||
+		got.SHA256 != sha || got.Size != size || got.TimeoutSec != updater.ClientDirectiveTimeout(size) {
 		t.Fatalf("merged directive = %+v", got)
 	}
 	if sc.Clients[1].Update != nil {

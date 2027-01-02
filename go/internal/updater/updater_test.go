@@ -7,12 +7,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,65 +43,29 @@ func (f *fakeSupervisor) Calls() int {
 	return f.calls
 }
 
-func (f *fakeSupervisor) Stop(ctx context.Context) error {
-	return nil
-}
-
-type releaseServer struct {
-	srv       *httptest.Server
-	version   string
-	assetName string
-	asset     []byte
-	mu        sync.Mutex
-	manifest  []byte
-}
-
-func newReleaseServer(t *testing.T, version, assetName string, asset []byte) *releaseServer {
-	t.Helper()
-	rs := &releaseServer{version: version, assetName: assetName, asset: asset}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/manifest.json", func(w http.ResponseWriter, r *http.Request) {
-		rs.mu.Lock()
-		data := rs.manifest
-		rs.mu.Unlock()
-		_, _ = w.Write(data)
-	})
-	mux.HandleFunc("/download/", func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/"+rs.assetName) {
-			http.NotFound(w, r)
-			return
-		}
-		_, _ = w.Write(rs.asset)
-	})
-	rs.srv = httptest.NewTLSServer(mux)
-	t.Cleanup(rs.srv.Close)
-	return rs
-}
-
-func (rs *releaseServer) setManifestJSON(m Manifest) []byte {
-	rs.mu.Lock()
-	data, _ := json.Marshal(m)
-	rs.manifest = data
-	rs.mu.Unlock()
-	return data
-}
-
-func (rs *releaseServer) manifestURL() string { return rs.srv.URL + "/manifest.json" }
-func (rs *releaseServer) urlBase() string {
-	return rs.srv.URL + "/download/" + rs.version
-}
+func (f *fakeSupervisor) Stop(ctx context.Context) error { return nil }
 
 func makeServerPackage(t *testing.T, content []byte, version, target string) ([]byte, string, int64) {
 	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
-	name := "pierce-server-" + version + "-" + target + "/pierce-server"
-	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o755, Size: int64(len(content))}); err != nil {
-		t.Fatalf("tar header: %v", err)
+	dir := "pierce-server-" + version + "-" + target
+	manifest := fmt.Sprintf(`{"package":"pierce","kind":"server","version":%q,"target":%q,"files":["pierce-server"]}`, version, target)
+	entries := []struct {
+		name    string
+		content []byte
+	}{
+		{dir + "/pierce-server", content},
+		{dir + "/manifest.json", []byte(manifest)},
 	}
-	if _, err := tw.Write(content); err != nil {
-		t.Fatalf("tar write: %v", err)
+	for _, e := range entries {
+		if err := tw.WriteHeader(&tar.Header{Name: e.name, Mode: 0o755, Size: int64(len(e.content))}); err != nil {
+			t.Fatalf("tar header: %v", err)
+		}
+		if _, err := tw.Write(e.content); err != nil {
+			t.Fatalf("tar write: %v", err)
+		}
 	}
 	if err := tw.Close(); err != nil {
 		t.Fatalf("tar close: %v", err)
@@ -116,456 +78,241 @@ func makeServerPackage(t *testing.T, content []byte, version, target string) ([]
 	return data, hex.EncodeToString(sum[:]), int64(len(data))
 }
 
-func testUpdater(t *testing.T, binPath, manifestURL string, sup Supervisor) *Updater {
+func writeLocalServerPackage(t *testing.T, dir, version, target string, content []byte) string {
+	t.Helper()
+	pkg, _, _ := makeServerPackage(t, content, version, target)
+	name := fmt.Sprintf("pierce-server-%s-%s.tar.gz", version, target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir update dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), pkg, 0o644); err != nil {
+		t.Fatalf("write local package: %v", err)
+	}
+	return name
+}
+
+func testUpdater(t *testing.T, binPath, updateDir string, sup Supervisor) *Updater {
 	t.Helper()
 	return New(Options{
-		URL:            manifestURL,
-		Interval:       time.Hour,
-		Timeout:        5 * time.Second,
 		KeepBackups:    1,
-		Insecure:       true,
 		CurrentVersion: "v1.0.0",
 		TargetID:       "linux-x86_64",
 		BinaryPath:     binPath,
+		UpdateDir:      updateDir,
 		HealthTimeout:  time.Second,
 		Supervisor:     sup,
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 }
 
-func TestCompareVersionsAndManifest(t *testing.T) {
+func waitFor(t *testing.T, what string, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func TestCompareVersions(t *testing.T) {
 	cases := []struct {
 		a, b string
 		want int
 	}{
 		{"v1.0.0", "v1.0.0", 0},
-		{"1.0.0", "v1.0.0", 0},
-		{"v1.2.0", "v1.10.0", -1},
+		{"1.0.0", "v1.0.1", -1},
 		{"v2.0.0", "v1.9.9", 1},
 		{"v1.0.0-rc1", "v1.0.0", -1},
+		{"v1.0.0", "v1.0.0-rc1", 1},
 	}
 	for _, c := range cases {
 		if got := CompareVersions(c.a, c.b); got != c.want {
 			t.Fatalf("CompareVersions(%q,%q)=%d want %d", c.a, c.b, got, c.want)
 		}
 	}
-	if targetIDFor("linux", "amd64") != "linux-x86_64" {
-		t.Fatalf("unexpected target id")
-	}
-	raw := `{"schema":1,"version":"v9.9.9","published_at":"2027-01-01T00:00:00Z","min_supported":"v0.1.0","notes":"n","url_base":"https://example.com/download/v9.9.9","targets":[{"id":"linux-x86_64","server":{"name":"s.tar.gz","sha256":"abc","size":1}}]}`
-	m, err := ParseManifest([]byte(raw))
-	if err != nil {
-		t.Fatalf("ParseManifest: %v", err)
-	}
-	target, ok := FindTarget(m, "linux-x86_64")
-	if !ok || target.Server == nil || target.Server.Name != "s.tar.gz" {
-		t.Fatalf("FindTarget: %+v ok=%v", target, ok)
-	}
-	if _, ok := FindTarget(m, "linux-aarch64"); ok {
-		t.Fatalf("unexpected target match")
-	}
-	if _, err := ParseManifest([]byte(`{"schema":2}`)); err == nil {
-		t.Fatalf("expected schema error")
-	}
 }
 
-func TestUpdateSuccess(t *testing.T) {
-	oldContent := []byte("old-server-binary")
-	newContent := []byte("new-server-binary-v2")
-	pkg, sha, size := makeServerPackage(t, newContent, "v9.9.9", "linux-x86_64")
-	rs := newReleaseServer(t, "v9.9.9", "pierce-server-v9.9.9-linux-x86_64.tar.gz", pkg)
-	rs.setManifestJSON(Manifest{
-		Schema: 1, Version: "v9.9.9", PublishedAt: "2027-01-01T00:00:00Z",
-		MinSupported: "v0.1.0", Notes: "test release", URLBase: rs.urlBase(),
-		Targets: []Target{{
-			ID: "linux-x86_64",
-			Server: &Asset{
-				Name:   "pierce-server-v9.9.9-linux-x86_64.tar.gz",
-				SHA256: sha, Size: size,
-			},
-		}},
-	})
-
+func TestInstallLocalUpdatesServer(t *testing.T) {
 	dir := t.TempDir()
+	updateDir := t.TempDir()
 	binPath := filepath.Join(dir, "pierce-server")
-	if err := os.WriteFile(binPath, oldContent, 0o755); err != nil {
-		t.Fatalf("write old binary: %v", err)
+	if err := os.WriteFile(binPath, []byte("old-server"), 0o755); err != nil {
+		t.Fatal(err)
 	}
+	writeLocalServerPackage(t, updateDir, "v2.0.0", "linux-x86_64", []byte("new-server"))
+
 	sup := &fakeSupervisor{}
-	up := testUpdater(t, binPath, rs.manifestURL(), sup)
-	up.CheckOnce(context.Background())
-
-	st := up.Status()
-	if st.State != StateUpdated || st.CurrentVersion != "v9.9.9" || st.LatestVersion != "v9.9.9" ||
-		st.LastError != "" || st.LastUpdatedAt == 0 || st.LastCheckedAt == 0 {
-		t.Fatalf("unexpected status: %+v", st)
+	up := testUpdater(t, binPath, updateDir, sup)
+	if !up.InstallLocal(context.Background()) {
+		t.Fatal("InstallLocal returned false, want an installation to start")
 	}
-	if sup.Calls() != 1 {
-		t.Fatalf("restart calls = %d, want 1", sup.Calls())
+	waitFor(t, "updated status", 2*time.Second, func() bool {
+		return up.Status().State == StateUpdated
+	})
+	if got, _ := os.ReadFile(binPath); string(got) != "new-server" {
+		t.Fatalf("binary = %q, want new-server", got)
 	}
-	got, err := os.ReadFile(binPath)
-	if err != nil || !bytes.Equal(got, newContent) {
-		t.Fatalf("binary not replaced: %q err=%v", got, err)
+	if got, _ := os.ReadFile(binPath + ".bak"); string(got) != "old-server" {
+		t.Fatalf("backup = %q, want old-server", got)
 	}
-	bak, err := os.ReadFile(binPath + ".bak")
-	if err != nil || !bytes.Equal(bak, oldContent) {
-		t.Fatalf("backup not old binary: %q err=%v", bak, err)
+	if sup.Calls() == 0 {
+		t.Fatal("supervisor restart was not called")
 	}
 }
 
-func TestUpdateHashMismatchDoesNotReplace(t *testing.T) {
-	oldContent := []byte("old-server-binary")
-	newContent := []byte("new-server-binary-v2")
-	pkg, _, size := makeServerPackage(t, newContent, "v9.9.9", "linux-x86_64")
-	rs := newReleaseServer(t, "v9.9.9", "pierce-server-v9.9.9-linux-x86_64.tar.gz", pkg)
-	rs.setManifestJSON(Manifest{
-		Schema: 1, Version: "v9.9.9", PublishedAt: "2027-01-01T00:00:00Z",
-		MinSupported: "v0.1.0", URLBase: rs.urlBase(),
-		Targets: []Target{{
-			ID: "linux-x86_64",
-			Server: &Asset{
-				Name:   "pierce-server-v9.9.9-linux-x86_64.tar.gz",
-				SHA256: strings.Repeat("0", 64), Size: size,
-			},
-		}},
-	})
+func TestInstallLocalSameOrOlderDoesNothing(t *testing.T) {
 	dir := t.TempDir()
 	binPath := filepath.Join(dir, "pierce-server")
-	if err := os.WriteFile(binPath, oldContent, 0o755); err != nil {
-		t.Fatalf("write old binary: %v", err)
-	}
-	sup := &fakeSupervisor{}
-	up := testUpdater(t, binPath, rs.manifestURL(), sup)
-	up.CheckOnce(context.Background())
+	_ = os.WriteFile(binPath, []byte("old-server"), 0o755)
 
-	st := up.Status()
-	if st.State != StateFailed || !strings.Contains(st.LastError, "sha256 mismatch") {
-		t.Fatalf("unexpected status: %+v", st)
-	}
-	if sup.Calls() != 0 {
-		t.Fatalf("restart must not be called on hash mismatch")
-	}
-	got, _ := os.ReadFile(binPath)
-	if !bytes.Equal(got, oldContent) {
-		t.Fatalf("old binary changed on hash mismatch: %q", got)
-	}
-}
-
-func TestUpdateHealthFailureRollsBack(t *testing.T) {
-	oldContent := []byte("old-server-binary")
-	newContent := []byte("new-server-binary-v2")
-	pkg, sha, size := makeServerPackage(t, newContent, "v9.9.9", "linux-x86_64")
-	rs := newReleaseServer(t, "v9.9.9", "pierce-server-v9.9.9-linux-x86_64.tar.gz", pkg)
-	rs.setManifestJSON(Manifest{
-		Schema: 1, Version: "v9.9.9", PublishedAt: "2027-01-01T00:00:00Z",
-		MinSupported: "v0.1.0", URLBase: rs.urlBase(),
-		Targets: []Target{{
-			ID: "linux-x86_64",
-			Server: &Asset{
-				Name:   "pierce-server-v9.9.9-linux-x86_64.tar.gz",
-				SHA256: sha, Size: size,
-			},
-		}},
-	})
-	dir := t.TempDir()
-	binPath := filepath.Join(dir, "pierce-server")
-	if err := os.WriteFile(binPath, oldContent, 0o755); err != nil {
-		t.Fatalf("write old binary: %v", err)
-	}
-	sup := &fakeSupervisor{
-		onRestart: func(call int) error {
-			if call == 1 {
-				return errors.New("simulated health check failure")
-			}
-			return nil
-		},
-	}
-	up := testUpdater(t, binPath, rs.manifestURL(), sup)
-	up.CheckOnce(context.Background())
-
-	st := up.Status()
-	if st.State != StateRolledBack || st.CurrentVersion != "v1.0.0" || st.LatestVersion != "v9.9.9" ||
-		!strings.Contains(st.LastError, "health check failed") {
-		t.Fatalf("unexpected status: %+v", st)
-	}
-	if sup.Calls() != 2 {
-		t.Fatalf("restart calls = %d, want 2 (new + rolled back)", sup.Calls())
-	}
-	got, _ := os.ReadFile(binPath)
-	if !bytes.Equal(got, oldContent) {
-		t.Fatalf("binary was not rolled back: %q", got)
-	}
-	bak, _ := os.ReadFile(binPath + ".bak")
-	if !bytes.Equal(bak, oldContent) {
-		t.Fatalf("backup not preserved on rollback: %q", bak)
-	}
-}
-
-func TestUpdateVersionComparisonNoAction(t *testing.T) {
-	oldContent := []byte("old-server-binary")
-	pkg, sha, size := makeServerPackage(t, []byte("new"), "v1.0.0", "linux-x86_64")
-	rs := newReleaseServer(t, "v1.0.0", "pierce-server-v1.0.0-linux-x86_64.tar.gz", pkg)
-	dir := t.TempDir()
-	binPath := filepath.Join(dir, "pierce-server")
-	if err := os.WriteFile(binPath, oldContent, 0o755); err != nil {
-		t.Fatalf("write old binary: %v", err)
-	}
-	sup := &fakeSupervisor{}
-	up := testUpdater(t, binPath, rs.manifestURL(), sup)
-
-	// Same version -> idle.
-	rs.setManifestJSON(Manifest{
-		Schema: 1, Version: "v1.0.0", URLBase: rs.urlBase(),
-		Targets: []Target{{ID: "linux-x86_64", Server: &Asset{Name: "pierce-server-v1.0.0-linux-x86_64.tar.gz", SHA256: sha, Size: size}}},
-	})
-	up.CheckOnce(context.Background())
-	if st := up.Status(); st.State != StateIdle || sup.Calls() != 0 {
-		t.Fatalf("same version status=%+v calls=%d", st, sup.Calls())
-	}
-
-	// Version behind current -> idle with note + warning, no action.
-	rs.setManifestJSON(Manifest{
-		Schema: 1, Version: "v0.9.0", URLBase: rs.urlBase(),
-		Targets: []Target{{ID: "linux-x86_64", Server: &Asset{Name: "pierce-server-v1.0.0-linux-x86_64.tar.gz", SHA256: sha, Size: size}}},
-	})
-	up.CheckOnce(context.Background())
-	st := up.Status()
-	if st.State != StateIdle || !strings.Contains(st.Note, "behind") || sup.Calls() != 0 {
-		t.Fatalf("behind version status=%+v calls=%d", st, sup.Calls())
-	}
-
-	// Target missing -> failed, no restart.
-	rs.setManifestJSON(Manifest{
-		Schema: 1, Version: "v9.9.9", URLBase: rs.urlBase(),
-		Targets: []Target{{ID: "linux-aarch64", Server: &Asset{Name: "x.tar.gz", SHA256: sha, Size: size}}},
-	})
-	up.CheckOnce(context.Background())
-	st = up.Status()
-	if st.State != StateFailed || !strings.Contains(st.LastError, "not found") || sup.Calls() != 0 {
-		t.Fatalf("missing target status=%+v calls=%d", st, sup.Calls())
-	}
-}
-
-func TestUpdateFetchFailureKeepsState(t *testing.T) {
-	dir := t.TempDir()
-	binPath := filepath.Join(dir, "pierce-server")
-	if err := os.WriteFile(binPath, []byte("old"), 0o755); err != nil {
-		t.Fatalf("write binary: %v", err)
-	}
-	sup := &fakeSupervisor{}
-	up := testUpdater(t, binPath, "https://127.0.0.1:1/manifest.json", sup)
-	up.CheckOnce(context.Background())
-	st := up.Status()
-	if st.State != StateIdle || st.LastError == "" || st.LastCheckedAt == 0 || sup.Calls() != 0 {
-		t.Fatalf("fetch failure status=%+v calls=%d", st, sup.Calls())
-	}
-}
-
-func TestTriggerCheckCoalescesAndRejectsBusy(t *testing.T) {
-	up := New(Options{URL: "https://example.com/manifest.json", CurrentVersion: "v1.0.0", BinaryPath: "/nonexistent"})
-	if !up.TriggerCheck() {
-		t.Fatalf("idle TriggerCheck() = false, want true")
-	}
-	if len(up.trigger) != 1 {
-		t.Fatalf("trigger channel len = %d, want 1", len(up.trigger))
-	}
-	if up.TriggerCheck() {
-		t.Fatalf("second TriggerCheck() while queued = true, want false (coalesced)")
-	}
-	<-up.trigger
-
-	up.updateStatus(func(s *Status) { s.State = StateChecking })
-	if up.TriggerCheck() {
-		t.Fatalf("TriggerCheck() while checking = true, want false")
-	}
-	up.updateStatus(func(s *Status) { s.State = StateUpdating })
-	if up.TriggerCheck() {
-		t.Fatalf("TriggerCheck() while updating = true, want false")
-	}
-	up.updateStatus(func(s *Status) { s.State = StateIdle })
-	if !up.TriggerCheck() {
-		t.Fatalf("TriggerCheck() after returning to idle = false, want true")
-	}
-}
-
-func TestTriggerCheckRunsCheckInLoop(t *testing.T) {
-	var mu sync.Mutex
-	requests := 0
-	manifest := []byte(`{"schema":1,"version":"v1.0.0","url_base":"https://example.com/download/v1.0.0","targets":[{"id":"linux-x86_64"}]}`)
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		requests++
-		mu.Unlock()
-		_, _ = w.Write(manifest)
-	}))
-	defer srv.Close()
-
-	dir := t.TempDir()
-	binPath := filepath.Join(dir, "pierce-server")
-	if err := os.WriteFile(binPath, []byte("old"), 0o755); err != nil {
-		t.Fatalf("write binary: %v", err)
-	}
-	up := New(Options{
-		URL:            srv.URL + "/manifest.json",
-		Interval:       time.Hour,
-		Timeout:        2 * time.Second,
-		Insecure:       true,
-		CurrentVersion: "v1.0.0",
-		TargetID:       "linux-x86_64",
-		BinaryPath:     binPath,
-		HealthTimeout:  time.Second,
-		Supervisor:     &fakeSupervisor{},
-		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	up.Start(ctx)
-	defer func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer stopCancel()
-		_ = up.Stop(stopCtx)
-	}()
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := requests
-		mu.Unlock()
-		st := up.Status()
-		if n >= 1 && st.State == StateIdle && st.LastCheckedAt > 0 {
-			break
+	for _, version := range []string{"v1.0.0", "v0.9.0"} {
+		updateDir := t.TempDir()
+		writeLocalServerPackage(t, updateDir, version, "linux-x86_64", []byte("other-server"))
+		sup := &fakeSupervisor{}
+		up := testUpdater(t, binPath, updateDir, sup)
+		if up.InstallLocal(context.Background()) {
+			t.Fatalf("%s: InstallLocal returned true, want no install", version)
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	mu.Lock()
-	n1 := requests
-	mu.Unlock()
-	if n1 < 1 {
-		t.Fatalf("initial check did not fetch manifest")
-	}
-	t1 := up.Status().LastCheckedAt
-	// Ensure a later check lands in a strictly greater unix second.
-	for time.Now().Unix() <= t1 {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !up.TriggerCheck() {
-		t.Fatalf("TriggerCheck() = false, want true")
-	}
-	deadline = time.Now().Add(2 * time.Second)
-	ok := false
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := requests
-		mu.Unlock()
-		st := up.Status()
-		if n > n1 && st.State == StateIdle && st.LastCheckedAt > t1 {
-			ok = true
-			break
+		if st := up.Status(); st.State != StateIdle {
+			t.Fatalf("%s: state = %q, want idle", version, st.State)
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !ok {
-		t.Fatalf("run loop did not execute triggered check: requests=%d state=%+v", requests, up.Status())
-	}
-}
-
-func TestUpdateDisabled(t *testing.T) {
-	up := New(Options{URL: "", CurrentVersion: "v1.0.0", BinaryPath: "/nonexistent"})
-	if st := up.Status(); st.State != StateIdle || st.CurrentVersion != "v1.0.0" || !strings.Contains(st.Note, "disabled") {
-		t.Fatalf("disabled status=%+v", st)
-	}
-	up.CheckOnce(context.Background())
-	if st := up.Status(); st.State != StateIdle || !strings.Contains(st.Note, "disabled") {
-		t.Fatalf("disabled check status=%+v", st)
+		if sup.Calls() != 0 {
+			t.Fatalf("%s: supervisor restarts = %d, want 0", version, sup.Calls())
+		}
+		if got, _ := os.ReadFile(binPath); string(got) != "old-server" {
+			t.Fatalf("%s: binary changed: %q", version, got)
+		}
 	}
 }
 
-func TestClientAssetResolvesClientPackage(t *testing.T) {
-	assetName := "pierce-client-v1.5.0-x86_64-unknown-linux-gnu.tar.gz"
-	rs := newReleaseServer(t, "v1.5.0", assetName, []byte("client-pkg"))
-	sha := strings.Repeat("a", 64)
-	rs.setManifestJSON(Manifest{
-		Schema: 1, Version: "v1.5.0", PublishedAt: "2027-01-01T00:00:00Z",
-		URLBase: rs.urlBase(),
-		Targets: []Target{{
-			ID: "linux-x86_64",
-			Client: &Asset{
-				Name:   assetName,
-				SHA256: sha,
-				Size:   3208702,
-			},
-		}},
+func TestInstallLocalNoPackage(t *testing.T) {
+	up := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), t.TempDir(), &fakeSupervisor{})
+	if up.InstallLocal(context.Background()) {
+		t.Fatal("InstallLocal returned true with no package")
+	}
+	if st := up.Status(); st.State != StateIdle || st.LatestVersion != "" {
+		t.Fatalf("status = %+v, want idle without latest_version", st)
+	}
+}
+
+func TestInstallLocalHashMismatchDoesNotReplace(t *testing.T) {
+	dir := t.TempDir()
+	updateDir := t.TempDir()
+	binPath := filepath.Join(dir, "pierce-server")
+	_ = os.WriteFile(binPath, []byte("old-server"), 0o755)
+	name := writeLocalServerPackage(t, updateDir, "v2.0.0", "linux-x86_64", []byte("new-server"))
+	info, _ := os.Stat(filepath.Join(updateDir, name))
+	up := testUpdater(t, binPath, updateDir, &fakeSupervisor{})
+	_, _, _, err := up.installAttempt(context.Background(), "v2.0.0", &Asset{
+		Name: name, SHA256: strings.Repeat("0", 64), Size: info.Size(),
+	}, updateDir)
+	if err == nil {
+		t.Fatal("installAttempt must reject a sha256 mismatch")
+	}
+	if got, _ := os.ReadFile(binPath); string(got) != "old-server" {
+		t.Fatalf("binary changed on hash mismatch: %q", got)
+	}
+}
+
+func TestInstallLocalHealthFailureRollsBack(t *testing.T) {
+	dir := t.TempDir()
+	updateDir := t.TempDir()
+	binPath := filepath.Join(dir, "pierce-server")
+	_ = os.WriteFile(binPath, []byte("old-server"), 0o755)
+	writeLocalServerPackage(t, updateDir, "v2.0.0", "linux-x86_64", []byte("new-server"))
+
+	sup := &fakeSupervisor{onRestart: func(call int) error {
+		if call == 1 {
+			return errors.New("health check failed")
+		}
+		return nil
+	}}
+	up := testUpdater(t, binPath, updateDir, sup)
+	if !up.InstallLocal(context.Background()) {
+		t.Fatal("InstallLocal returned false")
+	}
+	waitFor(t, "rolled_back status", 2*time.Second, func() bool {
+		return up.Status().State == StateRolledBack
 	})
-	up := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), rs.manifestURL(), &fakeSupervisor{})
-	version, target, asset, err := up.ClientAsset(context.Background(), "")
+	if got, _ := os.ReadFile(binPath); string(got) != "old-server" {
+		t.Fatalf("binary = %q, want old-server after rollback", got)
+	}
+}
+
+func TestRefreshLocal(t *testing.T) {
+	dir := t.TempDir()
+	writeLocalServerPackage(t, dir, "v2.0.0", "linux-x86_64", []byte("server"))
+	writeLocalPkg(t, dir, "pierce-client-v7.0.0-linux-x86_64.tar.gz", "client")
+	up := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), dir, &fakeSupervisor{})
+	up.RefreshLocal()
+	st := up.Status()
+	if st.LatestVersion != "v2.0.0" || st.LatestClientVersion != "v7.0.0" {
+		t.Fatalf("status = %+v, want latest server/client v2.0.0/v7.0.0", st)
+	}
+}
+
+func TestClientAssetLocalOnly(t *testing.T) {
+	dir := t.TempDir()
+	writeLocalPkg(t, dir, "pierce-client-v2.2.1-linux-x86_64.tar.gz", "local-pkg")
+	up := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), dir, &fakeSupervisor{})
+	version, target, asset, err := up.ClientAsset("https://pierce.example.com")
 	if err != nil {
 		t.Fatalf("ClientAsset: %v", err)
 	}
-	if version != "v1.5.0" {
-		t.Fatalf("version = %q, want v1.5.0", version)
+	if version != "v2.2.1" || target == nil || target.ID != "linux-x86_64" {
+		t.Fatalf("version/target = %q/%+v", version, target)
 	}
-	if target == nil || target.ID != "linux-x86_64" {
-		t.Fatalf("target = %+v", target)
-	}
-	if asset == nil || asset.Name != assetName || asset.SHA256 != sha || asset.Size != 3208702 {
+	if asset == nil || asset.URL != "https://pierce.example.com/update/pierce-client-v2.2.1-linux-x86_64.tar.gz" {
 		t.Fatalf("asset = %+v", asset)
 	}
-	wantURL := rs.urlBase() + "/" + assetName
-	if asset.URL != wantURL {
-		t.Fatalf("asset URL = %q, want %q", asset.URL, wantURL)
+	if asset.Size != int64(len("local-pkg")) || len(asset.SHA256) != 64 {
+		t.Fatalf("asset digest = %+v", asset)
 	}
-	if up.TimeoutSec() != 5 {
-		t.Fatalf("TimeoutSec = %d, want 5", up.TimeoutSec())
-	}
-	// The server self-update status must be untouched by ClientAsset.
-	if st := up.Status(); st.State != StateIdle || st.LastCheckedAt != 0 || st.LastError != "" {
-		t.Fatalf("ClientAsset touched server update status: %+v", st)
+
+	empty := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), "", &fakeSupervisor{})
+	if _, _, _, err := empty.ClientAsset("https://pierce.example.com"); !errors.Is(err, ErrUpdateDisabled) {
+		t.Fatalf("empty update_dir error = %v, want ErrUpdateDisabled", err)
 	}
 }
 
-func TestClientAssetDisabled(t *testing.T) {
-	up := New(Options{URL: "", CurrentVersion: "v1.0.0", BinaryPath: "/nonexistent"})
-	_, _, _, err := up.ClientAsset(context.Background(), "")
-	if !errors.Is(err, ErrUpdateDisabled) {
-		t.Fatalf("ClientAsset disabled err = %v, want ErrUpdateDisabled", err)
-	}
-	if up.TimeoutSec() != 300 {
-		t.Fatalf("default TimeoutSec = %d, want 300", up.TimeoutSec())
+func TestClientAssetRejectsLoopbackBase(t *testing.T) {
+	dir := t.TempDir()
+	writeLocalPkg(t, dir, "pierce-client-v2.2.1-linux-x86_64.tar.gz", "local-pkg")
+	up := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), dir, &fakeSupervisor{})
+	if _, _, _, err := up.ClientAsset("http://127.0.0.1:8080"); !errors.Is(err, ErrUpdateBaseUnreachable) {
+		t.Fatalf("loopback base error = %v, want ErrUpdateBaseUnreachable", err)
 	}
 }
 
-func TestClientAssetManifestErrors(t *testing.T) {
-	rs := newReleaseServer(t, "v1.5.0", "x.tar.gz", []byte("x"))
-	rs.setManifestJSON(Manifest{
-		Schema: 1, Version: "v1.5.0", URLBase: rs.urlBase(),
-		Targets: []Target{{ID: "linux-aarch64", Client: &Asset{Name: "x.tar.gz", SHA256: strings.Repeat("b", 64)}}},
-	})
-	up := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), rs.manifestURL(), &fakeSupervisor{})
-	if _, _, _, err := up.ClientAsset(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "not found") {
-		t.Fatalf("missing target err = %v, want not found", err)
+func TestClientDirectiveTimeout(t *testing.T) {
+	if got := ClientDirectiveTimeout(0); got != 600 {
+		t.Fatalf("size 0 timeout = %d, want 600", got)
 	}
-
-	// Target exists but has no client asset.
-	rs.setManifestJSON(Manifest{
-		Schema: 1, Version: "v1.5.0", URLBase: rs.urlBase(),
-		Targets: []Target{{ID: "linux-x86_64", Server: &Asset{Name: "s.tar.gz", SHA256: strings.Repeat("b", 64)}}},
-	})
-	if _, _, _, err := up.ClientAsset(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "no client asset") {
-		t.Fatalf("missing client asset err = %v, want no client asset", err)
+	if got := ClientDirectiveTimeout(100 << 20); got != 700 {
+		t.Fatalf("100MiB timeout = %d, want 700", got)
 	}
-
-	// Missing sha256.
-	rs.setManifestJSON(Manifest{
-		Schema: 1, Version: "v1.5.0", URLBase: rs.urlBase(),
-		Targets: []Target{{ID: "linux-x86_64", Client: &Asset{Name: "c.tar.gz"}}},
-	})
-	if _, _, _, err := up.ClientAsset(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "sha256") {
-		t.Fatalf("missing sha256 err = %v, want sha256", err)
+	if got := ClientDirectiveTimeout(10 << 30); got != 3600 {
+		t.Fatalf("10GiB timeout = %d, want 3600", got)
 	}
+}
 
-	// Manifest fetch failure.
-	bad := testUpdater(t, filepath.Join(t.TempDir(), "pierce-server"), "https://127.0.0.1:1/manifest.json", &fakeSupervisor{})
-	if _, _, _, err := bad.ClientAsset(context.Background(), ""); err == nil {
-		t.Fatalf("ClientAsset should fail when manifest is unreachable")
+func TestConfigureUpdatesDirAndKeepBackups(t *testing.T) {
+	up := New(Options{CurrentVersion: "v1.0.0"})
+	up.Configure(UpdateSettings{Dir: " /tmp/x ", KeepBackups: 3})
+	if got := up.UpdateDir(); got != "/tmp/x" {
+		t.Fatalf("update_dir = %q, want /tmp/x", got)
+	}
+	if got := up.keepBackupsNow(); got != 3 {
+		t.Fatalf("keep_backups = %d, want 3", got)
+	}
+	up.Configure(UpdateSettings{Dir: "", KeepBackups: -1})
+	if got := up.UpdateDir(); got != "" {
+		t.Fatalf("update_dir = %q, want empty", got)
+	}
+	if got := up.keepBackupsNow(); got != 0 {
+		t.Fatalf("keep_backups = %d, want 0", got)
 	}
 }

@@ -240,7 +240,6 @@ func TestUpdateBaseLoopbackRejected(t *testing.T) {
 		// update_base_url stays empty: derived from the request Host (127.0.0.1).
 	})
 	up := updater.New(updater.Options{
-		URL:       "",
 		UpdateDir: updateDir,
 		TargetID:  updater.CurrentTargetID(),
 		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -357,10 +356,9 @@ func TestClientUpdateDirectiveUsesLocalPackage(t *testing.T) {
 		t.Fatalf("decode client: %v", err)
 	}
 
-	// The local package wins even with an empty update_url: the directive must
-	// point back at this server's /update/<name> and never hit the network.
+	// The local package is the only source: the directive must point back at
+	// this server's /update/<name> and never hit the network.
 	up := updater.New(updater.Options{
-		URL:       "",
 		UpdateDir: updateDir,
 		TargetID:  updater.CurrentTargetID(),
 		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -395,7 +393,7 @@ func TestClientUpdateDirectiveUsesLocalPackage(t *testing.T) {
 		t.Fatalf("directive = %+v", d)
 	}
 
-	// With no local package for the target and no update_url, it is disabled.
+	// With no updater attached, the directive is disabled.
 	e.apiSrv.SetUpdater(nil)
 	resp, body = e.do(http.MethodPost, "/api/clients/"+created.Client.ID+"/update", nil, token)
 	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "update_disabled") {

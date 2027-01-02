@@ -15,6 +15,8 @@ interface ModalProps {
   closeOnBackdrop?: boolean;
   panelClassName?: string;
   backdropClassName?: string;
+  /** 关闭后仍保留内容实例（隐藏），用于让内部状态在重新打开时延续 */
+  keepMounted?: boolean;
 }
 
 export function Modal({
@@ -28,6 +30,7 @@ export function Modal({
   closeOnBackdrop = true,
   panelClassName,
   backdropClassName,
+  keepMounted = false,
 }: ModalProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   useOverlay(open, onClose);
@@ -47,11 +50,13 @@ export function Modal({
     };
   }, [open]);
 
-  if (!open) return null;
+  if (!open && !keepMounted) return null;
 
   return createPortal(
     <div
       className={`modal-backdrop${backdropClassName ? ` ${backdropClassName}` : ''}`}
+      style={!open ? { display: 'none' } : undefined}
+      aria-hidden={!open}
       onMouseDown={(e) => {
         if (closeOnBackdrop && e.target === e.currentTarget) onClose();
       }}

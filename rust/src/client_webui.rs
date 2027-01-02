@@ -122,22 +122,8 @@ struct ConfigInput {
     tls: bool,
     #[serde(default)]
     ca_file: Option<String>,
-    #[serde(default)]
-    update_url: String,
-    #[serde(default = "default_update_interval_sec")]
-    update_interval_sec: u64,
-    #[serde(default = "default_update_timeout_sec")]
-    update_timeout_sec: u64,
     #[serde(default = "default_update_keep_backups")]
     update_keep_backups: usize,
-}
-
-fn default_update_interval_sec() -> u64 {
-    3600
-}
-
-fn default_update_timeout_sec() -> u64 {
-    300
 }
 
 fn default_update_keep_backups() -> usize {
@@ -190,15 +176,14 @@ impl Webui {
                 live.state = st.state;
                 live.latest_version = st.latest_version;
                 live.last_error = st.last_error;
-                live.skipped_version = st.skipped_version;
                 live.last_updated_at = st.last_updated_at;
             }
         }
         tracing::debug!(path = %path.display(), "update marker resolved at startup");
     }
 
-    /// Start the client supervisor, the self-update loop and the worker that
-    /// installs releases the server pushes over `CONFIG`.
+    /// Start the client supervisor and the worker that installs releases the
+    /// server pushes over `CONFIG`.
     pub fn start(self: &Arc<Self>) {
         // Runs inside the runtime: a pending marker spawns a watcher task.
         self.resolve_update_marker();
@@ -206,9 +191,6 @@ impl Webui {
         tokio::spawn(async move { me.supervise().await });
 
         let runner = self.update_runner();
-        let r = runner.clone();
-        let q = self.update_queue.clone();
-        tokio::spawn(async move { client_update::run_update_loop(r, q).await });
 
         let rx = self
             .directive_rx
@@ -312,7 +294,7 @@ impl Webui {
                 _ = self.shutdown.cancelled() => {
                     cancel.cancel();
                     let _ = run.await;
-                    tracing::info!("client stopped for self-update");
+                    tracing::info!("client stopped for update");
                     return;
                 }
             }
@@ -334,7 +316,7 @@ impl Webui {
             let (stream, _) = tokio::select! {
                 r = listener.accept() => r?,
                 _ = self.shutdown.cancelled() => {
-                    tracing::info!("client webui stopping for self-update");
+                    tracing::info!("client webui stopping for update");
                     return Ok(());
                 }
             };
@@ -505,9 +487,6 @@ fn config_json_for(cfg: Option<&ClientFileConfig>, config_path: &Path) -> serde_
         "pool": cfg.and_then(|c| c.pool),
         "pool_max": cfg.and_then(|c| c.pool_max),
         "direct": cfg.and_then(|c| c.direct),
-        "update_url": cfg.map(|c| c.update_url.clone()).unwrap_or_default(),
-        "update_interval_sec": cfg.map(|c| c.update_interval_sec).unwrap_or(3600),
-        "update_timeout_sec": cfg.map(|c| c.update_timeout_sec).unwrap_or(300),
         "update_keep_backups": cfg.map(|c| c.update_keep_backups).unwrap_or(1),
         "tunnels": tunnels,
         "config_path": config_path,
@@ -550,16 +529,55 @@ fn merge_config(
         pool: old.and_then(|c| c.pool),
         pool_max: old.and_then(|c| c.pool_max),
         direct: old.and_then(|c| c.direct),
-        update_url: input.update_url.trim().to_string(),
-        update_interval_sec: input.update_interval_sec.clamp(60, 86_400),
-        update_timeout_sec: input.update_timeout_sec.clamp(30, 3_600),
         update_keep_backups: input.update_keep_backups.min(10),
         tunnels: old.map(|c| c.tunnels.clone()).unwrap_or_default(),
     };
-    if !cfg.update_url.is_empty() && !cfg.update_url.starts_with("https://") {
-        return Err("update_url must start with https://".to_string());
-    }
     Ok(cfg)
+}
+
+/// Split a `host:port` value on the last colon, keeping IPv6 brackets
+/// intact. Mirrors the JS in `INDEX_HTML`; the page itself does not call this.
+#[cfg(test)]
+fn split_server_host_port(server: &str) -> (String, String) {
+    let raw = server.trim();
+    if raw.is_empty() {
+        return (String::new(), String::new());
+    }
+    if raw.starts_with('[') {
+        if let Some(idx) = raw.find("]:") {
+            return (raw[..idx + 1].to_string(), raw[idx + 2..].to_string());
+        }
+        return (raw.to_string(), String::new());
+    }
+    match raw.rfind(':') {
+        Some(idx) => (raw[..idx].to_string(), raw[idx + 1..].to_string()),
+        None => (raw.to_string(), String::new()),
+    }
+}
+
+/// Rejoin host + port into the `server` string the API expects.
+#[cfg(test)]
+fn join_server_host_port(host: &str, port: &str) -> String {
+    format!("{}:{}", host.trim(), port.trim())
+}
+
+/// Chinese validation message for the split server fields (empty = valid).
+#[cfg(test)]
+fn server_validation_error(host: &str, port: &str) -> Option<String> {
+    if host.trim().is_empty() {
+        return Some("服务器主机不能为空".to_string());
+    }
+    let port = port.trim();
+    if port.is_empty() {
+        return Some("服务器端口不能为空".to_string());
+    }
+    if !port.chars().all(|c| c.is_ascii_digit()) {
+        return Some("服务器端口必须是 1–65535 的整数".to_string());
+    }
+    match port.parse::<u32>() {
+        Ok(n) if (1..=65535).contains(&n) => None,
+        _ => Some("服务器端口必须是 1–65535 的整数".to_string()),
+    }
 }
 
 fn html(body: &'static str) -> Response<Full<Bytes>> {
@@ -693,9 +711,6 @@ mod config_tests {
             auth: None,
             tls: false,
             ca_file: None,
-            update_url: String::new(),
-            update_interval_sec: 3600,
-            update_timeout_sec: 300,
             update_keep_backups: 1,
         }
     }
@@ -746,11 +761,79 @@ mod config_tests {
         let cfg = merge_config(Some(&old), input("", true)).unwrap();
         assert_eq!(cfg.token, "");
     }
+}
+
+#[cfg(test)]
+mod server_addr_tests {
+    use super::*;
 
     #[test]
-    fn merge_rejects_a_non_https_update_url() {
-        let mut i = input("", false);
-        i.update_url = "http://example.com/manifest.json".into();
-        assert!(merge_config(None, i).is_err());
+    fn splits_and_joins_host_port_including_ipv6() {
+        assert_eq!(
+            split_server_host_port("127.0.0.1:5000"),
+            ("127.0.0.1".to_string(), "5000".to_string())
+        );
+        assert_eq!(
+            split_server_host_port("[::1]:5000"),
+            ("[::1]".to_string(), "5000".to_string())
+        );
+        assert_eq!(
+            split_server_host_port("localhost:8080"),
+            ("localhost".to_string(), "8080".to_string())
+        );
+        assert_eq!(
+            split_server_host_port("example.com"),
+            ("example.com".to_string(), String::new())
+        );
+        assert_eq!(join_server_host_port("127.0.0.1", "5000"), "127.0.0.1:5000");
+        assert_eq!(join_server_host_port("[::1]", "5000"), "[::1]:5000");
+    }
+
+    #[test]
+    fn invalid_port_reports_a_chinese_message() {
+        assert!(server_validation_error("127.0.0.1", "1").is_none());
+        assert!(server_validation_error("127.0.0.1", "65535").is_none());
+        assert_eq!(
+            server_validation_error("127.0.0.1", ""),
+            Some("服务器端口不能为空".to_string())
+        );
+        assert_eq!(
+            server_validation_error("127.0.0.1", "abc"),
+            Some("服务器端口必须是 1–65535 的整数".to_string())
+        );
+        assert_eq!(
+            server_validation_error("127.0.0.1", "0"),
+            Some("服务器端口必须是 1–65535 的整数".to_string())
+        );
+        assert_eq!(
+            server_validation_error("127.0.0.1", "65536"),
+            Some("服务器端口必须是 1–65535 的整数".to_string())
+        );
+        assert_eq!(
+            server_validation_error("", "5000"),
+            Some("服务器主机不能为空".to_string())
+        );
+    }
+
+    #[test]
+    fn page_uses_two_inputs_and_submits_a_joined_server_string() {
+        let html = INDEX_HTML;
+        assert!(html.contains("id=\"server_host\""), "missing host input");
+        assert!(html.contains("id=\"server_port\""), "missing port input");
+        assert!(
+            html.contains("inputmode=\"numeric\""),
+            "port must be numeric"
+        );
+        assert!(html.contains("id=\"server_err\""), "missing error element");
+        assert!(html.contains("splitServerHostPort"), "missing split helper");
+        assert!(html.contains("joinServerHostPort"), "missing join helper");
+        assert!(
+            html.contains("server: joinServerHostPort("),
+            "save must submit the joined `server` string"
+        );
+        assert!(
+            !html.contains("$('server').value"),
+            "the single #server input must be gone"
+        );
     }
 }

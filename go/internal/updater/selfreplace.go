@@ -26,8 +26,8 @@ func (u *Updater) WatchUpdateMarker(ctx context.Context) {
 		return
 	}
 	path := MarkerPath(u.opts.DataDir)
-	// Resolve a terminal marker synchronously so the first CheckOnce already
-	// sees rolled_back (and does not immediately retry the bad version).
+	// Resolve a terminal marker synchronously so the first status read already
+	// sees rolled_back.
 	m, err := ReadMarker(path)
 	if err != nil {
 		u.log.Warn("read update marker failed", "err", err)
@@ -81,9 +81,6 @@ func (u *Updater) WatchUpdateMarker(ctx context.Context) {
 
 func (u *Updater) applyHealthyMarker(m *UpdateMarker) {
 	now := time.Now().Unix()
-	u.mu.Lock()
-	u.selfUpdatedVersion = m.NewVersion
-	u.mu.Unlock()
 	cur := version.Version
 	if strings.TrimSpace(cur) == "" {
 		cur = m.NewVersion
@@ -93,7 +90,6 @@ func (u *Updater) applyHealthyMarker(m *UpdateMarker) {
 		s.CurrentVersion = cur
 		s.LatestVersion = m.NewVersion
 		s.LastUpdatedAt = now
-		s.LastCheckedAt = now
 		s.LastError = ""
 		s.Note = fmt.Sprintf("updated %s -> %s", m.OldVersion, m.NewVersion)
 	})
@@ -102,10 +98,6 @@ func (u *Updater) applyHealthyMarker(m *UpdateMarker) {
 
 func (u *Updater) applyRolledBackMarker(m *UpdateMarker) {
 	now := time.Now().Unix()
-	u.mu.Lock()
-	u.failedVersion = m.NewVersion
-	u.failedVersionErr = m.Error
-	u.mu.Unlock()
 	cur := version.Version
 	if strings.TrimSpace(cur) == "" {
 		cur = m.OldVersion
@@ -114,7 +106,6 @@ func (u *Updater) applyRolledBackMarker(m *UpdateMarker) {
 		s.State = StateRolledBack
 		s.CurrentVersion = cur
 		s.LatestVersion = m.NewVersion
-		s.LastCheckedAt = now
 		s.LastUpdatedAt = now
 		s.LastError = m.Error
 		s.Note = fmt.Sprintf("rolled back to %s", m.OldVersion)
@@ -241,7 +232,18 @@ func PruneSelfBackups(selfPath string, keep int) {
 
 // selfReplace swaps the running pierced binary with newBin, writes the pending
 // marker and exits with ExitRestartForUpdate for the launcher to restart it.
-func (u *Updater) selfReplace(newBin, oldVersion, newVersion string) error {
+func (u *Updater) selfReplace(newBin, oldVersion, newVersion, webBackup string) error {
+	// The web tree was already swapped before this point. If the control-plane
+	// swap or marker write fails, put the old web tree back so the running
+	// console does not end up half-updated without a rollback record.
+	success := false
+	defer func() {
+		if webBackup != "" && !success {
+			if err := RestoreWebBackup(u.opts.WebDir, webBackup); err != nil {
+				u.log.Warn("restore web_dir after self-update failure failed", "backup", webBackup, "err", err)
+			}
+		}
+	}()
 	selfPath := u.opts.SelfPath
 	if selfPath == "" {
 		return errors.New("self path is empty")
@@ -268,6 +270,7 @@ func (u *Updater) selfReplace(newBin, oldVersion, newVersion string) error {
 		return fmt.Errorf("install pierced: %w", err)
 	}
 	marker := NewMarker(oldVersion, newVersion, backupPath)
+	marker.WebBackup = webBackup
 	if err := WriteMarker(MarkerPath(u.opts.DataDir), marker); err != nil {
 		return fmt.Errorf("write update marker: %w", err)
 	}
@@ -282,7 +285,9 @@ func (u *Updater) selfReplace(newBin, oldVersion, newVersion string) error {
 		cancel()
 	}
 	u.log.Info("pierced binary replaced; exiting for launcher restart",
-		"from", oldVersion, "to", newVersion, "backup", backupPath, "exit_code", ExitRestartForUpdate)
+		"from", oldVersion, "to", newVersion, "backup", backupPath,
+		"web_backup", webBackup, "exit_code", ExitRestartForUpdate)
+	success = true
 	u.opts.ExitFunc(ExitRestartForUpdate)
 	return nil
 }

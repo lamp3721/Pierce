@@ -19,15 +19,29 @@ import (
 
 func makeDualPackage(t *testing.T, serverContent, selfContent []byte, version, target string) ([]byte, string, int64) {
 	t.Helper()
+	return makeDualPackageWeb(t, serverContent, selfContent, version, target, nil)
+}
+
+func makeDualPackageWeb(t *testing.T, serverContent, selfContent []byte, version, target string, web map[string]string) ([]byte, string, int64) {
+	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
+	dir := "pierce-server-" + version + "-" + target
+	manifest := fmt.Sprintf(`{"package":"pierce","kind":"server","version":%q,"target":%q,"files":["pierce-server","pierced"]}`, version, target)
 	entries := []struct {
 		name    string
 		content []byte
 	}{
-		{"pierce-server-" + version + "-" + target + "/pierce-server", serverContent},
-		{"pierce-server-" + version + "-" + target + "/pierced", selfContent},
+		{dir + "/pierce-server", serverContent},
+		{dir + "/pierced", selfContent},
+		{dir + "/manifest.json", []byte(manifest)},
+	}
+	for name, content := range web {
+		entries = append(entries, struct {
+			name    string
+			content []byte
+		}{dir + "/web/" + name, []byte(content)})
 	}
 	for _, e := range entries {
 		if err := tw.WriteHeader(&tar.Header{Name: e.name, Mode: 0o755, Size: int64(len(e.content))}); err != nil {
@@ -62,17 +76,20 @@ func writeLocalDualPackage(t *testing.T, dir, version, target string, serverCont
 
 func newSelfUpdater(t *testing.T, binPath, selfPath, dataDir, updateDir string, keep int, exitCode *int) *Updater {
 	t.Helper()
+	return newSelfUpdaterWithWeb(t, binPath, selfPath, dataDir, updateDir, "", keep, exitCode)
+}
+
+func newSelfUpdaterWithWeb(t *testing.T, binPath, selfPath, dataDir, updateDir, webDir string, keep int, exitCode *int) *Updater {
+	t.Helper()
 	sup := &fakeSupervisor{}
 	up := New(Options{
-		URL:            "",
-		Interval:       time.Hour,
-		Timeout:        5 * time.Second,
 		KeepBackups:    keep,
 		CurrentVersion: "v1.0.0",
 		TargetID:       "linux-x86_64",
 		BinaryPath:     binPath,
 		SelfPath:       selfPath,
 		DataDir:        dataDir,
+		WebDir:         webDir,
 		HealthTimeout:  time.Second,
 		Supervisor:     sup,
 		UpdateDir:      updateDir,
@@ -102,7 +119,8 @@ func TestSelfUpdateReplacesServerAndControlPlane(t *testing.T) {
 
 	exitCode := -1
 	up := newSelfUpdater(t, binPath, selfPath, dataDir, updateDir, 1, &exitCode)
-	up.CheckOnce(context.Background())
+	up.InstallLocal(context.Background())
+	waitFor(t, "self-update restart", 2*time.Second, func() bool { return exitCode == ExitRestartForUpdate })
 
 	st := up.Status()
 	if st.State != StateUpdated || st.CurrentVersion != "v2.0.0" {
@@ -163,7 +181,11 @@ func TestSelfUpdateRotatesControlPlaneBackups(t *testing.T) {
 	writeLocalDualPackage(t, updateDir, "v2.0.0", "linux-x86_64", []byte("new-server"), []byte("new-pierced"))
 
 	up := newSelfUpdater(t, binPath, selfPath, dataDir, updateDir, 1, nil)
-	up.CheckOnce(context.Background())
+	up.InstallLocal(context.Background())
+	waitFor(t, "old control-plane backup pruned", 2*time.Second, func() bool {
+		_, err := os.Stat(oldBackup)
+		return os.IsNotExist(err)
+	})
 
 	if _, err := os.Stat(oldBackup); !os.IsNotExist(err) {
 		t.Fatalf("old backup should have been pruned, err=%v", err)
@@ -192,7 +214,10 @@ func TestSelfUpdateReadOnlyControlPlaneDir(t *testing.T) {
 
 	exitCode := -1
 	up := newSelfUpdater(t, binPath, selfPath, dataDir, updateDir, 1, &exitCode)
-	up.CheckOnce(context.Background())
+	up.InstallLocal(context.Background())
+	waitFor(t, "read-only note", 2*time.Second, func() bool {
+		return strings.Contains(up.Status().Note, "控制面需重建镜像/手动替换")
+	})
 
 	st := up.Status()
 	if st.State != StateUpdated || st.CurrentVersion != "v2.0.0" {
@@ -251,8 +276,6 @@ func TestWatchUpdateMarkerRolledBackSkipsRetry(t *testing.T) {
 	}
 	sup := &fakeSupervisor{}
 	up := New(Options{
-		Interval:       time.Hour,
-		Timeout:        5 * time.Second,
 		KeepBackups:    1,
 		CurrentVersion: "v1.0.0",
 		TargetID:       "linux-x86_64",
@@ -278,13 +301,8 @@ func TestWatchUpdateMarkerRolledBackSkipsRetry(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("marker should be removed, err=%v", err)
 	}
-	up.CheckOnce(context.Background())
-	st = up.Status()
-	if st.State != StateRolledBack || st.LastError != "boom" {
-		t.Fatalf("status after check = %+v, want rolled_back kept", st)
-	}
 	if sup.Calls() != 0 {
-		t.Fatalf("restart calls = %d, want 0 (no retry of rolled-back version)", sup.Calls())
+		t.Fatalf("restart calls = %d, want 0", sup.Calls())
 	}
 	if got, _ := os.ReadFile(binPath); string(got) != "old-server" {
 		t.Fatalf("pierce-server should stay old, got %q", got)

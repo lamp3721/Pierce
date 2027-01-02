@@ -1,22 +1,15 @@
 package updater
 
 import (
-	"encoding/json"
 	"fmt"
 	"runtime"
 	"strconv"
 	"strings"
 )
 
-// Manifest is the release manifest published with each release.
-//
-// The envelope is schema 1 so that pre-dual-version binaries (which reject any
-// other schema number) keep updating: `version` mirrors the server version and
-// the two dedicated fields server_version / client_version travel alongside it
-// (older parsers simply ignore unknown JSON fields). New parsers prefer the
-// dedicated fields; schema 2 (no `version`, both dedicated fields required) is
-// still accepted. ParseManifest always normalises both fields, so callers never
-// have to look at Schema themselves.
+// Manifest is the self-hosted release manifest generated from update_dir by
+// GET /update/manifest.json. It is only served to clients/tools; the product
+// never reads a manifest from a remote source.
 type Manifest struct {
 	Schema        int      `json:"schema"`
 	ServerVersion string   `json:"server_version,omitempty"`
@@ -26,11 +19,6 @@ type Manifest struct {
 	Notes         string   `json:"notes"`
 	URLBase       string   `json:"url_base"`
 	Targets       []Target `json:"targets"`
-
-	// Version is the schema 1 single version field. Generated manifests set it
-	// to the server version for backward compatibility; ParseManifest uses it
-	// only as a fallback when the dedicated fields are absent.
-	Version string `json:"version,omitempty"`
 }
 
 // Target is one platform entry in the manifest.
@@ -59,51 +47,6 @@ type DockerTarget struct {
 	Tag         string `json:"tag"`
 }
 
-// ParseManifest decodes and validates the manifest envelope. Schema 1 may carry
-// the dedicated server_version / client_version fields (preferred when present)
-// with `version` as the legacy fallback; schema 2 requires both dedicated
-// fields. The result always carries both versions.
-func ParseManifest(data []byte) (*Manifest, error) {
-	var m Manifest
-	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, fmt.Errorf("decode manifest: %w", err)
-	}
-	switch m.Schema {
-	case 1:
-		version := strings.TrimSpace(m.Version)
-		server := strings.TrimSpace(m.ServerVersion)
-		client := strings.TrimSpace(m.ClientVersion)
-		if server == "" {
-			server = version
-		}
-		if client == "" {
-			client = version
-		}
-		if server == "" {
-			return nil, fmt.Errorf("manifest version is empty")
-		}
-		m.ServerVersion, m.ClientVersion = server, client
-	case 2:
-		m.ServerVersion = strings.TrimSpace(m.ServerVersion)
-		m.ClientVersion = strings.TrimSpace(m.ClientVersion)
-		if m.ServerVersion == "" {
-			return nil, fmt.Errorf("manifest server_version is empty")
-		}
-		if m.ClientVersion == "" {
-			return nil, fmt.Errorf("manifest client_version is empty")
-		}
-	default:
-		return nil, fmt.Errorf("unsupported manifest schema %d", m.Schema)
-	}
-	if strings.TrimSpace(m.URLBase) == "" {
-		return nil, fmt.Errorf("manifest url_base is empty")
-	}
-	if len(m.Targets) == 0 {
-		return nil, fmt.Errorf("manifest has no targets")
-	}
-	return &m, nil
-}
-
 // CurrentTargetID returns the manifest target id for the running platform
 // (e.g. linux-x86_64).
 func CurrentTargetID() string {
@@ -121,41 +64,6 @@ func targetIDFor(goos, goarch string) string {
 		arch = "i686"
 	}
 	return goos + "-" + arch
-}
-
-// FindTarget returns the target whose id matches id.
-func FindTarget(m *Manifest, id string) (*Target, bool) {
-	if m == nil {
-		return nil, false
-	}
-	for i := range m.Targets {
-		if m.Targets[i].ID == id {
-			return &m.Targets[i], true
-		}
-	}
-	return nil, false
-}
-
-// FindAsset returns the named asset ("client"|"server"|"pierced") of target.
-func FindAsset(target *Target, kind string) (*Asset, bool) {
-	if target == nil {
-		return nil, false
-	}
-	var asset *Asset
-	switch kind {
-	case "client":
-		asset = target.Client
-	case "server":
-		asset = target.Server
-	case "pierced":
-		asset = target.Pierced
-	default:
-		return nil, false
-	}
-	if asset == nil || strings.TrimSpace(asset.Name) == "" {
-		return nil, false
-	}
-	return asset, true
 }
 
 // CompareVersions compares two release versions (leading "v" optional).
@@ -227,3 +135,5 @@ func parseVersion(s string) ([]int, string, bool) {
 	}
 	return nums, pre, true
 }
+
+var _ = fmt.Sprintf

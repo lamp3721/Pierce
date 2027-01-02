@@ -7,6 +7,7 @@ import { PageHeader } from '../components/PageHeader';
 import { ErrorBanner, LoadingState } from '../components/State';
 import { StatusDot } from '../components/StatusDot';
 import { Switch } from '../components/Switch';
+import { UpdateUploadPanel } from '../components/UpdateUpload';
 import { useToast } from '../components/Toast';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
@@ -155,63 +156,22 @@ const optionalUrlErr = (v: string) => {
   return '';
 };
 
-const UPDATE_SOURCE_FIELDS: FieldDef[] = [
+const UPDATE_FIELDS: FieldDef[] = [
   {
     key: 'update_dir',
     kind: 'text',
     fallback: './update',
     example: './update（留空 = 关闭本机更新包）',
-    hint: '放更新包的本地目录：把发布包 tar.gz 放进去，客户端就从本机拉，不用走 GitHub；留空 = 关闭本机更新包',
+    hint: '上传的更新包保存在这里，同时也是客户端下载更新包的来源；留空 = 关闭本机更新包',
   },
   {
     key: 'update_base_url',
     kind: 'text',
     fallback: '',
-    example: 'https://pierce.example.com/update（留空 = 按请求自动推导）',
-    hint: '更新资源对外基础 URL；留空则按当前访问地址自动推导',
+    example: 'http://192.168.1.10:8080（留空 = 按当前访问地址自动推导）',
+    hint: '客户端要能访问这个地址来下载更新包；留空则按当前访问地址自动推导',
     validate: optionalUrlErr,
   },
-  {
-    key: 'update_url',
-    kind: 'text',
-    fallback: '',
-    example: 'https://…/manifest.json（留空 = 只用本机更新包）',
-    hint: '版本清单地址；留空 = 只用本机更新包，不走 GitHub',
-    validate: optionalUrlErr,
-  },
-];
-
-const UPDATE_CHECK_FIELDS: FieldDef[] = [
-  {
-    key: 'update_interval_sec',
-    kind: 'number',
-    unit: '秒',
-    fallback: '3600',
-    example: '3600（默认 1 小时）',
-    hint: '检查周期：多久查一次版本清单；默认 3600 秒（1 小时），范围 60–86400 秒',
-    validate: intRange(60, 86400),
-  },
-  {
-    key: 'update_timeout_sec',
-    kind: 'number',
-    unit: '秒',
-    fallback: '300',
-    example: '300（默认 5 分钟）',
-    hint: '清单拉取与健康检查的总超时；默认 300 秒，范围 1–3600 秒',
-    validate: intRange(1, 3600),
-  },
-  {
-    key: 'update_stall_timeout_sec',
-    kind: 'number',
-    unit: '秒',
-    fallback: '60',
-    example: '60（默认 1 分钟）',
-    hint: '下载静默超时：连续这么久没有新字节才放弃（有进展会重置）；默认 60 秒，范围 1–600 秒',
-    validate: intRange(1, 600),
-  },
-];
-
-const UPDATE_SAFETY_FIELDS: FieldDef[] = [
   {
     key: 'update_keep_backups',
     kind: 'number',
@@ -221,22 +181,12 @@ const UPDATE_SAFETY_FIELDS: FieldDef[] = [
     hint: '保留上一版 .bak 的个数；默认 1 个，范围 0–10 个（0 = 不保留）',
     validate: intRange(0, 10),
   },
-  {
-    key: 'update_check_insecure',
-    kind: 'switch',
-    fallback: 'false',
-    example: '关闭（默认）',
-    hint: '跳过 TLS 校验：开启后可能装到伪造包，只在自签证书的内网使用',
-  },
 ];
 
 const UPDATE_GROUPS: { title: string; fields: FieldDef[] }[] = [
-  { title: '包来源', fields: UPDATE_SOURCE_FIELDS },
-  { title: '检查与下载', fields: UPDATE_CHECK_FIELDS },
-  { title: '留档与安全', fields: UPDATE_SAFETY_FIELDS },
+  { title: '更新包与下载', fields: UPDATE_FIELDS },
 ];
 
-const UPDATE_FIELDS: FieldDef[] = [...UPDATE_SOURCE_FIELDS, ...UPDATE_CHECK_FIELDS, ...UPDATE_SAFETY_FIELDS];
 const UPDATE_FIELD_KEYS = UPDATE_FIELDS.map((f) => f.key as string);
 
 const ALL_FIELDS: FieldDef[] = [...POOL_FIELDS, ...LIMIT_FIELDS, ...HEARTBEAT_FIELDS, ...UPDATE_FIELDS];
@@ -254,12 +204,7 @@ const toDraft = (s: Settings): Draft => ({
     heartbeat_sec: String(s.heartbeat_sec),
     update_dir: s.update_dir ?? './update',
     update_base_url: s.update_base_url ?? '',
-    update_url: s.update_url ?? '',
-    update_interval_sec: String(s.update_interval_sec ?? 3600),
-    update_timeout_sec: String(s.update_timeout_sec ?? 300),
-    update_stall_timeout_sec: String(s.update_stall_timeout_sec ?? 60),
     update_keep_backups: String(s.update_keep_backups ?? 1),
-    update_check_insecure: s.update_check_insecure ? '1' : '0',
   },
   tunnels: [...(s.tunnel_listen ?? [])],
   publics: Array.isArray(s.public_listen) ? [...s.public_listen] : ['0.0.0.0:80', '0.0.0.0:443'],
@@ -492,13 +437,6 @@ export function SettingsPage() {
     if (!saved || !draft) return out;
     for (const f of ALL_FIELDS) {
       const raw = draft.fields[f.key].trim();
-      if (f.kind === 'switch') {
-        const savedBool = saved[f.key] === true;
-        const rawBool = raw === '1';
-        if (rawBool === savedBool) continue;
-        (out as Record<string, unknown>)[f.key] = rawBool;
-        continue;
-      }
       const savedRaw = (saved as unknown as Record<string, unknown>)[f.key];
       const savedStr = savedRaw === undefined || savedRaw === null ? (f.fallback ?? '') : String(savedRaw);
       if (raw === savedStr) continue;
@@ -666,7 +604,7 @@ export function SettingsPage() {
                 {dirty([...UPDATE_FIELD_KEYS]) && <span className="dirty-mark"> · 未保存</span>}
               </>
             }
-            subtitle="保存后立即生效，无需重启 · 客户端更新包的来源、检查下载与留档策略"
+            subtitle="更新包从控制台上传，不再联网下载 · 保存后立即生效，无需重启"
             actions={
               <span className="stat-icon" style={{ width: 30, height: 30 }}>
                 <Download size={16} />
@@ -690,6 +628,10 @@ export function SettingsPage() {
                   </div>
                 </section>
               ))}
+              <section className="update-group">
+                <h3 className="update-group-title">从文件更新</h3>
+                <UpdateUploadPanel />
+              </section>
             </div>
           </Card>
         </div>

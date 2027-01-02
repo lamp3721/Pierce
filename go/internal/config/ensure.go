@@ -30,7 +30,6 @@ func EnsureFile(path string) (created bool, err error) {
 	}
 	cfg.TunnelListen = NormalizeEntryList(cfg.TunnelListen)
 	cfg.PublicListen = NormalizeEntryList(cfg.PublicListen)
-	cfg.UpdateURL = strings.TrimSpace(cfg.UpdateURL)
 	if err := cfg.Validate(); err != nil {
 		return false, fmt.Errorf("default config is invalid: %w", err)
 	}
@@ -106,14 +105,9 @@ func renderDefaultConfig(c *Config) string {
 	updateLines := []struct {
 		key, value, comment string
 	}{
-		{"url", str(c.UpdateURL), "版本清单 URL；留空 = 关闭自动更新，非空必须是 https"},
-		{"dir", str(c.UpdateDir), "自托管更新包目录：放进 pierce-server-<版本>-<target>.tar.gz 可离线自更新服务端，放进 pierce-client-<版本>-<target>.tar.gz 则客户端直接从本服务下载；相对路径按本配置文件所在目录解析（默认 ./update，留空则关闭自托管）"},
-		{"base_url", str(c.UpdateBaseURL), "本服务对外基础 URL（如 https://pierce.example.com），用于拼自托管下载地址；留空则按请求的 scheme+Host 自动推导"},
-		{"interval_sec", intv(c.UpdateIntervalSec), "自动更新检查周期（秒），范围 60-86400"},
-		{"timeout_sec", intv(c.UpdateTimeoutSec), "清单拉取/校验/健康检查的总超时（秒），范围 1-3600；下载单次尝试的兜底上限为其 ×6"},
-		{"stall_timeout_sec", intv(c.UpdateStallTimeoutSec), "下载静默（无字节）超时（秒），范围 1-600：连续这么久没读到任何字节才取消本次尝试，有进展就重置"},
+		{"dir", str(c.UpdateDir), "更新包目录（控制台上传落盘、客户端下载源）；相对路径按本配置文件所在目录解析（默认 ./update，留空则关闭）"},
+		{"base_url", str(c.UpdateBaseURL), "本服务对外基础 URL（如 http://pierce.example.com:8080），用于拼客户端下载地址；留空则按请求的 scheme+Host 自动推导"},
 		{"keep_backups", intv(c.UpdateKeepBackups), "保留上一版 .bak 的个数，范围 0-10，默认 1 以便回滚"},
-		{"insecure", bool(c.UpdateCheckInsecure), "true 时跳过清单/下载的 TLS 校验（仅自签内网测试用）"},
 	}
 	for i, l := range updateLines {
 		if i > 0 {

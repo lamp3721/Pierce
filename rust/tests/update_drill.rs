@@ -23,7 +23,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
 use pierce_core::client_update::{
-    apply_archive, replace_binary, restart_self, rollback, sha256_hex, ManifestArtifact,
+    apply_archive, replace_binary, restart_self, rollback, sha256_hex, target_id, ManifestArtifact,
     UpdateRunner, UpdateState,
 };
 use tokio_util::sync::CancellationToken;
@@ -68,7 +68,16 @@ fn tar_entry(name: &str, body: &[u8]) -> Vec<u8> {
 }
 
 fn tgz(name: &str, body: &[u8]) -> Vec<u8> {
-    let mut t = tar_entry(name, body);
+    tgz_kind(name, body, "client")
+}
+
+fn tgz_kind(name: &str, body: &[u8], kind: &str) -> Vec<u8> {
+    let manifest = format!(
+        r#"{{"package":"pierce","kind":"{kind}","version":"v9.9.9","target":"{}","files":["pierce-client"]}}"#,
+        target_id()
+    );
+    let mut t = tar_entry("manifest.json", manifest.as_bytes());
+    t.extend(tar_entry(name, body));
     t.extend(std::iter::repeat(0u8).take(1024));
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     enc.write_all(&t).unwrap();
@@ -432,6 +441,101 @@ async fn serve_archive(acceptor: TlsAcceptor, body: Vec<u8>) -> u16 {
 
 /// A directive for a release that is *not* newer than the running binary:
 /// the client acknowledges it and must not restart.
+/// The install-side guard is the hard guarantee: even a directive that points
+/// at a valid, sha-matching archive must not touch the binary when the package
+/// says it is a server package.
+#[tokio::test]
+async fn config_directive_rejects_a_server_package_for_the_client() {
+    let dir = tmp_dir("serverpkg");
+    let exe = dir.join("pierce-client");
+    std::fs::copy(env!("CARGO_BIN_EXE_pierce-client"), &exe).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let original = std::fs::read(&exe).unwrap();
+
+    // A well-formed client archive except for the package kind.
+    let archive = tgz_kind("pierce-client", b"#!/bin/sh\nexit 0\n", "server");
+    let (ca_pem, acceptor) = tls_material();
+    let ca_file = dir.join("ca.pem");
+    std::fs::write(&ca_file, &ca_pem).unwrap();
+    let port = serve_archive(acceptor, archive.clone()).await;
+
+    let stack = Stack::start(&dir).await;
+    let cfg = client_toml(&dir, stack.tunnel_port);
+    let client = Command::new(&exe)
+        .args([
+            "--config",
+            &cfg.to_string_lossy(),
+            "--webui-listen",
+            "127.0.0.1:0",
+        ])
+        .env("PIERCE_UPDATE_CA_FILE", &ca_file)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn client");
+    stack.wait_online().await;
+
+    stack
+        .apply(json!({
+            "tunnel_listen": [format!("127.0.0.1:{}", stack.tunnel_port)],
+            "public_listen": [format!("127.0.0.1:{}", stack.gateway_port)],
+            "heartbeat_sec": 1,
+            "clients": [{
+                "id": "upd",
+                "token": "t",
+                "update": {
+                    "version": "v9.9.9",
+                    "url": format!("https://127.0.0.1:{port}/pierce-client-v9.9.9.tar.gz"),
+                    "sha256": sha256_hex(&archive),
+                    "size": archive.len(),
+                    "timeout_sec": 60
+                }
+            }],
+            "tunnels": []
+        }))
+        .await;
+
+    // The failure is reported through the existing status/STATS channel.
+    let deadline = tokio::time::Instant::now() + T;
+    let status: Value = loop {
+        let st = std::fs::read_to_string(dir.join("update_state.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        if let Some(st) = &st {
+            if st["state"] == "failed" {
+                break st.clone();
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "client never reported the rejected update: {st:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let error = status["last_error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("server 包") && error.contains("不能更新客户端"),
+        "unexpected failure reason: {error}"
+    );
+
+    // No binary replacement, no backup, no pending marker.
+    assert_eq!(
+        std::fs::read(&exe).unwrap(),
+        original,
+        "the client binary must be untouched"
+    );
+    assert!(
+        !dir.join("pierce-client.bak0").exists(),
+        "a rejected package must not rotate a backup"
+    );
+    assert!(
+        !dir.join("client_update.json").exists(),
+        "a rejected package must not write the restart marker"
+    );
+    drop(client);
+}
+
 #[tokio::test]
 async fn config_directive_is_acknowledged_over_stats_without_restarting() {
     let dir = tmp_dir("push-equal");

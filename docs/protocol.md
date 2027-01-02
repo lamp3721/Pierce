@@ -119,6 +119,10 @@ client                                              server(:7000)
 - `mode=port` 的隧道在协议层与 `https`/`tcp` **完全同构**：绑定直连时 `HELLO.tunnel` 指向该 port 隧道名（客户端预拨 `local`），多隧道时 `ATTACH{mode:"port"}`；差别只在网关侧——它**不经过 `:8443` 的嗅探与路由**，而是独占一个 `bind_port`（§10.6）。
 - `session` 是服务端生成的 16 字符 hex；work 连接**不携带** session，靠 `client_id` + `token` 归属（重连后旧 work 连接才能被正确摘除，契约 §1.2 断线语义）。
 
+### 2.3 客户端更新（仅服务端下发）
+
+`CONFIG` 可带 `update:{version,url,sha256,size,timeout_sec}`。这是客户端**唯一**的更新来源：客户端不再定时拉取发布清单，也不再读取本地 `update_url`。收到指令后客户端在 `timeout_sec` 内下载 `url`（`http://` 或 `https://`），校验 `sha256`（可选 `size`）与包内 `manifest.json`（`kind=client`、`target` 匹配、含 `pierce-client`），然后原子替换并用 `pierce-client-init` 重启/回滚。失败上报 `STATS.update={state:"failed",error:"…"}`；没有指令时保持当前版本。
+
 ---
 
 ## 3. pool 模式生命周期（默认，直连优先、零握手）

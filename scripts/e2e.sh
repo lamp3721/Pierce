@@ -10,6 +10,8 @@ WORK="$ROOT/tmp-e2e"
 BIN="$WORK/bin"
 API="http://127.0.0.1:18080"
 TUNNEL="127.0.0.1:15000"
+HOST_IP=$(python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(("8.8.8.8",80)); print(s.getsockname()[0])' 2>/dev/null || hostname -I | awk '{print $1}')
+[ -n "$HOST_IP" ] || HOST_IP=127.0.0.1
 PUBLIC_HTTPS="127.0.0.1:18444"
 PUBLIC_HTTP="127.0.0.1:18091"
 PORT_TUNNEL=18081
@@ -30,9 +32,15 @@ cleanup() {
   pkill -f "pierce-client --config $WORK/client.toml" 2>/dev/null
   pkill -f "pierce-client --config $WORK/plain-token/client.toml" 2>/dev/null
   pkill -f "pierce-server --control unix:$WORK/plain-token/data/control.sock" 2>/dev/null
-  pkill -f "$WORK/update/serve.py" 2>/dev/null
   pkill -f "http.server 1900" 2>/dev/null
   pgrep -x openssl | xargs -r kill 2>/dev/null
+  # 4b web restore safety net: 4b normally restores and removes the backup; this
+  # only fires when the script exits between the web swap and 4b cleanup.
+  if [ -d "$WORK/web-pre4b" ]; then
+    rm -rf "$ROOT/web/dist" "$ROOT/web/dist.bak-v100.0.0" "$ROOT/web/dist.new-v100.0.0"
+    mv "$WORK/web-pre4b" "$ROOT/web/dist"
+  fi
+  rm -f "$ROOT/web/dist/MARKER-old.txt" 2>/dev/null
 }
 trap cleanup EXIT
 
@@ -79,80 +87,21 @@ sleep 1
 curl -sf http://127.0.0.1:19001/ | grep -q WEB1-OK && echo "  19001 ok" || echo "  19001 FAIL"
 curl -sf http://127.0.0.1:19002/ | grep -q WEB2-OK && echo "  19002 ok" || echo "  19002 FAIL"
 
-say "2b. 准备本地假版本清单（自动更新演练）"
-mkdir -p "$WORK/update/download/v99.0.0" "$WORK/update/certs" "$WORK/update/pkg/pierce-server-v99.0.0-linux-x86_64"
+say "2b. 准备上传用的假更新包（v99 server / v77 client）"
+mkdir -p "$WORK/update/pkg/pierce-server-v99.0.0-linux-x86_64"
 cp "$BIN/pierce-server" "$WORK/update/pkg/pierce-server-v99.0.0-linux-x86_64/pierce-server"
 # 假包内的控制面是真实构建的 pierced（注入 v99.0.0，健康标记后 /api/version 才会显示新版本）
 ( cd "$ROOT/go" && go build -trimpath -ldflags "-X pierce/pierced/internal/version.Version=v99.0.0" \
   -o "$WORK/update/pkg/pierce-server-v99.0.0-linux-x86_64/pierced" ./cmd/pierced ) || { echo "go build fake pierced failed"; exit 1; }
-UPKG="$WORK/update/download/v99.0.0/pierce-server-v99.0.0-linux-x86_64.tar.gz"
-tar -czf "$UPKG" -C "$WORK/update/pkg" "pierce-server-v99.0.0-linux-x86_64"
-USHA=$(sha256sum "$UPKG" | awk '{print $1}')
-USIZE=$(stat -c %s "$UPKG")
-# 双版本号：服务端 v99.0.0（自更新用），客户端 v77.0.0（下发用），刻意不同以证明分流。
-cp "$UPKG" "$WORK/update/download/v99.0.0/pierce-client-v77.0.0-linux-x86_64.tar.gz"
-CSHA=$(sha256sum "$WORK/update/download/v99.0.0/pierce-client-v77.0.0-linux-x86_64.tar.gz" | awk '{print $1}')
-CSIZE=$(stat -c %s "$WORK/update/download/v99.0.0/pierce-client-v77.0.0-linux-x86_64.tar.gz")
-# 先写成 manifest.v2.json，等 4a 记录旧 PID/版本后再发布为 manifest.json，避免启动即更新造成竞态。
-cat > "$WORK/update/manifest.v2.json" <<EOF
-{
-  "schema": 2,
-  "server_version": "v99.0.0",
-  "client_version": "v77.0.0",
-  "published_at": "2027-01-01T00:00:00Z",
-  "min_supported": "v0.1.0",
-  "notes": "local e2e update drill",
-  "url_base": "https://127.0.0.1:18092/download/v99.0.0",
-  "targets": [{
-    "id": "linux-x86_64",
-    "server": {"name": "pierce-server-v99.0.0-linux-x86_64.tar.gz", "sha256": "$USHA", "size": $USIZE},
-    "client": {"name": "pierce-client-v77.0.0-linux-x86_64.tar.gz", "sha256": "$CSHA", "size": $CSIZE},
-    "docker": {"server_image": "ghcr.io/lamp3721/pierce-server", "client_image": "ghcr.io/lamp3721/pierce-client", "tag": "v99.0.0"}
-  }]
-}
+cat > "$WORK/update/pkg/pierce-server-v99.0.0-linux-x86_64/manifest.json" <<'EOF'
+{"package":"pierce","kind":"server","version":"v99.0.0","target":"linux-x86_64","files":["pierce-server","pierced"]}
 EOF
-# 正规两段式证书：CA 只做信任锚，叶子证书只做服务器实体。
-# 单条自签证书会带 CA:TRUE，rustls 会以 CaUsedAsEndEntity 拒绝（客户端 TLS 握手失败），
-# 所以必须把“信任锚”和“服务器证书”分开：
-#   update/certs/ca.crt     → 信任锚（PIERCE_UPDATE_CA_FILE / curl --cacert）
-#   update/certs/server.crt → 叶子（serve.py 使用）
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
-  -subj "/CN=pierce-e2e-update-ca" \
-  -addext "basicConstraints=critical,CA:TRUE" \
-  -addext "keyUsage=critical,keyCertSign,cRLSign" \
-  -keyout "$WORK/update/certs/ca.key" -out "$WORK/update/certs/ca.crt" 2>/dev/null
-openssl req -newkey rsa:2048 -nodes -subj "/CN=127.0.0.1" \
-  -keyout "$WORK/update/certs/server.key" -out "$WORK/update/certs/server.csr" 2>/dev/null
-cat > "$WORK/update/certs/server.ext" <<'EXT'
-subjectAltName = IP:127.0.0.1
-basicConstraints = critical,CA:FALSE
-keyUsage = critical,digitalSignature,keyEncipherment
-extendedKeyUsage = serverAuth
-EXT
-openssl x509 -req -in "$WORK/update/certs/server.csr" -days 2 \
-  -CA "$WORK/update/certs/ca.crt" -CAkey "$WORK/update/certs/ca.key" -CAcreateserial \
-  -extfile "$WORK/update/certs/server.ext" \
-  -out "$WORK/update/certs/server.crt" 2>/dev/null
-cat > "$WORK/update/serve.py" <<'PY'
-import http.server, os, ssl, sys
-root, port, cert, key = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
-os.chdir(root)
-httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), http.server.SimpleHTTPRequestHandler)
-ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-ctx.load_cert_chain(cert, key)
-httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
-httpd.serve_forever()
-PY
-python3 "$WORK/update/serve.py" "$WORK/update" 18092 "$WORK/update/certs/server.crt" "$WORK/update/certs/server.key" > "$WORK/update/server.log" 2>&1 &
-for i in $(seq 1 20); do
-  curl -sf --cacert "$WORK/update/certs/ca.crt" --max-time 1 "https://127.0.0.1:18092/manifest.json" >/dev/null 2>&1 && break
-  sleep 0.1
-done
-curl -s --cacert "$WORK/update/certs/ca.crt" --max-time 2 "https://127.0.0.1:18092/manifest.v2.json" | grep -q "v99.0.0" && echo "  update manifest ok" || echo "  update manifest FAIL"
+UPKG="$WORK/update/pierce-server-v99.0.0-linux-x86_64.tar.gz"
+tar -czf "$UPKG" -C "$WORK/update/pkg" "pierce-server-v99.0.0-linux-x86_64"
 
 say "3. 写配置并通过 pierce-server-init 启动 pierced"
 cat > "$WORK/pierced.toml" <<EOF
-listen          = "127.0.0.1:18080"
+listen          = "0.0.0.0:18080"
 data_dir        = "$WORK/data"
 rust_bin        = "$BIN/pierce-server"
 tunnel_listen   = ["127.0.0.1:15000"]
@@ -164,11 +113,8 @@ pool_max        = 128
 http_idle_per_tunnel = 32
 port_range      = "18081-18100"
 web_dir         = "$ROOT/web/dist"
-update_url          = "https://127.0.0.1:18092/manifest.json"
-update_interval_sec = 60
-update_timeout_sec  = 60
+update_dir          = ""   # 留空：界面传包时自动落到 <data_dir>/update
 update_keep_backups = 1
-update_check_insecure = true
 
 # 公网入口：同一端口 http/https 都接（按首字节判定）
 public_listen = ["127.0.0.1:18091", "127.0.0.1:18444"]
@@ -195,15 +141,14 @@ TOKEN=$(curl -s -X POST "$API/api/auth/login" -H 'Content-Type: application/json
 [ -n "$TOKEN" ] && ok "登录拿到 JWT" || bad "登录失败"
 AUTH="Authorization: Bearer $TOKEN"
 
-say "4a. 服务端自动更新（本地假清单；含控制面替换与启动器重启）"
+say "4a. 服务端上传更新（含控制面替换与启动器重启）"
 OLD_VER=$(curl -s "$API/api/version" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["version"]["current_version"])')
 OLD_PID=$(pgrep -P "$LAUNCHER_PID" | head -n1 || true)
-cp "$WORK/update/manifest.v2.json" "$WORK/update/manifest.json"
-R=$(curl -s -o "$WORK/check_update.out" -w '%{http_code}' -X POST "$API/api/version/check" -H "$AUTH")
+R=$(curl -s -o "$WORK/upload-4a.out" -w '%{http_code}' -X POST "$API/api/update/upload" -H "$AUTH"   -F "kind=server" -F "file=@$UPKG")
 if [ "$R" = "202" ]; then
-  ok "触发自动更新检查（202，旧版本 $OLD_VER，旧 PID $OLD_PID）"
+  ok "上传 v99 server 包（202，旧版本 $OLD_VER，旧 PID $OLD_PID）"
 else
-  bad "触发自动更新检查失败，实际 $R $(cat "$WORK/check_update.out")"
+  bad "上传 v99 server 包失败，实际 $R $(cat "$WORK/upload-4a.out")"
 fi
 VER_OK=0; STATE=""; VER=""
 for i in $(seq 1 120); do
@@ -262,17 +207,6 @@ for i in $(seq 1 40); do
 done
 if [ "$MARKER_GONE" = "1" ]; then ok "更新 marker 已清理（update_pending.json 不存在）"; else bad "更新 marker 未清理"; fi
 if kill -0 "$LAUNCHER_PID" 2>/dev/null; then ok "pierce-server-init 启动器仍在运行（PID $LAUNCHER_PID）"; else bad "pierce-server-init 启动器已退出"; fi
-# 双版本号分流：latest_client_version 应是 client_version（v77.0.0），不是发布 tag（v99.0.0）
-if python3 - "$VER" <<'PY'
-import json,sys
-st=json.loads(sys.argv[1])["version"]
-sys.exit(0 if st.get("latest_client_version") == "v77.0.0" else 1)
-PY
-then
-  ok "latest_client_version=v77.0.0（与服务端 v99.0.0 分流）"
-else
-  bad "latest_client_version 不是 v77.0.0: $VER"
-fi
 PS_OK=0
 for i in $(seq 1 50); do
   if pgrep -f "$BIN/pierce-server --control unix:$WORK/data/control.sock" >/dev/null; then PS_OK=1; break; fi
@@ -283,75 +217,10 @@ if [ "$PS_OK" = "1" ]; then
 else
   bad "更新/重启后 pierce-server 进程不存在"
 fi
-# 手动触发立即检查（此时清单版本与当前一致，应 202 accepted=true，随后回到 idle 且 last_checked_at 增大）
-BEFORE_VER=$(curl -s "$API/api/version" -H "$AUTH")
-BEFORE_TS=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["version"]["last_checked_at"])' "$BEFORE_VER")
-# 等到下一秒再触发，确保秒级 last_checked_at 必然严格增大（不是固定 sleep，按时间轮询）
-while [ "$(date +%s)" -le "$BEFORE_TS" ]; do sleep 0.05; done
-R=$(curl -s -o "$WORK/check.out" -w '%{http_code}' -X POST "$API/api/version/check" -H "$AUTH")
-if [ "$R" = "202" ] && python3 -c '
-import json,sys
-d=json.load(open(sys.argv[1]))
-sys.exit(0 if d.get("accepted") is True and isinstance(d.get("version"),dict) else 1)
-' "$WORK/check.out"; then
-  ok "POST /api/version/check 返回 202 accepted=true"
-else
-  bad "POST /api/version/check 应返回 202 accepted=true，实际 $R $(cat "$WORK/check.out")"
-fi
-CHECK_OK=0
-for i in $(seq 1 40); do
-  sleep 0.25
-  CUR_VER=$(curl -s "$API/api/version" -H "$AUTH")
-  if python3 -c '
-import json,sys
-st=json.loads(sys.argv[2])["version"]
-sys.exit(0 if st["state"] in ("idle","updated") and st["last_checked_at"] > int(sys.argv[1]) else 1)
-' "$BEFORE_TS" "$CUR_VER"; then CHECK_OK=1; break; fi
-done
-if [ "$CHECK_OK" = "1" ]; then
-  ok "手动检查完成：state=idle 且 last_checked_at 增大（$BEFORE_TS → $(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["version"]["last_checked_at"])' "$CUR_VER")）"
-else
-  bad "手动检查后状态未回到 idle 或 last_checked_at 未增大: $CUR_VER"
-fi
-
 CLIENT_JSON=$(curl -s -X POST "$API/api/clients" -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"home"}')
 CID=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["client"]["id"])' "$CLIENT_JSON")
 CTOKEN=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["token"])' "$CLIENT_JSON")
 echo "  client_id=$CID token=${CTOKEN:0:8}…"
-
-# 服务端下发客户端更新（假清单 v99.0.0；此时客户端离线，指令也应保存）
-UPD=$(curl -s -o "$WORK/upd_single.out" -w '%{http_code}' -X POST "$API/api/clients/$CID/update" -H "$AUTH")
-if [ "$UPD" = "202" ] && python3 - "$WORK/upd_single.out" <<'PY'
-import json,sys
-d=json.load(open(sys.argv[1]))
-sys.exit(0 if d.get("version")=="v77.0.0" and d.get("requested")==1 and d.get("skipped")==[] else 1)
-PY
-then
-  ok "POST /api/clients/{id}/update 返回 202（version=v77.0.0 = client_version，requested=1）"
-else
-  bad "POST /api/clients/{id}/update 应返回 202，实际 $UPD $(cat "$WORK/upd_single.out")"
-fi
-CLIENTS_JSON=$(curl -s "$API/api/clients" -H "$AUTH")
-if python3 - "$CLIENTS_JSON" "$CID" <<'PY'
-import json,sys
-clients=json.loads(sys.argv[1])["clients"]; cid=sys.argv[2]
-for c in clients:
-    if c["id"]==cid:
-        u=c.get("update")
-        sys.exit(0 if isinstance(u,dict) and u.get("state") in ("requested","updating") and u.get("target_version")=="v77.0.0" else 1)
-sys.exit(1)
-PY
-then
-  ok "/api/clients 显示该客户端 update.state=requested 且 target_version=v77.0.0"
-else
-  bad "/api/clients 未反映 update=requested: $CLIENTS_JSON"
-fi
-DEL=$(curl -s -o "$WORK/upd_del.out" -w '%{http_code}' -X DELETE "$API/api/clients/$CID/update" -H "$AUTH")
-if [ "$DEL" = "204" ] || [ "$DEL" = "409" ]; then
-  ok "DELETE /api/clients/{id}/update 返回 $DEL"
-else
-  bad "DELETE /api/clients/{id}/update 应返回 204/409，实际 $DEL $(cat "$WORK/upd_del.out")"
-fi
 
 python3 -c 'import json,sys;print(json.dumps({"domain":"app.example.com","cert_pem":open(sys.argv[1]).read(),"key_pem":open(sys.argv[2]).read()}))' \
   "$WORK/certs/app.crt" "$WORK/certs/app.key" > "$WORK/cert.json"
@@ -401,130 +270,12 @@ token     = "$CTOKEN"
 pool      = 32
 pool_max  = 128
 EOF
-PIERCE_UPDATE_CA_FILE="$WORK/update/certs/ca.crt" \
-  "$ROOT/rust/target/release/pierce-client-init" \
+"$ROOT/rust/target/release/pierce-client-init" \
   --config "$WORK/client.toml" --webui-listen 127.0.0.1:8081 --binary "$BIN/pierce-client" \
   > "$WORK/client.log" 2>&1 &
 CLIENT_PID=$!
 sleep 2
 curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;c=json.load(sys.stdin)["clients"][0];print("  client online=%s work_conns=%s idle=%s"%(c["online"],c["work_conns"],c["idle_conns"]))'
-
-# 服务端下发客户端更新（批量，客户端在线）
-ONLINE_N=$(curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;print(sum(1 for c in json.load(sys.stdin)["clients"] if c.get("online")))')
-BULK=$(curl -s -o "$WORK/upd_bulk.out" -w '%{http_code}' -X POST "$API/api/clients/update" -H "$AUTH")
-if [ "$BULK" = "202" ] && python3 - "$WORK/upd_bulk.out" "$ONLINE_N" <<'PY'
-import json,sys
-d=json.load(open(sys.argv[1])); want=int(sys.argv[2])
-sys.exit(0 if want>=1 and d.get("version")=="v77.0.0" and d.get("requested")==want and d.get("skipped")==[] else 1)
-PY
-then
-  ok "POST /api/clients/update（全部在线）requested=$ONLINE_N 且 skipped=[]"
-else
-  bad "POST /api/clients/update 批量下发失败: $BULK $(cat "$WORK/upd_bulk.out")"
-fi
-CLIENTS_JSON=$(curl -s "$API/api/clients" -H "$AUTH")
-if python3 - "$CLIENTS_JSON" "$CID" <<'PY'
-import json,sys
-clients=json.loads(sys.argv[1])["clients"]; cid=sys.argv[2]
-for c in clients:
-    if c["id"]==cid:
-        u=c.get("update")
-        sys.exit(0 if isinstance(u,dict) and u.get("state") in ("requested","updating") and u.get("target_version")=="v77.0.0" else 1)
-sys.exit(1)
-PY
-then
-  ok "批量下发后 /api/clients 显示在线客户端 update.state=requested（v77.0.0）"
-else
-  bad "批量下发后 /api/clients 未反映 update=requested: $CLIENTS_JSON"
-fi
-DEL=$(curl -s -o "$WORK/upd_del2.out" -w '%{http_code}' -X DELETE "$API/api/clients/$CID/update" -H "$AUTH")
-if [ "$DEL" = "204" ] || [ "$DEL" = "409" ]; then
-  ok "批量下发后 DELETE 指令返回 $DEL"
-else
-  bad "批量下发后 DELETE 指令应返回 204/409，实际 $DEL $(cat "$WORK/upd_del2.out")"
-fi
-
-say "5b. 清单 schema 1 兼容（旧清单仍可解析与比较）"
-cat > "$WORK/update/manifest.json" <<EOF
-{
-  "schema": 1,
-  "version": "v98.0.0",
-  "published_at": "2027-01-01T00:00:00Z",
-  "min_supported": "v0.1.0",
-  "notes": "legacy schema 1 compat",
-  "url_base": "https://127.0.0.1:18092/download/v99.0.0",
-  "targets": [{
-    "id": "linux-x86_64",
-    "server": {"name": "pierce-server-v99.0.0-linux-x86_64.tar.gz", "sha256": "$USHA", "size": $USIZE}
-  }]
-}
-EOF
-BEFORE_TS=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["version"]["last_checked_at"])' "$(curl -s "$API/api/version" -H "$AUTH")")
-while [ "$(date +%s)" -le "$BEFORE_TS" ]; do sleep 0.05; done
-R=$(curl -s -o "$WORK/check_s1.out" -w '%{http_code}' -X POST "$API/api/version/check" -H "$AUTH")
-SCHEMA1_OK=0
-for i in $(seq 1 40); do
-  sleep 0.25
-  S1=$(curl -s "$API/api/version" -H "$AUTH")
-  if python3 - "$BEFORE_TS" "$S1" <<'PY'
-import json,sys
-st=json.loads(sys.argv[2])["version"]
-# schema 1 解析后两个版本都取 v98.0.0，低于当前 v99.0.0 → idle + 告警，不能报错
-ok = (st["state"] == "idle" and st["last_checked_at"] > int(sys.argv[1])
-      and st["last_error"] == "" and "behind" in st["note"]
-      and st["current_version"] == "v99.0.0")
-sys.exit(0 if ok else 1)
-PY
-  then SCHEMA1_OK=1; break; fi
-done
-if [ "$SCHEMA1_OK" = "1" ]; then
-  ok "schema 1 旧清单仍可解析（v98.0.0 < v99.0.0 → idle，不误更新、不报错）"
-else
-  bad "schema 1 旧清单兼容失败（HTTP $R）: ${S1:-}"
-fi
-
-say "5c. 清单 schema 1 双字段（信封兼容，专用字段优先）"
-cat > "$WORK/update/manifest.json" <<EOF
-{
-  "schema": 1,
-  "version": "v99.0.0",
-  "server_version": "v99.0.0",
-  "client_version": "v77.0.0",
-  "published_at": "2027-01-01T00:00:00Z",
-  "min_supported": "v0.1.0",
-  "notes": "schema 1 dual-field envelope",
-  "url_base": "https://127.0.0.1:18092/download/v99.0.0",
-  "targets": [{
-    "id": "linux-x86_64",
-    "server": {"name": "pierce-server-v99.0.0-linux-x86_64.tar.gz", "sha256": "$USHA", "size": $USIZE},
-    "client": {"name": "pierce-client-v77.0.0-linux-x86_64.tar.gz", "sha256": "$CSHA", "size": $CSIZE}
-  }]
-}
-EOF
-BEFORE_TS=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["version"]["last_checked_at"])' "$(curl -s "$API/api/version" -H "$AUTH")")
-while [ "$(date +%s)" -le "$BEFORE_TS" ]; do sleep 0.05; done
-R=$(curl -s -o "$WORK/check_s1dual.out" -w '%{http_code}' -X POST "$API/api/version/check" -H "$AUTH")
-SCHEMA1_DUAL_OK=0
-for i in $(seq 1 40); do
-  sleep 0.25
-  S1D=$(curl -s "$API/api/version" -H "$AUTH")
-  if python3 - "$BEFORE_TS" "$S1D" <<'PY'
-import json,sys
-st=json.loads(sys.argv[2])["version"]
-# schema 1 信封：server_version 与 version 相同（v99.0.0，已装）→ idle 不重启；
-# latest_client_version 必须取专用字段 client_version=v77.0.0，而不是 version/server_version 的 v99.0.0。
-ok = (st["state"] == "idle" and st["last_checked_at"] > int(sys.argv[1])
-      and st["last_error"] == "" and st["current_version"] == "v99.0.0"
-      and st["latest_client_version"] == "v77.0.0")
-sys.exit(0 if ok else 1)
-PY
-  then SCHEMA1_DUAL_OK=1; break; fi
-done
-if [ "$SCHEMA1_DUAL_OK" = "1" ]; then
-  ok "schema 1 双字段：latest_client_version=v77.0.0（专用字段优先，不落 v99.0.0）"
-else
-  bad "schema 1 双字段解析失败（HTTP $R）: ${S1D:-}"
-fi
 
 say "6. 公网入口（站点模型）：一条 site 管两个端口 + paths 分流 + TLS 直通"
 # ① 一条 site 同时管 80/443：明文 → http 上游 19001；TLS(plain) 边缘终止 → 19002
@@ -861,7 +612,6 @@ start_auto_pierced() {
     PIERCE_WEB_DIR="$ROOT/web/dist" \
     PIERCE_TUNNEL_LISTEN="127.0.0.1:18191" \
     PIERCE_PUBLIC_LISTEN="127.0.0.1:18190,127.0.0.1:18192" \
-    PIERCE_UPDATE_URL="" \
     "$BIN/pierced" > "$1" 2>&1 &
   echo $!
 }
@@ -1009,48 +759,31 @@ else
   bad "移除地址后快照不对: $(curl -s "$API/api/overview" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["server"]["entry"])' 2>/dev/null)"
 fi
 
-say "9d. 更新设置整块可改（保存即生效 → GET 回显 → 越界 400 → 恢复）"
-ORIG_SETTINGS=$(curl -s "$API/api/settings" -H "$AUTH")
+say "9d. 更新备份数设置可改（保存即生效 → GET 回显 → 越界 400 → 恢复）"
+ORIG_KEEP=$(curl -s "$API/api/settings" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["settings"].get("update_keep_backups",1))')
 R=$(curl -s -o "$WORK/updset.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"update_interval_sec":120,"update_timeout_sec":90,"update_stall_timeout_sec":30,"update_keep_backups":3,"update_check_insecure":false}')
-if [ "$R" = "200" ]; then ok "PUT 更新设置（interval/timeout/stall/keep/insecure）"; else bad "PUT 更新设置失败：$R $(cat "$WORK/updset.out")"; fi
+  -d '{"update_keep_backups":3}')
+if [ "$R" = "200" ]; then ok "PUT 更新设置 update_keep_backups=3"; else bad "PUT 更新设置失败：$R $(cat "$WORK/updset.out")"; fi
 if curl -s "$API/api/settings" -H "$AUTH" | python3 -c '
 import sys,json
 s=json.load(sys.stdin)["settings"]
-sys.exit(0 if s.get("update_interval_sec")==120 and s.get("update_timeout_sec")==90
-         and s.get("update_stall_timeout_sec")==30 and s.get("update_keep_backups")==3
-         and s.get("update_check_insecure") is False else 1)
+sys.exit(0 if s.get("update_keep_backups")==3 else 1)
 '; then
-  ok "GET /api/settings 回显新的更新设置"
+  ok "GET /api/settings 回显 update_keep_backups=3"
 else
   bad "GET /api/settings 未回显更新设置: $(curl -s "$API/api/settings" -H "$AUTH" | head -c 300)"
 fi
-UPD_RANGE_OK=0
-for CASE in '{"update_interval_sec":59}|update_interval_sec' '{"update_timeout_sec":3601}|update_timeout_sec' '{"update_stall_timeout_sec":601}|update_stall_timeout_sec' '{"update_keep_backups":11}|update_keep_backups'; do
-  BODY="${CASE%%|*}"; FIELD="${CASE##*|}"
-  R=$(curl -s -o "$WORK/updset-bad.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' -d "$BODY")
-  if [ "$R" = "400" ] && grep -q "$FIELD" "$WORK/updset-bad.out"; then UPD_RANGE_OK=$((UPD_RANGE_OK+1)); fi
-done
-if [ "$UPD_RANGE_OK" = "4" ]; then
-  ok "更新设置越界返回 400 且错误信息带字段名（4 项）"
+R=$(curl -s -o "$WORK/updset-bad.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"update_keep_backups":11}')
+if [ "$R" = "400" ] && grep -q 'update_keep_backups' "$WORK/updset-bad.out"; then
+  ok "更新备份数越界返回 400 且错误信息带字段名"
 else
-  bad "更新设置越界校验不完整（$UPD_RANGE_OK/4）: $(cat "$WORK/updset-bad.out")"
+  bad "更新备份数越界校验失败：$R $(cat "$WORK/updset-bad.out")"
 fi
-RESTORE=$(python3 - "$ORIG_SETTINGS" <<'PY'
-import json,sys
-s=json.loads(sys.argv[1])["settings"]
-keys=("update_interval_sec","update_timeout_sec","update_stall_timeout_sec","update_keep_backups","update_check_insecure")
-print(json.dumps({k:s.get(k) for k in keys}))
-PY
-)
-R=$(curl -s -o "$WORK/updset-restore.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' -d "$RESTORE")
-if [ "$R" = "200" ] && curl -s "$API/api/settings" -H "$AUTH" | python3 -c '
-import sys,json
-s=json.load(sys.stdin)["settings"]
-want=json.loads(sys.argv[1])
-sys.exit(0 if all(s.get(k)==want.get(k) for k in want) else 1)
-' "$RESTORE"; then
-  ok "更新设置已恢复原值"
+R=$(curl -s -o "$WORK/updset-restore.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"update_keep_backups\":$ORIG_KEEP}")
+if [ "$R" = "200" ]; then
+  ok "更新设置已恢复原值（update_keep_backups=$ORIG_KEEP）"
 else
   bad "更新设置恢复失败：$R $(cat "$WORK/updset-restore.out")"
 fi
@@ -1155,8 +888,7 @@ token     = "$CTOKEN"
 pool      = 32
 pool_max  = 128
 EOF
-PIERCE_UPDATE_CA_FILE="$WORK/update/certs/ca.crt" \
-  "$ROOT/rust/target/release/pierce-client-init" \
+"$ROOT/rust/target/release/pierce-client-init" \
   --config "$WORK/client.toml" --webui-listen 127.0.0.1:8081 --binary "$BIN/pierce-client" \
   > "$WORK/client-alpn.log" 2>&1 &
 CLIENT_PID=$!
@@ -1199,7 +931,6 @@ tunnel_listen = ["127.0.0.1:15100"]
 admin_user = "admin"
 admin_password = "admin123"
 web_dir = "$ROOT/web/dist"
-update_url = ""
 update_dir = ""
 
 [public]
@@ -1256,41 +987,33 @@ kill -TERM "$MIG_PID" 2>/dev/null; wait "$MIG_PID" 2>/dev/null || true
 say "13. 回滚演练（假包内 pierced 立即 panic → launcher 自动还原 .bak）"
 PRE_PID=$(pgrep -P "$LAUNCHER_PID" | head -n1 || true)
 PRE_SHA=$(sha256sum "$BIN/pierced" | awk '{print $1}')
-mkdir -p "$WORK/update/pkg/pierce-server-v100.0.0-linux-x86_64" "$WORK/update/download/v100.0.0" "$WORK/panicpierced"
-cp "$BIN/pierce-server" "$WORK/update/pkg/pierce-server-v100.0.0-linux-x86_64/pierce-server"
+mkdir -p "$WORK/update/pkg/pierce-server-v101.0.0-linux-x86_64" "$WORK/update/download/v101.0.0" "$WORK/panicpierced"
+cp "$BIN/pierce-server" "$WORK/update/pkg/pierce-server-v101.0.0-linux-x86_64/pierce-server"
 cat > "$WORK/panicpierced/main.go" <<'GO'
 package main
 
 func main() { panic("simulated broken control plane") }
 GO
-if ( cd "$WORK/panicpierced" && go mod init panicpierced >/dev/null 2>&1 && go build -o "$WORK/update/pkg/pierce-server-v100.0.0-linux-x86_64/pierced" . ); then
-  RPATH="$WORK/update/pkg/pierce-server-v100.0.0-linux-x86_64"
+if ( cd "$WORK/panicpierced" && go mod init panicpierced >/dev/null 2>&1 && go build -o "$WORK/update/pkg/pierce-server-v101.0.0-linux-x86_64/pierced" . ); then
+  RPATH="$WORK/update/pkg/pierce-server-v101.0.0-linux-x86_64"
 else
   bad "构建 panic pierced 失败"
   RPATH=""
 fi
-RPKG="$WORK/update/download/v100.0.0/pierce-server-v100.0.0-linux-x86_64.tar.gz"
+RPKG="$WORK/update/download/v101.0.0/pierce-server-v101.0.0-linux-x86_64.tar.gz"
 if [ -n "$RPATH" ]; then
-  tar -czf "$RPKG" -C "$WORK/update/pkg" "pierce-server-v100.0.0-linux-x86_64"
-fi
-RSHA=$(sha256sum "$RPKG" 2>/dev/null | awk '{print $1}')
-RSIZE=$(stat -c %s "$RPKG" 2>/dev/null || echo 0)
-cat > "$WORK/update/manifest.json" <<EOF
-{
-  "schema": 2,
-  "server_version": "v100.0.0",
-  "client_version": "v77.0.0",
-  "published_at": "2027-01-01T00:00:00Z",
-  "min_supported": "v0.1.0",
-  "notes": "rollback drill",
-  "url_base": "https://127.0.0.1:18092/download/v100.0.0",
-  "targets": [{
-    "id": "linux-x86_64",
-    "server": {"name": "pierce-server-v100.0.0-linux-x86_64.tar.gz", "sha256": "$RSHA", "size": $RSIZE}
-  }]
-}
+  cat > "$RPATH/manifest.json" <<'EOF'
+{"package":"pierce","kind":"server","version":"v101.0.0","target":"linux-x86_64","files":["pierce-server","pierced"]}
 EOF
-R=$(curl -s -o "$WORK/check_rollback.out" -w '%{http_code}' -X POST "$API/api/version/check" -H "$AUTH")
+  tar -czf "$RPKG" -C "$WORK/update/pkg" "pierce-server-v101.0.0-linux-x86_64"
+fi
+R=$(curl -s -o "$WORK/rollback-upload.out" -w '%{http_code}' -X POST "$API/api/update/upload" -H "$AUTH" \
+  -F "kind=server" -F "file=@$RPKG")
+if [ "$R" = "202" ]; then
+  ok "上传 v101 panic 包（202，触发回滚演练）"
+else
+  bad "上传 panic 包失败：$R $(cat "$WORK/rollback-upload.out")"
+fi
 ROLLBACK_OK=0; RB_VER=""
 for i in $(seq 1 120); do
   sleep 0.5
@@ -1342,6 +1065,8 @@ if [ "$RB_PS_OK" = "1" ]; then
 else
   bad "回滚后 pierce-server 不存在"
 fi
+# 清掉回滚包的落盘，避免 4b 上传 v100 时 update_dir 里更高的 v101 被优先选中。
+rm -f "$WORK/data/update/pierce-server-v101"* "$RPKG"
 
 say "14. 客户端自更新演练（pierce-client-init → pierce-client，退出码 76 + 健康闸门）"
 CLI_CHILD_PID=$(pgrep -P "$CLIENT_PID" -x pierce-client | head -n1 || true)
@@ -1349,25 +1074,22 @@ echo "  更新前 client launcher=$CLIENT_PID child=${CLI_CHILD_PID:-none}"
 # 真客户端包（内容就是当前二进制；目录名带 v77.0.0 只为演练版本门控）。
 mkdir -p "$WORK/update/pkgcli/pierce-client-v77.0.0-linux-x86_64" "$WORK/update/download/v77.0.0"
 cp "$BIN/pierce-client" "$WORK/update/pkgcli/pierce-client-v77.0.0-linux-x86_64/pierce-client"
+cat > "$WORK/update/pkgcli/pierce-client-v77.0.0-linux-x86_64/manifest.json" <<'EOF'
+{"package":"pierce","kind":"client","version":"v77.0.0","target":"linux-x86_64","files":["pierce-client"]}
+EOF
 CLIPKG="$WORK/update/download/v77.0.0/pierce-client-v77.0.0-linux-x86_64.tar.gz"
 tar -czf "$CLIPKG" -C "$WORK/update/pkgcli" "pierce-client-v77.0.0-linux-x86_64"
-CLISHA=$(sha256sum "$CLIPKG" | awk '{print $1}')
-CLISIZE=$(stat -c %s "$CLIPKG")
-cat > "$WORK/update/manifest.json" <<EOF
-{
-  "schema": 2,
-  "server_version": "v99.0.0",
-  "client_version": "v77.0.0",
-  "published_at": "2027-01-01T00:00:00Z",
-  "min_supported": "v0.1.0",
-  "notes": "client self-update drill",
-  "url_base": "https://127.0.0.1:18092/download/v77.0.0",
-  "targets": [{
-    "id": "linux-x86_64",
-    "client": {"name": "pierce-client-v77.0.0-linux-x86_64.tar.gz", "sha256": "$CLISHA", "size": $CLISIZE}
-  }]
-}
-EOF
+# 把客户端包放进主实例的 update_dir（4a 已自动设置为 <data_dir>/update），
+# 并设置一个客户端可达的 update_base_url，让指令从本服务下载而不是 GitHub。
+mkdir -p "$WORK/data/update"
+cp "$CLIPKG" "$WORK/data/update/$(basename "$CLIPKG")"
+R=$(curl -s -o "$WORK/update-base.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"update_base_url\":\"http://$HOST_IP:18080\"}")
+if [ "$R" = "200" ]; then
+  ok "设置 update_base_url=http://$HOST_IP:18080（客户端本地下载源）"
+else
+  bad "设置 update_base_url 失败：$R $(cat "$WORK/update-base.out")"
+fi
 R=$(curl -s -o "$WORK/cli_update.out" -w '%{http_code}' -X POST "$API/api/clients/$CID/update" -H "$AUTH")
 [ "$R" = "202" ] && ok "客户端更新指令已下发（HTTP 202）" || bad "客户端更新指令下发失败：$R $(cat "$WORK/cli_update.out")"
 CLI_NEW_PID=""
@@ -1421,7 +1143,6 @@ public_listen = []
 admin_user = "admin"
 admin_password = "admin123"
 web_dir = "$ROOT/web/dist"
-update_url = ""
 update_dir = ""
 allow_plain_token = $1
 EOF
@@ -1526,6 +1247,195 @@ for i in $(seq 1 50); do
   if ! (exec 3<>/dev/tcp/127.0.0.1/$PT_TUN) 2>/dev/null; then break; fi
   sleep 0.1
 done
+
+say "4b. 界面传包更新（POST /api/update/upload）"
+# 记录 update_dir 原值：4b 会把主实例升到 v100 并自动落到 <data_dir>/update，
+# 结束时恢复原值并清掉落下的包，避免复用 tmp-e2e 时污染下一轮。
+UP_ORIG_DIR=$(curl -s "$API/api/settings" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["settings"].get("update_dir",""))')
+# 主实例 web_dir 备份：4b 会把控制台整体换成包内 web，结束时还原。
+# 放一个旧标记，升级后应消失，证明目录确实被替换过。
+WEBDIR="$ROOT/web/dist"
+rm -rf "$WORK/web-pre4b"
+mkdir -p "$WEBDIR"
+printf 'old\n' > "$WEBDIR/MARKER-old.txt"
+cp -a "$WEBDIR" "$WORK/web-pre4b"
+UP2="$WORK/upload"; rm -rf "$UP2"; mkdir -p "$UP2/pkg/pierce-server-v100.0.0-linux-x86_64"
+cp "$BIN/pierce-server" "$UP2/pkg/pierce-server-v100.0.0-linux-x86_64/pierce-server"
+( cd "$ROOT/go" && go build -trimpath -ldflags "-X pierce/pierced/internal/version.Version=v100.0.0" \
+  -o "$UP2/pkg/pierce-server-v100.0.0-linux-x86_64/pierced" ./cmd/pierced ) || { echo "go build v100 pierced failed"; exit 1; }
+cat > "$UP2/pkg/pierce-server-v100.0.0-linux-x86_64/manifest.json" <<'EOF'
+{"package":"pierce","kind":"server","version":"v100.0.0","target":"linux-x86_64","files":["pierce-server","pierced"]}
+EOF
+# 包内控制台：放明显标记 + 假 index.html，用于端到端证明升级后 web_dir 被替换。
+mkdir -p "$UP2/pkg/pierce-server-v100.0.0-linux-x86_64/web"
+printf 'v100\n' > "$UP2/pkg/pierce-server-v100.0.0-linux-x86_64/web/MARKER-v100.txt"
+printf '<html>E2E-WEB-V100 MARKER-v100</html>\n' > "$UP2/pkg/pierce-server-v100.0.0-linux-x86_64/web/index.html"
+tar -czf "$UP2/server-v100.tar.gz" -C "$UP2/pkg" "pierce-server-v100.0.0-linux-x86_64"
+
+check_upload_error() { # body_file code message_substr
+  python3 - "$1" "$2" "$3" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1])); e=d.get("error",{})
+ok=e.get("code")==sys.argv[2] and sys.argv[3].lower() in (e.get("message","").lower())
+sys.exit(0 if ok else 1)
+PY
+}
+
+UP_BEFORE_PID=$(pgrep -P "$LAUNCHER_PID" | head -n1 || true)
+R=$(curl -s -o "$WORK/upload-server.out" -w '%{http_code}' -X POST "$API/api/update/upload" -H "$AUTH" \
+  -F "kind=server" -F "file=@$UP2/server-v100.tar.gz")
+if [ "$R" = "202" ] && python3 - "$WORK/upload-server.out" <<'PY'
+import json,sys
+u=json.load(open(sys.argv[1]))["upload"]
+sys.exit(0 if u.get("kind")=="server" and u.get("version")=="v100.0.0"
+         and u.get("target")=="linux-x86_64" and u.get("triggered") is True
+         and u.get("filename")=="pierce-server-v100.0.0-linux-x86_64.tar.gz" else 1)
+PY
+then
+  ok "上传 server 包 → 202（v100.0.0，triggered=true，note 说明自动 update_dir）"
+else
+  bad "上传 server 包失败：$R $(cat "$WORK/upload-server.out")"
+fi
+UP_STORE="$WORK/data/update/pierce-server-v100.0.0-linux-x86_64.tar.gz"
+if [ -f "$UP_STORE" ] && [ "$(stat -c '%a' "$UP_STORE")" = "600" ]; then
+  ok "上传包已归一化为 tar.gz 落盘（$(basename "$UP_STORE")，0600）"
+else
+  bad "上传包未按预期落盘/权限不对: $(ls -l "$UP_STORE" 2>/dev/null)"
+fi
+UP_VER_OK=0
+for i in $(seq 1 120); do
+  UP_VER=$(curl -s "$API/api/version" -H "$AUTH" 2>/dev/null || true)
+  if python3 -c '
+import json,sys
+st=json.loads(sys.argv[1])["version"]
+sys.exit(0 if st["state"]=="updated" and st["current_version"]=="v100.0.0" else 1)
+' "$UP_VER" 2>/dev/null; then UP_VER_OK=1; break; fi
+  sleep 0.5
+done
+[ "$UP_VER_OK" = "1" ] && ok "上传后自动更新到 v100.0.0（state=updated）" || bad "上传后未更新到 v100.0.0: $UP_VER"
+# updater 在 selfReplace 前就写了 state=updated；PID 变化单独轮询（最多 12s），与 4a 一致。
+UP_NEW_PID=""
+for i in $(seq 1 60); do
+  UP_NEW_PID=$(pgrep -P "$LAUNCHER_PID" | head -n1 || true)
+  [ -n "$UP_NEW_PID" ] && [ "$UP_NEW_PID" != "$UP_BEFORE_PID" ] && break
+  sleep 0.2
+done
+[ -n "$UP_NEW_PID" ] && [ "$UP_NEW_PID" != "$UP_BEFORE_PID" ] \
+  && ok "上传更新后 pierced PID 变化（$UP_BEFORE_PID → $UP_NEW_PID）" \
+  || bad "上传更新后 pierced PID 未变化（$UP_BEFORE_PID → ${UP_NEW_PID:-none}）"
+# 端到端：升级后控制台 web_dir 真的被替换。
+if [ -f "$WEBDIR/MARKER-v100.txt" ] && grep -q v100 "$WEBDIR/MARKER-v100.txt" \
+  && [ ! -e "$WEBDIR/MARKER-old.txt" ] && [ -d "$WEBDIR.bak-v100.0.0" ]; then
+  ok "升级后控制台 web_dir 被替换（MARKER-v100 就位、旧标记消失、旧目录进 .bak）"
+else
+  bad "升级后控制台 web 未替换: MARKER=$(cat "$WEBDIR/MARKER-v100.txt" 2>/dev/null) old=$(ls "$WEBDIR/MARKER-old.txt" 2>/dev/null) bak=$(ls -d "$WEBDIR.bak-v100.0.0" 2>/dev/null)"
+fi
+R=$(curl -s -o "$WORK/web-home.out" -w '%{http_code}' "$API/")
+if [ "$R" = "200" ] && grep -q MARKER-v100 "$WORK/web-home.out"; then
+  ok "控制台 / 返回新 web（HTTP $R，内容含 MARKER-v100）"
+else
+  bad "控制台 / 未返回新 web: HTTP $R $(head -c 120 "$WORK/web-home.out" 2>/dev/null)"
+fi
+
+mkdir -p "$UP2/cli/pierce-client-v77.0.0-linux-x86_64"
+cp "$BIN/pierce-client" "$UP2/cli/pierce-client-v77.0.0-linux-x86_64/pierce-client"
+cat > "$UP2/cli/pierce-client-v77.0.0-linux-x86_64/manifest.json" <<'EOF'
+{"package":"pierce","kind":"client","version":"v77.0.0","target":"linux-x86_64","files":["pierce-client"]}
+EOF
+tar -czf "$UP2/client-v77.0.0.tar.gz" -C "$UP2/cli" "pierce-client-v77.0.0-linux-x86_64"
+R=$(curl -s -o "$WORK/upload-kind1.out" -w '%{http_code}' -X POST "$API/api/update/upload" -H "$AUTH" \
+  -F "kind=server" -F "file=@$UP2/client-v77.0.0.tar.gz")
+if [ "$R" = "400" ] && check_upload_error "$WORK/upload-kind1.out" wrong_package_kind "client package cannot update the server"; then
+  ok "client 包传成 server → 400 wrong_package_kind（message 点明种类）"
+else
+  bad "client 包传 server 应 400 wrong_package_kind，实际 $R $(cat "$WORK/upload-kind1.out")"
+fi
+R=$(curl -s -o "$WORK/upload-kind2.out" -w '%{http_code}' -X POST "$API/api/update/upload" -H "$AUTH" \
+  -F "kind=client" -F "file=@$UP2/server-v100.tar.gz")
+if [ "$R" = "400" ] && check_upload_error "$WORK/upload-kind2.out" wrong_package_kind "server package cannot update a client"; then
+  ok "server 包传成 client → 400 wrong_package_kind"
+else
+  bad "server 包传 client 应 400 wrong_package_kind，实际 $R $(cat "$WORK/upload-kind2.out")"
+fi
+
+mkdir -p "$UP2/arm/pierce-server-v101.0.0-linux-aarch64"
+cp "$UP2/pkg/pierce-server-v100.0.0-linux-x86_64/pierce-server" "$UP2/arm/pierce-server-v101.0.0-linux-aarch64/pierce-server"
+cp "$UP2/pkg/pierce-server-v100.0.0-linux-x86_64/pierced" "$UP2/arm/pierce-server-v101.0.0-linux-aarch64/pierced"
+cat > "$UP2/arm/pierce-server-v101.0.0-linux-aarch64/manifest.json" <<'EOF'
+{"package":"pierce","kind":"server","version":"v101.0.0","target":"linux-aarch64","files":["pierce-server","pierced"]}
+EOF
+tar -czf "$UP2/server-arm.tar.gz" -C "$UP2/arm" "pierce-server-v101.0.0-linux-aarch64"
+R=$(curl -s -o "$WORK/upload-target.out" -w '%{http_code}' -X POST "$API/api/update/upload" -H "$AUTH" \
+  -F "kind=server" -F "file=@$UP2/server-arm.tar.gz")
+if [ "$R" = "400" ] && check_upload_error "$WORK/upload-target.out" wrong_target "linux-aarch64"; then
+  ok "target 不匹配 → 400 wrong_target"
+else
+  bad "target 不匹配应 400 wrong_target，实际 $R $(cat "$WORK/upload-target.out")"
+fi
+UP_CUR=$(curl -s "$API/api/version" -H "$AUTH" | python3 -c 'import sys,json;print(json.load(sys.stdin)["version"]["current_version"])')
+[ "$UP_CUR" = "v100.0.0" ] && ok "被拒的上传没有改变服务端版本（仍 v100.0.0）" || bad "被拒上传改变了版本：$UP_CUR"
+
+mkdir -p "$UP2/zipcli"
+cp "$BIN/pierce-client" "$UP2/zipcli/pierce-client"
+cat > "$UP2/zipcli/manifest.json" <<'EOF'
+{"package":"pierce","kind":"client","version":"v77.0.0","target":"linux-x86_64","files":["pierce-client"]}
+EOF
+python3 - "$UP2/client.zip" "$UP2/zipcli" <<'PY'
+import os,sys,zipfile
+out,root=sys.argv[1],sys.argv[2]
+with zipfile.ZipFile(out,"w",zipfile.ZIP_DEFLATED) as z:
+    for f in ("manifest.json","pierce-client"):
+        zi=zipfile.ZipInfo(f,date_time=(2027,1,1,0,0,0))
+        zi.external_attr=((0o755 if f=="pierce-client" else 0o644)<<16)
+        zi.compress_type=zipfile.ZIP_DEFLATED
+        z.writestr(zi,open(os.path.join(root,f),"rb").read())
+PY
+# loopback base 场景：先清空 update_base_url（按请求推导 → 127.0.0.1 不可达），测完恢复。
+UP_BASE_SAVE=$(curl -s "$API/api/settings" -H "$AUTH" | python3 -c 'import sys,json;print((json.load(sys.stdin).get("settings") or {}).get("update_base_url","") or "")')
+curl -s -o /dev/null -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' -d '{"update_base_url":""}'
+R=$(curl -s -o "$WORK/upload-zip.out" -w '%{http_code}' -X POST "$API/api/update/upload" -H "$AUTH" \
+  -F "kind=client" -F "file=@$UP2/client.zip")
+UP_BASE_RESTORE=$(python3 -c 'import json,sys;print(json.dumps({"update_base_url":sys.argv[1]}))' "$UP_BASE_SAVE")
+curl -s -o /dev/null -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' -d "$UP_BASE_RESTORE"
+if [ "$R" = "202" ] && python3 - "$WORK/upload-zip.out" <<'PY'
+import json,sys
+u=json.load(open(sys.argv[1]))["upload"]
+sys.exit(0 if u.get("kind")=="client" and u.get("triggered") is False
+         and "update_base_url" in (u.get("warning") or "")
+         and u.get("pushed")==0 and u.get("skipped") is not None else 1)
+PY
+then
+  ok "zip 上传 client 包 → 202（loopback base：triggered=false + warning + pushed/skipped）"
+else
+  bad "zip 上传 client 包结果不对：$R $(cat "$WORK/upload-zip.out")"
+fi
+ZIP_STORE="$WORK/data/update/pierce-client-v77.0.0-linux-x86_64.tar.gz"
+if [ -f "$ZIP_STORE" ] && tar -tzf "$ZIP_STORE" | grep -q '^manifest.json$' \
+  && tar -xzOf "$ZIP_STORE" manifest.json | grep -q '"kind":"client"' \
+  && tar -tvzf "$ZIP_STORE" | grep ' pierce-client$' | grep -q '^-rwx'; then
+  ok "zip 已转成 tar.gz，manifest/可执行位保留（$(basename "$ZIP_STORE")）"
+else
+  bad "zip 转换结果不对：$(tar -tvzf "$ZIP_STORE" 2>/dev/null | head -5)"
+fi
+# 删除本轮落下的包（v100 server / v3.5.0 client zip 产物），避免影响再次运行。
+rm -f "$UP_STORE" "$ZIP_STORE" "$WORK/data/update/pierce-server-v100"* "$WORK/data/update/pierce-client-v77.0.0"*
+# 恢复 web_dir：4b 把控制台整体换成了包内 web，这里还原升级前内容并删掉旧标记。
+if [ -d "$WORK/web-pre4b" ]; then
+  rm -rf "$WEBDIR" "$WEBDIR.bak-v100.0.0" "$WEBDIR.new-v100.0.0"
+  mv "$WORK/web-pre4b" "$WEBDIR"
+  rm -f "$WEBDIR/MARKER-old.txt"
+  ok "4b 清理：web_dir 已恢复（升级前内容）"
+else
+  bad "4b 清理：web_dir 备份不存在"
+fi
+# 恢复 update_dir 原值（上传接口在 update_dir 为空时会自动写到 <data_dir>/update）。
+UP_RESTORE=$(python3 -c 'import json,sys;print(json.dumps({"update_dir":sys.argv[1]}))' "$UP_ORIG_DIR")
+R=$(curl -s -o "$WORK/upload-restore.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' -d "$UP_RESTORE")
+if [ "$R" = "200" ]; then
+  ok "4b 清理：update_dir 已恢复（${UP_ORIG_DIR:-空}）"
+else
+  bad "4b 清理：恢复 update_dir 失败（$R $(cat "$WORK/upload-restore.out")）"
+fi
 
 say "结果"
 echo "  PASS=$PASS FAIL=$FAIL"

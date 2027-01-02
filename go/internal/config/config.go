@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,9 +14,6 @@ import (
 
 	"github.com/BurntSushi/toml"
 )
-
-// DefaultUpdateURL is the stable latest-release manifest endpoint.
-const DefaultUpdateURL = "https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json"
 
 // Entry roles reported in the stats snapshot (`server.entry[].role`).
 const (
@@ -53,26 +49,21 @@ var legacyEntryKeys = []string{
 
 // Config is the pierced control-plane configuration (go/pierced.toml).
 type Config struct {
-	Listen                string   `toml:"listen"`
-	DataDir               string   `toml:"data_dir"`
-	RustBin               string   `toml:"rust_bin"`
-	TunnelListen          []string `toml:"tunnel_listen"`
-	PublicListen          []string `toml:"public_listen"`
-	AdminUser             string   `toml:"admin_user"`
-	AdminPassword         string   `toml:"admin_password"`
-	PoolTarget            int      `toml:"pool_target"`
-	PoolLow               int      `toml:"pool_low"`
-	PoolMax               int      `toml:"pool_max"`
-	HTTPIdlePerTunnel     int      `toml:"http_idle_per_tunnel"`
-	PortRange             string   `toml:"port_range"`
-	HeartbeatSec          int      `toml:"heartbeat_sec"`
-	WebDir                string   `toml:"web_dir"`
-	UpdateURL             string   `toml:"update_url"`
-	UpdateIntervalSec     int      `toml:"update_interval_sec"`
-	UpdateTimeoutSec      int      `toml:"update_timeout_sec"`
-	UpdateStallTimeoutSec int      `toml:"update_stall_timeout_sec"`
-	UpdateKeepBackups     int      `toml:"update_keep_backups"`
-	UpdateCheckInsecure   bool     `toml:"update_check_insecure"`
+	Listen            string   `toml:"listen"`
+	DataDir           string   `toml:"data_dir"`
+	RustBin           string   `toml:"rust_bin"`
+	TunnelListen      []string `toml:"tunnel_listen"`
+	PublicListen      []string `toml:"public_listen"`
+	AdminUser         string   `toml:"admin_user"`
+	AdminPassword     string   `toml:"admin_password"`
+	PoolTarget        int      `toml:"pool_target"`
+	PoolLow           int      `toml:"pool_low"`
+	PoolMax           int      `toml:"pool_max"`
+	HTTPIdlePerTunnel int      `toml:"http_idle_per_tunnel"`
+	PortRange         string   `toml:"port_range"`
+	HeartbeatSec      int      `toml:"heartbeat_sec"`
+	WebDir            string   `toml:"web_dir"`
+	UpdateKeepBackups int      `toml:"update_keep_backups"`
 	// AllowPlainToken lets the data plane keep accepting the v1 HELLO shape
 	// with the token sent in clear (old clients). Default true; set false once
 	// every client supports the HMAC challenge handshake.
@@ -178,29 +169,24 @@ func isRegularFile(path string) bool {
 // Default returns the contract defaults.
 func Default() *Config {
 	return &Config{
-		Listen:                "0.0.0.0:8080",
-		DataDir:               "./data",
-		RustBin:               "./pierce-server",
-		TunnelListen:          append([]string(nil), DefaultTunnelListen...),
-		PublicListen:          append([]string(nil), DefaultPublicListen...),
-		AdminUser:             "admin",
-		AdminPassword:         "admin123",
-		PoolTarget:            32,
-		PoolLow:               8,
-		PoolMax:               128,
-		HTTPIdlePerTunnel:     32,
-		PortRange:             "",
-		HeartbeatSec:          15,
-		AllowPlainToken:       true,
-		WebDir:                "./web",
-		UpdateURL:             DefaultUpdateURL,
-		UpdateIntervalSec:     3600,
-		UpdateTimeoutSec:      300,
-		UpdateStallTimeoutSec: 60,
-		UpdateKeepBackups:     1,
-		UpdateCheckInsecure:   false,
-		UpdateDir:             "./update",
-		UpdateBaseURL:         "",
+		Listen:            "0.0.0.0:8080",
+		DataDir:           "./data",
+		RustBin:           "./pierce-server",
+		TunnelListen:      append([]string(nil), DefaultTunnelListen...),
+		PublicListen:      append([]string(nil), DefaultPublicListen...),
+		AdminUser:         "admin",
+		AdminPassword:     "admin123",
+		PoolTarget:        32,
+		PoolLow:           8,
+		PoolMax:           128,
+		HTTPIdlePerTunnel: 32,
+		PortRange:         "",
+		HeartbeatSec:      15,
+		AllowPlainToken:   true,
+		WebDir:            "./web",
+		UpdateKeepBackups: 1,
+		UpdateDir:         "./update",
+		UpdateBaseURL:     "",
 	}
 }
 
@@ -332,7 +318,6 @@ func Load(path string) (*Config, error) {
 	cfg.UpdateBaseURL = strings.TrimRight(strings.TrimSpace(cfg.UpdateBaseURL), "/")
 	cfg.TunnelListen = NormalizeEntryList(cfg.TunnelListen)
 	cfg.PublicListen = NormalizeEntryList(cfg.PublicListen)
-	cfg.UpdateURL = strings.TrimSpace(cfg.UpdateURL)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -342,14 +327,9 @@ func Load(path string) (*Config, error) {
 // updateTableKeys maps the keys of the dedicated [update] table to their
 // backward-compatible flat names. The table wins when both are present.
 var updateTableKeys = []struct{ table, flat string }{
-	{"url", "update_url"},
 	{"dir", "update_dir"},
 	{"base_url", "update_base_url"},
-	{"interval_sec", "update_interval_sec"},
-	{"timeout_sec", "update_timeout_sec"},
-	{"stall_timeout_sec", "update_stall_timeout_sec"},
 	{"keep_backups", "update_keep_backups"},
-	{"insecure", "update_check_insecure"},
 }
 
 // expandUpdateTable flattens raw["update"] into the legacy flat keys so the
@@ -656,9 +636,6 @@ func applyEnv(cfg *Config) error {
 	str("PIERCE_WEB_DIR", &cfg.WebDir)
 	str("PIERCE_UPDATE_DIR", &cfg.UpdateDir)
 	str("PIERCE_UPDATE_BASE_URL", &cfg.UpdateBaseURL)
-	if v, ok := os.LookupEnv("PIERCE_UPDATE_URL"); ok {
-		cfg.UpdateURL = strings.TrimSpace(v)
-	}
 
 	tunnelSet, publicSet := false, false
 	if v, ok := os.LookupEnv("PIERCE_TUNNEL_LISTEN"); ok && strings.TrimSpace(v) != "" {
@@ -691,9 +668,6 @@ func applyEnv(cfg *Config) error {
 		return err
 	}
 
-	if err := boolVal("PIERCE_UPDATE_CHECK_INSECURE", &cfg.UpdateCheckInsecure); err != nil {
-		return err
-	}
 	if err := boolVal("PIERCE_ALLOW_PLAIN_TOKEN", &cfg.AllowPlainToken); err != nil {
 		return err
 	}
@@ -710,15 +684,6 @@ func applyEnv(cfg *Config) error {
 		return err
 	}
 	if err := intVal("PIERCE_HEARTBEAT_SEC", &cfg.HeartbeatSec); err != nil {
-		return err
-	}
-	if err := intVal("PIERCE_UPDATE_INTERVAL_SEC", &cfg.UpdateIntervalSec); err != nil {
-		return err
-	}
-	if err := intVal("PIERCE_UPDATE_TIMEOUT_SEC", &cfg.UpdateTimeoutSec); err != nil {
-		return err
-	}
-	if err := intVal("PIERCE_UPDATE_STALL_TIMEOUT_SEC", &cfg.UpdateStallTimeoutSec); err != nil {
 		return err
 	}
 	if err := intVal("PIERCE_UPDATE_KEEP_BACKUPS", &cfg.UpdateKeepBackups); err != nil {
@@ -879,23 +844,8 @@ func (c *Config) Validate() error {
 	if c.AdminUser == "" {
 		return fmt.Errorf("admin_user must not be empty")
 	}
-	if c.UpdateIntervalSec < 60 || c.UpdateIntervalSec > 86400 {
-		return fmt.Errorf("update_interval_sec must be between 60 and 86400")
-	}
-	if c.UpdateTimeoutSec < 1 || c.UpdateTimeoutSec > 3600 {
-		return fmt.Errorf("update_timeout_sec must be between 1 and 3600")
-	}
-	if c.UpdateStallTimeoutSec < 1 || c.UpdateStallTimeoutSec > 600 {
-		return fmt.Errorf("update_stall_timeout_sec must be between 1 and 600")
-	}
 	if c.UpdateKeepBackups < 0 || c.UpdateKeepBackups > 10 {
 		return fmt.Errorf("update_keep_backups must be between 0 and 10")
-	}
-	if strings.TrimSpace(c.UpdateURL) != "" {
-		u, err := url.Parse(strings.TrimSpace(c.UpdateURL))
-		if err != nil || u.Scheme != "https" || u.Host == "" {
-			return fmt.Errorf("update_url must be a valid https URL (or empty to disable)")
-		}
 	}
 	return nil
 }

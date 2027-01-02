@@ -33,12 +33,7 @@ public_listen = ["127.0.0.1:18091"]
 	t.Setenv("PIERCE_ALLOW_PLAIN_TOKEN", "false")
 	t.Setenv("PIERCE_TUNNEL_LISTEN", "127.0.0.1:16000")
 	t.Setenv("PIERCE_PUBLIC_LISTEN", "127.0.0.1:18444,127.0.0.1:18445")
-	t.Setenv("PIERCE_UPDATE_URL", "https://example.com/manifest.json")
-	t.Setenv("PIERCE_UPDATE_INTERVAL_SEC", "120")
-	t.Setenv("PIERCE_UPDATE_TIMEOUT_SEC", "90")
-	t.Setenv("PIERCE_UPDATE_STALL_TIMEOUT_SEC", "45")
 	t.Setenv("PIERCE_UPDATE_KEEP_BACKUPS", "2")
-	t.Setenv("PIERCE_UPDATE_CHECK_INSECURE", "true")
 	t.Setenv("PIERCE_UPDATE_DIR", "releases")
 	t.Setenv("PIERCE_UPDATE_BASE_URL", "https://pierce.example.com/")
 
@@ -86,11 +81,8 @@ public_listen = ["127.0.0.1:18091"]
 	if cfg.UpdateBaseURL != "https://pierce.example.com" {
 		t.Fatalf("update_base_url = %q, want trailing slash trimmed", cfg.UpdateBaseURL)
 	}
-	if cfg.UpdateURL != "https://example.com/manifest.json" || cfg.UpdateIntervalSec != 120 ||
-		cfg.UpdateTimeoutSec != 90 || cfg.UpdateStallTimeoutSec != 45 ||
-		cfg.UpdateKeepBackups != 2 || !cfg.UpdateCheckInsecure {
-		t.Fatalf("env update overrides = %q/%d/%d/%d/%v",
-			cfg.UpdateURL, cfg.UpdateIntervalSec, cfg.UpdateTimeoutSec, cfg.UpdateKeepBackups, cfg.UpdateCheckInsecure)
+	if cfg.UpdateKeepBackups != 2 {
+		t.Fatalf("env update_keep_backups override = %d, want 2", cfg.UpdateKeepBackups)
 	}
 }
 
@@ -122,10 +114,8 @@ func TestLoadMissingFileUsesDefaults(t *testing.T) {
 	if !cfg.AllowPlainToken {
 		t.Fatalf("default allow_plain_token = false, want true")
 	}
-	if cfg.UpdateURL != config.DefaultUpdateURL || cfg.UpdateIntervalSec != 3600 ||
-		cfg.UpdateTimeoutSec != 300 || cfg.UpdateStallTimeoutSec != 60 ||
-		cfg.UpdateKeepBackups != 1 || cfg.UpdateCheckInsecure {
-		t.Fatalf("unexpected update defaults: %+v", cfg)
+	if cfg.UpdateKeepBackups != 1 {
+		t.Fatalf("default update_keep_backups = %d, want 1", cfg.UpdateKeepBackups)
 	}
 	if !strings.HasSuffix(cfg.UpdateDir, "update") {
 		t.Fatalf("default update_dir = %q, want .../update", cfg.UpdateDir)
@@ -144,34 +134,15 @@ func TestUpdateConfigValidation(t *testing.T) {
 		}
 		return p
 	}
-	if _, err := config.Load(write("http.toml", `update_url = "http://example.com/manifest.json"`)); err == nil {
-		t.Fatalf("http update_url must be rejected")
+	if _, err := config.Load(write("range.toml", `update_keep_backups = 11`)); err == nil {
+		t.Fatalf("update_keep_backups > 10 must be rejected")
 	}
-	if _, err := config.Load(write("interval.toml", `update_interval_sec = 59`)); err == nil {
-		t.Fatalf("update_interval_sec < 60 must be rejected")
-	}
-	if _, err := config.Load(write("timeout.toml", `update_timeout_sec = 0`)); err == nil {
-		t.Fatalf("update_timeout_sec <= 0 must be rejected")
-	}
-	if _, err := config.Load(write("stall.toml", `update_stall_timeout_sec = 0`)); err == nil {
-		t.Fatalf("update_stall_timeout_sec <= 0 must be rejected")
-	}
-	for _, body := range []string{
-		`update_interval_sec = 86401`,
-		`update_timeout_sec = 3601`,
-		`update_stall_timeout_sec = 601`,
-		`update_keep_backups = 11`,
-	} {
-		if _, err := config.Load(write("range.toml", body)); err == nil {
-			t.Fatalf("%s must be rejected", body)
-		}
-	}
-	cfg, err := config.Load(write("disabled.toml", `update_url = ""`))
+	cfg, err := config.Load(write("ok.toml", `update_keep_backups = 0`))
 	if err != nil {
-		t.Fatalf("empty update_url should disable update: %v", err)
+		t.Fatalf("update_keep_backups = 0 must be accepted: %v", err)
 	}
-	if cfg.UpdateURL != "" {
-		t.Fatalf("update_url = %q, want empty", cfg.UpdateURL)
+	if cfg.UpdateKeepBackups != 0 {
+		t.Fatalf("update_keep_backups = %d, want 0", cfg.UpdateKeepBackups)
 	}
 }
 
@@ -337,7 +308,7 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 		t.Fatalf("read generated config: %v", err)
 	}
 	text := string(data)
-	for _, want := range []string{"# pierced", "listen = ", "tunnel_listen = ", "public_listen = ", "allow_plain_token = ", "[update]", "url = ", "dir = ", "base_url = ", "interval_sec = ", "timeout_sec = ", "stall_timeout_sec = ", "keep_backups = ", "insecure = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
+	for _, want := range []string{"# pierced", "listen = ", "tunnel_listen = ", "public_listen = ", "allow_plain_token = ", "[update]", "dir = ", "base_url = ", "keep_backups = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("generated config missing %q:\n%s", want, text)
 		}
@@ -367,10 +338,7 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 		cfg.HTTPIdlePerTunnel != want.HTTPIdlePerTunnel || cfg.PortRange != want.PortRange ||
 		cfg.HeartbeatSec != want.HeartbeatSec || cfg.AllowPlainToken != want.AllowPlainToken ||
 		cfg.WebDir != want.WebDir ||
-		cfg.UpdateURL != want.UpdateURL || cfg.UpdateIntervalSec != want.UpdateIntervalSec ||
-		cfg.UpdateTimeoutSec != want.UpdateTimeoutSec || cfg.UpdateStallTimeoutSec != want.UpdateStallTimeoutSec ||
-		cfg.UpdateKeepBackups != want.UpdateKeepBackups ||
-		cfg.UpdateCheckInsecure != want.UpdateCheckInsecure || cfg.UpdateDir != want.UpdateDir ||
+		cfg.UpdateKeepBackups != want.UpdateKeepBackups || cfg.UpdateDir != want.UpdateDir ||
 		cfg.UpdateBaseURL != want.UpdateBaseURL {
 		t.Fatalf("generated config does not match Default:\n got=%+v\nwant=%+v", cfg, want)
 	}
@@ -427,7 +395,6 @@ func TestEnsureFileAppliesEnvOverrides(t *testing.T) {
 	clearPierceEnv(t)
 	t.Setenv("PIERCE_LISTEN", "127.0.0.1:18080")
 	t.Setenv("PIERCE_TUNNEL_LISTEN", "127.0.0.1:15000")
-	t.Setenv("PIERCE_UPDATE_URL", "")
 	path := filepath.Join(t.TempDir(), "pierced.toml")
 	created, err := config.EnsureFile(path)
 	if err != nil {
@@ -440,7 +407,7 @@ func TestEnsureFileAppliesEnvOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Listen != "127.0.0.1:18080" || cfg.UpdateURL != "" {
+	if cfg.Listen != "127.0.0.1:18080" {
 		t.Fatalf("env overrides not reflected: %+v", cfg)
 	}
 	if want := []string{"127.0.0.1:15000"}; !reflect.DeepEqual(cfg.TunnelListen, want) {
@@ -500,25 +467,17 @@ func TestLoadUpdateTable(t *testing.T) {
 	dir := t.TempDir()
 	path := writeConfigFile(t, dir, "table.toml", `
 [update]
-url = "https://example.com/table.json"
 dir = "packages"
 base_url = "https://pierce.example.com/"
-interval_sec = 120
-timeout_sec = 30
-stall_timeout_sec = 15
 keep_backups = 2
-insecure = true
 `)
 	cfg, err := config.Load(path)
 	if err != nil {
 		t.Fatalf("load [update] table: %v", err)
 	}
-	if cfg.UpdateURL != "https://example.com/table.json" ||
-		cfg.UpdateDir != filepath.Join(dir, "packages") ||
+	if cfg.UpdateDir != filepath.Join(dir, "packages") ||
 		cfg.UpdateBaseURL != "https://pierce.example.com" ||
-		cfg.UpdateIntervalSec != 120 || cfg.UpdateTimeoutSec != 30 ||
-		cfg.UpdateStallTimeoutSec != 15 || cfg.UpdateKeepBackups != 2 ||
-		!cfg.UpdateCheckInsecure {
+		cfg.UpdateKeepBackups != 2 {
 		t.Fatalf("update table not applied: %+v", cfg)
 	}
 }
@@ -526,23 +485,17 @@ insecure = true
 func TestLoadUpdateFlatKeysStillWork(t *testing.T) {
 	dir := t.TempDir()
 	path := writeConfigFile(t, dir, "flat.toml", `
-update_url = "https://example.com/flat.json"
 update_dir = "pkgs"
-update_interval_sec = 90
-update_timeout_sec = 20
-update_stall_timeout_sec = 10
+update_base_url = "https://pierce.example.com/"
 update_keep_backups = 3
-update_check_insecure = true
 `)
 	cfg, err := config.Load(path)
 	if err != nil {
 		t.Fatalf("load flat update keys: %v", err)
 	}
-	if cfg.UpdateURL != "https://example.com/flat.json" ||
-		cfg.UpdateDir != filepath.Join(dir, "pkgs") ||
-		cfg.UpdateIntervalSec != 90 || cfg.UpdateTimeoutSec != 20 ||
-		cfg.UpdateStallTimeoutSec != 10 || cfg.UpdateKeepBackups != 3 ||
-		!cfg.UpdateCheckInsecure {
+	if cfg.UpdateDir != filepath.Join(dir, "pkgs") ||
+		cfg.UpdateBaseURL != "https://pierce.example.com" ||
+		cfg.UpdateKeepBackups != 3 {
 		t.Fatalf("flat update keys not applied: %+v", cfg)
 	}
 }
@@ -550,13 +503,12 @@ update_check_insecure = true
 func TestLoadUpdateTableWinsOverFlatKeysAndWarns(t *testing.T) {
 	dir := t.TempDir()
 	path := writeConfigFile(t, dir, "both.toml", `
-update_url = "https://example.com/flat.json"
-update_interval_sec = 3600
+update_dir = "flat"
+update_keep_backups = 9
 
 [update]
-url = "https://example.com/table.json"
-interval_sec = 120
-timeout_sec = 45
+dir = "table"
+keep_backups = 2
 `)
 	var logs bytes.Buffer
 	old := slog.Default()
@@ -567,11 +519,11 @@ timeout_sec = 45
 	if err != nil {
 		t.Fatalf("load mixed update config: %v", err)
 	}
-	if cfg.UpdateURL != "https://example.com/table.json" || cfg.UpdateIntervalSec != 120 || cfg.UpdateTimeoutSec != 45 {
+	if cfg.UpdateDir != filepath.Join(dir, "table") || cfg.UpdateKeepBackups != 2 {
 		t.Fatalf("table must win over flat keys: %+v", cfg)
 	}
 	text := logs.String()
-	for _, want := range []string{"update.url", "update_url", "update.interval_sec"} {
+	for _, want := range []string{"update.dir", "update_dir", "update.keep_backups"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("migration warning missing %q: %s", want, text)
 		}
@@ -582,14 +534,14 @@ func TestLoadUpdateTableUnknownKeyRejected(t *testing.T) {
 	dir := t.TempDir()
 	path := writeConfigFile(t, dir, "unknown.toml", `
 [update]
-url = "https://example.com/a.json"
+dir = "pkgs"
 bogus = 1
 `)
 	_, err := config.Load(path)
 	if err == nil {
 		t.Fatal("[update] unknown key must be rejected")
 	}
-	for _, want := range []string{"unknown key", "bogus", "url", "dir", "stall_timeout_sec"} {
+	for _, want := range []string{"unknown key", "bogus", "dir", "base_url", "keep_backups"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error missing %q: %v", want, err)
 		}

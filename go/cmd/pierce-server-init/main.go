@@ -56,6 +56,7 @@ type launcher struct {
 	binPath     string
 	markerPath  string
 	healthURL   string
+	webDir      string
 	keepBackups int
 
 	// Durations; tests shorten them.
@@ -110,6 +111,7 @@ func run() (int, error) {
 		binPath:       binPath,
 		markerPath:    updater.MarkerPath(cfg.DataDir),
 		healthURL:     healthURL,
+		webDir:        cfg.WebDir,
 		keepBackups:   cfg.UpdateKeepBackups,
 		healthWait:    defaultHealthWait,
 		shutdownGrace: defaultShutdown,
@@ -337,6 +339,13 @@ func (l *launcher) finalizeHealthy(marker *updater.UpdateMarker) {
 		slog.Error("write healthy marker failed", "path", l.markerPath, "err", err)
 		return
 	}
+	if webBackup := strings.TrimSpace(marker.WebBackup); webBackup != "" {
+		if err := os.RemoveAll(webBackup); err != nil {
+			slog.Warn("remove web backup failed", "backup", webBackup, "err", err)
+		} else {
+			slog.Info("removed web backup after healthy update", "backup", webBackup)
+		}
+	}
 	updater.PruneSelfBackups(l.binPath, l.keepBackups)
 }
 
@@ -350,6 +359,15 @@ func (l *launcher) rollback(marker *updater.UpdateMarker, reason string) error {
 	}
 	if err := restoreBackup(marker.Backup, l.binPath); err != nil {
 		return fmt.Errorf("restore %s from %s: %w", l.binPath, marker.Backup, err)
+	}
+	if webBackup := strings.TrimSpace(marker.WebBackup); webBackup != "" {
+		if err := updater.RestoreWebBackup(l.webDir, webBackup); err != nil {
+			// The binary rollback is what keeps the service running; a web
+			// restore failure is reported but must not abort the restart.
+			slog.Warn("restore web_dir failed", "web_dir", l.webDir, "backup", webBackup, "err", err)
+		} else {
+			slog.Info("restored web_dir", "web_dir", l.webDir, "backup", webBackup)
+		}
 	}
 	m := *marker
 	m.State = updater.MarkerStateRolledBack

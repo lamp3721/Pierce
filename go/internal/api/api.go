@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 
 	"pierce/pierced/internal/auth"
 	"pierce/pierced/internal/config"
@@ -35,6 +36,9 @@ type Server struct {
 	logs          *logstore.Ring
 	log           *slog.Logger
 	webDir        string
+	// uploadMu serializes package uploads; TryLock yields 409 while one is in
+	// flight.
+	uploadMu sync.Mutex
 }
 
 // New creates an API server.
@@ -101,7 +105,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("GET /api/logs", s.handleLogs)
 	protected.HandleFunc("GET /api/logs/follow", s.handleLogsFollow)
 	protected.HandleFunc("GET /api/version", s.handleVersion)
-	protected.HandleFunc("POST /api/version/check", s.handleVersionCheck)
+	protected.HandleFunc("POST /api/update/upload", s.handleUpdateUpload)
 	protected.HandleFunc("GET /api/events", s.handleEvents)
 	protected.HandleFunc("/api/", s.handleAPINotFound)
 

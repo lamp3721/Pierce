@@ -489,7 +489,7 @@ fn default_https_mode() -> String {
     "https".to_string()
 }
 
-/// A self-update order pushed to one client over `CONFIG`.
+/// An update order pushed to one client over `CONFIG`.
 ///
 /// The console already knows the release it wants this client to run, so the
 /// client does not have to poll a manifest: it downloads `url`, checks
@@ -508,7 +508,7 @@ pub struct ClientUpdateDirective {
     pub timeout_sec: u64,
 }
 
-/// What the client reports back about a self-update over `STATS`.
+/// What the client reports back about an update over `STATS`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct ClientUpdateReport {
     /// `updating` | `updated` | `failed`.
@@ -569,7 +569,7 @@ pub struct StatsTunnel {
 pub struct StatsPayload {
     #[serde(default)]
     pub tunnels: std::collections::BTreeMap<String, StatsTunnel>,
-    /// Last self-update outcome, when there is one to report.
+    /// Last update outcome, when there is one to report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<ClientUpdateReport>,
 }

@@ -42,12 +42,7 @@ const DEFAULT_SETTINGS: Settings = {
   heartbeat_sec: 15,
   update_dir: './update',
   update_base_url: '',
-  update_url: 'https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json',
-  update_interval_sec: 3600,
-  update_timeout_sec: 300,
-  update_stall_timeout_sec: 60,
   update_keep_backups: 1,
-  update_check_insecure: false,
 };
 
 interface MockState {
@@ -259,11 +254,9 @@ function createState(): MockState {
     version: {
       state: 'idle',
       current_version: 'v1.0.0',
-      latest_version: 'v1.1.0',
-      latest_client_version: 'v2.3.1',
+      latest_version: '',
+      latest_client_version: '',
       last_error: '',
-      check_url: 'https://example.com/pierce/releases.json',
-      last_checked_at: t - 600,
       last_updated_at: t - 86400 * 5,
     },
   };
@@ -623,13 +616,65 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
     return { lines: clone(lines) } as T;
   }
 
-  if (m === 'POST' && path === '/api/version/check') {
-    // 演示：立刻置 checking，1.2s 后回到 idle（真实后端会随后经 SSE 推送最终状态）
-    state.version = { ...state.version, state: 'checking', last_checked_at: now() };
-    window.setTimeout(() => {
-      state.version = { ...state.version, state: 'idle', last_checked_at: now() };
-    }, 1200);
-    return { version: { ...state.version }, accepted: true } as T;
+  if (m === 'POST' && path === '/api/update/upload') {
+    const b = body<{ kind?: string; fileName?: string; size?: number }>(input);
+    const kind = b.kind === 'client' ? 'client' : 'server';
+    const fileName = b.fileName ?? '';
+    if ((kind === 'server' && /client/i.test(fileName)) || (kind === 'client' && /server/i.test(fileName))) {
+      throw new ApiError(
+        400,
+        'wrong_package_kind',
+        kind === 'server'
+          ? 'this is a client package; a client package cannot update the server'
+          : 'this is a server package; a server package cannot update a client',
+      );
+    }
+    if ((b.size ?? 0) > 256 * 1024 * 1024 || /oversize/i.test(fileName)) {
+      throw new ApiError(413, 'payload_too_large', 'update package exceeds the 256 MiB limit');
+    }
+    if (/old/i.test(fileName)) {
+      throw new ApiError(400, 'version_not_newer', 'package version v3.4.0 is not newer than current v3.5.0');
+    }
+    if (/arm64|aarch64/i.test(fileName)) {
+      throw new ApiError(400, 'wrong_target', 'package target linux-aarch64 does not match host linux-x86_64');
+    }
+    if (/broken|bad/i.test(fileName)) {
+      throw new ApiError(400, 'bad_package', 'missing required file in package: pierce-client');
+    }
+    if (/busy/i.test(fileName)) {
+      throw new ApiError(409, 'update_in_progress', 'another update or upload is already in progress');
+    }
+    const size = b.size && b.size > 0 ? b.size : 18_234_567;
+    const version = 'v3.5.0';
+    // 让 mock 的版本状态与上传结果同步：服务端包写入本地可用版本并进入安装态，客户端包更新客户端版本
+    if (kind === 'server') {
+      state.version = { ...state.version, state: 'installing', latest_version: version, last_error: '' };
+      window.setTimeout(() => {
+        state.version = { ...state.version, state: 'updated', last_updated_at: now() };
+      }, 1500);
+    } else {
+      state.version = { ...state.version, latest_client_version: version };
+    }
+    return {
+      upload: {
+        kind,
+        version,
+        target: 'linux-x86_64',
+        sha256: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+        size,
+        filename: `pierce-${kind}-${version}-linux-x86_64.tar.gz`,
+        triggered: kind === 'server' || !/unreachable|warn/i.test(fileName),
+        ...(kind === 'server'
+          ? {}
+          : /unreachable|warn/i.test(fileName)
+            ? {
+                pushed: 3,
+                skipped: 2,
+                warning: 'failed to deliver update: update_base_url is unreachable',
+              }
+            : { pushed: 3, skipped: 2 }),
+      },
+    } as T;
   }
 
   if (path === '/api/settings') {

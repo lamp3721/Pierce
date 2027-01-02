@@ -1,48 +1,14 @@
-//! Self-update for `pierce-client` (v1.4).
+//! Server-driven updates for `pierce-client`.
 //!
-//! The client pulls a version manifest over HTTPS on a schedule, compares it
-//! with its own [`crate::CLIENT_VERSION`], and — when a newer release is published —
-//! downloads, verifies and atomically replaces its own executable, then
-//! restarts itself in place. Nothing here touches the data plane: the loop
-//! runs as an independent background task.
+//! The client no longer polls a release manifest on its own. A `CONFIG` frame
+//! carries a `clients[].update` directive from the control plane; the client
+//! downloads that archive (plain `http://` or `https://`), verifies `sha256`
+//! (and optional `size`) and the package `manifest.json`, atomically replaces
+//! its own executable, then restarts in place. Nothing here touches the data
+//! plane: the directive worker runs as an independent background task.
 //!
-//! The manifest schema is shared with the server and the console: schema 1
-//! carries both release versions, and the client only ever compares
-//! `client_version` (`version` is the server's release and is only used as a
-//! schema 1 fallback):
-//!
-//! ```json
-//! {
-//!   "schema": 1,
-//!   "version": "v2.4.0",
-//!   "server_version": "v2.4.0",
-//!   "client_version": "v2.4.0",
-//!   "published_at": "2027-01-01T00:00:00Z",
-//!   "min_supported": "v0.1.0",
-//!   "notes": "one line",
-//!   "url_base": "https://github.com/lamp3721/Pierce/releases/download/v2.4.0",
-//!   "targets": [
-//!     {
-//!       "id": "linux-x86_64",
-//!       "server": { "name": "...", "sha256": "<hex>", "size": 0 },
-//!       "pierced": { "name": "...", "sha256": "<hex>", "size": 0 },
-//!       "client": { "name": "...", "sha256": "<hex>", "size": 0 },
-//!       "docker": { "server_image": "...", "client_image": "...", "tag": "v2.4.0" }
-//!     }
-//!   ]
-//! }
-//! ```
-//!
-//! Schema 1 `version` is still accepted as a fallback for old manifests and
-//! rollbacks; `server_version` / `client_version` win when present. Schema 2
-//! remains supported (both version fields required).
-//!
-//! Transport rules: the **manifest itself must be `https://`** (its `update_url`
-//! is the trust root), while **release archives may be downloaded over
-//! `http://` or `https://`** — a self-hosted mirror (`<update_base_url>/update/…`)
-//! is commonly plain HTTP. Archive integrity never depends on the transport:
-//! the downloaded bytes are always checked against the manifest/directive
-//! `sha256` before the binary is replaced.
+//! Archive integrity never depends on the transport: downloaded bytes are
+//! always checked against the directive `sha256` before the binary is replaced.
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -65,11 +31,6 @@ use tokio_util::sync::CancellationToken;
 use crate::proto::ClientUpdateDirective;
 use crate::CLIENT_VERSION;
 
-/// Newest manifest schema this client understands (schema 1 is still accepted
-/// for old manifests / rollbacks: it names a single `version`).
-pub const MANIFEST_SCHEMA: u32 = 2;
-/// Legacy manifest schema: `version` is both server and client version.
-const MANIFEST_SCHEMA_V1: u32 = 1;
 /// How long the freshly spawned replacement process gets to prove it started
 /// before the current process treats the restart as failed.
 const RESTART_GRACE: Duration = Duration::from_secs(5);
@@ -80,43 +41,19 @@ const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
 // Manifest
 // ---------------------------------------------------------------------------
 
+/// `manifest.json` inside a release archive (package contract shared with the
+/// console uploader).
 #[derive(Debug, Clone, Deserialize)]
-pub struct Manifest {
-    pub schema: u32,
-    /// Internal, normalized release version. For schema 1 it is the original
-    /// `version`; for schema 2 it mirrors `client_version` (the client only
-    /// updates itself, the server release is informational here).
+pub struct PackageManifest {
+    #[serde(default)]
+    pub package: String,
+    pub kind: String,
     #[serde(default)]
     pub version: String,
-    /// Schema 2: server release tag (required when `schema == 2`).
     #[serde(default)]
-    pub server_version: String,
-    /// Schema 2: client release tag (required when `schema == 2`).
+    pub target: String,
     #[serde(default)]
-    pub client_version: String,
-    #[serde(default)]
-    pub published_at: String,
-    #[serde(default)]
-    pub min_supported: String,
-    #[serde(default)]
-    pub notes: String,
-    #[serde(default)]
-    pub url_base: String,
-    #[serde(default)]
-    pub targets: Vec<ManifestTarget>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ManifestTarget {
-    pub id: String,
-    #[serde(default)]
-    pub server: Option<ManifestArtifact>,
-    #[serde(default)]
-    pub pierced: Option<ManifestArtifact>,
-    #[serde(default)]
-    pub client: Option<ManifestArtifact>,
-    #[serde(default)]
-    pub docker: Option<ManifestDocker>,
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -137,32 +74,47 @@ pub struct ManifestDocker {
     pub tag: String,
 }
 
-/// Target platform id, e.g. `linux-x86_64`.
-pub fn target_id() -> String {
-    let os = if cfg!(target_os = "linux") {
-        "linux"
+/// Target platform id, e.g. `linux-x86_64`. `None` when this build's triple
+/// has no manifest id (the package `target` check is then skipped).
+pub fn local_target_id() -> Option<String> {
+    // Must match Go `localTriples` (go/internal/updater/local.go).
+    let id = if cfg!(target_os = "linux") {
+        if cfg!(target_arch = "x86_64") {
+            "linux-x86_64"
+        } else if cfg!(target_arch = "aarch64") {
+            "linux-aarch64"
+        } else if cfg!(target_arch = "x86") {
+            "linux-i686"
+        } else if cfg!(target_arch = "arm") {
+            "linux-armv7"
+        } else {
+            return None;
+        }
     } else if cfg!(target_os = "macos") {
-        "macos"
+        if cfg!(target_arch = "x86_64") {
+            "darwin-x86_64"
+        } else if cfg!(target_arch = "aarch64") {
+            "darwin-aarch64"
+        } else {
+            return None;
+        }
     } else if cfg!(target_os = "windows") {
-        "windows"
+        if cfg!(target_arch = "x86_64") {
+            "windows-x86_64"
+        } else if cfg!(target_arch = "aarch64") {
+            "windows-aarch64"
+        } else {
+            return None;
+        }
     } else {
-        "unknown"
+        return None;
     };
-    let arch = if cfg!(target_arch = "x86_64") {
-        "x86_64"
-    } else if cfg!(target_arch = "aarch64") {
-        "aarch64"
-    } else if cfg!(target_arch = "arm") {
-        "arm"
-    } else {
-        "unknown"
-    };
-    format!("{os}-{arch}")
+    Some(id.to_string())
 }
 
-/// Pick the manifest entry matching this host.
-pub fn select_target<'a>(manifest: &'a Manifest, id: &str) -> Option<&'a ManifestTarget> {
-    manifest.targets.iter().find(|t| t.id == id)
+/// Target platform id with a stable fallback.
+pub fn target_id() -> String {
+    local_target_id().unwrap_or_else(|| "unknown-unknown".to_string())
 }
 
 /// Compare `vX.Y.Z` versions (an optional leading `v` is allowed). Returns
@@ -186,67 +138,9 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
-/// Parse a manifest document, accept schema 1 or 2, and normalize the version
-/// fields the client compares against.
-///
-/// * schema 1: each of `server_version` / `client_version` prefers the
-///   manifest's own field and falls back to `version` when it is absent; an
-///   empty `version` is fine when both version fields are present. Old
-///   single-`version` manifests and rollbacks keep working.
-/// * schema 2: `server_version` and `client_version` are both required;
-/// * anything else: error.
-pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
-    let mut manifest: Manifest = serde_json::from_slice(bytes).context("parse version manifest")?;
-    let fallback = |field: &str, version: &str| -> String {
-        if !field.trim().is_empty() {
-            field.trim().to_string()
-        } else {
-            version.trim().to_string()
-        }
-    };
-    match manifest.schema {
-        MANIFEST_SCHEMA_V1 => {
-            // All three may be present; `version` alone (legacy) is enough.
-            if manifest.version.trim().is_empty()
-                && manifest.client_version.trim().is_empty()
-                && manifest.server_version.trim().is_empty()
-            {
-                bail!("manifest has no version");
-            }
-            manifest.client_version =
-                fallback(&manifest.client_version, &manifest.version);
-            manifest.server_version =
-                fallback(&manifest.server_version, &manifest.version);
-        }
-        MANIFEST_SCHEMA => {
-            if manifest.server_version.trim().is_empty() {
-                bail!("manifest has no server_version");
-            }
-            if manifest.client_version.trim().is_empty() {
-                bail!("manifest has no client_version");
-            }
-            // Downstream bookkeeping (status/skip/rollback) tracks the client.
-            manifest.version = manifest.client_version.clone();
-        }
-        other => bail!(
-            "manifest schema {other} unsupported (expected {MANIFEST_SCHEMA_V1} or {MANIFEST_SCHEMA})"
-        ),
-    }
-    Ok(manifest)
-}
-
-/// Fetch and parse the manifest at `url` (must be HTTPS).
-pub async fn fetch_manifest(url: &str, timeout: Duration) -> Result<Manifest> {
-    let bytes = fetch_https(url, timeout).await?;
-    parse_manifest(&bytes).with_context(|| format!("read manifest from {url}"))
-}
-
-/// Download a release archive to memory.
-///
-/// Unlike the manifest (HTTPS only), the archive may be fetched over `http://`
-/// or `https://`: self-hosted update mirrors are commonly plain HTTP. The
-/// archive is still verified against the manifest/directive `sha256` before it
-/// is installed, so integrity does not depend on the transport.
+/// Download a release archive to memory (`http://` or `https://`). The bytes
+/// are always verified against the directive `sha256` before installation, so
+/// integrity does not depend on the transport.
 pub async fn download(url: &str, timeout: Duration) -> Result<Vec<u8>> {
     fetch_download(url, timeout).await
 }
@@ -271,28 +165,55 @@ pub fn verify_sha256(data: &[u8], expected: &str) -> Result<()> {
     Ok(())
 }
 
-/// Extract the `pierce-client` executable from a `.tar.gz` archive.
-///
-/// Only regular-file entries are considered; the match is on the basename so
-/// both `pierce-client` and `./pierce-client` work.
-pub fn extract_binary(tar_gz: &[u8], wanted: &str) -> Result<Vec<u8>> {
+/// One pass over a tar archive: the first `manifest.json` and the first
+/// requested executable (any directory prefix; basename match).
+struct TarScan {
+    manifest: Option<Vec<u8>>,
+    binary: Option<Vec<u8>>,
+}
+
+fn scan_tar_gz(tar_gz: &[u8], wanted: &str) -> Result<TarScan> {
     let raw = gzip_decompress(tar_gz)?;
     let mut rd = Cursor::new(raw.as_slice());
     let mut buf = [0u8; 512];
+    let mut pending_long: Option<String> = None;
+    let mut manifest = None;
+    let mut binary = None;
     loop {
-        rd.read_exact(&mut buf).context("tar header truncated")?;
+        match rd.read_exact(&mut buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e).context("tar header truncated"),
+        }
         if buf.iter().all(|&b| b == 0) {
-            bail!("binary {wanted} not found in archive");
+            break;
         }
         let name = tar_string(&buf[0..100]);
-        if name.is_empty() {
-            // Long-name (GNU 'L') or unexpected entry: skip its body.
-        }
         let typeflag = buf[156] as char;
         let size = tar_octal(&buf[124..136])?;
+        if size > raw.len() as u64 {
+            bail!("tar entry size {size} exceeds the archive");
+        }
+
+        if typeflag == 'L' {
+            // GNU long name: the body is the real name of the next entry.
+            let mut body = vec![0u8; size as usize];
+            rd.read_exact(&mut body)
+                .context("tar long name truncated")?;
+            pending_long = Some(
+                String::from_utf8_lossy(&body)
+                    .trim_end_matches('\0')
+                    .to_string(),
+            );
+            let skip = ((size + 511) / 512) * 512 - size;
+            std::io::copy(&mut rd.by_ref().take(skip), &mut std::io::sink())
+                .context("skip tar long name padding")?;
+            continue;
+        }
+
         // A ustar long name may be split across the prefix field.
-        let full = if name.is_empty() {
-            tar_string(&buf[345..500])
+        let full = if let Some(long) = pending_long.take() {
+            long
         } else {
             let prefix = tar_string(&buf[345..500]);
             if prefix.is_empty() {
@@ -301,26 +222,84 @@ pub fn extract_binary(tar_gz: &[u8], wanted: &str) -> Result<Vec<u8>> {
                 format!("{prefix}/{name}")
             }
         };
-        if typeflag == 'L' {
-            // GNU long name: the body holds the real name; skip it.
-            std::io::copy(&mut rd.by_ref().take(size), &mut std::io::sink()).ok();
+        let basename = Path::new(&full)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let regular = typeflag == '0' || typeflag == '\0';
+        if regular && basename == "manifest.json" && manifest.is_none() {
+            let mut body = vec![0u8; size as usize];
+            rd.read_exact(&mut body)
+                .context("manifest.json truncated")?;
+            skip_padding(&mut rd, size)?;
+            manifest = Some(body);
             continue;
         }
-        if (typeflag == '0' || typeflag == '\0')
-            && Path::new(&full)
-                .file_name()
-                .map(|n| n == wanted)
-                .unwrap_or(false)
-        {
+        if regular && basename == wanted && binary.is_none() {
             let mut body = vec![0u8; size as usize];
             rd.read_exact(&mut body).context("tar body truncated")?;
-            return Ok(body);
+            skip_padding(&mut rd, size)?;
+            binary = Some(body);
+            continue;
         }
         // Skip this entry's body (rounded up to 512).
         let skip = ((size + 511) / 512) * 512;
         std::io::copy(&mut rd.by_ref().take(skip), &mut std::io::sink())
             .context("skip tar entry")?;
     }
+    Ok(TarScan { manifest, binary })
+}
+
+/// Extract the `pierce-client` executable from a `.tar.gz` archive.
+///
+/// Only regular-file entries are considered; the match is on the basename so
+/// both `pierce-client` and `./pierce-client` work.
+pub fn extract_binary(tar_gz: &[u8], wanted: &str) -> Result<Vec<u8>> {
+    scan_tar_gz(tar_gz, wanted)?
+        .binary
+        .ok_or_else(|| anyhow!("binary {wanted} not found in archive"))
+}
+
+/// Enforce the package contract before any install:
+/// `manifest.json` exists, `kind == "client"`, the archive contains
+/// `pierce-client`, and `target` (when present) matches this build.
+pub fn validate_client_package(tar_gz: &[u8]) -> Result<PackageManifest> {
+    inspect_client_package(tar_gz).map(|(m, _)| m)
+}
+
+fn inspect_client_package(tar_gz: &[u8]) -> Result<(PackageManifest, Vec<u8>)> {
+    let scan = scan_tar_gz(tar_gz, "pierce-client")?;
+    let raw = scan
+        .manifest
+        .ok_or_else(|| anyhow!("安装包缺少 manifest.json"))?;
+    let manifest: PackageManifest =
+        serde_json::from_slice(&raw).context("安装包缺少 manifest.json")?;
+    let kind = manifest.kind.trim();
+    if kind != "client" {
+        if kind == "server" {
+            bail!("这是 server 包，不能更新客户端");
+        }
+        bail!("包类型是 {kind:?}，不能更新客户端");
+    }
+    let binary = scan
+        .binary
+        .ok_or_else(|| anyhow!("安装包里没有 pierce-client"))?;
+    let target = manifest.target.trim();
+    if !target.is_empty() {
+        if let Some(local) = local_target_id() {
+            if target != local {
+                bail!("包 target {target} 与本机 target {local} 不符");
+            }
+        }
+    }
+    Ok((manifest, binary))
+}
+
+/// Tar entry bodies are padded to a 512-byte boundary.
+fn skip_padding(rd: &mut Cursor<&[u8]>, size: u64) -> Result<()> {
+    let pad = ((size + 511) / 512) * 512 - size;
+    std::io::copy(&mut rd.take(pad), &mut std::io::sink()).context("skip tar padding")?;
+    Ok(())
 }
 
 fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>> {
@@ -448,12 +427,11 @@ pub fn rollback_binary(exe: &Path) -> Result<()> {
 // Update status
 // ---------------------------------------------------------------------------
 
-/// Lifecycle state of the self-update loop.
+/// Lifecycle state of a server-pushed client update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateState {
     Idle,
-    Checking,
     Updating,
     Updated,
     Failed,
@@ -464,7 +442,6 @@ impl UpdateState {
     pub fn as_str(&self) -> &'static str {
         match self {
             UpdateState::Idle => "idle",
-            UpdateState::Checking => "checking",
             UpdateState::Updating => "updating",
             UpdateState::Updated => "updated",
             UpdateState::Failed => "failed",
@@ -483,11 +460,6 @@ pub struct UpdateStatus {
     pub last_error: Option<String>,
     #[serde(default)]
     pub last_updated_at: Option<u64>,
-    /// Release that was installed once and rolled back. The loop refuses to
-    /// install it again until a different version is published, so a restart
-    /// cannot turn a bad release into a restart storm.
-    #[serde(default)]
-    pub skipped_version: Option<String>,
 }
 
 impl UpdateStatus {
@@ -498,13 +470,12 @@ impl UpdateStatus {
             latest_version: None,
             last_error: None,
             last_updated_at: None,
-            skipped_version: None,
         }
     }
 
     pub fn set_state(&mut self, state: UpdateState) {
         self.state = state;
-        if state != UpdateState::Checking && state != UpdateState::Updating {
+        if state != UpdateState::Updating {
             self.last_updated_at = Some(now_unix());
         }
     }
@@ -536,7 +507,8 @@ pub const EXIT_RESTART_FOR_UPDATE: i32 = 76;
 
 /// Environment variable `pierce-client-init` sets on the child it supervises.
 /// Without it the client keeps its legacy "spawn the replacement myself" path,
-/// so a hand-written `./pierce-client` deployment still self-updates.
+/// so a hand-written `./pierce-client` deployment still updates through the
+/// same server-directed path.
 pub const SUPERVISED_ENV: &str = "PIERCE_SUPERVISED";
 
 /// Marker file inside the config directory (`<config dir>/client_update.json`).
@@ -768,7 +740,6 @@ fn apply_terminal_marker(
         MARKER_ROLLED_BACK => {
             st.set_state(UpdateState::RolledBack);
             st.latest_version = Some(m.to_version.clone());
-            st.skipped_version = Some(m.to_version.clone());
             st.last_error = Some(if m.error.is_empty() {
                 format!("{} failed its health check; rolled back", m.to_version)
             } else {
@@ -786,7 +757,6 @@ fn apply_terminal_marker(
             live.state = st.state;
             live.latest_version = st.latest_version.clone();
             live.last_error = st.last_error.clone();
-            live.skipped_version = st.skipped_version.clone();
             live.last_updated_at = st.last_updated_at;
         }
     }
@@ -936,23 +906,14 @@ pub struct ParsedUrl {
     target: String,
 }
 
-/// Parse an update URL.
-///
-/// `allow_http` is `false` for the manifest (HTTPS only, contract §7.6) and
-/// `true` for release archives: a self-hosted mirror is usually plain HTTP,
-/// and archive integrity is enforced by sha256 rather than by the transport.
-fn parse_url(url: &str, allow_http: bool) -> Result<ParsedUrl> {
+/// Parse a release download URL (`http://` or `https://`).
+fn parse_url(url: &str) -> Result<ParsedUrl> {
     let (scheme, rest) = if let Some(rest) = url.strip_prefix("https://") {
         (UrlScheme::Https, rest)
     } else if let Some(rest) = url.strip_prefix("http://") {
-        if !allow_http {
-            bail!("update url must use https://");
-        }
         (UrlScheme::Http, rest)
-    } else if allow_http {
-        bail!("update download url must use http:// or https://");
     } else {
-        bail!("update url must use https://");
+        bail!("update download url must use http:// or https://");
     };
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -986,14 +947,9 @@ fn parse_url(url: &str, allow_http: bool) -> Result<ParsedUrl> {
     })
 }
 
-/// Manifest URL: HTTPS only.
-fn parse_https_url(url: &str) -> Result<ParsedUrl> {
-    parse_url(url, false)
-}
-
 /// Archive download URL: `http://` or `https://`.
 pub fn parse_download_url(url: &str) -> Result<ParsedUrl> {
-    parse_url(url, true)
+    parse_url(url)
 }
 
 fn root_store() -> Result<RootCertStore> {
@@ -1082,11 +1038,6 @@ async fn fetch_url(u: ParsedUrl, timeout: Duration) -> Result<Vec<u8>> {
         .map_err(|_| anyhow!("update fetch timed out after {}s", timeout.as_secs()))?
 }
 
-/// Minimal HTTPS GET returning the whole response body (manifest path).
-pub async fn fetch_https(url: &str, timeout: Duration) -> Result<Vec<u8>> {
-    fetch_url(parse_https_url(url)?, timeout).await
-}
-
 /// Archive download: `http://` or `https://`.
 async fn fetch_download(url: &str, timeout: Duration) -> Result<Vec<u8>> {
     fetch_url(parse_download_url(url)?, timeout).await
@@ -1096,8 +1047,8 @@ async fn fetch_download(url: &str, timeout: Duration) -> Result<Vec<u8>> {
 // One update pass
 // ---------------------------------------------------------------------------
 
-/// Verify, extract and atomically install a release archive. Shared by the
-/// live path and the offline drill so both exercise the same code.
+/// Verify, validate and atomically install a release archive. Used by the
+/// offline update drill (the live path installs through `install_directive`).
 pub fn apply_archive(
     exe: &Path,
     archive: &[u8],
@@ -1105,112 +1056,8 @@ pub fn apply_archive(
     keep_backups: usize,
 ) -> Result<()> {
     verify_sha256(archive, &artifact.sha256)?;
-    let bin = extract_binary(archive, "pierce-client")?;
+    let (_, bin) = inspect_client_package(archive)?;
     replace_binary(exe, &bin, keep_backups)
-}
-
-/// Run one update check and apply it if a newer release is available.
-/// Returns `Some(new_version)` when the binary was replaced, `None` when the
-/// running version is already the newest.
-pub async fn update_once(
-    runner: &UpdateRunner,
-    update_url: &str,
-    timeout: Duration,
-    keep_backups: usize,
-) -> Result<Option<String>> {
-    runner.set(UpdateState::Checking, None);
-
-    let manifest = fetch_manifest(update_url, timeout).await?;
-    let tid = target_id();
-    let Some(target) = select_target(&manifest, &tid) else {
-        bail!("manifest has no target for {tid}");
-    };
-    let Some(artifact) = target.client.as_ref() else {
-        bail!("target {tid} has no client artifact");
-    };
-    let skipped = runner
-        .status
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .skipped_version
-        .clone();
-    if skipped.as_deref() == Some(manifest.client_version.as_str()) {
-        runner.with_status(|s| {
-            s.latest_version = Some(manifest.client_version.clone());
-            s.set_state(UpdateState::RolledBack);
-            s.last_error = Some(format!(
-                "{} was rolled back earlier; waiting for a different release",
-                manifest.client_version
-            ));
-        });
-        runner.persist(
-            &runner
-                .status
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-        );
-        tracing::warn!(client_version = %manifest.client_version, "skipping a release that failed before");
-        return Ok(None);
-    }
-
-    if !is_newer(&manifest.client_version, CLIENT_VERSION) {
-        tracing::info!(
-            client_version = %manifest.client_version,
-            current = CLIENT_VERSION,
-            "no update needed"
-        );
-        runner.with_status(|s| {
-            s.latest_version = Some(manifest.client_version.clone());
-            s.last_error = None;
-            s.set_state(UpdateState::Idle);
-        });
-        runner.persist(
-            &runner
-                .status
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-        );
-        return Ok(None);
-    }
-
-    runner.with_status(|s| {
-        s.latest_version = Some(manifest.client_version.clone());
-        s.set_state(UpdateState::Updating);
-    });
-    runner.persist(
-        &runner
-            .status
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
-    );
-
-    let url = format!(
-        "{}/{}",
-        manifest.url_base.trim_end_matches('/'),
-        artifact.name
-    );
-    tracing::info!(client_version = %manifest.client_version, url = %url, "downloading update");
-    let data = download(&url, timeout).await?;
-    if !exe_dir_writable(&runner.exe) {
-        bail!("binary directory is not writable; skipping the self-update");
-    }
-    apply_archive(&runner.exe, &data, artifact, keep_backups)?;
-    tracing::info!(client_version = %manifest.client_version, "binary replaced; restarting");
-
-    runner.with_status(|s| {
-        s.latest_version = Some(manifest.client_version.clone());
-    });
-    runner.persist(
-        &runner
-            .status
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
-    );
-    Ok(Some(manifest.client_version))
 }
 
 /// Spawn the replacement process and wait for it to prove it started.
@@ -1256,16 +1103,9 @@ pub async fn restart_self(runner: &UpdateRunner) -> Result<bool> {
 
 /// Roll the binary back to the previous version (used after a failed restart).
 pub fn rollback(runner: &UpdateRunner) -> Result<()> {
-    let st = runner
-        .status
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let version = st.latest_version.clone();
     rollback_binary(&runner.exe)?;
-    runner.with_status(|s| s.skipped_version = version.clone());
     runner.set(UpdateState::RolledBack, None);
-    tracing::warn!(version = %version.unwrap_or_default(), "update rolled back");
+    tracing::warn!("update rolled back");
     Ok(())
 }
 
@@ -1273,8 +1113,7 @@ pub fn rollback(runner: &UpdateRunner) -> Result<()> {
 // Server-driven directives
 // ---------------------------------------------------------------------------
 
-/// Serialises every update path in one process: the periodic self-check and the
-/// directives the console pushes over `CONFIG`.
+/// Serialises the server-pushed update directives.
 ///
 /// Only one install runs at a time. A directive that arrives while an install
 /// is in flight only replaces the recorded target (last one wins) instead of
@@ -1290,8 +1129,6 @@ pub struct DirectiveQueue {
 enum Owner {
     /// A console directive for this version is being installed.
     Directive(String),
-    /// The periodic manifest self-check is running.
-    SelfCheck,
 }
 
 #[derive(Debug, Default)]
@@ -1332,25 +1169,6 @@ impl DirectiveQueue {
         true
     }
 
-    /// Reserve the slot for the periodic self-check. `false` = an install (or a
-    /// queued directive) owns it, so this cycle must be skipped.
-    pub fn begin_self_check(&self) -> bool {
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if q.owner.is_some() || q.pending.is_some() {
-            return false;
-        }
-        q.owner = Some(Owner::SelfCheck);
-        true
-    }
-
-    /// Release the slot after a self-check pass.
-    pub fn end_self_check(&self) {
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if q.owner == Some(Owner::SelfCheck) {
-            q.owner = None;
-        }
-    }
-
     /// Take the next directive to install, marking the slot busy.
     fn next(&self) -> Option<ClientUpdateDirective> {
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1364,7 +1182,7 @@ impl DirectiveQueue {
         q.owner = None;
     }
 
-    /// True while an install (directive or self-check) is running.
+    /// True while a directive install is running.
     pub fn is_busy(&self) -> bool {
         self.inner
             .lock()
@@ -1414,9 +1232,8 @@ fn keep_backups_of(runner: &UpdateRunner) -> usize {
 
 /// Apply one console directive: download → verify → install → restart.
 ///
-/// Unlike the self-check path this never records `skipped_version`: a failed
-/// push must stay retryable from the console instead of being silenced for
-/// this release forever.
+/// A failed push stays retryable from the console: the error is reported and
+/// the same version may be pushed again later.
 pub async fn apply_directive(
     runner: &Arc<UpdateRunner>,
     d: &ClientUpdateDirective,
@@ -1466,9 +1283,12 @@ async fn install_directive(
         );
     }
     verify_sha256(&data, &d.sha256)?;
-    let bin = extract_binary(&data, "pierce-client")?;
+    // Hard guarantee: never extract or replace from a package that is not a
+    // client package for this target. The exact reason travels through the
+    // existing failure report (STATS `update.error`).
+    let (_, bin) = inspect_client_package(&data)?;
     if !exe_dir_writable(&runner.exe) {
-        bail!("binary directory is not writable; skipping the client self-update");
+        bail!("binary directory is not writable; skipping the update");
     }
     let keep = keep_backups_of(runner);
     replace_binary(&runner.exe, &bin, keep)?;
@@ -1519,222 +1339,9 @@ pub async fn run_directive_worker(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Background loop
-// ---------------------------------------------------------------------------
-
-/// Run the self-update loop forever: check on start and every interval.
-/// Never touches the data plane; failures are recorded and retried next cycle.
-///
-/// `queue` is the same slot the directive worker takes, so a console push and
-/// a periodic check can never install at the same time.
-pub async fn run_update_loop(runner: Arc<UpdateRunner>, queue: Arc<DirectiveQueue>) {
-    let interval = Duration::from_secs(3600);
-    loop {
-        let Some(cfg) = runner.disk_config() else {
-            tracing::debug!("no config yet; deferring update check");
-            tokio::time::sleep(interval).await;
-            continue;
-        };
-        let url = cfg.update_url.trim().to_string();
-        if url.is_empty() {
-            runner.with_status(|s| s.set_state(UpdateState::Idle));
-            runner.persist(
-                &runner
-                    .status
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone(),
-            );
-            tokio::time::sleep(interval).await;
-            continue;
-        }
-        let interval = Duration::from_secs(cfg.update_interval_sec.clamp(60, 86_400));
-        let timeout = Duration::from_secs(cfg.update_timeout_sec.clamp(30, 3_600));
-        let keep = cfg.update_keep_backups.min(10);
-        if !queue.begin_self_check() {
-            // A console directive is being installed: it wins, we just retry
-            // on the next tick.
-            tracing::debug!("self-update check skipped: an update is in flight");
-            tokio::time::sleep(interval).await;
-            continue;
-        }
-        let outcome = update_once(&runner, &url, timeout, keep).await;
-        queue.end_self_check();
-        match outcome {
-            Ok(None) => {
-                // Already current: nothing to restart.
-            }
-            Ok(Some(version)) => {
-                tracing::info!(version = %version, "update applied");
-                match finish_update(&runner).await {
-                    Ok(true) => {
-                        // The replacement is up; hand over by exiting.
-                        std::process::exit(0);
-                    }
-                    Ok(false) => {
-                        // Replacement died: roll back and retry the restart once.
-                        if rollback(&runner).is_ok() {
-                            match spawn_replacement(&runner).await {
-                                Ok(true) => std::process::exit(0),
-                                Ok(false) => {
-                                    runner.set(
-                                        UpdateState::Failed,
-                                        Some("rollback restart also failed".into()),
-                                    );
-                                    // Both binaries are unusable from here on:
-                                    // exit so systemd / docker restarts us
-                                    // cleanly instead of leaving a half-dead
-                                    // process with no WebUI and no data plane.
-                                    std::process::exit(1);
-                                }
-                                Err(e) => {
-                                    runner.set(UpdateState::Failed, Some(e.to_string()));
-                                    std::process::exit(1);
-                                }
-                            }
-                        } else {
-                            runner.set(UpdateState::Failed, Some("rollback failed".into()));
-                            std::process::exit(1);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %format!("{e:#}"), "restart failed");
-                        runner.set(UpdateState::Failed, Some(e.to_string()));
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "update check failed");
-                runner.set(UpdateState::Failed, Some(e.to_string()));
-            }
-        }
-        tokio::time::sleep(interval).await;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const MANIFEST_JSON: &str = r#"{
-      "schema": 1,
-      "version": "v1.2.3",
-      "published_at": "2027-01-01T00:00:00Z",
-      "min_supported": "v0.1.0",
-      "notes": "test",
-      "url_base": "https://example.test/releases/download/v1.2.3",
-      "targets": [
-        {
-          "id": "linux-x86_64",
-          "server": {"name": "s.tar.gz", "sha256": "aa", "size": 1},
-          "pierced": {"name": "p.tar.gz", "sha256": "bb", "size": 2},
-          "client": {"name": "c.tar.gz", "sha256": "cc", "size": 3},
-          "docker": {"server_image": "i/s", "client_image": "i/c", "tag": "v1.2.3"}
-        }
-      ]
-    }"#;
-
-    const MANIFEST_JSON_V2: &str = r#"{
-      "schema": 2,
-      "server_version": "v2.4.0",
-      "client_version": "v2.5.1",
-      "published_at": "2027-01-01T00:00:00Z",
-      "min_supported": "v0.1.0",
-      "notes": "test",
-      "url_base": "https://example.test/releases/download/v2.4.0",
-      "targets": [
-        {
-          "id": "linux-x86_64",
-          "server": {"name": "s.tar.gz", "sha256": "aa", "size": 1},
-          "client": {"name": "c.tar.gz", "sha256": "cc", "size": 3},
-          "docker": {"server_image": "i/s", "client_image": "i/c", "tag": "v2.4.0"}
-        }
-      ]
-    }"#;
-
-    #[test]
-    fn schema1_manifest_fills_both_versions_from_the_legacy_field() {
-        let m = parse_manifest(MANIFEST_JSON.as_bytes()).expect("manifest must parse");
-        assert_eq!(m.schema, 1);
-        assert_eq!(m.server_version, "v1.2.3");
-        assert_eq!(m.client_version, "v1.2.3");
-        assert_eq!(m.version, "v1.2.3");
-    }
-
-    #[test]
-    fn schema1_dual_fields_compare_the_client_version_only() {
-        // A schema 1 manifest may carry the server release in `version` while
-        // naming the client release in `client_version`. The update decision
-        // must follow `client_version` (here: the running client), not the
-        // much newer server release.
-        let body = format!(
-            r#"{{"schema":1,"version":"v9.9.9","server_version":"v9.9.9","client_version":"{ver}","targets":[]}}"#,
-            ver = CLIENT_VERSION
-        );
-        let m = parse_manifest(body.as_bytes()).expect("dual-field schema 1 must parse");
-        assert_eq!(m.server_version, "v9.9.9");
-        assert_eq!(m.client_version, CLIENT_VERSION);
-        assert!(
-            !is_newer(&m.client_version, CLIENT_VERSION),
-            "already running that client release: no update"
-        );
-        // Comparing the server release would have triggered an update.
-        assert!(
-            is_newer("v9.9.9", CLIENT_VERSION),
-            "the server release is newer, so the client decision must not use it"
-        );
-    }
-
-    #[test]
-    fn schema1_accepts_an_empty_version_when_both_fields_are_present() {
-        let body = r#"{"schema":1,"version":"","server_version":"v2.4.0","client_version":"v2.4.1","targets":[]}"#;
-        let m = parse_manifest(body.as_bytes()).expect("empty version is fine with both fields");
-        assert_eq!(m.server_version, "v2.4.0");
-        assert_eq!(m.client_version, "v2.4.1");
-    }
-
-    #[test]
-    fn schema1_falls_back_to_version_when_a_field_is_absent() {
-        // Only `version` (legacy): both fields inherit it.
-        let m = parse_manifest(MANIFEST_JSON.as_bytes()).unwrap();
-        assert_eq!(m.client_version, "v1.2.3");
-        assert_eq!(m.server_version, "v1.2.3");
-        // Only `client_version`: the server falls back to `version`.
-        let body = r#"{"schema":1,"version":"v2.0.0","client_version":"v2.0.1","targets":[]}"#;
-        let m = parse_manifest(body.as_bytes()).unwrap();
-        assert_eq!(m.client_version, "v2.0.1");
-        assert_eq!(m.server_version, "v2.0.0");
-        // Nothing at all: rejected.
-        let err =
-            parse_manifest(br#"{"schema":1,"targets":[]}"#).expect_err("a version is required");
-        assert!(err.to_string().contains("no version"), "{err}");
-    }
-
-    #[test]
-    fn schema2_manifest_reads_server_and_client_versions() {
-        let m = parse_manifest(MANIFEST_JSON_V2.as_bytes()).expect("schema 2 must parse");
-        assert_eq!(m.schema, 2);
-        assert_eq!(m.server_version, "v2.4.0");
-        assert_eq!(m.client_version, "v2.5.1");
-        // Internally normalized to the client release.
-        assert_eq!(m.version, "v2.5.1");
-        let t = select_target(&m, "linux-x86_64").unwrap();
-        assert_eq!(t.client.as_ref().unwrap().name, "c.tar.gz");
-    }
-
-    #[test]
-    fn schema2_manifest_rejects_missing_versions() {
-        let no_client =
-            MANIFEST_JSON_V2.replace("\"client_version\": \"v2.5.1\"", "\"client_version\": \"\"");
-        let err = parse_manifest(no_client.as_bytes()).expect_err("missing client_version");
-        assert!(err.to_string().contains("no client_version"), "{err}");
-
-        let no_server =
-            MANIFEST_JSON_V2.replace("\"server_version\": \"v2.4.0\"", "\"server_version\": \"\"");
-        let err = parse_manifest(no_server.as_bytes()).expect_err("missing server_version");
-        assert!(err.to_string().contains("no server_version"), "{err}");
-    }
 
     #[test]
     fn download_url_accepts_http_and_https() {
@@ -1775,47 +1382,6 @@ mod tests {
     }
 
     #[test]
-    fn manifest_url_stays_https_only() {
-        let err = parse_https_url("http://127.0.0.1:8080/manifest.json")
-            .expect_err("manifest must be https");
-        assert!(err.to_string().contains("https://"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn fetch_manifest_rejects_http_without_touching_the_network() {
-        let err = fetch_manifest("http://127.0.0.1:9/manifest.json", Duration::from_secs(1))
-            .await
-            .expect_err("http manifest must be rejected");
-        assert!(err.to_string().contains("https://"), "{err}");
-    }
-
-    #[test]
-    fn manifest_parses_and_selects_the_host_target() {
-        let m = parse_manifest(MANIFEST_JSON.as_bytes()).expect("manifest must parse");
-        assert_eq!(m.schema, 1);
-        assert_eq!(m.version, "v1.2.3");
-        assert_eq!(m.client_version, "v1.2.3");
-        assert_eq!(m.url_base, "https://example.test/releases/download/v1.2.3");
-        let t = select_target(&m, "linux-x86_64").expect("target present");
-        assert_eq!(t.client.as_ref().unwrap().name, "c.tar.gz");
-        assert_eq!(t.client.as_ref().unwrap().size, 3);
-        assert_eq!(t.docker.as_ref().unwrap().tag, "v1.2.3");
-        assert!(select_target(&m, "plan9-vax").is_none(), "unknown target");
-        assert_eq!(target_id().split('-').count(), 2);
-    }
-
-    #[test]
-    fn manifest_rejects_unknown_schema_and_missing_version() {
-        let bad = MANIFEST_JSON.replace("\"schema\": 1", "\"schema\": 9");
-        let err = parse_manifest(bad.as_bytes()).expect_err("schema 9 must be rejected");
-        assert!(err.to_string().contains("schema 9"), "{err}");
-        let nover = MANIFEST_JSON.replace("\"version\": \"v1.2.3\"", "\"version\": \"\"");
-        let err = parse_manifest(nover.as_bytes()).expect_err("empty version must be rejected");
-        assert!(err.to_string().contains("no version"), "{err}");
-        assert!(parse_manifest(b"not json").is_err());
-    }
-
-    #[test]
     fn version_comparison_only_moves_forward() {
         assert!(is_newer("v1.2.3", "1.2.2"));
         assert!(is_newer("1.2.3", "1.2.2"));
@@ -1828,10 +1394,10 @@ mod tests {
         assert!(!is_newer("garbage", "1.2.3"), "unparseable never wins");
     }
 
-    /// The update loop compares the manifest against [`CLIENT_VERSION`], so a
-    /// release build that injects `PIERCE_CLIENT_VERSION` / legacy
-    /// `PIERCE_VERSION` must not keep "upgrading" to the release it already
-    /// runs (the v1.4.0 bug: `0.1.0` vs `v1.4.0` always looked newer).
+    /// The directive gate compares the pushed version against
+    /// [`CLIENT_VERSION`], so a release build that injects
+    /// `PIERCE_CLIENT_VERSION` / legacy `PIERCE_VERSION` must not keep
+    /// "upgrading" to the release it already runs.
     #[test]
     fn version_compares_against_the_injected_version() {
         match option_env!("PIERCE_CLIENT_VERSION") {
@@ -1886,10 +1452,71 @@ mod tests {
         let mut t = tar_entry("README.md", b"not the binary");
         t.extend(tar_entry(name, body));
         t.extend(std::iter::repeat(0u8).take(1024));
+        gzip(&t)
+    }
+
+    fn gzip(tar: &[u8]) -> Vec<u8> {
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         use std::io::Write;
-        enc.write_all(&t).unwrap();
+        enc.write_all(tar).unwrap();
         enc.finish().unwrap()
+    }
+
+    fn tar_package(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut t = Vec::new();
+        for (name, body) in entries {
+            t.extend(tar_entry(name, body));
+        }
+        t.extend(std::iter::repeat(0u8).take(1024));
+        gzip(&t)
+    }
+
+    fn package_manifest(kind: &str, target: &str, files: &[&str]) -> Vec<u8> {
+        serde_json::json!({
+            "package": "pierce",
+            "kind": kind,
+            "version": "v9.9.9",
+            "target": target,
+            "files": files,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn client_package(kind: &str, target: &str, binary: &[u8]) -> Vec<u8> {
+        let manifest = package_manifest(kind, target, &["pierce-client"]);
+        tar_package(&[
+            ("manifest.json", manifest.as_slice()),
+            ("./pierce-client", binary),
+        ])
+    }
+
+    fn install_error_keeps_the_old_binary(tag: &str, archive: &[u8], expected: &str) {
+        let dir = std::env::temp_dir().join(format!("pierce-pkg-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("pierce-client");
+        std::fs::write(&exe, b"old-binary").unwrap();
+        let art = ManifestArtifact {
+            name: "c.tar.gz".into(),
+            sha256: sha256_hex(archive),
+            size: archive.len() as u64,
+        };
+        let err = apply_archive(&exe, archive, &art, 1).expect_err("package must be rejected");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(expected),
+            "expected {expected:?}, got: {text}"
+        );
+        assert_eq!(
+            std::fs::read(&exe).unwrap(),
+            b"old-binary",
+            "validation failure must not replace the binary"
+        );
+        assert!(
+            !dir.join("pierce-client.bak0").exists(),
+            "validation failure must not rotate a backup"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1914,9 +1541,51 @@ mod tests {
         assert_eq!(std::fs::read(&exe).unwrap(), b"old", "file untouched");
         assert!(!dir.join("pierce-client.bak0").exists());
         art.sha256 = sha256_hex(&archive);
-        apply_archive(&exe, &archive, &art, 1).expect("good archive installs");
+        // apply_archive enforces the package manifest; the raw extract above
+        // does not.
+        let normal = client_package("client", &target_id(), b"#!/bin/sh\necho v2\n");
+        let art = ManifestArtifact {
+            name: "c.tar.gz".into(),
+            sha256: sha256_hex(&normal),
+            size: normal.len() as u64,
+        };
+        apply_archive(&exe, &normal, &art, 1).expect("good package installs");
         assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho v2\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_without_manifest_is_rejected_without_replacing_the_binary() {
+        let archive = tar_package(&[("./pierce-client", b"#!/bin/sh\necho evil\n")]);
+        install_error_keeps_the_old_binary("nomanifest", &archive, "安装包缺少 manifest.json");
+    }
+
+    #[test]
+    fn server_package_cannot_update_the_client() {
+        let archive = client_package("server", &target_id(), b"#!/bin/sh\necho evil\n");
+        install_error_keeps_the_old_binary(
+            "serverkind",
+            &archive,
+            "这是 server 包，不能更新客户端",
+        );
+    }
+
+    #[test]
+    fn client_package_without_the_client_binary_is_rejected() {
+        let manifest = package_manifest("client", &target_id(), &["pierce-client"]);
+        let archive = tar_package(&[("manifest.json", manifest.as_slice())]);
+        install_error_keeps_the_old_binary("nobinary", &archive, "安装包里没有 pierce-client");
+    }
+
+    #[test]
+    fn client_package_for_another_target_is_rejected() {
+        let local = local_target_id().expect("this test host has a manifest target id");
+        let archive = client_package("client", "not-a-real-target", b"#!/bin/sh\necho evil\n");
+        install_error_keeps_the_old_binary(
+            "target",
+            &archive,
+            &format!("包 target not-a-real-target 与本机 target {local} 不符"),
+        );
     }
 
     #[test]
@@ -1970,13 +1639,12 @@ mod tests {
         assert_eq!(st.state.as_str(), "idle");
         assert!(st.last_updated_at.is_none());
 
-        st.set_state(UpdateState::Checking);
-        assert!(
-            st.last_updated_at.is_none(),
-            "in-flight states are not a result"
-        );
         st.latest_version = Some("v9.9.9".into());
         st.set_state(UpdateState::Updating);
+        assert!(
+            st.last_updated_at.is_none(),
+            "in-flight state is not a result"
+        );
         st.last_error = Some("boom".into());
         st.set_state(UpdateState::Failed);
         assert!(st.last_updated_at.is_some());
@@ -2045,24 +1713,6 @@ mod tests {
         q.finished();
         assert_eq!(q.next(), None);
         assert!(!q.is_busy());
-    }
-
-    #[test]
-    fn the_self_check_cannot_run_alongside_a_directive() {
-        let q = DirectiveQueue::new();
-        assert!(q.begin_self_check(), "idle: the periodic check may run");
-        assert!(!q.begin_self_check(), "and not twice at the same time");
-        assert!(!q.submit(directive("v3.0.0")), "a push waits for the check");
-        q.end_self_check();
-
-        // The queued directive now wins over the next self-check tick.
-        assert!(!q.begin_self_check(), "queued directive takes priority");
-        let d = q.next().expect("directive runs");
-        assert_eq!(d.version, "v3.0.0");
-        assert!(!q.begin_self_check(), "still busy while installing");
-        q.finished();
-        assert!(q.begin_self_check(), "free again afterwards");
-        q.end_self_check();
     }
 
     fn temp_cfg(tag: &str) -> (PathBuf, PathBuf) {
@@ -2216,14 +1866,13 @@ mod tests {
         assert_eq!(st.latest_version.as_deref(), Some("v2.0.0"));
         assert!(st.last_error.is_none());
 
-        // Rolled back: status records rolled_back + last_error + skipped.
+        // Rolled back: status records rolled_back + last_error.
         write_marker(&path, &mk(MARKER_ROLLED_BACK, "health check failed")).unwrap();
         assert!(!resolve_update_marker(&cfg));
         assert!(!path.exists());
         let st = load_status(&cfg).expect("status persisted");
         assert_eq!(st.state, UpdateState::RolledBack);
         assert_eq!(st.last_error.as_deref(), Some("health check failed"));
-        assert_eq!(st.skipped_version.as_deref(), Some("v2.0.0"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -29,6 +29,7 @@ func newTestLauncher(t *testing.T, healthURL string) *launcher {
 		binPath:       binPath,
 		markerPath:    updater.MarkerPath(filepath.Join(dir, "data")),
 		healthURL:     healthURL,
+		webDir:        filepath.Join(dir, "web"),
 		keepBackups:   1,
 		healthWait:    300 * time.Millisecond,
 		shutdownGrace: 200 * time.Millisecond,
@@ -204,6 +205,65 @@ func TestSuperviseHealthGateRollsBack(t *testing.T) {
 	m := waitMarkerState(t, l.markerPath, updater.MarkerStateRolledBack)
 	if !strings.Contains(m.Error, "health check failed") {
 		t.Fatalf("rolled_back marker error = %q", m.Error)
+	}
+}
+
+// TestRollbackRestoresWebBackup covers the launcher's health-gate rollback:
+// alongside the binary, the old console tree in web_backup goes back to web_dir.
+func TestRollbackRestoresWebBackup(t *testing.T) {
+	l := newTestLauncher(t, "")
+	if err := os.MkdirAll(l.webDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.webDir, "index.html"), []byte("new-web"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	webBackup := l.webDir + ".bak-v1.0.0"
+	if err := os.MkdirAll(webBackup, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(webBackup, "index.html"), []byte("old-web"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	backup := l.binPath + ".bak-v1.0.0"
+	if err := os.WriteFile(backup, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := writePendingMarker(t, l, "v1.0.0", "v2.0.0", backup)
+	marker.WebBackup = webBackup
+	if err := updater.WriteMarker(l.markerPath, marker); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := l.rollback(marker, "test rollback"); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(l.webDir, "index.html")); string(got) != "old-web" {
+		t.Fatalf("web index = %q, want old-web", got)
+	}
+	if _, err := os.Stat(webBackup); !os.IsNotExist(err) {
+		t.Fatalf("web backup must be consumed by rollback: %v", err)
+	}
+	if got, _ := os.ReadFile(l.binPath); string(got) != "old-binary" {
+		t.Fatalf("binary = %q, want old-binary", got)
+	}
+}
+
+// TestFinalizeHealthyRemovesWebBackup covers the healthy path: the console
+// backup retained for a possible rollback is cleaned up after confirmation.
+func TestFinalizeHealthyRemovesWebBackup(t *testing.T) {
+	l := newTestLauncher(t, "")
+	webBackup := l.webDir + ".bak-v1.0.0"
+	if err := os.MkdirAll(webBackup, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := &updater.UpdateMarker{
+		OldVersion: "v1.0.0", NewVersion: "v2.0.0", Backup: l.binPath + ".bak-v1.0.0",
+		WebBackup: webBackup, State: updater.MarkerStatePending,
+	}
+	l.finalizeHealthy(marker)
+	if _, err := os.Stat(webBackup); !os.IsNotExist(err) {
+		t.Fatalf("web backup must be removed after healthy update: %v", err)
 	}
 }
 

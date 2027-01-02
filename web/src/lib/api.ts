@@ -2,7 +2,6 @@ import { ApiError } from './errors';
 import { mockEnabled, mockEvents, mockRequest, mockVersion } from './mock';
 import type {
   Cert,
-  CheckVersionResult,
   Client,
   ClientUpdateResult,
   LoginResponse,
@@ -11,6 +10,8 @@ import type {
   Settings,
   Tunnel,
   TunnelInput,
+  UpdateUploadKind,
+  UpdateUploadResponse,
   User,
   VersionInfo,
 } from './types';
@@ -166,7 +167,47 @@ export const api = {
     request<void>('POST', '/api/auth/password', { old_password, new_password }),
 
   version: () => request<{ version: VersionInfo }>('GET', '/api/version'),
-  checkVersion: () => request<CheckVersionResult>('POST', '/api/version/check'),
+
+  uploadUpdate: async (kind: UpdateUploadKind, file: File): Promise<UpdateUploadResponse> => {
+    if (await mockEnabled()) {
+      return mockRequest<UpdateUploadResponse>('POST', '/api/update/upload', {
+        kind,
+        fileName: file.name,
+        size: file.size,
+      });
+    }
+    const body = new FormData();
+    body.append('kind', kind);
+    body.append('file', file);
+    let res: Response;
+    try {
+      res = await fetch('/api/update/upload', {
+        method: 'POST',
+        headers: { Accept: 'application/json', ...authHeaders() },
+        body,
+      });
+    } catch {
+      throw new ApiError(0, 'network_error', '无法连接控制面，请检查网络或服务状态');
+    }
+    const text = await res.text();
+    let data: unknown = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+    }
+    const errBody = (data as { error?: { code?: string; message?: string } } | null)?.error;
+    if (res.status === 401) {
+      handleUnauthorized();
+      throw new ApiError(401, errBody?.code ?? 'unauthorized', errBody?.message || '登录已失效，请重新登录');
+    }
+    if (!res.ok) {
+      throw new ApiError(res.status, errBody?.code ?? `http_${res.status}`, errBody?.message || res.statusText || '上传失败');
+    }
+    return data as UpdateUploadResponse;
+  },
 
   logs: (params?: { limit?: number; level?: string; since?: number }) => {
     const q = new URLSearchParams();

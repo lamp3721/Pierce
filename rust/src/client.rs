@@ -75,17 +75,8 @@ pub struct ClientFileConfig {
     /// Force bound direct mode even with more than one tunnel configured.
     #[serde(default)]
     pub direct: Option<bool>,
-    /// Manifest URL for self-update. Empty (default) disables the loop.
-    /// Must be `https://…/manifest.json`.
-    #[serde(default)]
-    pub update_url: String,
-    /// Self-update check interval in seconds (min 60, default 3600).
-    #[serde(default = "default_update_interval_sec")]
-    pub update_interval_sec: u64,
-    /// HTTP(S) fetch timeout for manifest and archive (default 300).
-    #[serde(default = "default_update_timeout_sec")]
-    pub update_timeout_sec: u64,
-    /// How many previous binaries to keep as `.bak0`, `.bak1`, … (default 1).
+    /// How many previous binaries to keep as `.bak0`, `.bak1`, … (default 1)
+    /// when installing a server-pushed update.
     #[serde(default = "default_update_keep_backups")]
     pub update_keep_backups: usize,
     #[serde(default)]
@@ -94,14 +85,6 @@ pub struct ClientFileConfig {
 
 fn default_auth() -> String {
     "hmac".to_string()
-}
-
-fn default_update_interval_sec() -> u64 {
-    3600
-}
-
-fn default_update_timeout_sec() -> u64 {
-    300
 }
 
 fn default_update_keep_backups() -> usize {
@@ -159,8 +142,8 @@ pub fn load_client_config(path: &str) -> Result<ClientFileConfig> {
 /// Default `client.toml` written on first start.
 ///
 /// Everything the WebUI cannot edit for you lives here with a comment: the
-/// bootstrap stays empty (the browser fills it in) and the self-update block
-/// is disabled until a manifest URL is provided.
+/// bootstrap stays empty (the browser fills it in) and client updates are
+/// pushed by the server.
 pub const DEFAULT_CLIENT_TOML: &str = r#"# Pierce 客户端配置（首次启动自动生成；已存在则不会被覆盖）
 #
 # 默认 client.toml 放在 pierce-client 可执行文件同目录（与当前工作目录无关）；
@@ -179,12 +162,8 @@ tls       = false               # true 时用 TLS（ALPN pierce/1）连接 serve
 pool      = 32                  # 预建的空闲连接数
 pool_max  = 128                 # 连接数上限
 
-# ---- 自动更新（可选）----
-# update_url 留空 = 关闭自动更新；填 https 清单地址才开启，例如：
-#   update_url = "https://github.com/lamp3721/Pierce/releases/latest/download/manifest.json"
-update_url          = ""
-update_interval_sec = 3600      # 检查周期（秒，最小 60）
-update_timeout_sec  = 300       # 清单与安装包的下载超时（秒）
+# ---- 更新（可选）----
+# 客户端不再主动拉取清单；更新由服务端控制台下发，客户端收到指令后下载并安装。
 update_keep_backups = 1         # 替换后保留几份旧二进制（.bak0…）
 "#;
 
@@ -294,15 +273,6 @@ pub fn render_client_toml(cfg: &ClientFileConfig) -> String {
     if let Some(d) = cfg.direct {
         out.push_str(&format!("direct    = {d}\n"));
     }
-    out.push_str(&format!("update_url        = {}\n", q(&cfg.update_url)));
-    out.push_str(&format!(
-        "update_interval_sec = {}\n",
-        cfg.update_interval_sec
-    ));
-    out.push_str(&format!(
-        "update_timeout_sec  = {}\n",
-        cfg.update_timeout_sec
-    ));
     out.push_str(&format!(
         "update_keep_backups = {}\n",
         cfg.update_keep_backups
@@ -640,9 +610,6 @@ impl State {
             pool: Some(self.pool_target.load(Ordering::Relaxed)),
             pool_max: Some(self.pool_max.load(Ordering::Relaxed)),
             direct,
-            update_url: self.cfg.update_url.clone(),
-            update_interval_sec: self.cfg.update_interval_sec,
-            update_timeout_sec: self.cfg.update_timeout_sec,
             update_keep_backups: self.cfg.update_keep_backups,
             tunnels,
         };
@@ -717,12 +684,12 @@ impl State {
         }
     }
 
-    /// What to report over `STATS` about the last self-update.
+    /// What to report over `STATS` about the last server-pushed update.
     ///
     /// Only terminal or in-flight outcomes are reported (`updating`,
-    /// `updated`, `failed`); `idle` / `checking` carry no information the
-    /// console acts on, so the field stays absent and the JSON shape is the
-    /// same as before for clients that never update.
+    /// `updated`, `failed`); `idle` carries no information the console acts
+    /// on, so the field stays absent and the JSON shape is the same as before
+    /// for clients that were never updated.
     fn update_report(&self) -> Option<ClientUpdateReport> {
         let h = self.update.as_ref()?;
         let st = h.status.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -755,7 +722,7 @@ impl State {
                         .unwrap_or_else(|| "update rolled back to the previous binary".into()),
                 ),
             ),
-            UpdateState::Idle | UpdateState::Checking => None,
+            UpdateState::Idle => None,
         }
     }
 
@@ -1738,10 +1705,13 @@ local = "127.0.0.1:8080"
         assert!(path.exists());
 
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("update_url"), "{text}");
         assert!(
-            text.contains("manifest.json"),
-            "comment explains how to enable"
+            text.contains("更新由服务端控制台下发"),
+            "template explains server-driven updates: {text}"
+        );
+        assert!(
+            !text.contains("update_url") && !text.contains("update_interval_sec"),
+            "self-check keys must be gone: {text}"
         );
 
         // Exactly the call the binary makes: the generated file must load.
@@ -1752,9 +1722,6 @@ local = "127.0.0.1:8080"
         assert!(!cfg.tls);
         assert_eq!(cfg.pool, Some(32));
         assert_eq!(cfg.pool_max, Some(128));
-        assert_eq!(cfg.update_url, "");
-        assert_eq!(cfg.update_interval_sec, 3600);
-        assert_eq!(cfg.update_timeout_sec, 300);
         assert_eq!(cfg.update_keep_backups, 1);
         assert!(cfg.tunnels.is_empty());
 
@@ -1829,6 +1796,20 @@ token = \"secret\"
     }
 
     #[cfg(unix)]
+    #[test]
+    fn legacy_self_update_keys_are_ignored() {
+        // Old client.toml files may still carry the removed self-check keys.
+        let cfg = parse_client_config(
+            "server = \"127.0.0.1:5000\"\nclient_id = \"home\"\n\
+             update_url = \"https://example.test/manifest.json\"\n\
+             update_interval_sec = 60\nupdate_timeout_sec = 30\n\
+             update_keep_backups = 3\n",
+        )
+        .expect("legacy keys must be ignored");
+        assert_eq!(cfg.server, "127.0.0.1:5000");
+        assert_eq!(cfg.update_keep_backups, 3);
+    }
+
     #[test]
     fn ensure_config_file_is_private_to_the_owner() {
         use std::os::unix::fs::PermissionsExt;

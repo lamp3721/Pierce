@@ -27,9 +27,13 @@ type UpdateMarker struct {
 	OldVersion string `json:"old_version"`
 	NewVersion string `json:"new_version"`
 	Backup     string `json:"backup"`
-	State      string `json:"state"`
-	Error      string `json:"error,omitempty"`
-	At         int64  `json:"at"`
+	// WebBackup is the old console tree kept at <web_dir>.bak-<version> during
+	// a control-plane update. Missing/empty means no web tree was installed
+	// (old markers are compatible).
+	WebBackup string `json:"web_backup,omitempty"`
+	State     string `json:"state"`
+	Error     string `json:"error,omitempty"`
+	At        int64  `json:"at"`
 }
 
 // MarkerPath returns <data_dir>/update_pending.json.

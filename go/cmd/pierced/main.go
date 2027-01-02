@@ -69,9 +69,9 @@ func run() error {
 	if !filepath.IsAbs(cfg.DataDir) {
 		return fmt.Errorf("data_dir 必须是绝对路径或配置目录下的相对路径（当前为 %q）", cfg.DataDir)
 	}
-	// Self-hosted update packages live in update_dir. It is created on demand
-	// so operators can simply drop archives in; a failure is not fatal (the
-	// server keeps running, updates just fall back to update_url).
+	// Uploaded update packages live in update_dir. It is created on demand so
+	// the console can store archives here; a failure is not fatal (the server
+	// keeps running, uploads just lose their landing directory).
 	if dir := cfg.UpdateDir; dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			logger.Warn("create update_dir failed", "dir", dir, "err", err)
@@ -146,19 +146,15 @@ func run() error {
 	sup.Start(rootCtx)
 
 	up := updater.New(updater.Options{
-		URL:                  cfg.UpdateURL,
-		Interval:             time.Duration(cfg.UpdateIntervalSec) * time.Second,
-		Timeout:              time.Duration(cfg.UpdateTimeoutSec) * time.Second,
-		DownloadStallTimeout: time.Duration(cfg.UpdateStallTimeoutSec) * time.Second,
-		KeepBackups:          cfg.UpdateKeepBackups,
-		Insecure:             cfg.UpdateCheckInsecure,
-		CurrentVersion:       version.Version,
-		BinaryPath:           sup.BinPath(),
-		Supervisor:           sup,
-		HealthTimeout:        30 * time.Second,
-		Logger:               logger,
-		UpdateDir:            cfg.UpdateDir,
-		DataDir:              cfg.DataDir,
+		KeepBackups:    cfg.UpdateKeepBackups,
+		CurrentVersion: version.Version,
+		BinaryPath:     sup.BinPath(),
+		Supervisor:     sup,
+		HealthTimeout:  30 * time.Second,
+		Logger:         logger,
+		UpdateDir:      cfg.UpdateDir,
+		DataDir:        cfg.DataDir,
+		WebDir:         cfg.WebDir,
 	})
 	up.WatchUpdateMarker(rootCtx)
 
@@ -169,7 +165,7 @@ func run() error {
 	// Stored console settings override TOML/env, so push the full update policy
 	// before the loop starts (and before any interval is armed).
 	apiSrv.SyncUpdateSettings()
-	up.Start(rootCtx)
+	up.RefreshLocal()
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           apiSrv.Handler(),
@@ -206,12 +202,6 @@ func run() error {
 	}
 
 	rootCancel()
-
-	upCtx, upCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	if err := up.Stop(upCtx); err != nil {
-		logger.Warn("updater shutdown", "err", err)
-	}
-	upCancel()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()

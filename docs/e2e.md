@@ -38,15 +38,15 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 - **服务端下发配置**：`PUT /api/clients/{id}` 改 `pool_target=16/pool_max=64` → 客户端热生效并写回 `client.toml`（含 `[[tunnels]]`）；`pool_max < pool_target` 返回 400。
 - **控制台与静态资源**：`GET /` 200、SPA 回退 `/tunnels` 200；缺失 `/assets/*.js` 返回 404 且非 `text/html`；`index.html` 与回落响应 `no-cache`，真实 `/assets/` 长缓存；七个页面渲染正常（截图）。
 - **首次启动自动生成配置**：不带 `--config` 启动 `pierced` 生成带注释的 `pierced.toml`（0600）并打日志；二次启动文件 sha256 不变、不重复生成；生成后 API 可达。
-- **服务端自动更新**：本地假清单 → 下载 → sha256 → 替换 → 重启健康检查 → `state=updated`、`current_version=v99.0.0`、`.bak` 保留；`POST /api/version/check` 返回 202；手动检查后 `state=idle` 且 `last_checked_at` 增大。
-- **服务端下发客户端更新**：`POST /api/clients/{id}/update` 202（`version=v99.0.0, requested=1, skipped=[]`）；`/api/clients` 显示 `update.state=requested` 与 `target_version`；`DELETE` 204（已开始 409 `update_in_progress`）；批量 `POST /api/clients/update` 与批量取消；下发失败不写 `skipped_version`。
+- **服务端上传更新**：控制台 `POST /api/update/upload` 上传 server 包 → 校验 kind/target/版本 → 落 `update_dir` → `InstallLocal` 替换 `pierce-server`、安装包内 `web/`、原子替换 `pierced` → 启动器重启并健康检查 → `state=updated`、`current_version=v99.0.0`、`.bak` 保留；失败回滚记 `rolled_back`。不再有 `POST /api/version/check` 或远程清单。
+- **服务端下发客户端更新**：`POST /api/clients/{id}/update` 从 `update_dir` 的本地 client 包构造指令 202（`version=v77.0.0, requested=1, skipped=[]`）；`/api/clients` 显示 `update.state=requested` 与 `target_version`；`DELETE` 204（已开始 409 `update_in_progress`）；批量 `POST /api/clients/update` 与批量取消；下发失败不写 `skipped_version`。
 - **质量门**：`cargo test` 57 单测 + 16 集成 + 4 更新演练全绿；`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`go vet`、`go test -race`、`npx tsc --noEmit` 全绿。
 
-## 3. 自动更新要点
+## 3. 更新要点
 
-- **服务端**：`pierced` 按 `manifest.json` 定时检查，下载 `pierce-server` 包 → 校验 sha256 → 原子替换（旧文件留 `.bak`）→ 重启 → 健康检查通过记 `updated`，失败回滚记 `rolled_back`。`GET /api/version` + SSE `version` 事件。
-- **客户端**：`pierce-client` 同清单自检更新（兜底），`GET /api/update` + `/api/status` 内嵌 `update`，状态落盘 `update_state.json`，重启继承。
-- **服务端下发（v1.5）**：`POST /api/clients/{id}/update` 与批量接口把清单里的 client 包存成指令，随 `apply` 的 `clients[].update` 下发；客户端收到 `CONFIG.update` 先版本门控，再走下载 → sha256 → 备份轮转 → fsync+rename 原子替换 → 重启 → 5s 存活判定 → 失败回滚；状态经 `STATS.update` 回报（`updating/updated/failed`），服务端版本对上即清指令，超 15 分钟记 `timeout`。下发优先、自检兜底。
+- **服务端**：控制台上传 server 包落 `update_dir`，`InstallLocal` 安装：校验 sha256 → 替换 `pierce-server`（旧文件留 `.bak`）→ 安装包内 `web/` → 原子替换 `pierced` → 由 `pierce-server-init` 重启/健康检查 → 通过记 `updated`，失败回滚记 `rolled_back`。`GET /api/version` + SSE `version` 事件。产品不再读取远程清单。
+- **客户端**：更新只来自服务端下发的 `CONFIG.update`（`GET /api/update` + `/api/status` 内嵌 `update`，状态落盘 `update_state.json`，重启继承）；客户端不再自检远程清单。
+- **服务端下发**：`POST /api/clients/{id}/update` 与批量接口从 `update_dir` 的本地 client 包构造指令，随 `apply` 的 `clients[].update` 下发；客户端收到 `CONFIG.update` 先版本门控，再走下载 → sha256 → 备份轮转 → fsync+rename 原子替换 → 重启 → 5s 存活判定 → 失败回滚；状态经 `STATS.update` 回报（`updating/updated/failed`），服务端版本对上即清指令，超 15 分钟记 `timeout`。没有远程回落。
 - **工作流**：`docker.yml` 镜像推送成功后 POST Portainer stack webhook（`vars.DEPLOY_WEBHOOK`）；`release.yml` 生成 `dist/manifest.json` 随 Release 资产发布。
 
 ## 4. 通信优化与性能基线（`scripts/bench.sh`，基线见 `docs/bench-baseline.json`）

@@ -36,13 +36,14 @@ func (s *Server) clientUpdateStatus(id string) *supervisor.ClientUpdateStatus {
 	return &st
 }
 
-// clientUpdateDirective fetches the manifest and builds the directive payload
-// for this platform's client package. update_url empty -> updater.ErrUpdateDisabled.
+// clientUpdateDirective builds the directive payload for this platform's
+// locally uploaded client package. No package in update_dir ->
+// updater.ErrUpdateDisabled.
 func (s *Server) clientUpdateDirective(r *http.Request) (string, supervisor.ClientUpdateDirective, error) {
 	if s.updater == nil {
 		return "", supervisor.ClientUpdateDirective{}, updater.ErrUpdateDisabled
 	}
-	version, _, asset, err := s.updater.ClientAsset(r.Context(), s.updateBaseURL(r))
+	version, _, asset, err := s.updater.ClientAsset(s.updateBaseURL(r))
 	if err != nil {
 		return "", supervisor.ClientUpdateDirective{}, err
 	}
@@ -51,7 +52,7 @@ func (s *Server) clientUpdateDirective(r *http.Request) (string, supervisor.Clie
 		URL:        asset.URL,
 		SHA256:     asset.SHA256,
 		Size:       asset.Size,
-		TimeoutSec: s.updater.TimeoutSec(),
+		TimeoutSec: updater.ClientDirectiveTimeout(asset.Size),
 	}, nil
 }
 
@@ -64,7 +65,7 @@ func (s *Server) writeClientUpdateError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "update_base_unreachable", err.Error())
 		return
 	}
-	writeError(w, http.StatusBadGateway, "manifest_failed", err.Error())
+	writeError(w, http.StatusBadGateway, "client_package_failed", err.Error())
 }
 
 func (s *Server) requireClient(w http.ResponseWriter, id string) bool {
@@ -103,6 +104,29 @@ func (s *Server) handleRequestClientUpdate(w http.ResponseWriter, r *http.Reques
 	}{Version: version, Requested: 1, Skipped: []clientUpdateSkipped{}})
 }
 
+// queueClientUpdatesOnline queues directive for every online client and returns
+// the queued count plus the skipped (offline) clients.
+func (s *Server) queueClientUpdatesOnline(directive supervisor.ClientUpdateDirective) (int, []clientUpdateSkipped, error) {
+	clients, err := s.store.ListClients()
+	if err != nil {
+		return 0, nil, err
+	}
+	state := s.supervisorState()
+	s.observeClientUpdates(state.Stats)
+	skipped := make([]clientUpdateSkipped, 0)
+	requested := 0
+	for _, c := range clients {
+		cs, ok := state.Stats.Clients[c.ID]
+		if ok && cs.Online {
+			s.clientUpdates.Request(c.ID, directive)
+			requested++
+		} else {
+			skipped = append(skipped, clientUpdateSkipped{ID: c.ID, Reason: "offline"})
+		}
+	}
+	return requested, skipped, nil
+}
+
 // handleRequestClientUpdates handles POST /api/clients/update. With no ids
 // (default) it targets all online clients and skips offline ones; explicit ids
 // are requested even when offline and unknown ids are skipped as not_found.
@@ -121,25 +145,15 @@ func (s *Server) handleRequestClientUpdates(w http.ResponseWriter, r *http.Reque
 		s.writeClientUpdateError(w, err)
 		return
 	}
-	clients, err := s.store.ListClients()
-	if err != nil {
-		s.log.Error("list clients failed", "err", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list clients")
-		return
-	}
-	state := s.supervisorState()
-	s.observeClientUpdates(state.Stats)
 	skipped := make([]clientUpdateSkipped, 0)
 	requested := 0
 	if len(in.IDs) == 0 {
-		for _, c := range clients {
-			cs, ok := state.Stats.Clients[c.ID]
-			if ok && cs.Online {
-				s.clientUpdates.Request(c.ID, directive)
-				requested++
-			} else {
-				skipped = append(skipped, clientUpdateSkipped{ID: c.ID, Reason: "offline"})
-			}
+		var err error
+		requested, skipped, err = s.queueClientUpdatesOnline(directive)
+		if err != nil {
+			s.log.Error("list clients failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to list clients")
+			return
 		}
 	} else {
 		seen := make(map[string]bool, len(in.IDs))

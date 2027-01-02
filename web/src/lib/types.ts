@@ -185,22 +185,12 @@ export interface Settings {
   http_idle_per_tunnel: number;
   port_range: string;
   heartbeat_sec: number;
-  /** 更新包本地目录（默认 ./update） */
+  /** 更新包保存目录（默认 ./update）；上传的包存在这里，也是客户端下载源 */
   update_dir: string;
-  /** 更新资源对外基础 URL；留空按请求自动推导 */
+  /** 客户端下载更新包要访问的基础 URL；留空按请求自动推导 */
   update_base_url: string;
-  /** 版本清单 URL；留空 = 只用本机更新包 */
-  update_url: string;
-  /** 检查周期（秒），60–86400，默认 3600（旧后端可能缺失） */
-  update_interval_sec?: number;
-  /** 清单拉取与健康检查总超时（秒），1–3600，默认 300 */
-  update_timeout_sec?: number;
-  /** 下载静默超时（秒），1–600，默认 60 */
-  update_stall_timeout_sec?: number;
   /** 保留上一版 .bak 的个数，0–10，默认 1 */
   update_keep_backups?: number;
-  /** 跳过 TLS 校验（仅自签内网），默认 false */
-  update_check_insecure?: boolean;
 }
 
 /** 单个入口地址的监听状态（Overview.server.entry[]） */
@@ -271,27 +261,19 @@ export interface Overview {
   tunnels: Tunnel[];
 }
 
-/** 版本 / 自动更新状态（GET /api/version 与 SSE version 事件同形状） */
-export type VersionState = 'idle' | 'checking' | 'updating' | 'updated' | 'failed' | 'rolled_back';
+/** 版本 / 更新状态（GET /api/version 与 SSE version 事件同形状）；更新只来自控制台上传 */
+export type VersionState = 'idle' | 'installing' | 'updated' | 'failed' | 'rolled_back';
 
 export interface VersionInfo {
   state: VersionState;
   current_version: string;
+  /** 本地可用的更新包版本（上传后写入）；空串表示暂无 */
   latest_version: string;
   /** 当前可下发的最新客户端版本；空串表示暂无 */
   latest_client_version: string;
   /** 非空表示最近一次失败 / 回滚的原因 */
   last_error: string;
-  /** 版本清单地址 */
-  check_url: string;
-  last_checked_at: number;
   last_updated_at: number;
-}
-
-/** POST /api/version/check 的返回：accepted=false 表示已有检查/更新在进行 */
-export interface CheckVersionResult {
-  version: VersionInfo;
-  accepted: boolean;
 }
 
 export interface ApiErrorBody {
@@ -314,4 +296,28 @@ export interface LogLine {
 
 export interface LogsResponse {
   lines: LogLine[];
+}
+
+/** POST /api/update/upload 的返回 */
+export type UpdateUploadKind = 'server' | 'client';
+
+export interface UpdateUpload {
+  kind: UpdateUploadKind;
+  version: string;
+  target: string;
+  sha256: string;
+  size: number;
+  filename: string;
+  triggered: boolean;
+  note?: string;
+  /** 客户端下发：已推给的在线客户端数量 */
+  pushed?: number;
+  /** 客户端下发：离线被跳过的数量 */
+  skipped?: number;
+  /** 未触发或非致命问题时的原样告警 */
+  warning?: string;
+}
+
+export interface UpdateUploadResponse {
+  upload: UpdateUpload;
 }
