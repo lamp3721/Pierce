@@ -1,7 +1,6 @@
 //! Configuration and stats types shared with the Go control plane (§3).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -90,9 +89,9 @@ where
 /// One route record in `ServerConfig.tunnels`.
 ///
 /// Two primitives only:
-/// * `kind=domain`: plaintext HTTP routes by `Host` (and longest-prefix
-///   `paths`) to `upstream`; TLS routes by SNI and passes bytes through
-///   untouched to `tls_upstream` when configured (absent = drop TLS).
+/// * `kind=domain`: plaintext HTTP routes by `Host` to `upstream`; TLS routes
+///   by SNI and passes bytes through untouched to `tls_upstream` when
+///   configured (absent = drop TLS).
 /// * `kind=port`: exclusive public port (`bind_port`/`bind_addr`/`proto`)
 ///   relayed 1:1 to `upstream`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -113,11 +112,6 @@ pub struct TunnelCfg {
     /// Domain only: TLS passthrough target; absent = no TLS route (drop).
     #[serde(default)]
     pub tls_upstream: Option<String>,
-    /// Domain plaintext longest-prefix split; empty = all paths to `upstream`.
-    #[serde(default)]
-    pub paths: Vec<PathCfg>,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
     /// `kind=port`: the exclusive public port to bind.
     #[serde(default)]
     pub bind_port: Option<u16>,
@@ -135,18 +129,6 @@ pub struct TunnelCfg {
 pub enum TunnelKind {
     Domain,
     Port,
-}
-
-/// One `paths[]` entry: longest matching `prefix` routes to `upstream`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PathCfg {
-    #[serde(default)]
-    pub prefix: String,
-    pub upstream: String,
-    /// Precomputed reuse-pool key (`tunnel\0upstream`) filled by the routing
-    /// build; never part of the wire/config shape.
-    #[serde(skip)]
-    pub reuse_key: Arc<str>,
 }
 
 impl TunnelCfg {
@@ -186,35 +168,6 @@ impl TunnelCfg {
             .unwrap_or_else(|| "0.0.0.0".to_string());
         Some(format!("{addr}:{port}"))
     }
-
-    /// Target for one request: the longest matching `paths[].upstream`, else
-    /// the record's own `upstream`.
-    pub fn upstream_for(&self, path: &str) -> String {
-        let mut best: Option<&PathCfg> = None;
-        for p in &self.paths {
-            if !path_matches_prefix(&p.prefix, path) {
-                continue;
-            }
-            if best
-                .map(|b| p.prefix.len() > b.prefix.len())
-                .unwrap_or(true)
-            {
-                best = Some(p);
-            }
-        }
-        best.map(|p| p.upstream.clone())
-            .unwrap_or_else(|| self.upstream.clone())
-    }
-}
-
-/// `prefix` match on segment boundaries: `/api` matches `/api` and `/api/x`,
-/// not `/apifoo`. Empty or `/` matches everything.
-fn path_matches_prefix(prefix: &str, path: &str) -> bool {
-    if prefix.is_empty() || prefix == "/" {
-        return true;
-    }
-    let p = prefix.trim_end_matches('/');
-    path == p || (path.starts_with(p) && path.as_bytes().get(p.len()) == Some(&b'/'))
 }
 
 pub fn default_pool_target() -> u32 {
@@ -583,8 +536,7 @@ mod tests {
           "tunnels": [
             {"kind":"domain","name":"web1","client_id":"home",
              "domains":["app.example.com"],"upstream":"127.0.0.1:8080",
-             "tls_upstream":"127.0.0.1:8443",
-             "paths":[{"prefix":"/api","upstream":"127.0.0.1:8081"}],"enabled":true},
+             "tls_upstream":"127.0.0.1:8443","enabled":true},
             {"kind":"port","name":"ssh","client_id":"home","bind_port":2222,
              "bind_addr":"127.0.0.1","upstream":"127.0.0.1:22","enabled":true}
           ]
@@ -595,22 +547,19 @@ mod tests {
         assert_eq!(cfg.tunnels.len(), 2);
         assert!(cfg.tunnels[0].is_domain());
         assert_eq!(cfg.tunnels[0].tls_upstream_target(), Some("127.0.0.1:8443"));
-        assert_eq!(cfg.tunnels[0].upstream_for("/x"), "127.0.0.1:8080");
-        assert_eq!(cfg.tunnels[0].upstream_for("/api/x"), "127.0.0.1:8081");
+        assert_eq!(cfg.tunnels[0].upstream, "127.0.0.1:8080");
         assert!(cfg.tunnels[1].is_port());
         assert_eq!(cfg.tunnels[1].upstream, "127.0.0.1:22");
     }
 
     #[test]
-    fn domain_entries_parse_and_default_enabled() {
+    fn domain_entries_parse() {
         let t: TunnelCfg = serde_json::from_str(
             r#"{"kind":"domain","name":"web","client_id":"home","domains":["a.example.com"],"upstream":"127.0.0.1:8080","tls_upstream":"127.0.0.1:8443"}"#,
         )
         .unwrap();
         assert!(t.is_domain());
         assert_eq!(t.tls_upstream_target(), Some("127.0.0.1:8443"));
-        assert!(t.enabled);
-        assert!(t.paths.is_empty());
     }
 
     #[test]
@@ -660,7 +609,6 @@ mod tests {
         assert!(web.is_domain());
         assert_eq!(web.upstream, "127.0.0.1:80");
         assert_eq!(web.tls_upstream_target(), Some("127.0.0.1:8443"));
-        assert_eq!(web.upstream_for("/api/x"), "127.0.0.1:8080");
         assert!(
             find("web#https").is_none(),
             "https line must be merged away"
@@ -670,11 +618,9 @@ mod tests {
         let term = find("term").expect("term plaintext route survives");
         assert!(term.is_domain());
         assert!(term.tls_upstream.is_none());
-        assert!(term.enabled);
 
-        let oldterm = find("oldterm").expect("https-only site kept disabled");
+        let oldterm = find("oldterm").expect("https-only site becomes a plaintext domain");
         assert!(oldterm.is_domain());
-        assert!(!oldterm.enabled, "https-only(plain) site must be disabled");
         assert!(oldterm.tls_upstream.is_none());
 
         let ssh = find("ssh").expect("port unchanged");
@@ -709,7 +655,7 @@ mod tests {
         assert_eq!(raw.tls_upstream_target(), Some("127.0.0.1:443"));
         assert_eq!(raw.upstream, "127.0.0.1:443");
         let api = cfg.tunnels.iter().find(|t| t.name == "api").unwrap();
-        assert_eq!(api.upstream_for("/api/x"), "127.0.0.1:8080");
+        assert_eq!(api.upstream, "127.0.0.1:8080");
         assert!(cfg.tunnels.iter().any(|t| t.name == "ssh" && t.is_port()));
     }
 
@@ -773,7 +719,7 @@ mod tests {
         let nas = &cfg.tunnels[0];
         assert!(nas.is_domain());
         assert_eq!(nas.tls_upstream_target(), Some("127.0.0.1:443"));
-        assert_eq!(nas.upstream_for("/api/x"), "127.0.0.1:8080");
+        assert_eq!(nas.upstream, "127.0.0.1:80");
         let encoded = serde_json::to_string(&cfg).unwrap();
         let again: ServerConfig = serde_json::from_str(&encoded).unwrap();
         assert_eq!(again.tunnels, cfg.tunnels);
@@ -928,6 +874,21 @@ mod tests {
         // Explicit empty list is preserved (tunnel-only public).
         let cfg: ServerConfig = serde_json::from_str(r#"{"public_listen":[]}"#).unwrap();
         assert!(cfg.public_listen.is_empty());
+    }
+
+    #[test]
+    fn disabled_flag_is_ignored() {
+        let cfg: ServerConfig = serde_json::from_str(
+            r#"{"tunnels":[
+                {"kind":"domain","name":"web","client_id":"home",
+                 "domains":["web.example.com"],"upstream":"127.0.0.1:8080",
+                 "enabled":false}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.tunnels.len(), 1);
+        assert!(cfg.tunnels[0].is_domain());
+        assert_eq!(cfg.tunnels[0].upstream, "127.0.0.1:8080");
     }
 
     #[test]

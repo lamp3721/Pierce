@@ -9,7 +9,6 @@ func domainBody(name, clientID string, domains []string, upstream, tlsUpstream s
 		"client_id": clientID,
 		"domains":   domains,
 		"upstream":  upstream,
-		"enabled":   true,
 	}
 	if tlsUpstream != "" {
 		body["tls_upstream"] = tlsUpstream
@@ -35,10 +34,6 @@ func siteBody(name, clientID string, domains []string, httpUpstream string, http
 	return domainBody(name, clientID, domains, upstream, tlsUpstream, nil)
 }
 
-func pathInput(prefix, upstream string) map[string]any {
-	return map[string]any{"prefix": prefix, "upstream": upstream}
-}
-
 func portBody(name, clientID string, bindPort int, upstream string) map[string]any {
 	return map[string]any{
 		"kind":      "port",
@@ -46,6 +41,5 @@ func portBody(name, clientID string, bindPort int, upstream string) map[string]a
 		"client_id": clientID,
 		"bind_port": bindPort,
 		"upstream":  upstream,
-		"enabled":   true,
 	}
 }

@@ -16,18 +16,17 @@ func TestBuildConfigExpandsDomainAndPort(t *testing.T) {
 
 	port := 2222
 	if err := st.CreateTunnel(store.Tunnel{
-		ID: "t-domain", Name: "nas", ClientID: "home", Kind: store.TunnelKindDomain, Enabled: true,
+		ID: "t-domain", Name: "nas", ClientID: "home", Kind: store.TunnelKindDomain,
 		CreatedAt: 1,
 		Domain: &store.Domain{
 			Domains:  []string{"nas.example.com"},
 			Upstream: "127.0.0.1:80",
-			Paths:    []store.SitePath{{Prefix: "/api", Upstream: "127.0.0.1:8080"}},
 		},
 	}); err != nil {
 		t.Fatalf("create domain: %v", err)
 	}
 	if err := st.CreateTunnel(store.Tunnel{
-		ID: "t-port", Name: "ssh", ClientID: "home", Kind: store.TunnelKindPort, Enabled: true,
+		ID: "t-port", Name: "ssh", ClientID: "home", Kind: store.TunnelKindPort,
 		CreatedAt: 2,
 		BindPort:  &port, BindAddr: "0.0.0.0", Proto: "udp", Upstream: "127.0.0.1:22",
 	}); err != nil {
@@ -47,9 +46,6 @@ func TestBuildConfigExpandsDomainAndPort(t *testing.T) {
 
 	if domainLine.Kind != "domain" || domainLine.Name != "nas" || domainLine.Local != "127.0.0.1:80" {
 		t.Fatalf("domain line = %+v", domainLine)
-	}
-	if len(domainLine.Paths) != 1 || domainLine.Paths[0].Prefix != "/api" || domainLine.Paths[0].Local != "127.0.0.1:8080" {
-		t.Fatalf("domain paths = %+v", domainLine.Paths)
 	}
 	if len(domainLine.Domains) != 1 || domainLine.Domains[0] != "nas.example.com" || domainLine.ClientID != "home" {
 		t.Fatalf("domain routing fields = %+v", domainLine)

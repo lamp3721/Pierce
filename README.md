@@ -11,7 +11,7 @@
 - **两类入口，各管一件事**：`tunnel_listen`（默认 `0.0.0.0:5000`）只给 Pierce 客户端接入；`public_listen`（默认 `0.0.0.0:80` 与 `0.0.0.0:443`）只给浏览器/公网访问，每个端口同时接 HTTP 与 HTTPS（按连接首字节嗅探），再按 Host/SNI 把请求转发到对应站点。`public_listen` 可以留空 `[]`（纯隧道服务器）。
 - **两个原语**：**域名路由**（`kind=domain`，按 Host 转发明文、按 SNI 把 TLS 直通到内网，**不解密**）+ **端口直连**（`kind=port`）。公网入口是一组 `public_listen` 地址（默认 80/443，可改可加，每个端口同时接 HTTP 与 HTTPS）。没有证书、没有 TLS 终止、没有出站协议。完整模型见 [`docs/model.md`](docs/model.md)。
 - **连接池零握手**：客户端启动即建满 `pool_target`(32) 条 work 连接；单隧道客户端是**绑定直连**（预拨内网，网关零帧 `splice` 直通），多隧道是**乐观 ATTACH**（不等确认就转发首包）。新连接 0 额外 RTT。
-- **网页快**：直通路径双向 `splice(2)` 零拷贝、`TCP_NODELAY`/`TCP_QUICKACK`/`SO_REUSEPORT`/backlog ≥ 4096、TLS 1.3 会话复用、响应流式不整包缓冲；站点配了 `http.paths` 做 L7 时有按隧道的 keep-alive 复用池（下个请求不重拨内网）。
+- **网页快**：直通路径双向 `splice(2)` 零拷贝、`TCP_NODELAY`/`TCP_QUICKACK`/`SO_REUSEPORT`/backlog ≥ 4096、TLS 1.3 会话复用、响应流式不整包缓冲；域名只做整条转发，keep-alive 由浏览器↔内网端到端保持。
 - **管理面**：JWT 登录 + 改密码、客户端 / 隧道 / **设置**（`GET/PUT /api/settings`）、SSE 2s 实时流量；**配置的唯一入口是控制台**，保存即写 SQLite 并 `apply` 热生效（不重启、不断在途连接）。
 - **端口映射**：独占 `bind_port` 做 1:1 映射（`bind_port` / `proto=tcp|udp` / `upstream`，SSH / 数据库 / RDP / 裸 80、443），不嗅探不解析，最快路径；端口冲突只影响本隧道（`port_errors`）。
 
@@ -36,7 +36,7 @@
 只有两类隧道（`kind`），没有证书、没有 TLS 终止、没有模式：
 
 - **域名路由 `kind=domain`**：按域名（明文 Host / TLS SNI）路由，一条记录同时管明文与 TLS：
-  - `upstream` = 明文 HTTP 的去处；有 `paths[]` 时按最长前缀做 L7。
+  - `upstream` = 明文 HTTP 的去处；整个域名只转发到这一个上游。
   - `tls_upstream` = 可选；配了它，命中 SNI 的 TLS **原样直通**到内网（证书在内网、不解密）；不配则该域名收到 TLS **直接断开**。
   - 域名在所有 `public_listen` 端口生效，没有按端口过滤。
 - **端口直连 `kind=port`**：独占 `bind_port`，accept 即搬字节（不嗅探、不解析、不路由）；`proto=tcp|udp`，`upstream` 是内网拨号目标（`host:port` 或 `unix:/path`）。自带的 TLS 服务（如内网 nginx:443）就用它暴露。
@@ -50,7 +50,7 @@
 
 公网 80 的明文请求转到内网 80；443 的 TLS 按 SNI 原样透传到内网 443（证书在内网）。
 
-> **旧模型已移除**：v2 的 `mode` / `local` / `path_prefix`、v3 的 `http`/`https` 块、`backend`/`tls_verify`/`tls_sni`、证书 API 与 `default_cert` 都不再接受。已有数据库**启动时自动迁移**：http 块 → domain 明文、https(tls) → `tls_upstream`、https(plain) 丢弃并 warn、只有 https(plain) 的站点停用；证书文件保留在 `data_dir/certs` 但不使用。迁移幂等、逐条写日志（按 `settings.schema_version` 只跑一次）。
+> **旧模型已移除**：v2 的 `mode` / `local` / `path_prefix`、v3 的 `http`/`https` 块、`backend`/`tls_verify`/`tls_sni`、`paths`、`enabled`、证书 API 与 `default_cert` 都不再接受。已有数据库**启动时自动迁移**：http 块 → domain 明文、https(tls) → `tls_upstream`、https(plain) 丢弃并 warn、只有 https(plain) 的站点删除并 warn、旧 `paths` 清空并记录条数、旧 `enabled=false` 的隧道删除并 warn；证书文件保留在 `data_dir/certs` 但不使用。迁移幂等、逐条写日志（按 `settings.schema_version` 只跑一次）。
 
 ---
 
@@ -239,14 +239,13 @@ curl -s -X POST http://127.0.0.1:8080/api/tunnels -H "Authorization: Bearer $TOK
     "kind":"domain","name":"nas","client_id":"home",
     "domains":["app.example.com"],
     "upstream":"127.0.0.1:8080",
-    "tls_upstream":"127.0.0.1:8443",
-    "enabled":true}'
+    "tls_upstream":"127.0.0.1:8443"}'
 
 # 端口映射：bind_port 必填；proto 可选（tcp|udp，默认 tcp）；upstream 也可写 unix:/path
 curl -s -X POST http://127.0.0.1:8080/api/tunnels -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{
     "kind":"port","name":"nas-ssh","client_id":"home","bind_port":2222,
-    "upstream":"127.0.0.1:22","enabled":true}'
+    "upstream":"127.0.0.1:22"}'
 
 # 3) 改运行参数（等价于控制台「设置」页；保存即写 SQLite 并 apply 热生效）
 curl -s -X PUT http://127.0.0.1:8080/api/settings -H "Authorization: Bearer $TOKEN" \
@@ -287,10 +286,10 @@ reference/ frp 上游源码（只读参考，不入库）
 
 - **不做 mux**：v1.1 删掉了「一条 TCP 多路复用」（队头阻塞、饿死小请求、无法 `splice`）；并发靠多条连接 + 预热池。要多流就换传输层，见下。
 - **传输层**：目前只有 TCP。**QUIC（quinn）** 在路线图——原生多流、0-RTT、连接迁移，但国内 UDP 常被限速，需先做可达性探测。
-- **加密性能**：隧道传输层 TLS 1.3 + session tickets 已有；业务 TLS 只做 SNI 直通（不解密），明文 L7 转发与端口映射已 `splice` 零拷贝；**kTLS** 未做。
+- **加密性能**：隧道传输层 TLS 1.3 + session tickets 已有；业务 TLS 只做 SNI 直通（不解密），明文转发与端口映射已 `splice` 零拷贝；**kTLS** 未做。
 - **业务证书**：不进 Pierce（无终止、无签发、无续期）；证书留在内网服务。
 - **P2P 打洞**（类 frp xtcp）不在 v1 范围；`ConnFactory` 抽象已留插槽。
-- 其他待办：`io_uring`（先量后改）、池大小自适应、站点 `http.paths` L7 的 gzip/brotli。
+- 其他待办：`io_uring`（先量后改）、池大小自适应。
 - 内存/CPU 指标（P5/P6）与端口映射吞吐（P11）实测见 `docs/e2e.md`，未达项都在那里标了。
 
 ## License

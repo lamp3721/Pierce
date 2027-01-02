@@ -9,7 +9,7 @@
 
 | kind | 字段 | 语义 |
 |---|---|---|
-| `domain`（域名路由） | `domains`（必填）、`upstream`（明文上游）、`tls_upstream`（可选，TLS 直通上游）、`paths[]`（可选，仅明文） | 按 `Host` 转发明文 HTTP；按 SNI 把 TLS **原样直通**给内网，不解密 |
+| `domain`（域名路由） | `domains`（必填）、`upstream`（明文上游）、`tls_upstream`（可选，TLS 直通上游） | 按 `Host` 转发明文 HTTP；按 SNI 把 TLS **原样直通**给内网，不解密 |
 | `port`（端口直连） | `bind_port`（必填，1–65535，独占）、`bind_addr`、`proto`（`tcp`\|`udp`，默认 `tcp`）、`upstream` | 独占一个公网端口，accept 即搬字节；不嗅探、不路由 |
 
 ### 1.1 domain：域名路由
@@ -21,12 +21,11 @@ client_id    = "home"
 domains      = ["nas.example.com", "*.nas.example.com"]   # 必填
 upstream     = "127.0.0.1:8080"                            # 明文 HTTP 的去处
 tls_upstream = "127.0.0.1:8443"                            # 可选：TLS 直通的去处；不写 = 不支持 TLS
-paths        = [{ prefix = "/api", upstream = "127.0.0.1:8081" }]  # 可选，仅明文
 ```
 
 | 公网流量 | 边缘做什么 | 需要什么 |
 |---|---|---|
-| 明文 HTTP | 读 `Host` + path → 命中域名 → 转发给 `upstream`（有 `paths` 按最长前缀） | 无 |
+| 明文 HTTP | 读 `Host` → 命中域名 → 整条转发给 `upstream` | 无 |
 | TLS | 读 SNI → 命中域名 → **原样直通**给 `tls_upstream` | 内网服务自己的证书 |
 
 - 一个域名只能属于一条记录：冲突当场 `409`，message 点名占用者（设备 + 隧道）。
@@ -83,18 +82,11 @@ accept(public_listen)
   │          ├─ SNI 命中 domain 且有 tls_upstream → 原样直通（不解密）
   │          └─ 否则 → 直接断开（不返回 404）
   └─ 其它 → 明文 HTTP：读 Host + path
-             ├─ 命中 domain → 有 paths 按最长前缀 L7；否则原样转发
+             ├─ 命中 domain → 原样转发到 upstream
              └─ 不匹配 → 404 中文页（「没有匹配的站点」+ 控制台地址）
 ```
 
-## 3. 路径与 L7
-
-- `paths[] = {prefix, upstream}`，按**最长前缀**匹配（路径段边界：`/api` 命中 `/api`、`/api/x`，不命中 `/apifoo`）。
-- `paths` 为空时用域名记录自身的 `upstream`；`paths` 存在时走 L7：补 `X-Forwarded-For` / `X-Forwarded-Proto` / `X-Forwarded-Host` / `Via`，去 hop-by-hop 头，响应流式回传。
-- 不同前缀可指向不同上游：数据面借连接时在 `ATTACH` 里带可选 `upstream`；不带则客户端拨该记录的 `upstream`。
-- 复用池：响应结束且内网侧未关 → 回该隧道复用池（`reuse_max` 32、空闲 60 s、LIFO）；下个请求直接复用，不重拨内网。
-
-## 4. 路由规则
+## 3. 路由规则
 
 ```
 key = (host 归一化, path)
@@ -103,17 +95,16 @@ host: 小写、去端口、去尾点 → 精确域名 → 通配 *.example.com�
 
 - 通配只匹配左侧**单标签**：`*.example.com` 命中 `a.example.com`，不命中 `a.b.example.com`。
 - **同一域名只能属于一条 domain 记录**（精确与通配分别判定）；跨记录冲突创建/更新返回 `409 conflict`，message 点名占用者的**设备名 + 隧道名**。
-- 过滤：`enabled=true` 且 `client_id` 对应客户端在线。
+- 过滤：`client_id` 对应客户端在线（隧道存在即生效，没有启用/停用状态）。
 - 端口映射不进路由表，也不出现在 `public_listen` 的 SNI/Host 匹配里。
 
-## 5. 控制面如何下发
+## 4. 控制面如何下发
 
 一条 domain 记录就是一条线路由条目：
 
 ```json
-{"kind":"domain","name":"nas","client_id":"home","enabled":true,
+{"kind":"domain","name":"nas","client_id":"home",
  "domains":["nas.example.com"],"local":"127.0.0.1:8080",
- "paths":[{"prefix":"/api","local":"127.0.0.1:8081"}],
  "tls_upstream":"127.0.0.1:8443"}
 ```
 
@@ -122,19 +113,20 @@ host: 小写、去端口、去尾点 → 精确域名 → 通配 *.example.com�
 - **客户端视图不单独下发**：数据面从同一份线路由条目自行生成 `{name, local}`（客户端不认 `kind`）；`local` 取该条目的 `local`，跨上游由 `ATTACH.upstream` 承载。
 - `kind=port` 保持单条，带 `bind_port` / `bind_addr` / `proto` / `local`。
 
-## 6. 约束与错误码（速查）
+## 5. 约束与错误码（速查）
 
 | 情况 | 结果 |
 |---|---|
 | `domain` 缺 `domains` / `upstream`，或 `upstream` 不是 `host:port` / `unix:/path` | `400 invalid_request` |
 | 旧 site 形状（`http` / `https` 块、`mode` / `local` / `path_prefix`） | `400 invalid_request`（message 说明改用 domain/port） |
+| 请求体带非空 `paths` | `400 paths_removed`（域名只整条转发到一个上游） |
+| 请求体带 `enabled` | 忽略并 `warn`（隧道存在即生效） |
 | 请求体带非空 `ports` | `400 ports_removed` |
 | 同域名跨记录冲突 | `409 conflict`（message 点名设备 + 隧道） |
-| `paths` 内同一前缀重复 | `400` |
 | 端口映射占用保留端口 | `400 port_reserved` |
 | `bind_port` 不在 `port_range` | `port_errors` 回报 `port_not_allowed` |
 
-## 7. 与契约 / 协议的关系
+## 6. 与契约 / 协议的关系
 
 - 字段、默认值、REST 形状、apply 线格式：**[`contracts.md`](contracts.md)**（§2 公网入口、§3 控制口、§4 REST、§5 配置）。
 - 帧、握手、ATTACH、超时、错误码：**[`protocol.md`](protocol.md)**。

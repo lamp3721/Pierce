@@ -352,7 +352,8 @@ enum CheckoutError {
 
 /// Borrow an upstream HTTP/1.1 connection: reuse a parked one when possible,
 /// otherwise acquire the per-tunnel upstream quota, take a live work
-/// connection from the pool and handshake on it.
+/// connection from the pool and handshake on it. The client dials the record
+/// upstream itself (no per-request ATTACH target on the L7 path).
 ///
 /// Uses `acquire_live` so a pooled connection the peer closed while idle is
 /// detected by `probe_now`, dropped and re-borrowed once (including POSTs),
@@ -362,7 +363,6 @@ async fn checkout(
     state: &Arc<ServerState>,
     client_id: &str,
     tunnel: &str,
-    upstream: &str,
     reuse_key: &str,
 ) -> Result<
     (
@@ -393,15 +393,15 @@ async fn checkout(
         }
     };
 
-    // Keep-alive connections are tied to one upstream: `/api` and `/` must
-    // never share a parked connection. The key is precomputed at route build.
+    // Keep-alive connections are tied to one upstream. The key is precomputed
+    // at route build.
     if let Some((sender, counters)) = state.pool.take_reuse(reuse_key) {
         stats.reuse_hits.fetch_add(1, Ordering::Relaxed);
         return Ok((sender, permit, counters));
     }
 
     let borrowed = match state
-        .acquire_live(client_id, tunnel, "http", "", Some(upstream))
+        .acquire_live(client_id, tunnel, "http", "", None)
         .await
     {
         Ok(b) => b,
@@ -633,11 +633,7 @@ async fn handle_http(
     let original_host = host_header
         .clone()
         .unwrap_or_else(|| HeaderValue::from_static(""));
-    // v3 §2.1: this L7 line splits by `paths`; a path with no match is a 404.
-    let path = req.uri().path();
-    let Some((upstream, reuse_key)) = entry.upstream_ref(path) else {
-        return plain_response(StatusCode::NOT_FOUND, "not found");
-    };
+    let reuse_key = entry.reuse_key.clone();
 
     let stats = state.stats.get_or_create(&entry.tunnel);
     stats.requests.fetch_add(1, Ordering::Relaxed);
@@ -678,27 +674,20 @@ async fn handle_http(
     };
     let mut attempt = 0u32;
     let (sender, resp, permit, counters) = loop {
-        let (mut s, permit, counters) = match checkout(
-            &state,
-            &entry.client_id,
-            &entry.tunnel,
-            upstream,
-            &reuse_key,
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(CheckoutError::Offline) => {
-                stats.errors.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(tunnel = %entry.tunnel, "no upstream connection");
-                return plain_response(StatusCode::BAD_GATEWAY, "tunnel offline");
-            }
-            Err(CheckoutError::Busy) => {
-                stats.busy.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(tunnel = %entry.tunnel, "upstream quota busy");
-                return plain_response(StatusCode::SERVICE_UNAVAILABLE, "upstream busy");
-            }
-        };
+        let (mut s, permit, counters) =
+            match checkout(&state, &entry.client_id, &entry.tunnel, &reuse_key).await {
+                Ok(v) => v,
+                Err(CheckoutError::Offline) => {
+                    stats.errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(tunnel = %entry.tunnel, "no upstream connection");
+                    return plain_response(StatusCode::BAD_GATEWAY, "tunnel offline");
+                }
+                Err(CheckoutError::Busy) => {
+                    stats.busy.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(tunnel = %entry.tunnel, "upstream quota busy");
+                    return plain_response(StatusCode::SERVICE_UNAVAILABLE, "upstream busy");
+                }
+            };
         let body: HttpBody = match body_opt.take() {
             Some(incoming) => incoming.map_err(|e| -> BoxError { Box::new(e) }).boxed(),
             None => match &buffered_body {

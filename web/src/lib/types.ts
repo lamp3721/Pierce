@@ -32,23 +32,16 @@ export interface TunnelStats {
 export type TunnelKind = 'domain' | 'port';
 export type TunnelProto = 'tcp' | 'udp';
 
-/** 域名路由的路径分流：prefix 命中后转给自己的 upstream（仅明文） */
-export interface DomainPath {
-  prefix: string;
-  upstream: string;
-}
-
 interface TunnelBase {
   id: string;
   name: string;
   client_id: string;
-  enabled: boolean;
   created_at: number;
   updated_at: number;
   stats?: TunnelStats;
 }
 
-/** 域名路由：明文按 Host（有 paths 按最长前缀）、TLS 按 SNI 直通，均不解密 */
+/** 域名路由：明文按 Host、TLS 按 SNI 直通，均不解密 */
 export interface DomainTunnel extends TunnelBase {
   kind: 'domain';
   domains: string[];
@@ -56,8 +49,6 @@ export interface DomainTunnel extends TunnelBase {
   upstream: string;
   /** TLS 直通的去处；不填 = 不支持 TLS */
   tls_upstream?: string;
-  /** 可选，仅明文 */
-  paths?: DomainPath[];
 }
 
 /** 端口直连：独占一个公网端口，原样搬运字节 */
@@ -78,8 +69,6 @@ export interface DomainTunnelInput {
   domains: string[];
   upstream: string;
   tls_upstream?: string;
-  paths?: DomainPath[];
-  enabled: boolean;
 }
 
 export interface PortTunnelInput {
@@ -90,7 +79,6 @@ export interface PortTunnelInput {
   bind_addr?: string;
   proto: TunnelProto;
   upstream: string;
-  enabled: boolean;
 }
 
 export type TunnelInput = DomainTunnelInput | PortTunnelInput;

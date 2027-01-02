@@ -12,14 +12,15 @@ import (
 	"pierce/pierced/internal/store"
 )
 
-// tunnelPathInput is one L7 path route of a domain's plaintext upstream.
+// tunnelPathInput only exists so the handler can reject the removed `paths`
+// array with a clear error instead of silently dropping it.
 type tunnelPathInput struct {
 	Prefix   string `json:"prefix"`
 	Upstream string `json:"upstream"`
 }
 
 // tunnelInput is the POST/PUT /api/tunnels body for the two primitives:
-// kind=domain (domains + upstream + optional tls_upstream/paths) or kind=port.
+// kind=domain (domains + upstream + optional tls_upstream) or kind=port.
 // The removed https blocks and v2 fields are decoded only so the handler can
 // reject them with a clear message instead of silently dropping them.
 type tunnelInput struct {
@@ -49,8 +50,9 @@ type tunnelInput struct {
 }
 
 const (
-	legacyShapeMessage  = "旧 site 格式（http/https 块、mode/local/path_prefix）已移除；请改用 kind=domain 的 domains/upstream/tls_upstream/paths，或 kind=port"
+	legacyShapeMessage  = "旧 site 格式（http/https 块、mode/local/path_prefix）已移除；请改用 kind=domain 的 domains/upstream/tls_upstream，或 kind=port"
 	portsRemovedMessage = "ports 已移除：域名路由在所有公网入口端口生效，无需也无法按端口过滤"
+	pathsRemovedMessage = "paths 已移除：域名路由只按 Host/SNI 整条转发，不再按路径前缀分发"
 )
 
 // hasRemovedShape reports whether the body still uses a removed field.
@@ -59,6 +61,8 @@ func (in *tunnelInput) hasRemovedShape() bool {
 		strings.TrimSpace(in.Mode) != "" || strings.TrimSpace(in.Local) != "" ||
 		strings.TrimSpace(in.PathPrefix) != ""
 }
+
+func (in *tunnelInput) hasRemovedPaths() bool { return len(in.Paths) > 0 }
 
 func (in *tunnelInput) hasRemovedPorts() bool {
 	if len(in.Ports) > 0 {
@@ -113,15 +117,10 @@ func normalizeDomainInput(t *store.Tunnel, in *tunnelInput) error {
 			return err
 		}
 	}
-	paths, err := normalizeSitePaths("paths", in.Paths)
-	if err != nil {
-		return err
-	}
 	t.Domain = &store.Domain{
 		Domains:     domains,
 		Upstream:    upstream,
 		TLSUpstream: tlsUpstream,
-		Paths:       paths,
 	}
 	t.BindPort = nil
 	t.BindAddr = ""
@@ -131,8 +130,8 @@ func normalizeDomainInput(t *store.Tunnel, in *tunnelInput) error {
 }
 
 func normalizePortInput(t *store.Tunnel, in *tunnelInput) error {
-	if len(in.Domains) > 0 || strings.TrimSpace(in.TLSUpstream) != "" || len(in.Paths) > 0 {
-		return errors.New("kind=port 不接受 domains / tls_upstream / paths")
+	if len(in.Domains) > 0 || strings.TrimSpace(in.TLSUpstream) != "" {
+		return errors.New("kind=port 不接受 domains / tls_upstream")
 	}
 	if in.BindPort == nil {
 		return errors.New("bind_port is required for kind=port")
@@ -186,24 +185,6 @@ func normalizeDomains(in []string) ([]string, error) {
 	return out, nil
 }
 
-func normalizeSitePaths(field string, in []tunnelPathInput) ([]store.SitePath, error) {
-	out := make([]store.SitePath, 0, len(in))
-	seen := make(map[string]struct{}, len(in))
-	for _, p := range in {
-		prefix := store.NormalizeSitePathPrefix(p.Prefix)
-		pathUpstream := strings.TrimSpace(p.Upstream)
-		if err := validateUpstream(field+"["+prefix+"].upstream", pathUpstream); err != nil {
-			return nil, err
-		}
-		if _, ok := seen[prefix]; ok {
-			return nil, fmt.Errorf("%s 中 %s 重复", field, prefix)
-		}
-		seen[prefix] = struct{}{}
-		out = append(out, store.SitePath{Prefix: prefix, Upstream: pathUpstream})
-	}
-	return out, nil
-}
-
 // validateUpstream accepts host:port or a unix:/path target.
 func validateUpstream(field, upstream string) error {
 	upstream = strings.TrimSpace(upstream)
@@ -253,6 +234,10 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ports_removed", portsRemovedMessage)
 		return
 	}
+	if in.hasRemovedPaths() {
+		writeError(w, http.StatusBadRequest, "paths_removed", pathsRemovedMessage)
+		return
+	}
 	if in.hasRemovedShape() {
 		writeError(w, http.StatusBadRequest, "invalid_request", legacyShapeMessage)
 		return
@@ -262,9 +247,8 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	f.Enabled = true
 	if in.Enabled != nil {
-		f.Enabled = *in.Enabled
+		s.log.Warn("enabled 已移除：隧道存在即生效，如需停止请删除隧道")
 	}
 	if f.IsPort() {
 		if s.rejectReservedPort(w, *f.BindPort) {
@@ -331,6 +315,10 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ports_removed", portsRemovedMessage)
 		return
 	}
+	if in.hasRemovedPaths() {
+		writeError(w, http.StatusBadRequest, "paths_removed", pathsRemovedMessage)
+		return
+	}
 	if in.hasRemovedShape() {
 		writeError(w, http.StatusBadRequest, "invalid_request", legacyShapeMessage)
 		return
@@ -340,9 +328,8 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	f.Enabled = existing.Enabled
 	if in.Enabled != nil {
-		f.Enabled = *in.Enabled
+		s.log.Warn("enabled 已移除：隧道存在即生效，如需停止请删除隧道")
 	}
 	if f.IsPort() {
 		if s.rejectReservedPort(w, *f.BindPort) {
@@ -366,7 +353,6 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 	updated.Name = f.Name
 	updated.ClientID = f.ClientID
 	updated.Kind = f.Kind
-	updated.Enabled = f.Enabled
 	updated.Domain = f.Domain
 	updated.BindPort = f.BindPort
 	updated.BindAddr = f.BindAddr

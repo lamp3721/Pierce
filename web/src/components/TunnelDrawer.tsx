@@ -1,14 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, Plus, X } from 'lucide-react';
+import { ChevronDown, X } from 'lucide-react';
 import { Modal } from './Modal';
 import { StatusDot } from './StatusDot';
-import { Switch } from './Switch';
 import { AddressInput } from './AddressInput';
 import { TunnelPreview } from './TunnelPreview';
 import { useToast } from './Toast';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
-import type { Client, DomainPath, Tunnel, TunnelInput, TunnelKind, TunnelProto } from '../lib/types';
+import type { Client, Tunnel, TunnelInput, TunnelKind, TunnelProto } from '../lib/types';
 
 interface TunnelDrawerProps {
   open: boolean;
@@ -137,7 +136,6 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
   const [domainInput, setDomainInput] = useState('');
   const [domainUpstream, setDomainUpstream] = useState('127.0.0.1:8080');
   const [tlsUpstream, setTlsUpstream] = useState('');
-  const [paths, setPaths] = useState<DomainPath[]>([]);
 
   // 端口直连
   const [bindPort, setBindPort] = useState('');
@@ -145,7 +143,6 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
   const [proto, setProto] = useState<TunnelProto>('tcp');
   const [portUpstream, setPortUpstream] = useState('127.0.0.1:22');
 
-  const [enabled, setEnabled] = useState(true);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [generalError, setGeneralError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -161,21 +158,17 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
       setName(editing.name);
       setNameTouched(true);
       setClientId(editing.client_id);
-      setEnabled(editing.enabled);
       setDomains([...(editing.domains ?? [])]);
       setDomainUpstream(editing.upstream ?? '');
       setTlsUpstream(editing.tls_upstream ?? '');
-      setPaths([...(editing.paths ?? [])]);
     } else {
       setKind('domain');
       setName(editing?.name ?? '');
       setNameTouched(!!editing);
       setClientId(editing?.client_id ?? clients[0]?.id ?? '');
-      setEnabled(editing ? editing.enabled : true);
       setDomains([]);
       setDomainUpstream('127.0.0.1:8080');
       setTlsUpstream('');
-      setPaths([]);
     }
 
     if (editing && editing.kind === 'port') {
@@ -243,14 +236,6 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
     return '';
   };
 
-  const setPath = (index: number, patch: Partial<DomainPath>) => {
-    setPaths((list) => list.map((p, i) => (i === index ? { ...p, ...patch } : p)));
-  };
-
-  const removePath = (index: number) => {
-    setPaths((list) => list.filter((_, i) => i !== index));
-  };
-
   const submit = async () => {
     const nextErrors: Record<string, string> = {};
     const allDomains = [...domains];
@@ -289,16 +274,6 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
         if (e) nextErrors.tlsUpstream = e;
       }
 
-      const seen = new Set<string>();
-      paths.forEach((p, i) => {
-        const prefix = p.prefix.trim();
-        if (!prefix) nextErrors[`pathPrefix-${i}`] = '请填写路径前缀';
-        else if (!prefix.startsWith('/')) nextErrors[`pathPrefix-${i}`] = '路径必须以 / 开头';
-        else if (seen.has(prefix)) nextErrors[`pathPrefix-${i}`] = '路径重复';
-        else seen.add(prefix);
-        const e = checkUpstream(p.upstream, ' 路径');
-        if (e) nextErrors[`pathUpstream-${i}`] = e;
-      });
     } else {
       const portErr = (() => {
         if (!bindPort.trim()) return '必须填写独占端口';
@@ -318,27 +293,20 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length > 0) return;
 
-    const cleanPaths = paths
-      .map((p) => ({ prefix: p.prefix.trim(), upstream: p.upstream.trim() }))
-      .filter((p) => p.prefix || p.upstream);
-
     const payload: TunnelInput =
       kind === 'domain'
         ? {
             kind: 'domain',
             name: name.trim(),
             client_id: clientId,
-            enabled,
             domains: allDomains,
             upstream: domainUpstream.trim(),
             ...(tlsUpstream.trim() ? { tls_upstream: tlsUpstream.trim() } : {}),
-            ...(cleanPaths.length ? { paths: cleanPaths } : {}),
           }
         : {
             kind: 'port',
             name: name.trim(),
             client_id: clientId,
-            enabled,
             bind_port: Number(bindPort),
             bind_addr: bindAddr.trim(),
             proto,
@@ -516,7 +484,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
               {errors.domainUpstream && !/^(格式应为|请填写|端口必须)/.test(errors.domainUpstream) ? (
                 <div className="field-error">{errors.domainUpstream}</div>
               ) : !errors.domainUpstream ? (
-                <span className="hint">明文 HTTP 按 Host 转发；有路径分流时按最长前缀命中</span>
+                <span className="hint">该域名的所有请求都转发到上面的上游</span>
               ) : null}
 
               <AddressInput
@@ -537,54 +505,6 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
                 <span className="hint">填了则按 SNI 原样直通、不解密（证书在内网服务上）；不填 = 不支持 TLS，收到 TLS 会断开</span>
               ) : null}
 
-              <div className="field">
-                <div className="inline" style={{ justifyContent: 'space-between' }}>
-                  <span className="field-label">路径分流（可选，仅明文）</span>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => setPaths((list) => [...list, { prefix: '/', upstream: domainUpstream.trim() }])}
-                  >
-                    <Plus size={13} />
-                    添加路径
-                  </button>
-                </div>
-                {paths.map((p, i) => (
-                  <div className="path-row" key={i}>
-                    <input
-                      className={`input mono${errors[`pathPrefix-${i}`] ? ' invalid' : ''}`}
-                      value={p.prefix}
-                      placeholder="/api"
-                      aria-label={`路径 ${i + 1}`}
-                      onChange={(e) => {
-                        setPath(i, { prefix: e.target.value });
-                        clearError(`pathPrefix-${i}`);
-                      }}
-                    />
-                    <span className="path-arrow" aria-hidden>
-                      →
-                    </span>
-                    <AddressInput
-                      value={p.upstream}
-                      onChange={(v) => {
-                        setPath(i, { upstream: v });
-                        clearError(`pathUpstream-${i}`);
-                      }}
-                      hostPlaceholder="127.0.0.1"
-                      portPlaceholder="8080"
-                      invalid={!!errors[`pathUpstream-${i}`]}
-                    />
-                    <button type="button" className="btn btn-icon danger" title="移除路径" onClick={() => removePath(i)}>
-                      <X size={14} />
-                    </button>
-                  </div>
-                ))}
-                {(errors[Object.keys(errors).find((k) => k.startsWith('path')) ?? ''] ||
-                  paths.some((_, i) => errors[`pathPrefix-${i}`] || errors[`pathUpstream-${i}`])) && (
-                  <div className="field-error">路径前缀需以 / 开头且不重复，上游格式要正确</div>
-                )}
-                {paths.length === 0 && <span className="hint">不加路径时，明文的全部请求走上游</span>}
-              </div>
             </>
           ) : (
             <>
@@ -656,14 +576,6 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
             </>
           )}
 
-          <div className="field">
-            <span className="field-label">启用状态</span>
-            <div className="inline" style={{ height: 38 }}>
-              <Switch checked={enabled} label="启用隧道" onChange={setEnabled} />
-              <span style={{ fontSize: 12.5, color: 'var(--text-dim)' }}>{enabled ? '保存后立即下发到数据面' : '保存但不参与路由'}</span>
-            </div>
-          </div>
-
           {generalError && <div className="error-text">{generalError}</div>}
         </div>
       </section>
@@ -679,7 +591,6 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
           domains={domains}
           upstream={domainUpstream}
           tlsUpstream={tlsUpstream}
-          paths={paths}
           bindPort={bindPort}
           bindAddr={bindAddr}
           proto={proto}

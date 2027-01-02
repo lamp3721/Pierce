@@ -161,7 +161,6 @@ function createState(): MockState {
       domains: ['app.example.com', 'www.example.com'],
       upstream: '127.0.0.1:8080',
       tls_upstream: '127.0.0.1:8443',
-      enabled: true,
       created_at: t - 86400 * 6,
       updated_at: t - 3600,
       stats: { rx_bytes: 1_284_320, tx_bytes: 8_402_112, requests: 1284, errors: 3, active_streams: 2, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 2, busy: 3 },
@@ -174,8 +173,6 @@ function createState(): MockState {
       domains: ['nas.example.com'],
       upstream: '127.0.0.1:80',
       tls_upstream: '127.0.0.1:443',
-      paths: [{ prefix: '/api', upstream: '127.0.0.1:8080' }],
-      enabled: true,
       created_at: t - 86400 * 5,
       updated_at: t - 7200,
       stats: { rx_bytes: 88_120, tx_bytes: 402_998, requests: 210, errors: 0, active_streams: 1, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 1, busy: 12 },
@@ -187,8 +184,6 @@ function createState(): MockState {
       kind: 'domain',
       domains: ['api.example.com'],
       upstream: '10.0.0.12:9000',
-      paths: [{ prefix: '/v1', upstream: '10.0.0.12:9000' }],
-      enabled: false,
       created_at: t - 86400,
       updated_at: t - 1800,
       stats: { rx_bytes: 0, tx_bytes: 0, requests: 0, errors: 0, active_streams: 0, online: false, error: '', reuse_hits: 199, reuse_misses: 1, splice_conns: 0, copy_conns: 0 },
@@ -202,7 +197,6 @@ function createState(): MockState {
       bind_addr: '',
       proto: 'tcp',
       upstream: '127.0.0.1:22',
-      enabled: true,
       created_at: t - 86400 * 3,
       updated_at: t - 900,
       stats: { rx_bytes: 42_880, tx_bytes: 19_204, requests: 0, errors: 0, active_streams: 1, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 1 },
@@ -216,7 +210,6 @@ function createState(): MockState {
       bind_addr: '',
       proto: 'tcp',
       upstream: '127.0.0.1:3306',
-      enabled: true,
       created_at: t - 86400,
       updated_at: t - 600,
       stats: {
@@ -319,7 +312,7 @@ export function mockTick() {
 
   for (const tunnel of state.tunnels) {
     if (!tunnel.stats) continue;
-    if (!tunnel.enabled || !tunnel.stats.online) {
+    if (!tunnel.stats.online) {
       tunnel.stats = { ...tunnel.stats, active_streams: 0 };
       continue;
     }
@@ -378,7 +371,7 @@ export function mockOverview(): Overview {
       clients_online: online,
       clients_total: state.clients.length,
       tunnels_total: state.tunnels.length,
-      tunnels_enabled: state.tunnels.filter((t) => t.enabled).length,
+      tunnels_enabled: state.tunnels.length,
       active_streams: state.active_streams,
       rx_bps: last?.rx_bps ?? 0,
       tx_bps: last?.tx_bps ?? 0,
@@ -422,7 +415,6 @@ function normalizeTunnel(input: TunnelInput, selfId: string | null, prev?: Tunne
     id: prev?.id ?? `t-${uid(6)}`,
     name: input.name.trim(),
     client_id: input.client_id,
-    enabled: !!input.enabled,
     created_at: prev?.created_at ?? t,
     updated_at: t,
   };
@@ -442,17 +434,13 @@ function normalizeTunnel(input: TunnelInput, selfId: string | null, prev?: Tunne
     const upstream = (input.upstream ?? '').trim();
     if (!upstream) throw new ApiError(400, 'bad_request', '域名路由需要明文上游');
     const tlsUpstream = (input.tls_upstream ?? '').trim();
-    const paths = (input.paths ?? [])
-      .map((p) => ({ prefix: p.prefix.trim(), upstream: p.upstream.trim() }))
-      .filter((p) => p.prefix || p.upstream);
     return {
       ...base,
       kind: 'domain',
       domains,
       upstream,
       ...(tlsUpstream ? { tls_upstream: tlsUpstream } : {}),
-      ...(paths.length ? { paths } : {}),
-      stats: { ...prevStats, online: !!input.enabled && !prevStats.error, error: prevStats.error ?? '' },
+      stats: { ...prevStats, online: !prevStats.error, error: prevStats.error ?? '' },
     };
   }
 
@@ -469,7 +457,7 @@ function normalizeTunnel(input: TunnelInput, selfId: string | null, prev?: Tunne
     bind_addr: (input.bind_addr ?? '').trim(),
     proto: input.proto === 'udp' ? 'udp' : 'tcp',
     upstream: input.upstream.trim(),
-    stats: { ...prevStats, online: !!input.enabled && !error, active_streams: error ? 0 : prevStats.active_streams, error },
+    stats: { ...prevStats, online: !error, active_streams: error ? 0 : prevStats.active_streams, error },
   };
 }
 

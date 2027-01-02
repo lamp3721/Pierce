@@ -1,11 +1,10 @@
-import type { DomainPath, TunnelKind, TunnelProto } from '../lib/types';
+import type { TunnelKind, TunnelProto } from '../lib/types';
 
 interface TunnelPreviewProps {
   kind: TunnelKind;
   domains: string[];
   upstream: string;
   tlsUpstream: string;
-  paths: DomainPath[];
   bindPort: string;
   bindAddr: string;
   proto: TunnelProto;
@@ -20,7 +19,6 @@ export function TunnelPreview({
   domains,
   upstream,
   tlsUpstream,
-  paths,
   bindPort,
   bindAddr,
   proto,
@@ -32,7 +30,6 @@ export function TunnelPreview({
   const domainList = domains.length ? domains : ['<域名>'];
   const upTarget = upstream.trim() || '未填写';
   const tlsTarget = tlsUpstream.trim();
-  const cleanPaths = paths.filter((p) => p.prefix.trim() || p.upstream.trim());
   const portTarget = portUpstream.trim() || '<内网目标>';
   const pubPort = bindAddr.trim() ? `${bindAddr.trim()}:${bindPort.trim() || '<端口>'}` : `:${bindPort.trim() || '<端口>'}`;
 
@@ -61,16 +58,6 @@ export function TunnelPreview({
               </span>
               <span className="tv-target">{upTarget}</span>
             </div>
-            {cleanPaths.map((p, i) => (
-              <div className="tv-row tv-row--path" key={`${p.prefix}-${i}`}>
-                <span className="tv-port">路径</span>
-                <span className="tv-tag">{p.prefix.trim() || '<路径>'}</span>
-                <span className="tv-arrow" aria-hidden>
-                  →
-                </span>
-                <span className="tv-target">{p.upstream.trim() || '<内网目标>'}</span>
-              </div>
-            ))}
             <div className={`tv-row${tlsTarget ? '' : ' is-off'}`}>
               <span className="tv-port">TLS</span>
               <span className={`tv-tag${tlsTarget ? ' is-tls' : ''}`}>{tlsTarget ? '直通' : '未配置'}</span>

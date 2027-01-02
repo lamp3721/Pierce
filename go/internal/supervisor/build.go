@@ -93,7 +93,6 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 				Name:     t.Name,
 				Tunnel:   t.Name,
 				ClientID: t.ClientID,
-				Enabled:  t.Enabled,
 				Local:    t.Upstream,
 			}
 			if t.BindPort != nil {
@@ -116,19 +115,13 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 		}
 		domains := make([]string, len(t.Domain.Domains))
 		copy(domains, t.Domain.Domains)
-		paths := make([]TunnelPathCfg, 0, len(t.Domain.Paths))
-		for _, p := range t.Domain.Paths {
-			paths = append(paths, TunnelPathCfg{Prefix: p.Prefix, Local: p.Upstream})
-		}
 		sc.Tunnels = append(sc.Tunnels, TunnelCfg{
 			Kind:        store.TunnelKindDomain,
 			Name:        t.Name,
 			Tunnel:      t.Name,
 			ClientID:    t.ClientID,
-			Enabled:     t.Enabled,
 			Domains:     domains,
 			Local:       t.Domain.Upstream,
-			Paths:       paths,
 			TLSUpstream: t.Domain.TLSUpstream,
 		})
 	}

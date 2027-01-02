@@ -4,13 +4,13 @@
 #   bash scripts/bench.sh
 #
 # Self-contained: builds the helpers, starts pierced + pierce-server +
-# pierce-client + a Go backend, creates the v3 sites/port mapping, measures
-# h1 (keep-alive & short), h2, large responses and the three data paths, then
-# writes docs/bench-v3.json and prints a human-readable summary.
+# pierce-client + backends, creates the v4 domain/port routes, measures L7 h1,
+# TLS passthrough/h2, large responses, TCP/UDP port mappings and connection
+# setup, then writes docs/bench-v4.json and prints a summary.
 #
 # The actual driver is scripts/bench/driver.py (Python stdlib only, no network).
-# Ports: API 18180, tunnel 19100, public 18200/18243, port map 18281,
-#        backends 19301/19302 — deliberately outside scripts/e2e.sh ranges.
+# Ports: API 18180, tunnel 19100, public 18200/18243, port maps 18281/18282,
+#        backends 19301/19302/19303 — deliberately outside scripts/e2e.sh ranges.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

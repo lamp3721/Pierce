@@ -213,28 +213,28 @@ function SettingRow({
 }) {
   return (
     <div className={`setting-row${disabled ? ' is-disabled' : ''}`}>
-      <div className="setting-meta">
+      <div className="setting-head">
         <label className="setting-label" htmlFor={`set-${field.key}`}>
           {field.key}
         </label>
-        <div className="setting-hint">{field.hint}</div>
-        <div className="setting-default">
-          默认/示例 <code>{field.example}</code>
+        <div className="setting-control">
+          <div className={`input-unit-wrap${field.unit ? ' has-unit' : ''}`}>
+            <input
+              id={`set-${field.key}`}
+              className={`input mono${error ? ' invalid' : ''}`}
+              inputMode={field.kind === 'number' ? 'numeric' : undefined}
+              value={value}
+              disabled={disabled}
+              onChange={(e) => onChange(field.kind === 'number' ? e.target.value.replace(/[^\d]/g, '').slice(0, 6) : e.target.value)}
+            />
+            {field.unit && <span className="input-unit">{field.unit}</span>}
+          </div>
         </div>
       </div>
-      <div className="setting-control">
-        <div className={`input-unit-wrap${field.unit ? ' has-unit' : ''}`}>
-          <input
-            id={`set-${field.key}`}
-            className={`input mono${error ? ' invalid' : ''}`}
-            inputMode={field.kind === 'number' ? 'numeric' : undefined}
-            value={value}
-            disabled={disabled}
-            onChange={(e) => onChange(field.kind === 'number' ? e.target.value.replace(/[^\d]/g, '').slice(0, 6) : e.target.value)}
-          />
-          {field.unit && <span className="input-unit">{field.unit}</span>}
-        </div>
-        {error && <div className="field-error">{error}</div>}
+      {error && <div className="field-error setting-error">{error}</div>}
+      <div className="setting-hint">{field.hint}</div>
+      <div className="setting-default">
+        默认/示例 <code>{field.example}</code>
       </div>
     </div>
   );
@@ -627,7 +627,7 @@ export function SettingsPage() {
               </span>
             }
           >
-            <div className="setting-grid">
+            <div className="setting-list">
               {CONNECTION_FIELDS.map((f) => (
                 <SettingRow
                   key={f.key}

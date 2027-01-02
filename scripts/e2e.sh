@@ -224,15 +224,15 @@ echo "  client_id=$CID token=${CTOKEN:0:8}…"
 mk() { curl -s -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' -d "$1"; }
 # 两个原语：域名路由（明文 + 可选 TLS 直通）与端口直连。
 # app.example.com：明文 → 19001(WEB1)；TLS 按 SNI 直通 → 19003(s_server，证书在内网)。
-mk "{\"kind\":\"domain\",\"name\":\"web1\",\"client_id\":\"$CID\",\"domains\":[\"app.example.com\"],\"upstream\":\"127.0.0.1:19001\",\"tls_upstream\":\"127.0.0.1:19003\",\"enabled\":true}" >/dev/null
-# paths 分流：/ → 19002(WEB2)，/api → 19001(WEB1-API)
-mk "{\"kind\":\"domain\",\"name\":\"api\",\"client_id\":\"$CID\",\"domains\":[\"api.example.com\"],\"upstream\":\"127.0.0.1:19002\",\"paths\":[{\"prefix\":\"/\",\"upstream\":\"127.0.0.1:19002\"},{\"prefix\":\"/api\",\"upstream\":\"127.0.0.1:19001\"}],\"enabled\":true}" >/dev/null
+mk "{\"kind\":\"domain\",\"name\":\"web1\",\"client_id\":\"$CID\",\"domains\":[\"app.example.com\"],\"upstream\":\"127.0.0.1:19001\",\"tls_upstream\":\"127.0.0.1:19003\"}" >/dev/null
+# 另一条域名：整条转发到 19002(WEB2)
+mk "{\"kind\":\"domain\",\"name\":\"api\",\"client_id\":\"$CID\",\"domains\":[\"api.example.com\"],\"upstream\":\"127.0.0.1:19002\"}" >/dev/null
 # 不配 tls_upstream：只支持明文；收到 TLS 必须直接断开（不是 404）。
-mk "{\"kind\":\"domain\",\"name\":\"plainonly\",\"client_id\":\"$CID\",\"domains\":[\"plain.example.com\"],\"upstream\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
-mk "{\"kind\":\"port\",\"name\":\"nas-http\",\"client_id\":\"$CID\",\"bind_port\":$PORT_TUNNEL,\"upstream\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
+mk "{\"kind\":\"domain\",\"name\":\"plainonly\",\"client_id\":\"$CID\",\"domains\":[\"plain.example.com\"],\"upstream\":\"127.0.0.1:19001\"}" >/dev/null
+mk "{\"kind\":\"port\",\"name\":\"nas-http\",\"client_id\":\"$CID\",\"bind_port\":$PORT_TUNNEL,\"upstream\":\"127.0.0.1:19001\"}" >/dev/null
 # 同一域名只能属于一条记录：再建一次 app.example.com → 409，点名占用者的设备 + 隧道。
 R=$(curl -s -o "$WORK/route-conflict.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"kind\":\"domain\",\"name\":\"web-dup\",\"client_id\":\"$CID\",\"domains\":[\"APP.example.com:443\"],\"upstream\":\"127.0.0.1:19002\",\"enabled\":true}")
+  -d "{\"kind\":\"domain\",\"name\":\"web-dup\",\"client_id\":\"$CID\",\"domains\":[\"APP.example.com:443\"],\"upstream\":\"127.0.0.1:19002\"}")
 if [ "$R" = "409" ] && grep -q '"conflict"' "$WORK/route-conflict.out" && grep -q 'app.example.com' "$WORK/route-conflict.out" \
   && grep -q '设备「home」' "$WORK/route-conflict.out" && grep -q '隧道「web1」' "$WORK/route-conflict.out"; then
   ok "同一域名只能属于一条记录（409 conflict，点名设备 home + 隧道 web1）"
@@ -241,11 +241,19 @@ else
 fi
 # 旧 site 形状必须被拒（400，提示改用 domain/port）。
 R=$(curl -s -o "$WORK/legacy-shape.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"kind\":\"domain\",\"name\":\"legacy\",\"client_id\":\"$CID\",\"domains\":[\"legacy.example.com\"],\"upstream\":\"127.0.0.1:19001\",\"http\":{\"upstream\":\"127.0.0.1:19001\"},\"enabled\":true}")
+  -d "{\"kind\":\"domain\",\"name\":\"legacy\",\"client_id\":\"$CID\",\"domains\":[\"legacy.example.com\"],\"upstream\":\"127.0.0.1:19001\",\"http\":{\"upstream\":\"127.0.0.1:19001\"}}")
 if [ "$R" = "400" ] && grep -q '已移除' "$WORK/legacy-shape.out"; then
   ok "旧 site 形状被拒（400，提示改用 domain/port）"
 else
   bad "旧 site 形状应返回 400，实际 $R $(cat "$WORK/legacy-shape.out")"
+fi
+# paths 已移除：带非空 paths 的请求被拒（400 paths_removed）。
+R=$(curl -s -o "$WORK/paths-removed.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"kind\":\"domain\",\"name\":\"with-paths\",\"client_id\":\"$CID\",\"domains\":[\"paths.example.com\"],\"upstream\":\"127.0.0.1:19001\",\"paths\":[{\"prefix\":\"/api\",\"upstream\":\"127.0.0.1:19002\"}]}")
+if [ "$R" = "400" ] && grep -q 'paths_removed' "$WORK/paths-removed.out"; then
+  ok "带 paths 的请求被拒（400 paths_removed）"
+else
+  bad "带 paths 应返回 400 paths_removed，实际 $R $(cat "$WORK/paths-removed.out")"
 fi
 curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c 'import sys,json;[print("  tunnel:",t["name"],t["kind"],"domains=",t.get("domains"),"upstream=",t.get("upstream","-"),"tls_upstream=",t.get("tls_upstream","-"),"port=",t.get("bind_port","-")) for t in json.load(sys.stdin)["tunnels"]]'
 
@@ -264,7 +272,7 @@ CLIENT_PID=$!
 sleep 2
 curl -s "$API/api/clients" -H "$AUTH" | python3 -c 'import sys,json;c=json.load(sys.stdin)["clients"][0];print("  client online=%s work_conns=%s idle=%s"%(c["online"],c["work_conns"],c["idle_conns"]))'
 
-say "6. 域名路由：明文 Host + paths 分流 + TLS 直通 + 无 tls_upstream 断开"
+say "6. 域名路由：明文 Host + TLS 直通 + 无 tls_upstream 断开"
 # ① 明文：app.example.com → 19001 → WEB1
 R=$(curl -s --max-time 5 -H 'Host: app.example.com' "http://127.0.0.1:18091/")
 check "域名明文（18091）：app.example.com → 19001 → WEB1" "WEB1-OK" "$R"
@@ -288,12 +296,6 @@ if [ "$ONEROW" = "1" ]; then
 else
   bad "domain 列表不是一行: $(curl -s "$API/api/tunnels" -H "$AUTH" | head -c 300)"
 fi
-
-# ③ paths 分流：/ → 19002(WEB2)，/api → 19001(WEB1-API)
-R=$(curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18091/")
-check "paths 分流：/ → 19002 → WEB2" "WEB2-OK" "$R"
-R=$(curl -s --max-time 5 -H 'Host: api.example.com' "http://127.0.0.1:18091/api/")
-check "paths 分流：/api → 19001 → WEB1-API-OK" "WEB1-API-OK" "$R"
 
 # ④ 没配 tls_upstream 的域名：明文正常，TLS 直接断开。
 R=$(curl -s --max-time 5 -H 'Host: plain.example.com' "http://127.0.0.1:18091/")
@@ -336,7 +338,7 @@ fi
 # 保留端口：两个列表的地址都不能被 port 模式占用
 for P in 15000 18091 18444; do
   R=$(curl -s -o "$WORK/reserved.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-    -d "{\"kind\":\"port\",\"name\":\"p-entry\",\"client_id\":\"$CID\",\"bind_port\":$P,\"upstream\":\"127.0.0.1:19001\",\"enabled\":true}")
+    -d "{\"kind\":\"port\",\"name\":\"p-entry\",\"client_id\":\"$CID\",\"bind_port\":$P,\"upstream\":\"127.0.0.1:19001\"}")
   if [ "$R" = "400" ] && grep -q "port_reserved" "$WORK/reserved.out"; then
     ok "port 模式不能占用入口端口 $P（port_reserved）"
   else
@@ -410,7 +412,7 @@ fi
 say "6c. UDP 隧道（proto=udp）与 local=unix:/path"
 # proto=udp 的 port 隧道：创建 + proto 回传
 R=$(curl -s -o "$WORK/udp-create.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"kind\":\"port\",\"name\":\"dns-udp\",\"client_id\":\"$CID\",\"bind_port\":18083,\"upstream\":\"127.0.0.1:19004\",\"proto\":\"udp\",\"enabled\":true}")
+  -d "{\"kind\":\"port\",\"name\":\"dns-udp\",\"client_id\":\"$CID\",\"bind_port\":18083,\"upstream\":\"127.0.0.1:19004\",\"proto\":\"udp\"}")
 if [ "$R" = "201" ] && python3 -c '
 import json,sys
 t=json.load(open(sys.argv[1]))
@@ -460,7 +462,7 @@ fi
 
 # local=unix:/path：创建被接受，且经 CONFIG 下发写回客户端配置
 R=$(curl -s -o "$WORK/unix-create.out" -w '%{http_code}' -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"kind\":\"domain\",\"name\":\"unix-web\",\"client_id\":\"$CID\",\"domains\":[\"unix.example.com\"],\"upstream\":\"unix:/tmp/pierce-e2e.sock\",\"enabled\":true}")
+  -d "{\"kind\":\"domain\",\"name\":\"unix-web\",\"client_id\":\"$CID\",\"domains\":[\"unix.example.com\"],\"upstream\":\"unix:/tmp/pierce-e2e.sock\"}")
 if [ "$R" = "201" ] && python3 -c '
 import json,sys
 t=json.load(open(sys.argv[1]))
@@ -611,7 +613,7 @@ for p in $(seq 18093 18100); do
   if ! (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then HOT_PORT=$p; break; fi
 done
 [ -n "$HOT_PORT" ] || { echo "  no free port for hot-reload test"; HOT_PORT=18093; }
-mk "{\"kind\":\"port\",\"name\":\"nas-http2\",\"client_id\":\"$CID\",\"bind_port\":$HOT_PORT,\"upstream\":\"127.0.0.1:19002\",\"enabled\":true}" >/dev/null
+mk "{\"kind\":\"port\",\"name\":\"nas-http2\",\"client_id\":\"$CID\",\"bind_port\":$HOT_PORT,\"upstream\":\"127.0.0.1:19002\"}" >/dev/null
 sleep 1
 R=$(curl -s --max-time 5 "http://127.0.0.1:$HOT_PORT/")
 check "热生效：新端口 $HOT_PORT 立刻可用 → WEB2" "WEB2-OK" "$R"
@@ -656,7 +658,7 @@ else
 fi
 # API 契约：再带 ports 的更新被拒（400 ports_removed），避免用户误以为端口过滤仍生效
 R=$(curl -s -o "$WORK/ports-removed.out" -w '%{http_code}' -X PUT "$API/api/tunnels/$WEB1_ID" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"kind\":\"domain\",\"name\":\"web1\",\"client_id\":\"$CID\",\"domains\":[\"app.example.com\"],\"upstream\":\"127.0.0.1:19001\",\"ports\":[18444],\"enabled\":true}")
+  -d "{\"kind\":\"domain\",\"name\":\"web1\",\"client_id\":\"$CID\",\"domains\":[\"app.example.com\"],\"upstream\":\"127.0.0.1:19001\",\"ports\":[18444]}")
 if [ "$R" = "400" ] && grep -q 'ports_removed' "$WORK/ports-removed.out"; then
   ok "带 ports 的更新被拒（400 ports_removed）"
 else
@@ -775,7 +777,7 @@ R=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH"
 
 say "10. 端口占用 → port_errors 只影响该隧道"
 curl -s -X POST "$API/api/tunnels" -H "$AUTH" -H 'Content-Type: application/json' \
-  -d "{\"kind\":\"port\",\"name\":\"clash\",\"client_id\":\"$CID\",\"bind_port\":18081,\"upstream\":\"127.0.0.1:19001\",\"enabled\":true}" >/dev/null
+  -d "{\"kind\":\"port\",\"name\":\"clash\",\"client_id\":\"$CID\",\"bind_port\":18081,\"upstream\":\"127.0.0.1:19001\"}" >/dev/null
 sleep 1
 curl -s "$API/api/tunnels" -H "$AUTH" | python3 -c '
 import sys,json
@@ -855,12 +857,17 @@ import sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 db.execute("DELETE FROM tunnels")
 db.execute("INSERT INTO settings(key,value) VALUES('schema_version','4') ON CONFLICT(key) DO UPDATE SET value='4'")
-http_cfg = '{"upstream":"127.0.0.1:19001"}'
+http_cfg = '{"upstream":"127.0.0.1:19001","paths":[{"prefix":"/api","upstream":"127.0.0.1:18080"}]}'
 https_cfg = '{"upstream":"127.0.0.1:19002","backend":"plain"}'
 db.execute(
   "INSERT INTO tunnels (id,name,client_id,kind,domains,http_cfg,https_cfg,bind_port,bind_addr,proto,upstream,enabled,created_at,updated_at,mode,path_prefix,local) "
   "VALUES (?,?,?,?,?,?,?,NULL,'','','',1,1,1,'','','')",
   ("m-web", "web1", "home", "site", '["mig.example.com"]', http_cfg, https_cfg))
+# 旧 enabled=false 的隧道：迁移时必须删除并 warn。
+db.execute(
+  "INSERT INTO tunnels (id,name,client_id,kind,domains,http_cfg,https_cfg,bind_port,bind_addr,proto,upstream,enabled,created_at,updated_at,mode,path_prefix,local) "
+  "VALUES (?,?,?,?,?,?,?,NULL,'','','',0,2,2,'','','')",
+  ("m-off", "old-off", "home", "port", '[]', '', ''))
 db.commit(); db.close()
 PY
 "$BIN/pierced" --config "$MIG/pierced.toml" > "$MIG/run1.log" 2>&1 &
@@ -873,7 +880,7 @@ if python3 - "$MIG_LIST" <<'PY'
 import json,sys
 rows=json.loads(sys.argv[1])["tunnels"]
 sys.exit(0 if len(rows)==1 and rows[0].get("name")=="web1" and rows[0].get("kind")=="domain"
-         and rows[0].get("enabled") is True
+         and "enabled" not in rows[0] and "paths" not in rows[0]
          and rows[0].get("domains")==["mig.example.com"]
          and rows[0].get("upstream")=="127.0.0.1:19001"
          and not rows[0].get("tls_upstream") else 1)
@@ -883,10 +890,12 @@ then
 else
   bad "迁移后隧道列表不对: $MIG_LIST"
 fi
-if grep -q 'https(plain)' "$MIG/run1.log" && grep -q 'site -> domain' "$MIG/run1.log"; then
-  ok "迁移日志有逐条记录（https(plain) warn + site -> domain）"
+if grep -q 'https(plain)' "$MIG/run1.log" && grep -q 'site -> domain' "$MIG/run1.log" \
+  && grep -q 'cleared legacy paths from 1 tunnel' "$MIG/run1.log" \
+  && grep -q 'removed 1 disabled tunnel' "$MIG/run1.log" && grep -q 'old-off' "$MIG/run1.log"; then
+  ok "迁移日志：https(plain) warn + site -> domain + 清 paths + 删除停用隧道(old-off)"
 else
-  bad "迁移日志缺少记录: $(grep -i 'migrat\|warn\|plain' "$MIG/run1.log" | head -5)"
+  bad "迁移日志缺少记录: $(grep -i 'migrat\|warn\|plain\|paths\|disabled' "$MIG/run1.log" | head -8)"
 fi
 kill -TERM "$MIG_PID" 2>/dev/null; wait "$MIG_PID" 2>/dev/null || true
 "$BIN/pierced" --config "$MIG/pierced.toml" > "$MIG/run2.log" 2>&1 &

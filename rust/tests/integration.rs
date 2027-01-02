@@ -117,14 +117,34 @@ async fn apply_with_ports<F>(control: &Path, build: F) -> (u16, u16, Value)
 where
     F: Fn(u16, u16) -> Value,
 {
-    let mut gw = 0u16;
-    let mut tun = 0u16;
-    let resp = apply_retrying(control, || {
-        gw = stable_port();
-        tun = stable_port();
-        build(gw, tun)
-    })
-    .await;
+    // `apply` accepts a config even when one entry fails to bind (best-effort
+    // listeners), so also retry when the snapshot reports `bind_failed` for
+    // either port: the probe in `stable_port()` releases the socket before the
+    // server binds, and another test may win the race.
+    for _ in 0..3 {
+        let gw = stable_port();
+        let tun = stable_port();
+        let resp = apply(control, build(gw, tun)).await;
+        assert_eq!(resp["ok"], true, "{resp}");
+        let s = stats(control).await;
+        let entries = s["entry"].as_array().cloned().unwrap_or_default();
+        let bad = entries.iter().any(|e| {
+            e["error"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("bind_failed")
+        });
+        if !bad {
+            return (gw, tun, resp);
+        }
+        eprintln!("apply_with_ports: entry bind race, retrying: {s}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // Last attempt: return whatever the server is running with so the failure
+    // message carries the real snapshot.
+    let gw = stable_port();
+    let tun = stable_port();
+    let resp = apply(control, build(gw, tun)).await;
     (gw, tun, resp)
 }
 
@@ -1014,20 +1034,18 @@ async fn unknown_sni_and_domain_without_tls_upstream_drop_tls() {
 }
 
 // ---------------------------------------------------------------------------
-// (d) domain primitive: Host plaintext + paths, SNI TLS passthrough
+// (d) domain primitive: Host plaintext, SNI TLS passthrough
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn domain_routing_plaintext_paths_and_tls_passthrough() {
+async fn domain_routing_plaintext_and_tls_passthrough() {
     pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("domain");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
-    let api_backend = spawn_http_backend().await;
     let cert = make_cert(&["nas.test.example", "alias.test.example"]);
     let tls_backend = spawn_tls_http_backend(&cert).await;
     let local = format!("127.0.0.1:{}", backend.port);
-    let api_local = format!("127.0.0.1:{}", api_backend.port);
     let tls_local = format!("127.0.0.1:{}", tls_backend.port);
 
     let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw, tun| {
@@ -1039,8 +1057,7 @@ async fn domain_routing_plaintext_paths_and_tls_passthrough() {
             "tunnels": [{
                 "kind":"domain","name":"nas","client_id":"home","enabled":true,
                 "domains":["nas.test.example","alias.test.example"],
-                "upstream": local, "tls_upstream": tls_local,
-                "paths": [{"prefix":"/api","upstream": api_local}]
+                "upstream": local, "tls_upstream": tls_local
             }]
         })
     })
@@ -1064,16 +1081,6 @@ async fn domain_routing_plaintext_paths_and_tls_passthrough() {
     assert_eq!(status, 200);
     assert_eq!(body, "hello from backend: /alias");
 
-    // Path split: /api goes to the second upstream.
-    let before_api = api_backend.conns.load(Ordering::Relaxed);
-    let (status, _, body) = plain_http(gw_port, "nas.test.example", "/api/v1").await;
-    assert_eq!(status, 200);
-    assert_eq!(body, "hello from backend: /api/v1");
-    assert!(
-        api_backend.conns.load(Ordering::Relaxed) > before_api,
-        "path upstream must receive the /api request"
-    );
-
     // Unknown Host -> Chinese 404 page with the console hint.
     let (status, head, body) = plain_http(gw_port, "nope.test.example", "/").await;
     assert_eq!(status, 404);
@@ -1089,7 +1096,7 @@ async fn domain_routing_plaintext_paths_and_tls_passthrough() {
 
     let st_before = stats(&server.control).await;
     let req_before = st_before["tunnels"]["nas"]["requests"].as_u64().unwrap();
-    assert!(req_before >= 3, "{st_before}");
+    assert!(req_before >= 2, "{st_before}");
     assert!(
         st_before["tunnels"].get("nas#https").is_none(),
         "record name is the only stats key: {st_before}"
@@ -1134,9 +1141,11 @@ async fn legacy_side_backend_wire_format_migrates() {
     let dir = TempDir::new("migrate");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
+    let ignored_backend = spawn_http_backend().await;
     let cert = make_cert(&["legacy.test.example"]);
     let tls_backend = spawn_tls_http_backend(&cert).await;
     let local = format!("127.0.0.1:{}", backend.port);
+    let ignored_local = format!("127.0.0.1:{}", ignored_backend.port);
     let tls_local = format!("127.0.0.1:{}", tls_backend.port);
 
     let build = |gw: u16, tun: u16| {
@@ -1151,7 +1160,7 @@ async fn legacy_side_backend_wire_format_migrates() {
             "tunnels": [
                 {"kind":"site","name":"legacy","client_id":"home","side":"http","backend":"plain",
                  "domains":["legacy.test.example"],"local":local,"enabled":true,
-                 "paths":[{"prefix":"/","local":local}]},
+                 "paths":[{"prefix":"/api","local":ignored_local}]},
                 {"kind":"site","name":"legacy#https","client_id":"home","side":"https","backend":"tls",
                  "domains":["legacy.test.example"],"local":tls_local,"enabled":true},
                 {"kind":"site","name":"bothplain","client_id":"home","side":"http","backend":"plain",
@@ -1180,12 +1189,22 @@ async fn legacy_side_backend_wire_format_migrates() {
     assert!(s["tunnels"].get("bothplain").is_some(), "{s}");
     assert!(s["tunnels"].get("legacy#https").is_none(), "{s}");
     assert!(s["tunnels"].get("bothplain#https").is_none(), "{s}");
-    assert_eq!(s["tunnels"]["oldterm"]["online"], false, "{s}");
+    assert_eq!(s["tunnels"]["oldterm"]["online"], true, "{s}");
 
     // Merged http+https(tls): plaintext and TLS passthrough both work.
     let (status, _, body) = plain_http(gw_port, "legacy.test.example", "/hello").await;
     assert_eq!(status, 200);
     assert_eq!(body, "hello from backend: /hello");
+    // The removed `paths` entry is ignored: /api still uses the record
+    // upstream and the old per-path backend never receives a connection.
+    let (status, _, body) = plain_http(gw_port, "legacy.test.example", "/api/probe").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "hello from backend: /api/probe");
+    assert_eq!(
+        ignored_backend.conns.load(Ordering::Relaxed),
+        0,
+        "paths upstream must be ignored"
+    );
     let tls = tls_connect(
         gw_port,
         "legacy.test.example",
@@ -1205,9 +1224,13 @@ async fn legacy_side_backend_wire_format_migrates() {
     let hello = build_tls_client_hello("bothplain.test.example");
     assert!(send_and_read_eof(gw_port, &hello).await.is_empty());
 
-    // https-only(plain) site: disabled, no plaintext route.
-    let (status, _, _) = plain_http(gw_port, "oldterm.test.example", "/").await;
-    assert_eq!(status, 404);
+    // https-only(plain) site: every received tunnel is active, so its
+    // plaintext route works; TLS is dropped (no terminating certificate).
+    let (status, _, body) = plain_http(gw_port, "oldterm.test.example", "/old").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "hello from backend: /old");
+    let hello = build_tls_client_hello("oldterm.test.example");
+    assert!(send_and_read_eof(gw_port, &hello).await.is_empty());
 
     // Re-applying the same legacy config is idempotent.
     apply(&server.control, build(gw_port, tun_port)).await;

@@ -2889,12 +2889,21 @@ table.data-table tbody tr:hover td:first-child {
 }
 
 .setting-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(170px, 210px);
-  gap: 14px;
-  align-items: start;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
   padding: 10px 0;
   border-bottom: 1px solid rgba(28, 39, 53, 0.7);
+}
+
+/* 第一行：字段名 + 控件，控件限宽不挤占说明 */
+.setting-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
 }
 
 .setting-row:first-child {
@@ -2906,29 +2915,29 @@ table.data-table tbody tr:hover td:first-child {
   padding-bottom: 0;
 }
 
-.setting-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
 
 .setting-label {
+  min-width: 0;
   font-family: var(--mono);
   font-size: 13px;
   font-weight: 550;
   color: var(--text);
+  overflow-wrap: anywhere;
 }
 
 .setting-hint {
   font-size: 11.5px;
-  line-height: 1.45;
+  line-height: 1.5;
   color: var(--text-dim);
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .setting-default {
   font-size: 11.5px;
+  line-height: 1.5;
   color: var(--text-faint);
+  overflow-wrap: anywhere;
 }
 
 .setting-default code {
@@ -2944,7 +2953,10 @@ table.data-table tbody tr:hover td:first-child {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  min-width: 0;
+  flex: 0 0 auto;
+  width: min(200px, 55%);
+  min-width: 140px;
+  max-width: 200px;
 }
 
 .save-bar {
@@ -3057,11 +3069,6 @@ table.data-table tbody tr:hover td:first-child {
 @media (max-width: 700px) {
   .mode-grid {
     grid-template-columns: 1fr;
-  }
-
-  .setting-row {
-    grid-template-columns: 1fr;
-    gap: 8px;
   }
 
   .modal-foot-note {
@@ -3290,8 +3297,8 @@ table.data-table tbody tr:hover td:first-child {
 }
 
 /* 关闭状态下灰化的字段行 */
-.setting-row.is-disabled .setting-meta {
-  opacity: 0.5;
+.setting-row.is-disabled {
+  opacity: 0.55;
 }
 
 .input:disabled {
@@ -3800,7 +3807,7 @@ table.data-table tbody tr:hover td:first-child {
 
 /* 设置页：桌面双列板式，手机标签切换 */
 .settings-board {
-  columns: 2;
+  columns: 420px 2;
   column-gap: 16px;
 }
 
@@ -4070,10 +4077,6 @@ table.data-table tbody tr:hover td:first-child {
 
   .kpi-seg:nth-child(4) {
     border-top: 1px solid var(--border);
-  }
-
-  .settings-board {
-    columns: 1;
   }
 
   .settings-tabs {

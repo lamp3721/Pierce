@@ -32,11 +32,11 @@ func (s *Store) ClearLegacySitePorts() (int, error) {
 
 	changed := 0
 	for _, r := range recs {
-		httpCfg, hChanged, err := stripPortsKey(r.httpCfg)
+		httpCfg, hChanged, err := stripJSONKey(r.httpCfg, "ports")
 		if err != nil {
 			return changed, fmt.Errorf("strip ports from tunnel %s http block: %w", r.id, err)
 		}
-		httpsCfg, sChanged, err := stripPortsKey(r.httpsCfg)
+		httpsCfg, sChanged, err := stripJSONKey(r.httpsCfg, "ports")
 		if err != nil {
 			return changed, fmt.Errorf("strip ports from tunnel %s https block: %w", r.id, err)
 		}
@@ -52,15 +52,56 @@ func (s *Store) ClearLegacySitePorts() (int, error) {
 	return changed, nil
 }
 
-func stripPortsKey(raw string) (string, bool, error) {
-	if raw == "" || !strings.Contains(raw, `"ports"`) {
+// ClearLegacyDomainPaths removes the removed path-splitting `paths` array from
+// stored domain blocks (and old site blocks). It returns how many rows changed
+// and is idempotent: rows without `paths` are untouched.
+func (s *Store) ClearLegacyDomainPaths() (int, error) {
+	rows, err := s.db.Query(`SELECT id, http_cfg FROM tunnels WHERE http_cfg LIKE '%"paths"%'`)
+	if err != nil {
+		return 0, fmt.Errorf("scan legacy paths: %w", err)
+	}
+	defer rows.Close()
+	type rec struct{ id, httpCfg string }
+	recs := make([]rec, 0)
+	for rows.Next() {
+		var r rec
+		if err := rows.Scan(&r.id, &r.httpCfg); err != nil {
+			return 0, fmt.Errorf("scan legacy paths row: %w", err)
+		}
+		recs = append(recs, r)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("iterate legacy paths: %w", err)
+	}
+	changed := 0
+	for _, r := range recs {
+		cfg, ok, err := stripJSONKey(r.httpCfg, "paths")
+		if err != nil {
+			return changed, fmt.Errorf("strip paths from tunnel %s: %w", r.id, err)
+		}
+		if !ok {
+			continue
+		}
+		if _, err := s.db.Exec(`UPDATE tunnels SET http_cfg = ? WHERE id = ?`, cfg, r.id); err != nil {
+			return changed, fmt.Errorf("clear tunnel %s paths: %w", r.id, err)
+		}
+		changed++
+	}
+	return changed, nil
+}
+
+func stripJSONKey(raw, key string) (string, bool, error) {
+	if raw == "" || !strings.Contains(raw, `"`+key+`"`) {
 		return raw, false, nil
 	}
 	var m map[string]any
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		return raw, false, err
 	}
-	delete(m, "ports")
+	if _, ok := m[key]; !ok {
+		return raw, false, nil
+	}
+	delete(m, key)
 	out, err := json.Marshal(m)
 	if err != nil {
 		return raw, false, err

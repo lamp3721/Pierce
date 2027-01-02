@@ -30,12 +30,12 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 					Kind: "domain", Name: "web1", ClientID: "home",
 					Domains:     []string{"app.example.com"},
 					Local:       "127.0.0.1:8080",
-					TLSUpstream: "127.0.0.1:8443", Enabled: true,
+					TLSUpstream: "127.0.0.1:8443",
 				},
 				{
 					Kind: "port", Name: "nas-ssh", ClientID: "home",
 					BindPort: &bindPort, BindAddr: "127.0.0.1", Proto: "tcp",
-					Local: "127.0.0.1:22", Enabled: true,
+					Local: "127.0.0.1:22",
 				},
 			},
 		}, nil

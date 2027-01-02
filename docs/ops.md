@@ -110,12 +110,12 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 
 | 触发 | 证据 | 处理 |
 |---|---|---|
-| `http.paths` L7 借不到 work 连接（5 s 超时 / 等待者 >256 / `attached+idle >= pool_max`） | 客户端 `borrow_timeouts` 增长、`wait_ms_max` 升高；直通模式此时是**关连接**不是 502 | 调高 `pool_max` / 客户端 `pool_target`；看 `work_conns` 是否接近 `pool_max`；减少并发或给该客户端单独调池 |
+| 借不到 work 连接（5 s 超时 / 等待者 >256 / `attached+idle >= pool_max`） | 客户端 `borrow_timeouts` 增长、`wait_ms_max` 升高；直通此时可能是**关连接**不是 502 | 调高 `pool_max` / 客户端 `pool_target`；看 `work_conns` 是否接近 `pool_max`；减少并发或给该客户端单独调池 |
 | 客户端 `dial local` 失败（上游不可达/超时 5 s）或隧道未知 | 日志 `connect to local` / 隧道 `errors`；`client` 侧日志 | 在客户端机器上验证 `upstream` 可达；`unix:` 路径检查文件与权限；`proto=udp` 只支持 `host:port` |
 | 上游响应头 60 s 超时 | 504（不是 502） | 查上游服务本身 |
 | 复用池连接已死（内网关了） | 幂等无体重试一次；非幂等 502 | 正常自愈；频繁出现看上游 keep-alive 配置 |
 
-- L7 对 `GET/HEAD` 无请求体遇流已死**重试一次**；明文直通、TLS 直通与端口映射不重试，直接关连接。
+- 明文直通、TLS 直通与端口映射都不重试，直接关连接。
 - 502 计入隧道 `errors`（`busy` 只记 503）。
 
 ### 3.3 503 Service Unavailable（`upstream busy`）
@@ -128,12 +128,14 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| 访问返回 404 HTML 页「没有匹配的站点」 | 明文 Host 没有对应 domain 记录，或记录 `enabled=false`、客户端离线 | 核对域名拼写（忽略大小写、去端口）、记录是否启用、客户端是否 `online`；页面提示控制台在 `pierced` 的 `:8080`，不是公网入口 |
+| 访问返回 404 HTML 页「没有匹配的站点」 | 明文 Host 没有对应 domain 记录，或客户端离线 | 核对域名拼写（忽略大小写、去端口）、客户端是否 `online`；页面提示控制台在 `pierced` 的 `:8080`，不是公网入口 |
 | 该域名浏览器能开明文，但 HTTPS 直接断开 | 该 domain 没有配 `tls_upstream`（按设计不支持 TLS） | 内网服务本身有证书时把它的端口填进 `tls_upstream`；否则改用端口映射暴露 443 |
 | TLS 直通后浏览器证书告警 | 证书来自内网服务，Pierce 不解密也不签发 | 在内网服务上换正式证书；客户端/浏览器信任该证书即可（`ca_file` 只用于客户端↔服务端隧道传输层） |
-| 同域创建/修改报 `409 conflict` | 同一域名只能属于一条 domain 记录 | message 会点名占用者的设备名 + 隧道名；把多路径写进同一记录的 `paths`，或给不同域名 |
+| 同域创建/修改报 `409 conflict` | 同一域名只能属于一条 domain 记录 | message 会点名占用者的设备名 + 隧道名；改用不同域名或端口映射 |
 | 请求体带 `ports` 报 `400 ports_removed` | 端口过滤已移除 | 删掉 `ports`；domain 在所有 `public_listen` 端口生效 |
-| 请求体带 `http`/`https` 块报 `400 invalid_request` | 旧 site 形状已移除 | 改用 `kind=domain` 的 `domains`/`upstream`/`tls_upstream`/`paths` |
+| 请求体带 `http`/`https` 块报 `400 invalid_request` | 旧 site 形状已移除 | 改用 `kind=domain` 的 `domains`/`upstream`/`tls_upstream` |
+| 请求体带 `paths` 报 `400 paths_removed` | 路径分流已移除 | 域名只整条转发到一个上游；需要不同目标请用不同域名或端口映射 |
+| 请求体带 `enabled` | 字段已移除，隧道存在即生效 | 忽略即可；想停止一条隧道请删除它 |
 
 ### 3.5 入口与端口
 
@@ -147,8 +149,8 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 - **控制面判死**：`max(2×heartbeat_sec, 20 s)` 没有任何帧即判死（默认 `heartbeat_sec=15` → 30 s）。
 - **客户端重连退避**：control 1 s 起、上限 5 s；work 连接 dial 失败 500 ms 起、上限 5 s。
 - **同 `client_id` 新登录抢占旧连接**：旧连接收 `GOAWAY{reason:"replaced"}`，客户端日志可见；同一 `client_id` 不要同时在两台机器跑。
-- **`HELLO_ERR`**：`auth_failed`（token/`client_id` 不对，或 `allow_plain_token=false` 时 v1 客户端）→ 核对凭据/升级客户端；`bad_request`（`tunnel` 不存在/不属于该 client/未启用）→ 客户端自动去掉 `tunnel` 重连一次退回多隧道；`too_many`（work 连接超 `pool_max` 或单 IP 配额）→ 退避 5 s 起。
-- **绑定直连**只在客户端只有 1 条启用隧道（或 `direct=true`）时启用；隧道数量变化会重建池并重新 `HELLO`，日志可见一次重连。
+- **`HELLO_ERR`**：`auth_failed`（token/`client_id` 不对，或 `allow_plain_token=false` 时 v1 客户端）→ 核对凭据/升级客户端；`bad_request`（`tunnel` 不存在/不属于该 client）→ 客户端自动去掉 `tunnel` 重连一次退回多隧道；`too_many`（work 连接超 `pool_max` 或单 IP 配额）→ 退避 5 s 起。
+- **绑定直连**只在客户端只有 1 条隧道（或 `direct=true`）时启用；隧道数量变化会重建池并重新 `HELLO`，日志可见一次重连。
 
 ### 3.7 更新失败速查
 

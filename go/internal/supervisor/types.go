@@ -71,12 +71,10 @@ type TunnelCfg struct {
 	// Tunnel is the legacy line-route name (same value as Name).
 	Tunnel   string `json:"tunnel,omitempty"`
 	ClientID string `json:"client_id"`
-	Enabled  bool   `json:"enabled"`
 
 	Domains []string `json:"domains,omitempty"`
 	// Local is the plaintext upstream (domain) or the passthrough target (port).
-	Local string          `json:"local"`
-	Paths []TunnelPathCfg `json:"paths,omitempty"`
+	Local string `json:"local"`
 	// TLSUpstream, when set on a domain, is where matching SNI traffic is passed
 	// through without decryption.
 	TLSUpstream string `json:"tls_upstream,omitempty"`
@@ -84,12 +82,6 @@ type TunnelCfg struct {
 	BindPort *int   `json:"bind_port,omitempty"`
 	BindAddr string `json:"bind_addr,omitempty"`
 	Proto    string `json:"proto,omitempty"`
-}
-
-// TunnelPathCfg is one L7 path route: a prefix and its own upstream.
-type TunnelPathCfg struct {
-	Prefix string `json:"prefix"`
-	Local  string `json:"local"`
 }
 
 // EntryStatus is one entry listener's runtime state. Role is "tunnel" or

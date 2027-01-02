@@ -295,11 +295,10 @@ async fn dispatch(mut io: Box<dyn Stream>, peer_ip: IpAddr, state: Arc<ServerSta
         return;
     }
     let host = sniff::parse_host_header(&buf).unwrap_or_default();
-    let path = sniff::parse_request_path(&buf).unwrap_or_else(|| "/".to_string());
     let head_only = sniff::parse_request_method(&buf)
         .map(|m| m.eq_ignore_ascii_case("HEAD"))
         .unwrap_or(false);
-    let route = active.routes.lookup_plain(&host, &path);
+    let route = active.routes.lookup_plain(&host);
     let public = PrefixedStream::new(buf.freeze(), io);
     match route {
         Some(r) => forward::serve_l7(public, state, r.entry, peer_ip).await,

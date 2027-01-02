@@ -74,8 +74,9 @@ func TestMigrateTunnelsMergesHTTPAndTCP(t *testing.T) {
 		"tunnel web1 migrated: site -> domain",
 		"mode=tcp -> domain tls_upstream=127.0.0.1:443",
 		"tunnel api migrated: site -> domain",
+		"路径分流（path_prefix=/v1）已移除",
 		"tunnel ssh migrated: mode=port -> port",
-		"tunnel web2 disabled",
+		"tunnel web2 removed",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("migration log missing %q:\n%s", want, joined)
@@ -99,9 +100,7 @@ func TestMigrateTunnelsMergesHTTPAndTCP(t *testing.T) {
 	}
 
 	api := tunnelByName(t, st, "api")
-	if api.Domain == nil || api.Domain.Upstream != "127.0.0.1:9000" ||
-		len(api.Domain.Paths) != 1 || api.Domain.Paths[0].Prefix != "/v1" ||
-		api.Domain.Paths[0].Upstream != "127.0.0.1:9000" {
+	if api.Domain == nil || api.Domain.Upstream != "127.0.0.1:9000" {
 		t.Fatalf("api domain = %+v", api.Domain)
 	}
 
@@ -113,9 +112,10 @@ func TestMigrateTunnelsMergesHTTPAndTCP(t *testing.T) {
 		t.Fatalf("ssh proto = %q, want tcp", ssh.Proto)
 	}
 
-	web2 := tunnelByName(t, st, "web2")
-	if web2.Enabled || len(web2.DomainList()) != 0 {
-		t.Fatalf("conflicting duplicate must be disabled with domains released: %+v", web2)
+	for _, tn := range mustList(t, st) {
+		if tn.Name == "web2" {
+			t.Fatalf("conflicting duplicate must be removed: %+v", tn)
+		}
 	}
 
 	version, ok, err := st.GetSetting("schema_version")
@@ -211,5 +211,101 @@ func TestListTunnelsToleratesLegacyNullColumns(t *testing.T) {
 	web := tunnelByName(t, st, "web1")
 	if web.Kind != TunnelKindDomain || web.Domain == nil || web.Domain.Upstream != "127.0.0.1:80" {
 		t.Fatalf("migrated legacy domain = %+v", web)
+	}
+}
+
+func TestMigrateTunnelsClearsLegacyPaths(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// A domain row from the previous model still carries a `paths` array.
+	cfg := `{"domains":["legacy.example.com"],"upstream":"127.0.0.1:80","paths":[{"prefix":"/api","upstream":"127.0.0.1:8080"}]}`
+	if _, err := st.db.Exec(
+		`INSERT INTO tunnels (id, name, client_id, kind, domains, http_cfg, https_cfg, bind_port, bind_addr, proto, upstream, enabled, created_at, updated_at)
+		 VALUES ('t-paths','legacy','home','domain','["legacy.example.com"]',?,'',NULL,'','','',1,1,1)`,
+		cfg,
+	); err != nil {
+		t.Fatalf("seed domain with paths: %v", err)
+	}
+
+	logs, err := st.MigrateTunnels()
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if !strings.Contains(joinLogs(logs), "cleared legacy paths from 1 tunnel") {
+		t.Fatalf("missing paths cleanup log: %+v", logs)
+	}
+	var raw string
+	if err := st.db.QueryRow(`SELECT http_cfg FROM tunnels WHERE id='t-paths'`).Scan(&raw); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if strings.Contains(raw, `"paths"`) {
+		t.Fatalf("paths still persisted: %s", raw)
+	}
+	// Idempotent: a second run finds nothing to clear.
+	logs, err = st.MigrateTunnels()
+	if err != nil {
+		t.Fatalf("second migrate: %v", err)
+	}
+	if strings.Contains(joinLogs(logs), "cleared legacy paths") {
+		t.Fatalf("second run must not clear again: %+v", logs)
+	}
+}
+
+func joinLogs(logs []TunnelMigration) string {
+	out := make([]string, 0, len(logs))
+	for _, m := range logs {
+		out = append(out, m.Message)
+	}
+	return strings.Join(out, "\n")
+}
+
+func TestMigrateTunnelsRemovesDisabled(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	if err := st.SetSetting("schema_version", strconv.Itoa(TunnelModelSchemaVersion)); err != nil {
+		t.Fatalf("seed schema version: %v", err)
+	}
+	insert := func(id, name string, enabled int) {
+		if _, err := st.db.Exec(
+			`INSERT INTO tunnels (id,name,client_id,kind,domains,http_cfg,https_cfg,bind_port,bind_addr,proto,upstream,enabled,created_at,updated_at)
+			 VALUES (?,?,'home','port','[]','','',NULL,'','tcp','127.0.0.1:22',?,1,1)`, id, name, enabled,
+		); err != nil {
+			t.Fatalf("insert %s: %v", name, err)
+		}
+	}
+	insert("t-live", "live", 1)
+	insert("t-stale", "stale", 0)
+
+	logs, err := st.MigrateTunnels()
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	joined := joinLogs(logs)
+	if !strings.Contains(joined, "removed 1 disabled tunnel") || !strings.Contains(joined, "stale") {
+		t.Fatalf("missing disabled-removal log: %s", joined)
+	}
+	for _, tn := range mustList(t, st) {
+		if tn.Name == "stale" {
+			t.Fatalf("disabled tunnel must be deleted: %+v", tn)
+		}
+	}
+	if tunnelByName(t, st, "live").Kind != TunnelKindPort {
+		t.Fatal("enabled tunnel must survive")
+	}
+
+	// Idempotent: nothing left to remove.
+	logs, err = st.MigrateTunnels()
+	if err != nil {
+		t.Fatalf("second migrate: %v", err)
+	}
+	if strings.Contains(joinLogs(logs), "removed") {
+		t.Fatalf("second run must not remove again: %+v", logs)
 	}
 }

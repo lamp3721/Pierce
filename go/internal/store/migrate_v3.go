@@ -2,7 +2,6 @@ package store
 
 import (
 	"fmt"
-	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,29 +34,42 @@ func NormalizeTunnelDomain(domain string) string {
 	return strings.TrimRight(d, ".")
 }
 
-// NormalizeSitePathPrefix folds an empty prefix to "/" and removes trailing
-// slashes so "", "/" and "/api/" compare and route consistently.
-func NormalizeSitePathPrefix(prefix string) string {
-	p := strings.TrimSpace(prefix)
-	if p == "" {
-		return "/"
-	}
-	if !strings.HasPrefix(p, "/") {
-		p = "/" + p
-	}
-	p = path.Clean(p)
-	if p == "." {
-		return "/"
-	}
-	return p
-}
-
 func schemaVersionAtLeast(raw string, want int) bool {
 	n, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil {
 		return false
 	}
 	return n >= want
+}
+
+// DeleteDisabledTunnels removes rows the old model marked enabled=false. The
+// enabled flag no longer exists: a tunnel that exists is active, and stopping
+// one means deleting it. Returns the removed names for the migration log and is
+// idempotent.
+func (s *Store) DeleteDisabledTunnels() ([]string, error) {
+	rows, err := s.db.Query(`SELECT name FROM tunnels WHERE enabled = 0 ORDER BY created_at, id`)
+	if err != nil {
+		return nil, fmt.Errorf("scan disabled tunnels: %w", err)
+	}
+	defer rows.Close()
+	names := make([]string, 0)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("scan disabled tunnel: %w", err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate disabled tunnels: %w", err)
+	}
+	if len(names) == 0 {
+		return nil, nil
+	}
+	if _, err := s.db.Exec(`DELETE FROM tunnels WHERE enabled = 0`); err != nil {
+		return nil, fmt.Errorf("delete disabled tunnels: %w", err)
+	}
+	return names, nil
 }
 
 // MigrateTunnels converts the removed models into the two-primitive one:
@@ -73,8 +85,18 @@ func (s *Store) MigrateTunnels() ([]TunnelMigration, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The enabled flag was removed: a disabled tunnel is deleted, not kept.
+	removedDisabled, err := s.DeleteDisabledTunnels()
+	if err != nil {
+		return nil, err
+	}
 	// Fold the old per-site `ports` cleanup into the same one-off migration.
 	clearedPorts, err := s.ClearLegacySitePorts()
+	if err != nil {
+		return nil, err
+	}
+	// Path-based splitting is removed: drop any stored `paths` arrays too.
+	clearedPaths, err := s.ClearLegacyDomainPaths()
 	if err != nil {
 		return nil, err
 	}
@@ -92,13 +114,36 @@ func (s *Store) MigrateTunnels() ([]TunnelMigration, error) {
 		}
 	}
 	if !need {
-		return nil, nil
+		logs := make([]TunnelMigration, 0, 3)
+		if len(removedDisabled) > 0 {
+			logs = append(logs, TunnelMigration{Warning: true, Message: fmt.Sprintf(
+				"removed %d disabled tunnel(s) (%s): 停用状态已移除，需要恢复请重建",
+				len(removedDisabled), strings.Join(removedDisabled, ", "))})
+		}
+		if clearedPorts > 0 {
+			logs = append(logs, TunnelMigration{Message: fmt.Sprintf(
+				"cleared legacy site ports from %d tunnel(s)", clearedPorts)})
+		}
+		if clearedPaths > 0 {
+			logs = append(logs, TunnelMigration{Warning: true, Message: fmt.Sprintf(
+				"cleared legacy paths from %d tunnel(s); domains now forward the whole host", clearedPaths)})
+		}
+		return logs, nil
 	}
 
 	var logs []TunnelMigration
+	if len(removedDisabled) > 0 {
+		logs = append(logs, TunnelMigration{Warning: true, Message: fmt.Sprintf(
+			"removed %d disabled tunnel(s) (%s): 停用状态已移除，需要恢复请重建",
+			len(removedDisabled), strings.Join(removedDisabled, ", "))})
+	}
 	if clearedPorts > 0 {
 		logs = append(logs, TunnelMigration{Message: fmt.Sprintf(
 			"cleared legacy site ports from %d tunnel(s)", clearedPorts)})
+	}
+	if clearedPaths > 0 {
+		logs = append(logs, TunnelMigration{Warning: true, Message: fmt.Sprintf(
+			"cleared legacy paths from %d tunnel(s); domains now forward the whole host", clearedPaths)})
 	}
 	items := make([]*domainItem, 0)
 	type portItem struct {
@@ -195,8 +240,23 @@ func (s *Store) MigrateTunnels() ([]TunnelMigration, error) {
 		}
 	}
 
-	// Persist domain conversions.
+	// Persist domain conversions. Rows that cannot be represented (only
+	// https(plain), domain conflicts) are removed: there is no disabled state.
 	for _, it := range items {
+		if it.disable {
+			if err := s.DeleteTunnel(it.base.ID); err != nil {
+				return logs, fmt.Errorf("remove tunnel %s: %w", it.base.Name, err)
+			}
+			for _, id := range it.mergedIDs {
+				if err := s.DeleteTunnel(id); err != nil {
+					return logs, fmt.Errorf("delete merged tunnel %s: %w", id, err)
+				}
+			}
+			logs = append(logs, it.messages...)
+			logs = append(logs, TunnelMigration{Warning: true, Message: fmt.Sprintf(
+				"tunnel %s removed: %s", it.base.Name, it.reason)})
+			continue
+		}
 		final := it.base
 		final.Kind = TunnelKindDomain
 		final.BindPort = nil
@@ -209,10 +269,6 @@ func (s *Store) MigrateTunnels() ([]TunnelMigration, error) {
 		final.legacyHTTP = nil
 		final.legacyHTTPS = nil
 		final.UpdatedAt = nowUnix()
-		if it.disable {
-			final.Enabled = false
-			it.domain.Domains = nil
-		}
 		final.Domain = &it.domain
 		if err := s.UpdateTunnel(final); err != nil {
 			return logs, fmt.Errorf("migrate tunnel %s: %w", final.Name, err)
@@ -225,9 +281,6 @@ func (s *Store) MigrateTunnels() ([]TunnelMigration, error) {
 		logs = append(logs, it.messages...)
 		domains := strings.Join(it.domain.Domains, ",")
 		switch {
-		case it.disable:
-			logs = append(logs, TunnelMigration{Warning: true, Message: fmt.Sprintf(
-				"tunnel %s disabled: %s", final.Name, it.reason)})
 		case it.domain.TLSUpstream != "":
 			logs = append(logs, TunnelMigration{Message: fmt.Sprintf(
 				"tunnel %s migrated: site -> domain(%s, tls_upstream=%s)", final.Name, domains, it.domain.TLSUpstream)})
@@ -273,8 +326,9 @@ func domainFromLegacy(t Tunnel) (Domain, []TunnelMigration, bool, string) {
 				"tunnel %s: 旧 mode=https 的 TLS 终止已移除，仅保留明文 upstream=%s；内网服务若支持 TLS 请写 tls_upstream，或改用端口映射", t.Name, t.Local)})
 		case "http":
 			dom.Upstream = t.Local
-			if p := strings.TrimSpace(t.PathPrefix); p != "" {
-				dom.Paths = []SitePath{{Prefix: NormalizeSitePathPrefix(p), Upstream: t.Local}}
+			if strings.TrimSpace(t.PathPrefix) != "" {
+				msgs = append(msgs, TunnelMigration{Warning: true, Message: fmt.Sprintf(
+					"tunnel %s: 路径分流（path_prefix=%s）已移除，整条域名转发到 upstream=%s", t.Name, t.PathPrefix, t.Local)})
 			}
 			msgs = append(msgs, TunnelMigration{Message: fmt.Sprintf(
 				"tunnel %s migrated: mode=http -> domain upstream=%s", t.Name, t.Local)})
@@ -288,7 +342,6 @@ func domainFromLegacy(t Tunnel) (Domain, []TunnelMigration, bool, string) {
 	h := t.legacyHTTP
 	if h != nil {
 		dom.Upstream = strings.TrimSpace(h.Upstream)
-		dom.Paths = h.Paths
 		if strings.EqualFold(strings.TrimSpace(h.Backend), "tls") {
 			msgs = append(msgs, TunnelMigration{Warning: true, Message: fmt.Sprintf(
 				"tunnel %s: http.backend=tls 的出站重新加密已移除，按明文 upstream=%s 保留", t.Name, h.Upstream)})
@@ -359,17 +412,6 @@ func mergeDomainFields(dst *Domain, src Domain) {
 	}
 	if dst.TLSUpstream == "" {
 		dst.TLSUpstream = src.TLSUpstream
-	}
-	seen := make(map[string]struct{}, len(dst.Paths))
-	for _, p := range dst.Paths {
-		seen[p.Prefix] = struct{}{}
-	}
-	for _, p := range src.Paths {
-		if _, ok := seen[p.Prefix]; ok {
-			continue
-		}
-		dst.Paths = append(dst.Paths, p)
-		seen[p.Prefix] = struct{}{}
 	}
 }
 

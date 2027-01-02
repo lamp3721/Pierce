@@ -7,12 +7,11 @@ import type { Column } from '../components/Table';
 import { ConfirmDialog } from '../components/Modal';
 import { ErrorBanner, RefreshButton } from '../components/State';
 import { StatusDot } from '../components/StatusDot';
-import { Switch } from '../components/Switch';
 import { useToast } from '../components/Toast';
 import { TunnelDrawer } from '../components/TunnelDrawer';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
-import type { DomainTunnel, PortTunnel, Tunnel, TunnelInput } from '../lib/types';
+import type { DomainTunnel, PortTunnel, Tunnel } from '../lib/types';
 import { formatBytes, formatNumber } from '../lib/format';
 import { useLoader } from '../lib/useLoader';
 import { useEvents } from '../lib/events';
@@ -22,39 +21,13 @@ const KIND_HINT = {
   port: '端口直连：独占一个端口，原样转发',
 };
 
-function toInput(t: Tunnel): TunnelInput {
-  if (t.kind === 'domain') {
-    return {
-      kind: 'domain',
-      name: t.name,
-      client_id: t.client_id,
-      domains: [...t.domains],
-      upstream: t.upstream,
-      ...(t.tls_upstream ? { tls_upstream: t.tls_upstream } : {}),
-      ...(t.paths?.length ? { paths: t.paths.map((p) => ({ ...p })) } : {}),
-      enabled: t.enabled,
-    };
-  }
-  return {
-    kind: 'port',
-    name: t.name,
-    client_id: t.client_id,
-    bind_port: t.bind_port,
-    bind_addr: t.bind_addr ?? '',
-    proto: t.proto,
-    upstream: t.upstream,
-    enabled: t.enabled,
-  };
-}
-
 function portLine(t: PortTunnel) {
   const pub = t.bind_addr ? `${t.bind_addr}:${t.bind_port}` : `:${t.bind_port}`;
   return `${pub}/${t.proto} → ${t.upstream}`;
 }
 
 function domainLine(t: DomainTunnel) {
-  const paths = t.paths ?? [];
-  return `→ ${t.upstream}${paths.length ? ` · ${paths.length} 条路径` : ''}`;
+  return `→ ${t.upstream}`;
 }
 
 const POLL_MS = 4500;
@@ -95,7 +68,6 @@ export function Tunnels() {
     tunnelsRef.current = tunnels;
   }, [tunnels]);
 
-  const [busyId, setBusyId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editing, setEditing] = useState<Tunnel | null>(null);
   const [pendingDelete, setPendingDelete] = useState<Tunnel | null>(null);
@@ -134,24 +106,6 @@ export function Tunnels() {
     patchTunnels((list) => (created ? [...list, tunnel] : list.map((t) => (t.id === tunnel.id ? tunnel : t))));
   };
 
-  const toggleEnabled = async (t: Tunnel, next: boolean) => {
-    setBusyId(t.id);
-    recentRef.current.set(t.id, Date.now());
-    patchTunnels((list) => list.map((x) => (x.id === t.id ? { ...x, enabled: next } : x)));
-    try {
-      const updated = await api.updateTunnel(t.id, toInput({ ...t, enabled: next } as Tunnel));
-      recentRef.current.set(t.id, Date.now());
-      patchTunnels((list) => list.map((x) => (x.id === t.id ? updated : x)));
-      toast.success(`隧道 ${t.name} 已${next ? '启用' : '停用'}`);
-    } catch (e) {
-      recentRef.current.delete(t.id);
-      patchTunnels((list) => list.map((x) => (x.id === t.id ? { ...x, enabled: t.enabled } : x)));
-      toast.error(e instanceof ApiError ? e.message : '切换失败');
-    } finally {
-      setBusyId(null);
-    }
-  };
-
   const confirmDelete = async () => {
     if (!pendingDelete) return;
     setDeleting(true);
@@ -169,14 +123,6 @@ export function Tunnels() {
   };
 
   const columns: Column<Tunnel>[] = [
-    {
-      key: 'enabled',
-      title: '启用',
-      width: 62,
-      render: (t) => (
-        <Switch checked={t.enabled} disabled={busyId === t.id} label={`切换 ${t.name} 启用状态`} onChange={(next) => void toggleEnabled(t, next)} />
-      ),
-    },
     {
       key: 'name',
       title: '名称',
@@ -203,7 +149,6 @@ export function Tunnels() {
             </span>
           );
         }
-        const paths = t.paths ?? [];
         return (
           <div className="cell-stack site-entry-cell">
             <div className="chips-inline">
@@ -213,12 +158,7 @@ export function Tunnels() {
                 </span>
               ))}
             </div>
-            <span
-              className="cell-sub mono site-side-line"
-              title={paths.length ? paths.map((p) => `${p.prefix} → ${p.upstream}`).join('\n') : undefined}
-            >
-              {domainLine(t)}
-            </span>
+            <span className="cell-sub mono site-side-line">{domainLine(t)}</span>
             {t.tls_upstream && (
               <span className="pill pill--ok tunnel-tls-badge" title={`TLS 直通 → ${t.tls_upstream}`}>
                 TLS 直通
@@ -246,9 +186,9 @@ export function Tunnels() {
         const err = t.stats?.error?.trim();
         const portErr =
           portErrors[t.name]?.trim() ?? '';
-        const online = !!t.stats?.online && t.enabled;
+        const online = !!t.stats?.online;
         const hasErr = !!(err || portErr);
-        const dotState = hasErr ? 'err' : online ? 'on' : t.enabled ? 'warn' : 'off';
+        const dotState = hasErr ? 'err' : online ? 'on' : 'warn';
         const label = portErr
           ? online
             ? '在线 · 入口异常'
@@ -257,9 +197,7 @@ export function Tunnels() {
             ? err.split(':')[0].trim()
             : online
               ? '在线'
-              : t.enabled
-                ? '离线'
-                : '停用';
+              : '离线';
         return (
           <div className="cell-stack tunnel-status-cell">
             <span className="inline" style={{ fontSize: 12.5 }} title={portErr || err || undefined}>
@@ -324,13 +262,13 @@ export function Tunnels() {
     },
   ];
 
-  const onlineCount = tunnels.filter((t) => t.stats?.online && t.enabled).length;
+  const onlineCount = tunnels.filter((t) => t.stats?.online).length;
 
   return (
     <>
       <PageHeader
         title="隧道"
-        desc={`域名路由按域名把请求送到内网；端口直连独占一个端口原样转发 · 共 ${tunnels.length} 条 · 启用 ${tunnels.filter((t) => t.enabled).length} 条 · 在线 ${onlineCount} 条，状态每 4.5 秒自动刷新`}
+        desc={`域名路由按域名把请求送到内网；端口直连独占一个端口原样转发 · 共 ${tunnels.length} 条 · 在线 ${onlineCount} 条，状态每 4.5 秒自动刷新`}
         actions={
           <>
             <RefreshButton onClick={() => void reload()} loading={loading} />

@@ -25,7 +25,7 @@ func TestDTOMirrorsC5Metrics(t *testing.T) {
 		Online: true, ReuseHits: 199, ReuseMisses: 1, SpliceConns: 2, CopyConns: 12,
 	}
 	s := &Server{}
-	td := s.tunnelDTO(store.Tunnel{ID: "t1", Name: "web1", Kind: store.TunnelKindPort, Enabled: true},
+	td := s.tunnelDTO(store.Tunnel{ID: "t1", Name: "web1", Kind: store.TunnelKindPort},
 		map[string]supervisor.TunnelStats{"web1": tst})
 	if td.Stats == nil || td.Stats.ReuseHits != 199 || td.Stats.ReuseMisses != 1 ||
 		td.Stats.SpliceConns != 2 || td.Stats.CopyConns != 12 {
@@ -35,12 +35,11 @@ func TestDTOMirrorsC5Metrics(t *testing.T) {
 
 func TestTunnelDTODomainFields(t *testing.T) {
 	domain := store.Tunnel{
-		ID: "t1", Name: "nas", Kind: store.TunnelKindDomain, Enabled: true,
+		ID: "t1", Name: "nas", Kind: store.TunnelKindDomain,
 		Domain: &store.Domain{
 			Domains:     []string{"nas.example.com"},
 			Upstream:    "127.0.0.1:80",
 			TLSUpstream: "127.0.0.1:443",
-			Paths:       []store.SitePath{{Prefix: "/api", Upstream: "127.0.0.1:8080"}},
 		},
 	}
 	stats := map[string]supervisor.TunnelStats{
@@ -52,9 +51,6 @@ func TestTunnelDTODomainFields(t *testing.T) {
 	}
 	if dto.Upstream != "127.0.0.1:80" || dto.TLSUpstream != "127.0.0.1:443" {
 		t.Fatalf("domain upstreams = %q / %q", dto.Upstream, dto.TLSUpstream)
-	}
-	if len(dto.Paths) != 1 || dto.Paths[0].Prefix != "/api" || dto.Paths[0].Upstream != "127.0.0.1:8080" {
-		t.Fatalf("domain paths = %+v", dto.Paths)
 	}
 	if dto.Stats == nil || dto.Stats.RxBytes != 10 || !dto.Stats.Online {
 		t.Fatalf("domain stats = %+v", dto.Stats)

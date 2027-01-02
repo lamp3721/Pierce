@@ -16,7 +16,6 @@ import { formatBps, formatBytes, formatClock, formatDate, formatDuration, format
 function tunnelMeta(t: Tunnel) {
   const error = t.stats?.error?.trim();
   if (error) return { state: 'err' as const, text: error.split(':')[0].trim(), title: error };
-  if (!t.enabled) return { state: 'off' as const, text: '已禁用', title: undefined };
   if (t.stats?.online) return { state: 'on' as const, text: '在线', title: undefined };
   return { state: 'warn' as const, text: '离线', title: undefined };
 }

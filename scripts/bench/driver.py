@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P0 benchmark driver for docs/perf-v3.md §8.
+"""P0 benchmark driver for docs/perf-v4.md (domain/port data plane).
 
 Invoked by scripts/bench.sh. Starts a throwaway full stack (pierced +
 pierce-server + pierce-client + a Go backend), measures the v3 paths and
@@ -11,9 +11,9 @@ Design notes / measurement caveats (also written into the JSON):
     /proc/<pid>/io) per request; it is a magnitude, not every syscall.
   * CPU% is one core = 100% (utime+stime ticks / elapsed), so a multi-threaded
     server can exceed 100%.
-  * h2 is measured through `backend=tls` passthrough to a Go HTTP/2 backend.
-    The v3 control plane does not expose `paths` on the https side, so
-    "terminated TLS + h2" is not reachable from the public API.
+  * v4 has no TLS termination: L7 is HTTP/1.1 only. h2 can only be measured
+    end-to-end through the domain `tls_upstream` passthrough, not on the L7
+    path. That limitation is reported rather than hidden.
 """
 from __future__ import annotations
 
@@ -32,29 +32,30 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WORK = ROOT / "tmp-bench-v3"
+WORK = ROOT / "tmp-bench-v4"
 BIN = WORK / "bin"
 CERTS = WORK / "certs"
 DATA = WORK / "data"
 LOGS = WORK / "logs"
 WEB = WORK / "web"
 PROF = WORK / "prof"
-OUT = ROOT / "docs" / "bench-v3.json"
-PERF_DOC = ROOT / "docs" / "perf-v3.md"
+PROF_SO = BIN / "prof.so"
+OUT = ROOT / "docs" / "bench-v4.json"
+PERF_DOC = ROOT / "docs" / "perf-v4.md"
 
 API = "http://127.0.0.1:18180"
 TUNNEL = "127.0.0.1:19100"
 PUB_HTTP = 18200
 PUB_TLS = 18243
 PORTMAP = 18281
+PORT_UDP = 18282
 BACK_PLAIN = 19301
 BACK_TLS = 19302
+BACK_UDP = 19303
 SOCK = DATA / "control.sock"
 
 HOST_H1 = "h1.bench.test"
-HOST_PLAIN = "plain.bench.test"
 HOST_PASS = "pass.bench.test"
-HOST_L7 = "l7.bench.test"
 
 CONCURRENCY = [1, 8, 32, 200]
 LATENCY_SECONDS = 3
@@ -223,13 +224,28 @@ def io_rw(pid: int) -> int:
         return 0
 
 
-def syscall_total(pid: int) -> int | None:
-    """Total syscalls counted by the LD_PRELOAD profiler (all wrapped calls)."""
+def prof_json(pid: int) -> dict | None:
     try:
-        d = json.loads((PROF / f"{pid}.json").read_text())
-        return sum(int(v) for v in (d.get("calls") or {}).values())
+        return json.loads((PROF / f"{pid}.json").read_text())
     except (OSError, ValueError):
         return None
+
+
+def syscall_total(pid: int) -> int | None:
+    """Total syscalls counted by the LD_PRELOAD profiler (all wrapped calls)."""
+    d = prof_json(pid)
+    if d is None:
+        return None
+    return sum(int(v) for v in (d.get("calls") or {}).values())
+
+
+def alloc_totals(pid: int) -> tuple[int | None, int | None]:
+    """(allocation count, allocated bytes) from the full profiler."""
+    d = prof_json(pid)
+    if not d:
+        return None, None
+    a = d.get("alloc") or {}
+    return int(a.get("n") or 0), int(a.get("bytes") or 0)
 
 
 def wait_prof(pid: int, timeout: float = 8.0) -> bool:
@@ -337,13 +353,23 @@ def build() -> dict:
     r = run(["cargo", "build", "--release"], cwd=ROOT / "rust", env=env)
     if r.returncode != 0:
         raise RuntimeError("cargo build --release failed:\n" + (r.stdout or "")[-2000:])
-    run(["go", "build", "-o", BIN / "loadgen", "scripts/bench/loadgen.go"], cwd=ROOT, env=env)
-    run(["go", "build", "-o", BIN / "backend", "scripts/bench/backend.go"], cwd=ROOT, env=env)
-    run(["go", "build", "-o", BIN / "pierced", "./cmd/pierced"], cwd=ROOT / "go", env=env)
+    # The bench helpers and control plane do not change between optimization
+    # runs. Reuse them unless they are missing or BENCH_REBUILD_GO=1, so a
+    # transient Go-side tree does not block a Rust A/B measurement.
+    rebuild_go = os.environ.get("BENCH_REBUILD_GO") == "1"
+    for out, pkg, cwd in [
+        (BIN / "loadgen", "scripts/bench/loadgen.go", ROOT),
+        (BIN / "backend", "scripts/bench/backend.go", ROOT),
+        (BIN / "pierced", "./cmd/pierced", ROOT / "go"),
+    ]:
+        if rebuild_go or not out.exists():
+            run(["go", "build", "-o", out, pkg], cwd=cwd, env=env)
+    # Full profiler: syscall wrappers plus malloc buckets. The data plane is
+    # measured with the same .so so syscall and allocation counts share a run.
     run(
         [
-            "gcc", "-O2", "-shared", "-fPIC", "-DPIERCE_SYSCALLS_ONLY",
-            "-o", BIN / "syscalls.so", "scripts/bench/prof.c", "-ldl", "-lpthread",
+            "gcc", "-O2", "-shared", "-fPIC",
+            "-o", PROF_SO, "scripts/bench/prof.c", "-ldl", "-lpthread",
         ],
         cwd=ROOT,
         env=env,
@@ -365,9 +391,9 @@ def gen_cert() -> None:
     run(
         [
             "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "7",
-            "-subj", f"/CN={HOST_PLAIN}",
+            "-subj", f"/CN={HOST_PASS}",
             "-addext",
-            f"subjectAltName=DNS:{HOST_PLAIN},DNS:{HOST_PASS},DNS:{HOST_H1}",
+            f"subjectAltName=DNS:{HOST_PASS},DNS:{HOST_H1}",
             "-keyout", key, "-out", crt,
         ],
         stdout=subprocess.DEVNULL,
@@ -385,9 +411,8 @@ public_listen        = ["127.0.0.1:{PUB_HTTP}", "127.0.0.1:{PUB_TLS}"]
 admin_user           = "admin"
 admin_password       = "admin123"
 pool_target          = {POOL_TARGET}
-pool_low             = 16
 pool_max             = {POOL_MAX}
-http_idle_per_tunnel = 256
+reuse_max            = 256
 port_range           = "{PORTMAP}-{PORTMAP + 9}"
 web_dir              = "{WEB}"
 """
@@ -396,7 +421,7 @@ web_dir              = "{WEB}"
 
 def admin_setup() -> dict:
     global TOKEN, CID
-    say("2. 登录 / 建客户端 / 传证书 / 建 v3 站点与端口映射")
+    say("2. 登录 / 建客户端 / 建 v4 domain+port 路由")
     _, body = http(
         "POST",
         "/api/auth/login",
@@ -410,63 +435,22 @@ def admin_setup() -> dict:
     ctoken = body["token"]
     note(f"client_id={CID}")
 
-    cert_pem = (CERTS / "bench.crt").read_text()
-    key_pem = (CERTS / "bench.key").read_text()
-    status, _ = http(
-        "POST",
-        "/api/certs",
-        {"domain": HOST_PLAIN, "cert_pem": cert_pem, "key_pem": key_pem},
-        token=TOKEN,
-    )
-    if status not in (200, 201):
-        raise RuntimeError(f"cert upload -> {status}")
-
     tunnels = [
         {
-            "kind": "site",
+            "kind": "domain",
             "name": "h1",
             "client_id": CID,
             "domains": [HOST_H1],
-            "http": {"upstream": f"127.0.0.1:{BACK_PLAIN}", "ports": [PUB_HTTP]},
+            "upstream": f"127.0.0.1:{BACK_PLAIN}",
             "enabled": True,
         },
         {
-            "kind": "site",
-            "name": "plain",
-            "client_id": CID,
-            "domains": [HOST_PLAIN],
-            "https": {
-                "upstream": f"127.0.0.1:{BACK_PLAIN}",
-                "backend": "plain",
-                "ports": [PUB_TLS],
-            },
-            "enabled": True,
-        },
-        {
-            "kind": "site",
+            "kind": "domain",
             "name": "pass",
             "client_id": CID,
             "domains": [HOST_PASS],
-            "https": {
-                "upstream": f"127.0.0.1:{BACK_TLS}",
-                "backend": "tls",
-                "ports": [PUB_TLS],
-            },
-            "enabled": True,
-        },
-        {
-            "kind": "site",
-            "name": "l7",
-            "client_id": CID,
-            "domains": [HOST_L7],
-            "http": {
-                "upstream": f"127.0.0.1:{BACK_PLAIN}",
-                "ports": [PUB_HTTP],
-                "paths": [
-                    {"prefix": "/", "upstream": f"127.0.0.1:{BACK_PLAIN}"},
-                    {"prefix": "/api", "upstream": f"127.0.0.1:{BACK_PLAIN}"},
-                ],
-            },
+            "upstream": f"127.0.0.1:{BACK_PLAIN}",
+            "tls_upstream": f"127.0.0.1:{BACK_TLS}",
             "enabled": True,
         },
         {
@@ -475,6 +459,15 @@ def admin_setup() -> dict:
             "client_id": CID,
             "bind_port": PORTMAP,
             "upstream": f"127.0.0.1:{BACK_PLAIN}",
+            "enabled": True,
+        },
+        {
+            "kind": "port",
+            "name": "udpmap",
+            "client_id": CID,
+            "bind_port": PORT_UDP,
+            "proto": "udp",
+            "upstream": f"127.0.0.1:{BACK_UDP}",
             "enabled": True,
         },
     ]
@@ -510,13 +503,23 @@ def start_stack() -> None:
             "-tls-key", key,
         ],
     )
+    udp_echo = (
+        "import socket,sys\n"
+        "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+        "s.bind(('127.0.0.1',int(sys.argv[1])))\n"
+        "while True:\n"
+        " d,a=s.recvfrom(65535)\n"
+        " s.sendto(d,a)\n"
+    )
+    start("backend-udp", [sys.executable, "-c", udp_echo, str(BACK_UDP)])
     if not (wait_tcp(BACK_PLAIN) and wait_tcp(BACK_TLS)):
         raise RuntimeError("backend did not listen")
 
     write_config()
     prof_env = os.environ.copy()
-    prof_env["LD_PRELOAD"] = str(BIN / "syscalls.so")
-    prof_env["PIERCE_PROF_DIR"] = str(PROF)
+    if not os.environ.get("BENCH_NO_PROF"):
+        prof_env["LD_PRELOAD"] = str(PROF_SO)
+        prof_env["PIERCE_PROF_DIR"] = str(PROF)
     start("pierced", [BIN / "pierced", "--config", WORK / "pierced.toml"], env=prof_env)
     end = time.time() + 20
     while time.time() < end:
@@ -611,6 +614,7 @@ def measure_latency(name, path, conc, url, extra, env, note_text="") -> dict:
     s0, c0 = ticks(SRV_PID), ticks(CLI_PID)
     io0 = io_rw(SRV_PID)
     sc0, cc0 = syscall_total(SRV_PID), syscall_total(CLI_PID)
+    an0, ab0 = alloc_totals(SRV_PID)
     t0 = time.monotonic()
     try:
         out = run_loadgen(args)
@@ -624,6 +628,7 @@ def measure_latency(name, path, conc, url, extra, env, note_text="") -> dict:
     # counters before reading.
     time.sleep(0.15)
     sc1, cc1 = syscall_total(SRV_PID), syscall_total(CLI_PID)
+    an1, ab1 = alloc_totals(SRV_PID)
     total = int(out.get("total") or 0)
     res.update(
         {
@@ -651,6 +656,9 @@ def measure_latency(name, path, conc, url, extra, env, note_text="") -> dict:
     res["syscalls_per_req"] = res["server_syscalls_per_req"]
     if total and cc0 is not None and cc1 is not None:
         res["client_syscalls_per_req"] = round((cc1 - cc0) / total, 2)
+    if total and an0 is not None and an1 is not None:
+        res["server_allocs_per_req"] = round((an1 - an0) / total, 2)
+        res["server_alloc_bytes_per_req"] = round((ab1 - ab0) / total, 1)
     return res
 
 
@@ -666,6 +674,7 @@ def _measure_throughput_once(name, path, url, extra, env, streams=1, note_text="
     s0, c0 = ticks(SRV_PID), ticks(CLI_PID)
     io0 = io_rw(SRV_PID)
     sc0 = syscall_total(SRV_PID)
+    an0, ab0 = alloc_totals(SRV_PID)
     t0 = time.monotonic()
     try:
         out = run_loadgen(args)
@@ -677,6 +686,7 @@ def _measure_throughput_once(name, path, url, extra, env, streams=1, note_text="
     d_io = io_rw(SRV_PID) - io0
     time.sleep(0.15)
     sc1 = syscall_total(SRV_PID)
+    an1, ab1 = alloc_totals(SRV_PID)
     nbytes = int(out.get("bytes") or 0)
     elapsed = float(out.get("elapsed") or wall)
     gbps = round(nbytes / elapsed / 1e9, 3) if elapsed else None
@@ -708,6 +718,10 @@ def _measure_throughput_once(name, path, url, extra, env, streams=1, note_text="
         }
     )
     res["syscalls_per_mib"] = res["server_syscalls_per_mib"]
+    if nbytes and an0 is not None and an1 is not None:
+        mib = nbytes / (1 << 20)
+        res["server_allocs_per_mib"] = round((an1 - an0) / mib, 2)
+        res["server_alloc_bytes_per_mib"] = round((ab1 - ab0) / mib, 1)
     return res
 
 
@@ -770,17 +784,139 @@ def wait_pool(min_idle: int = 32, timeout: float = 25.0) -> int:
     return last
 
 
+def udp_latency(port: int, n: int = 1000, size: int = 256) -> dict:
+    """Stop-and-wait UDP echo RTT/percentiles (direct or kind=port mapped)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(2.0)
+    target = ("127.0.0.1", port)
+    payload = b"x" * max(4, size)
+    lat: list[float] = []
+    ok = 0
+    t0 = time.perf_counter()
+    for _ in range(n):
+        a = time.perf_counter()
+        sock.sendto(payload, target)
+        try:
+            data, _ = sock.recvfrom(65535)
+        except OSError:
+            continue
+        if data == payload:
+            ok += 1
+        lat.append((time.perf_counter() - a) * 1000.0)
+    elapsed = time.perf_counter() - t0
+    sock.close()
+    lat.sort()
+
+    def pct(p: float) -> float:
+        if not lat:
+            return 0.0
+        return round(lat[min(len(lat) - 1, int(p * (len(lat) - 1)))], 3)
+
+    return {
+        "packets": n,
+        "ok": ok,
+        "errors": n - ok,
+        "p50_ms": pct(0.50),
+        "p99_ms": pct(0.99),
+        "qps": round(ok / elapsed, 1) if elapsed else 0.0,
+        "mb_s": round(ok * len(payload) / elapsed / 1e6, 3) if elapsed else 0.0,
+    }
+
+
+def udp_throughput(port: int, n: int = 8000, size: int = 1024, window: int = 32) -> dict:
+    """Windowed UDP echo throughput (batches of `window` datagrams)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(2.0)
+    target = ("127.0.0.1", port)
+    payload = b"y" * max(4, size)
+    ok = 0
+    t0 = time.perf_counter()
+    sent = 0
+    while sent < n:
+        batch = min(window, n - sent)
+        for _ in range(batch):
+            sock.sendto(payload, target)
+        for _ in range(batch):
+            try:
+                data, _ = sock.recvfrom(65535)
+            except OSError:
+                break
+            if data == payload:
+                ok += 1
+        sent += batch
+    elapsed = time.perf_counter() - t0
+    sock.close()
+    return {
+        "packets": n,
+        "ok": ok,
+        "errors": n - ok,
+        "window": window,
+        "qps": round(ok / elapsed, 1) if elapsed else 0.0,
+        "mb_s": round(ok * len(payload) / elapsed / 1e6, 3) if elapsed else 0.0,
+    }
+
+
+def tcp_first_byte(port: int, host: str, n: int = 120) -> dict:
+    """Fresh TCP connect -> request -> first response byte latency."""
+    lat: list[float] = []
+    ok = 0
+    t0 = time.perf_counter()
+    for _ in range(n):
+        a = time.perf_counter()
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+            req = f"GET /small HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            s.sendall(req.encode())
+            b = s.recv(1)
+            s.close()
+        except OSError:
+            continue
+        if b:
+            ok += 1
+            lat.append((time.perf_counter() - a) * 1000.0)
+    elapsed = time.perf_counter() - t0
+    lat.sort()
+
+    def pct(p: float) -> float:
+        if not lat:
+            return 0.0
+        return round(lat[min(len(lat) - 1, int(p * (len(lat) - 1)))], 3)
+
+    return {
+        "connections": n,
+        "ok": ok,
+        "errors": n - ok,
+        "p50_ms": pct(0.50),
+        "p99_ms": pct(0.99),
+        "conn_s": round(ok / elapsed, 1) if elapsed else 0.0,
+    }
+
+
 def print_row(r: dict) -> None:
     if r.get("error"):
         print(f"  {r['name']:<28} ERROR {r['error'][:90]}")
         return
-    if r["kind"] == "latency":
+    if r["kind"] == "conn":
+        print(
+            f"  {r['name']:<28} conn={r.get('connections', 0):<4} "
+            f"p50={r.get('p50_ms', 0):>7.2f} p99={r.get('p99_ms', 0):>7.2f} "
+            f"conn/s={r.get('conn_s', 0):>8.1f} "
+            f"sys/conn={str(r.get('server_syscalls_per_conn')):>7} err={r['errors']}"
+        )
+    elif r["kind"] == "udp":
+        print(
+            f"  {r['name']:<28} pkt/s={r.get('qps', 0):>9.1f} "
+            f"MB/s={r.get('mb_s', 0):>7.3f} p50={r.get('p50_ms', 0):>7.3f} "
+            f"p99={r.get('p99_ms', 0):>7.3f} err={r['errors']}"
+        )
+    elif r["kind"] == "latency":
         print(
             f"  {r['name']:<28} c={r['concurrency']:<3} qps={r.get('qps', 0):>9.0f} "
             f"p50={r.get('p50_ms', 0):>7.2f} p95={r.get('p95_ms', 0):>7.2f} "
             f"p99={r.get('p99_ms', 0):>7.2f} "
             f"srv={r['server_cpu_pct']:>6.1f}% cli={r['client_cpu_pct']:>6.1f}% "
-            f"sys/req={str(r.get('server_syscalls_per_req')):>6} err={r['errors']}"
+            f"sys/req={str(r.get('server_syscalls_per_req')):>6} "
+            f"alloc/req={str(r.get('server_allocs_per_req')):>6} err={r['errors']}"
         )
     else:
         print(
@@ -800,222 +936,158 @@ RESULTS: list[dict] = []
 ENV: dict = {}
 
 
+def measure_conn(name: str, path: str, port: int, host: str, env: dict) -> dict:
+    s0, c0 = ticks(SRV_PID), ticks(CLI_PID)
+    sc0 = syscall_total(SRV_PID)
+    t0 = time.monotonic()
+    out = tcp_first_byte(port, host)
+    wall = time.monotonic() - t0
+    d_s, d_c = ticks(SRV_PID) - s0, ticks(CLI_PID) - c0
+    time.sleep(0.15)
+    sc1 = syscall_total(SRV_PID)
+    res = base_result(name, path, "conn", env)
+    res.update(out)
+    res["server_cpu_pct"] = cpu_pct(d_s, wall)
+    res["client_cpu_pct"] = cpu_pct(d_c, wall)
+    res["elapsed_s"] = round(wall, 3)
+    if out["ok"] and sc0 is not None and sc1 is not None:
+        res["server_syscalls_per_conn"] = round((sc1 - sc0) / out["ok"], 2)
+    return res
+
+
+def measure_udp(name: str, path: str, fn, port: int, env: dict, **kw) -> dict:
+    s0, c0 = ticks(SRV_PID), ticks(CLI_PID)
+    sc0 = syscall_total(SRV_PID)
+    t0 = time.monotonic()
+    out = fn(port, **kw)
+    wall = time.monotonic() - t0
+    d_s, d_c = ticks(SRV_PID) - s0, ticks(CLI_PID) - c0
+    time.sleep(0.15)
+    sc1 = syscall_total(SRV_PID)
+    res = base_result(name, path, "udp", env)
+    res.update(out)
+    res["server_cpu_pct"] = cpu_pct(d_s, wall)
+    res["client_cpu_pct"] = cpu_pct(d_c, wall)
+    res["elapsed_s"] = round(wall, 3)
+    if out.get("ok") and sc0 is not None and sc1 is not None:
+        res["server_syscalls_per_packet"] = round((sc1 - sc0) / out["ok"], 2)
+    return res
+
+
 def measure_all() -> None:
     global SRV_PID, CLI_PID
-    say("3. 小请求（h1 keep-alive / h2 keep-alive，并发 1/8/32/200）")
+    only = os.environ.get("BENCH_ONLY", "").strip().lower()
 
-    def run_l7() -> None:
-        say("3c. L7 h1（http.paths，hyper 写路径）并发 1/8/32/200")
-        l7_url = f"http://{HOST_L7}:{PUB_HTTP}/small"
-        l7_extra = ["-addr", f"127.0.0.1:{PUB_HTTP}", "-host", HOST_L7]
-        wait_pool()
-        warm_latency(l7_url, l7_extra, conc=8, n=80)
-        for c in CONCURRENCY:
+    def want(group: str) -> bool:
+        return only in ("", "full", group)
+
+    h1_url = f"http://{HOST_H1}:{PUB_HTTP}/small"
+    h1_extra = ["-addr", f"127.0.0.1:{PUB_HTTP}", "-host", HOST_H1]
+    h2_url = f"https://{HOST_PASS}:{PUB_TLS}/small"
+    h2_extra = ["-addr", f"127.0.0.1:{PUB_TLS}", "-sni", HOST_PASS, "-insecure", "-http2"]
+    big = f"/big?bytes={LARGE_BYTES}"
+
+    if want("h1"):
+        say("3. L7 域名路由 h1（1 KiB，keep-alive，c32/c200；直连对照）")
+        direct_url = f"http://127.0.0.1:{BACK_PLAIN}/small"
+        for c in (32, 200):
             r = measure_latency(
-                f"l7_h1_c{c}",
-                "site_l7",
-                c,
-                l7_url,
-                l7_extra,
-                ENV,
-                note_text="plaintext L7 (http.paths), hyper response writer",
+                f"h1_direct_c{c}", "direct", c, direct_url, [], ENV,
+                note_text="direct Go backend, no proxy",
             )
             RESULTS.append(r)
             print_row(r)
-
-    only = os.environ.get("BENCH_ONLY", "")
-    if only == "agroup":
-        h1_url = f"http://{HOST_H1}:{PUB_HTTP}/small"
-        h1_extra = ["-addr", f"127.0.0.1:{PUB_HTTP}", "-host", HOST_H1]
         wait_pool()
         warm_latency(h1_url, h1_extra, conc=8, n=80)
         for c in (32, 200):
             r = measure_latency(
-                f"h1_keepalive_c{c}", "site_http", c, h1_url, h1_extra, ENV
+                f"h1_domain_c{c}", "domain_l7", c, h1_url, h1_extra, ENV,
+                note_text="domain plaintext Host route, no paths",
             )
             RESULTS.append(r)
             print_row(r)
+
+        say("3c. h1 新连接（c32，含完整连接建立与首字节）")
         wait_pool()
-        r = measure_throughput(
-            "large_port_tcp",
-            "kind_port",
-            f"http://127.0.0.1:{PORTMAP}/big?bytes={LARGE_BYTES}",
-            [],
-            ENV,
-            streams=1,
-            note_text="kind=port tcp mapping",
+        r = measure_latency(
+            "h1_fresh_c32", "domain_l7", 32, h1_url, h1_extra + ["-fresh"], ENV,
+            note_text="fresh TCP connection per request",
         )
         RESULTS.append(r)
         print_row(r)
-        return
-    if only == "h2":
-        h2_url = f"https://{HOST_PASS}:{PUB_TLS}/small"
-        h2_extra = [
-            "-addr", f"127.0.0.1:{PUB_TLS}", "-sni", HOST_PASS, "-insecure", "-http2",
-        ]
+
+    if want("h2"):
+        say("4. h2：v4 无 TLS 终止，只能在 tls_upstream 直通上端到端测 h2")
         wait_pool()
         warm_latency(h2_url, h2_extra, conc=16, n=100)
-        for c in CONCURRENCY:
+        for c in (32, 200):
             r = measure_latency(
-                f"h2_keepalive_c{c}",
-                "site_backend_tls",
-                c,
-                h2_url,
-                h2_extra,
-                ENV,
-                note_text="HTTP/2 end-to-end through backend=tls passthrough",
+                f"h2_passthrough_c{c}", "domain_tls_passthrough", c, h2_url, h2_extra, ENV,
+                note_text="h2 end-to-end through domain tls_upstream (L7 h2 not reachable in v4)",
             )
             RESULTS.append(r)
             print_row(r)
-        return
-    if only == "short":
-        h1_url = f"http://{HOST_H1}:{PUB_HTTP}/small"
-        h1_extra = ["-addr", f"127.0.0.1:{PUB_HTTP}", "-host", HOST_H1]
-        wait_pool()
-        for c in (1, 32, 200):
-            r = measure_latency(
-                f"h1_short_c{c}", "site_http", c, h1_url, h1_extra + ["-fresh"], ENV
-            )
+
+    if want("tcp") or want("port"):
+        say("5. 端口映射 TCP 大响应（1 GiB/stream；直连对照）")
+        wait_pool(timeout=20)
+        for name, path, url, extra, text in [
+            ("large_direct_plain", "direct", f"http://127.0.0.1:{BACK_PLAIN}{big}", [], "direct plain baseline"),
+            ("large_port_tcp", "kind_port", f"http://127.0.0.1:{PORTMAP}{big}", [], "kind=port tcp mapping"),
+        ]:
+            r = measure_throughput(name, path, url, extra, ENV, streams=1, note_text=text)
             RESULTS.append(r)
             print_row(r)
-        return
-    if only == "l7":
-        run_l7()
-        return
-    if only == "port":
-        wait_pool()
-        r = measure_throughput(
-            "large_port_tcp",
-            "kind_port",
-            f"http://127.0.0.1:{PORTMAP}/big?bytes={LARGE_BYTES}",
-            [],
-            ENV,
-            streams=1,
-            note_text="kind=port tcp mapping",
-        )
-        RESULTS.append(r)
-        print_row(r)
-        return
-    if only:
-        note(f"BENCH_ONLY={only!r} is not a known group; running the full suite")
 
+    if want("tls"):
+        say("6. TLS 直通大响应（tls_upstream → Go TLS backend；直连对照）")
+        wait_pool(timeout=20)
+        for name, path, url, extra, text in [
+            (
+                "large_direct_tls", "direct",
+                f"https://{HOST_PASS}:{BACK_TLS}{big}",
+                ["-addr", f"127.0.0.1:{BACK_TLS}", "-sni", HOST_PASS, "-insecure"],
+                "direct TLS baseline",
+            ),
+            (
+                "large_tls_passthrough", "domain_tls_passthrough",
+                f"https://{HOST_PASS}:{PUB_TLS}{big}",
+                ["-addr", f"127.0.0.1:{PUB_TLS}", "-sni", HOST_PASS, "-insecure"],
+                "domain tls_upstream passthrough, no decryption",
+            ),
+        ]:
+            r = measure_throughput(name, path, url, extra, ENV, streams=1, note_text=text)
+            RESULTS.append(r)
+            print_row(r)
 
-    h1_url = f"http://{HOST_H1}:{PUB_HTTP}/small"
-    h1_extra = ["-addr", f"127.0.0.1:{PUB_HTTP}", "-host", HOST_H1]
-    wait_pool()
-    warm_latency(h1_url, h1_extra, conc=8, n=80)
-    for c in CONCURRENCY:
-        r = measure_latency(f"h1_keepalive_c{c}", "site_http", c, h1_url, h1_extra, ENV)
-        RESULTS.append(r)
-        print_row(r)
+    if want("udp"):
+        say("7. UDP 端口映射（直连对照）：stop-and-wait 延迟 + 窗口吞吐")
+        for name, path, port in [
+            ("udp_direct", "direct", BACK_UDP),
+            ("udp_portmap", "kind_port_udp", PORT_UDP),
+        ]:
+            time.sleep(0.3)
+            r = measure_udp(name + "_lat", path, udp_latency, port, ENV, n=1000, size=256)
+            RESULTS.append(r)
+            print_row(r)
+            r = measure_udp(name + "_tput", path, udp_throughput, port, ENV, n=8000, size=1024, window=32)
+            RESULTS.append(r)
+            print_row(r)
 
-    h2_url = f"https://{HOST_PASS}:{PUB_TLS}/small"
-    h2_extra = [
-        "-addr", f"127.0.0.1:{PUB_TLS}", "-sni", HOST_PASS, "-insecure", "-http2",
-    ]
-    wait_pool()
-    warm_latency(h2_url, h2_extra, conc=16, n=100)
-    for c in CONCURRENCY:
-        r = measure_latency(
-            f"h2_keepalive_c{c}",
-            "site_backend_tls",
-            c,
-            h2_url,
-            h2_extra,
-            ENV,
-            note_text="HTTP/2 end-to-end through backend=tls passthrough",
-        )
-        RESULTS.append(r)
-        print_row(r)
+    if want("conn"):
+        say("8. 新连接 accept → 首字节（直连对照）")
+        for name, path, port, host in [
+            ("conn_direct", "direct", BACK_PLAIN, "bench"),
+            ("conn_domain", "domain_l7", PUB_HTTP, HOST_H1),
+        ]:
+            r = measure_conn(name, path, port, host, ENV)
+            RESULTS.append(r)
+            print_row(r)
 
-    say("3b. 三条路径各一组小请求（h1 keep-alive, conc 32）")
-    path_cases = [
-        (
-            "h1_tls_pass_c32",
-            "site_backend_tls",
-            f"https://{HOST_PASS}:{PUB_TLS}/small",
-            ["-addr", f"127.0.0.1:{PUB_TLS}", "-sni", HOST_PASS, "-insecure"],
-            "site backend=tls passthrough",
-        ),
-        (
-            "h1_tls_plain_c32",
-            "site_backend_plain",
-            f"https://{HOST_PLAIN}:{PUB_TLS}/small",
-            ["-addr", f"127.0.0.1:{PUB_TLS}", "-sni", HOST_PLAIN, "-insecure"],
-            "site backend=plain terminated at the edge",
-        ),
-        (
-            "h1_port_c32",
-            "kind_port",
-            f"http://127.0.0.1:{PORTMAP}/small",
-            [],
-            "kind=port tcp mapping",
-        ),
-    ]
-    for name, path, url, extra, text in path_cases:
-        wait_pool()
-        warm_latency(url, extra, conc=8, n=80)
-        r = measure_latency(name, path, 32, url, extra, ENV, note_text=text)
-        RESULTS.append(r)
-        print_row(r)
-
-    run_l7()
-
-    # The heavy fresh-connection burst goes last so its pool churn cannot
-    # contaminate the h2/path-group numbers above.
-    say("3d. h1 短连接（并发 1/8/32/200）")
-    wait_pool()
-    for c in CONCURRENCY:
-        r = measure_latency(
-            f"h1_short_c{c}", "site_http", c, h1_url, h1_extra + ["-fresh"], ENV
-        )
-        RESULTS.append(r)
-        print_row(r)
-
-    say("3e. 大响应（1 GiB / stream，GB/s = 10^9 B/s）")
-    wait_pool(timeout=20)
-    big = f"/big?bytes={LARGE_BYTES}"
-    big_urls = [
-        (
-            "large_direct_plain",
-            "direct",
-            f"http://127.0.0.1:{BACK_PLAIN}{big}",
-            [],
-            "direct baseline (no proxy)",
-        ),
-        (
-            "large_port_tcp",
-            "kind_port",
-            f"http://127.0.0.1:{PORTMAP}{big}",
-            [],
-            "kind=port tcp mapping",
-        ),
-        (
-            "large_direct_tls",
-            "direct",
-            f"https://{HOST_PASS}:{BACK_TLS}{big}",
-            ["-addr", f"127.0.0.1:{BACK_TLS}", "-sni", HOST_PASS, "-insecure"],
-            "direct TLS baseline (no proxy)",
-        ),
-        (
-            "large_passthrough_tls",
-            "site_backend_tls",
-            f"https://{HOST_PASS}:{PUB_TLS}{big}",
-            ["-addr", f"127.0.0.1:{PUB_TLS}", "-sni", HOST_PASS, "-insecure"],
-            "site backend=tls passthrough",
-        ),
-        (
-            "large_terminated_plain",
-            "site_backend_plain",
-            f"https://{HOST_PLAIN}:{PUB_TLS}{big}",
-            ["-addr", f"127.0.0.1:{PUB_TLS}", "-sni", HOST_PLAIN, "-insecure"],
-            "site backend=plain, TLS terminated at the edge",
-        ),
-    ]
-    for name, path, url, extra, text in big_urls:
-        r = measure_throughput(name, path, url, extra, ENV, streams=1, note_text=text)
-        RESULTS.append(r)
-        print_row(r)
+    if not RESULTS:
+        note(f"BENCH_ONLY={only!r} matched no group; running full suite")
+        os.environ["BENCH_ONLY"] = ""
+        measure_all()
 
 
 def build_env_dict(pipe: dict) -> dict:
@@ -1046,7 +1118,9 @@ def write_outputs(env: dict, build_info: dict, pipe: dict) -> None:
         "gbps is GB/s (10^9 bytes/s); gbit_s = gbps * 8.",
         "server_syscalls_per_req counts read+write syscalls (syscr+syscw in /proc/<pid>/io); it is a magnitude, not every syscall.",
         "CPU% uses utime+stime ticks over the run window; one fully busy core is 100%.",
-        "h2 is measured end-to-end through backend=tls passthrough to a Go HTTP/2 backend; the v3 control plane does not expose paths on the https side, so terminated-TLS h2 is not reachable.",
+        "v4 has no TLS termination: L7 is HTTP/1.1 only. h2 rows are end-to-end through domain tls_upstream, not L7 h2.",
+        "UDP rows are stop-and-wait latency and 32-datagram window throughput against a local UDP echo backend.",
+        "conn rows are fresh TCP connect -> HTTP request -> first response byte, with server syscalls per connection from the profiler.",
         "Direct rows are the no-proxy baselines.",
     ]
     if not env["splice_enabled"]:
@@ -1065,32 +1139,6 @@ def write_outputs(env: dict, build_info: dict, pipe: dict) -> None:
     }
     OUT.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
 
-    # Keep perf-v3.md §2 in sync with the actual run (idempotent).
-    try:
-        text = PERF_DOC.read_text()
-        marker = "> **P0 实测**"
-        line = (
-            f"> **P0 实测**（{env['date']}，本开发容器）：{env['cores']} 核；"
-            f"pipe {env['pipe_bytes']} B"
-            + (
-                f"（`pipe-max-size` {env['pipe_max_size']} B，`F_SETPIPE_SZ` 被拒："
-                f"{env['pipe_set_error']}）→ `splice_enabled=false`，以下吞吐均为**用户态 copy** 路径；"
-                if not env["splice_enabled"]
-                else "，`splice_enabled=true`；"
-            )
-            + "完整数据见 `docs/bench-v3.json`。"
-        )
-        if marker in text:
-            lines = text.splitlines()
-            lines = [line if ln.startswith(marker) else ln for ln in lines]
-            PERF_DOC.write_text("\n".join(lines) + "\n")
-        else:
-            anchor = "| L7（`http.paths`） | 45k rps @ 104% CPU | 每请求固定开销为主，不是拷贝 |"
-            if anchor in text:
-                PERF_DOC.write_text(text.replace(anchor, anchor + "\n\n" + line, 1))
-    except OSError:
-        pass
-
     say("5. 人可读摘要")
     print(
         f"  环境：cores={env['cores']} pipe_bytes={env['pipe_bytes']} "
@@ -1105,30 +1153,13 @@ def write_outputs(env: dict, build_info: dict, pipe: dict) -> None:
         f"{'GB/s':>7} {'srv%':>7} {'cli%':>7} {'sys/req':>8} {'err':>4}"
     )
     for r in RESULTS:
-        if r.get("error"):
-            print(f"  {r['name']:<28} ERROR {r['error'][:100]}")
-            continue
-        if r["kind"] == "latency":
-            print(
-                f"  {r['name']:<28} {r['concurrency']:>4} {r.get('qps') or 0:>9.0f} "
-                f"{r.get('p50_ms') or 0:>7.2f} {r.get('p95_ms') or 0:>7.2f} "
-                f"{r.get('p99_ms') or 0:>7.2f} {'-':>7} "
-                f"{r['server_cpu_pct']:>7.1f} {r['client_cpu_pct']:>7.1f} "
-                f"{str(r.get('server_syscalls_per_req')):>8} {r['errors']:>4}"
-            )
-        else:
-            print(
-                f"  {r['name']:<28} {'-':>4} {'-':>9} {'-':>7} {'-':>7} {'-':>7} "
-                f"{r.get('gbps') or 0:>7.3f} "
-                f"{r['server_cpu_pct']:>7.1f} {r['client_cpu_pct']:>7.1f} "
-                f"{str(r.get('server_syscalls_per_mib')):>8} {r['errors']:>4}"
-            )
+        print_row(r)
     print(f"\n  JSON: {OUT.relative_to(ROOT)}")
 
 
 def main() -> int:
     global ENV, SRV_PID, CLI_PID
-    say("P0 bench: v3 data plane")
+    say("P0 bench: v4 data plane (domain/port)")
     prepare_dirs()
     stop_all()
     build_info = build()

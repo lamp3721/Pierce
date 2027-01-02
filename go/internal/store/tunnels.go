@@ -14,36 +14,28 @@ const (
 	TunnelKindPort   = "port"
 )
 
-// SitePath is one L7 path route of a domain's plaintext upstream.
-type SitePath struct {
-	Prefix   string `json:"prefix"`
-	Upstream string `json:"upstream"`
-}
-
 // Domain is the domain-routing payload of a kind=domain tunnel. Domains are the
-// host names routed to Upstream (plaintext HTTP, with optional path routes) and
-// TLSUpstream (TLS passthrough by SNI, never decrypted). TLSUpstream empty means
-// the domain does not accept TLS.
+// host names routed to Upstream (plaintext HTTP) and TLSUpstream (TLS
+// passthrough by SNI, never decrypted). TLSUpstream empty means the domain does
+// not accept TLS. Path-based splitting was removed: a domain forwards the whole
+// host to one upstream.
 type Domain struct {
-	Domains     []string   `json:"domains,omitempty"`
-	Upstream    string     `json:"upstream"`
-	TLSUpstream string     `json:"tls_upstream,omitempty"`
-	Paths       []SitePath `json:"paths,omitempty"`
+	Domains     []string `json:"domains,omitempty"`
+	Upstream    string   `json:"upstream"`
+	TLSUpstream string   `json:"tls_upstream,omitempty"`
 }
 
 // legacySiteHTTP is the v3 site `http` block, read only by the one-off
-// site -> domain migration. Ports were already dropped before this model.
+// site -> domain migration. Ports and paths were already dropped.
 type legacySiteHTTP struct {
-	Upstream string     `json:"upstream"`
-	Paths    []SitePath `json:"paths,omitempty"`
-	Backend  string     `json:"backend,omitempty"`
+	Upstream string `json:"upstream"`
+	Backend  string `json:"backend,omitempty"`
 }
 
 // legacySiteHTTPS is the v3 site `https` block (migration source only).
 type legacySiteHTTPS struct {
-	Upstream string     `json:"upstream"`
-	Backend  string     `json:"backend,omitempty"`
-	Paths    []SitePath `json:"paths,omitempty"`
+	Upstream string `json:"upstream"`
+	Backend  string `json:"backend,omitempty"`
 }
 
 // Tunnel is a routing rule persisted in SQLite. There are two primitives:
@@ -63,7 +55,6 @@ type Tunnel struct {
 	BindAddr  string
 	Proto     string
 	Upstream  string
-	Enabled   bool
 	CreatedAt int64
 	UpdatedAt int64
 
@@ -114,7 +105,7 @@ func (s *Store) CreateTunnel(t Tunnel) error {
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.Name, t.ClientID, t.Kind, domains, httpCfg, httpsCfg,
 		nullablePort(t.BindPort), nullableText(t.BindAddr), t.Proto, upstream,
-		boolInt(t.Enabled), t.CreatedAt, t.UpdatedAt, "", "", "",
+		1, t.CreatedAt, t.UpdatedAt, "", "", "",
 	)
 	if isUniqueErr(err) {
 		return ErrConflict
@@ -139,7 +130,7 @@ func (s *Store) UpdateTunnel(t Tunnel) error {
 		 WHERE id = ?`,
 		t.Name, t.ClientID, t.Kind, domains, httpCfg, httpsCfg,
 		nullablePort(t.BindPort), nullableText(t.BindAddr), t.Proto, upstream,
-		boolInt(t.Enabled), t.UpdatedAt, t.ID,
+		1, t.UpdatedAt, t.ID,
 	)
 	if isUniqueErr(err) {
 		return ErrConflict
@@ -259,7 +250,7 @@ func scanTunnel(sc scanner) (Tunnel, error) {
 		domains  string
 		httpCfg  string
 		httpsCfg string
-		enabled  int
+		enabled  int // legacy column, read and ignored
 	)
 	if err := sc.Scan(
 		&t.ID, &t.Name, &t.ClientID, &t.Kind, &domains, &httpCfg, &httpsCfg,
@@ -269,7 +260,7 @@ func scanTunnel(sc scanner) (Tunnel, error) {
 		return t, err
 	}
 	t.Proto = proto.String
-	t.Enabled = enabled != 0
+	_ = enabled // the enabled flag was removed; every existing tunnel is active
 	if bindPort.Valid {
 		v := int(bindPort.Int64)
 		t.BindPort = &v

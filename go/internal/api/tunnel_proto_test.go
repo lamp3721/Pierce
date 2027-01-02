@@ -60,7 +60,7 @@ func TestTunnelProtoAndUnixUpstream(t *testing.T) {
 		"kind": "domain", "name": "web-https", "client_id": "home",
 		"domains":  []string{"app.example.com"},
 		"upstream": "127.0.0.1:8080",
-		"proto":    "udp", "enabled": true,
+		"proto":    "udp",
 	}, token)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("domain with proto: status %d body %s", resp.StatusCode, body)

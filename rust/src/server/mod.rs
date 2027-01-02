@@ -97,7 +97,7 @@ impl ActiveConfig {
         let owned: Vec<&TunnelCfg> = self
             .tunnels
             .iter()
-            .filter(|t| t.client_id == client_id && t.enabled)
+            .filter(|t| t.client_id == client_id)
             .collect();
         let tunnels = owned
             .iter()
@@ -119,14 +119,11 @@ impl ActiveConfig {
             })
             .collect();
         // Bound-direct work connections pre-dial the configured `upstream`.
-        // When a record needs a per-request target (TLS passthrough or a path
-        // split to a different upstream), the server must hand over a generic
-        // work connection and send the target via ATTACH instead.
-        let needs_attach = owned.iter().any(|t| {
-            t.is_domain()
-                && (t.tls_upstream_target().is_some_and(|u| u != t.upstream)
-                    || t.paths.iter().any(|p| p.upstream != t.upstream))
-        });
+        // When a domain's TLS passthrough target differs, the server must hand
+        // over a generic work connection and send that target via ATTACH.
+        let needs_attach = owned
+            .iter()
+            .any(|t| t.is_domain() && t.tls_upstream_target().is_some_and(|u| u != t.upstream));
         let direct = if needs_attach {
             Some(false)
         } else {
@@ -155,7 +152,7 @@ impl ActiveConfig {
 
     pub fn tunnel_online(&self, pool: &Pool, name: &str) -> bool {
         self.tunnel(name)
-            .map(|t| t.enabled && pool.is_online(&t.client_id))
+            .map(|t| pool.is_online(&t.client_id))
             .unwrap_or(false)
     }
 }
@@ -312,7 +309,7 @@ impl ServerState {
         // (exact beats wildcard at lookup). Conflicts name the owner.
         let mut owners: HashMap<String, (String, String)> = HashMap::new();
         for t in &cfg.tunnels {
-            if !t.enabled || !t.is_domain() {
+            if !t.is_domain() {
                 continue;
             }
             for d in &t.domains {
@@ -375,9 +372,6 @@ impl ServerState {
         let mut desired_ports: Vec<(String, String, String, bool)> = Vec::new();
         for t in &cfg.tunnels {
             if !t.is_port() {
-                continue;
-            }
-            if !t.enabled {
                 continue;
             }
             let (addr, port) = match (t.port_addr(), t.bind_port) {
@@ -827,7 +821,6 @@ impl ServerState {
         let tunnels = self.stats.snapshot(&|name| {
             let err = port_errors.get(name).cloned().unwrap_or_default();
             let online = match active2.tunnel(name) {
-                Some(t) if !t.enabled => false,
                 Some(t) if t.is_port() => err.is_empty() && pool.is_online(&t.client_id),
                 Some(t) => pool.is_online(&t.client_id),
                 None => false,
@@ -952,8 +945,6 @@ mod tests {
             domains: vec![d.into()],
             upstream: "127.0.0.1:8080".into(),
             tls_upstream: None,
-            paths: Vec::new(),
-            enabled: true,
             bind_port: None,
             bind_addr: None,
             proto: None,

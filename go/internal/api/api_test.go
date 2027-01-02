@@ -335,10 +335,7 @@ func TestTunnelCRUD(t *testing.T) {
 	clientID := createdClient.Client.ID
 
 	createBody := domainBody("web1", clientID, []string{"app.example.com"},
-		"127.0.0.1:8080", "127.0.0.1:8443", []map[string]any{
-			pathInput("/api", "127.0.0.1:9090"),
-			pathInput("/", "127.0.0.1:8080"),
-		})
+		"127.0.0.1:8080", "127.0.0.1:8443", nil)
 	resp, body := e.do(http.MethodPost, "/api/tunnels", createBody, token)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create tunnel: status %d body %s", resp.StatusCode, body)
@@ -347,7 +344,7 @@ func TestTunnelCRUD(t *testing.T) {
 	if err := json.Unmarshal(body, &raw); err != nil {
 		t.Fatalf("decode tunnel: %v", err)
 	}
-	for _, key := range []string{"id", "name", "client_id", "kind", "domains", "upstream", "tls_upstream", "paths", "enabled", "created_at", "updated_at", "stats"} {
+	for _, key := range []string{"id", "name", "client_id", "kind", "domains", "upstream", "tls_upstream", "created_at", "updated_at", "stats"} {
 		if _, ok := raw[key]; !ok {
 			t.Fatalf("tunnel response missing %q: %s", key, body)
 		}
@@ -379,19 +376,12 @@ func TestTunnelCRUD(t *testing.T) {
 	if raw["name"] != "web1" || raw["kind"] != "domain" {
 		t.Fatalf("unexpected tunnel fields: %s", body)
 	}
-	if raw["enabled"] != true {
-		t.Fatalf("tunnel enabled should be true")
-	}
 	domains, _ := raw["domains"].([]any)
 	if len(domains) != 1 || domains[0] != "app.example.com" {
 		t.Fatalf("domains: %v", raw["domains"])
 	}
 	if raw["upstream"] != "127.0.0.1:8080" || raw["tls_upstream"] != "127.0.0.1:8443" {
 		t.Fatalf("domain upstreams: upstream=%v tls_upstream=%v", raw["upstream"], raw["tls_upstream"])
-	}
-	paths, _ := raw["paths"].([]any)
-	if len(paths) != 2 {
-		t.Fatalf("domain paths: %v", raw["paths"])
 	}
 
 	// Duplicate name -> 409.
@@ -426,7 +416,6 @@ func TestTunnelCRUD(t *testing.T) {
 
 	// Update to a port mapping.
 	updateBody := portBody("web1", clientID, 2222, "127.0.0.1:22")
-	updateBody["enabled"] = false
 	resp, body = e.do(http.MethodPut, "/api/tunnels/"+id, updateBody, token)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("update tunnel: status %d body %s", resp.StatusCode, body)
@@ -436,7 +425,7 @@ func TestTunnelCRUD(t *testing.T) {
 		t.Fatalf("decode updated tunnel: %v", err)
 	}
 	if raw["kind"] != "port" || raw["bind_port"] != float64(2222) ||
-		raw["upstream"] != "127.0.0.1:22" || raw["enabled"] != false {
+		raw["upstream"] != "127.0.0.1:22" {
 		t.Fatalf("updated tunnel fields: %s", body)
 	}
 	if _, ok := raw["http"]; ok {
@@ -1587,5 +1576,39 @@ func TestVersionEndpointReportsStage(t *testing.T) {
 	}
 	if strings.Contains(string(body), `"stage"`) {
 		t.Fatalf("cleared stage must be omitted (omitempty): %s", body)
+	}
+}
+
+func TestTunnelEnabledFieldIgnored(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	body := domainBody("enabled-ignore", "home", []string{"enabled.example.com"},
+		"127.0.0.1:8080", "", nil)
+	body["enabled"] = false // removed field: ignored, tunnel still exists/active
+	resp, raw := e.do(http.MethodPost, "/api/tunnels", body, token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create with enabled: status %d body %s", resp.StatusCode, raw)
+	}
+	var created map[string]any
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatalf("decode tunnel: %v", err)
+	}
+	if _, ok := created["enabled"]; ok {
+		t.Fatalf("DTO must not expose enabled: %s", raw)
+	}
+
+	resp, raw = e.do(http.MethodGet, "/api/tunnels", nil, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list tunnels: status %d body %s", resp.StatusCode, raw)
+	}
+	var list struct {
+		Tunnels []map[string]any `json:"tunnels"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		t.Fatalf("decode tunnels: %v", err)
+	}
+	if len(list.Tunnels) != 1 {
+		t.Fatalf("tunnel must exist despite enabled=false: %s", raw)
 	}
 }

@@ -28,25 +28,17 @@ type TunnelStatsDTO struct {
 	CopyConns     int64  `json:"copy_conns"`
 }
 
-// TunnelPathDTO is one L7 path route of a domain (docs/model.md §2.1).
-type TunnelPathDTO struct {
-	Prefix   string `json:"prefix"`
-	Upstream string `json:"upstream"`
-}
-
 // TunnelDTO matches the contract Tunnel type: one record per row, either a
-// domain route (domains + upstream + optional tls_upstream/paths) or a port
+// domain route (domains + upstream + optional tls_upstream) or a port
 // mapping. There is no side/backend/cert concept.
 type TunnelDTO struct {
 	ID          string          `json:"id"`
 	Name        string          `json:"name"`
 	ClientID    string          `json:"client_id"`
 	Kind        string          `json:"kind"`
-	Enabled     bool            `json:"enabled"`
 	Domains     []string        `json:"domains"`
 	Upstream    string          `json:"upstream,omitempty"`
 	TLSUpstream string          `json:"tls_upstream,omitempty"`
-	Paths       []TunnelPathDTO `json:"paths,omitempty"`
 	BindPort    *int            `json:"bind_port,omitempty"`
 	BindAddr    string          `json:"bind_addr,omitempty"`
 	Proto       string          `json:"proto,omitempty"`
@@ -158,7 +150,6 @@ func (s *Server) tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelSta
 		Name:      t.Name,
 		ClientID:  t.ClientID,
 		Kind:      t.Kind,
-		Enabled:   t.Enabled,
 		Domains:   domains,
 		CreatedAt: t.CreatedAt,
 		UpdatedAt: t.UpdatedAt,
@@ -169,7 +160,7 @@ func (s *Server) tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelSta
 			Errors:        st.Errors,
 			Busy:          st.Busy,
 			ActiveStreams: st.ActiveStreams,
-			Online:        st.Online && t.Enabled,
+			Online:        st.Online,
 			Error:         st.Error,
 			ReuseHits:     st.ReuseHits,
 			ReuseMisses:   st.ReuseMisses,
@@ -190,9 +181,6 @@ func (s *Server) tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelSta
 	if t.Domain != nil {
 		dto.Upstream = t.Domain.Upstream
 		dto.TLSUpstream = t.Domain.TLSUpstream
-		for _, p := range t.Domain.Paths {
-			dto.Paths = append(dto.Paths, TunnelPathDTO{Prefix: p.Prefix, Upstream: p.Upstream})
-		}
 	}
 	return dto
 }

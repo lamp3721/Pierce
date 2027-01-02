@@ -61,11 +61,8 @@ func (s *Server) buildOverview() (Overview, error) {
 	}
 
 	tunnelDTOs := make([]TunnelDTO, 0, len(tunnels))
-	tunnelsEnabled := 0
+	tunnelsEnabled := len(tunnels) // there is no disabled state: every existing tunnel is active
 	for _, t := range tunnels {
-		if t.Enabled {
-			tunnelsEnabled++
-		}
 		tunnelDTOs = append(tunnelDTOs, s.tunnelDTO(t, stats.Tunnels))
 	}
 

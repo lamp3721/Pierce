@@ -1,25 +1,15 @@
 //! Legacy site/line wire-format migration into the two primitives.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::Once;
 
 use serde::Deserialize;
 
-use super::{default_true, deserialize_port_proto, PathCfg, PortProto, TunnelCfg, TunnelKind};
+use super::{default_true, deserialize_port_proto, PortProto, TunnelCfg, TunnelKind};
 
 // ---------------------------------------------------------------------------
 // Wire compatibility + one-time migration of legacy site/line input.
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Deserialize)]
-struct PathCfgRaw {
-    #[serde(default)]
-    prefix: String,
-    #[serde(default)]
-    upstream: Option<String>,
-    #[serde(default)]
-    local: Option<String>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -51,8 +41,9 @@ pub(super) struct TunnelCfgRaw {
     local: Option<String>,
     #[serde(default)]
     tls_upstream: Option<String>,
+    /// Removed: accepted only so old line input logs one warning and is ignored.
     #[serde(default)]
-    paths: Vec<PathCfgRaw>,
+    paths: Option<serde_json::Value>,
     // --- legacy v3 line fields (migrated below; never kept) ---
     #[serde(default)]
     side: Option<LegacySide>,
@@ -65,6 +56,8 @@ pub(super) struct TunnelCfgRaw {
     #[serde(default)]
     ports: Option<serde_json::Value>,
     // --- current fields ---
+    /// Removed: accepted only so old line input logs one warning; every
+    /// received tunnel is active.
     #[serde(default = "default_true")]
     enabled: bool,
     #[serde(default)]
@@ -76,23 +69,18 @@ pub(super) struct TunnelCfgRaw {
     // --- legacy v2 mode fields ---
     #[serde(default)]
     mode: String,
-    #[serde(default)]
-    path_prefix: String,
 }
 
 impl TunnelCfgRaw {
-    fn convert_paths(paths: Vec<PathCfgRaw>) -> Vec<PathCfg> {
-        paths
-            .into_iter()
-            .map(|p| PathCfg {
-                prefix: p.prefix,
-                upstream: p.upstream.or(p.local).unwrap_or_default(),
-                reuse_key: Arc::from(""),
-            })
-            .collect()
-    }
-
     fn warn_removed_fields(&self, action: &str) {
+        if !self.enabled {
+            static WARN_ONCE: Once = Once::new();
+            WARN_ONCE.call_once(|| {
+                tracing::warn!(
+                    "tunnel enabled=false is ignored: every received tunnel is active; the console migrates disabled tunnels away"
+                );
+            });
+        }
         if self.tls_verify.is_some() || self.tls_sni.is_some() {
             tracing::warn!(
                 tunnel = %self.name,
@@ -106,6 +94,19 @@ impl TunnelCfgRaw {
                 action,
                 "ports entry filtering was removed and is ignored"
             );
+        }
+        let has_paths = self
+            .paths
+            .as_ref()
+            .map(|v| !v.is_null() && v.as_array().map(|a| !a.is_empty()).unwrap_or(true))
+            .unwrap_or(false);
+        if has_paths {
+            static WARN_ONCE: Once = Once::new();
+            WARN_ONCE.call_once(|| {
+                tracing::warn!(
+                    "paths are removed: domain routes now forward every request to the record upstream; old paths entries are ignored"
+                );
+            });
         }
     }
 }
@@ -140,7 +141,6 @@ fn finalize_legacy_group(g: &LegacyGroup) -> TunnelCfg {
                 );
             }
             let upstream = h.upstream.clone().or(h.local.clone()).unwrap_or_default();
-            let paths = TunnelCfgRaw::convert_paths(h.paths.clone());
             let domains = merge_domains(&h.domains, &s.domains);
             let mut rec = TunnelCfg {
                 name: base.clone(),
@@ -149,8 +149,6 @@ fn finalize_legacy_group(g: &LegacyGroup) -> TunnelCfg {
                 domains,
                 upstream,
                 tls_upstream: None,
-                paths,
-                enabled: h.enabled,
                 bind_port: None,
                 bind_addr: None,
                 proto: None,
@@ -185,7 +183,6 @@ fn finalize_legacy_group(g: &LegacyGroup) -> TunnelCfg {
                 );
             }
             let upstream = h.upstream.clone().or(h.local.clone()).unwrap_or_default();
-            let paths = TunnelCfgRaw::convert_paths(h.paths.clone());
             tracing::warn!(tunnel = %base, "migrated legacy http side to domain record");
             TunnelCfg {
                 name: base,
@@ -194,8 +191,6 @@ fn finalize_legacy_group(g: &LegacyGroup) -> TunnelCfg {
                 domains: h.domains.clone(),
                 upstream,
                 tls_upstream: None,
-                paths,
-                enabled: h.enabled,
                 bind_port: None,
                 bind_addr: None,
                 proto: None,
@@ -217,8 +212,6 @@ fn finalize_legacy_group(g: &LegacyGroup) -> TunnelCfg {
                     domains: s.domains.clone(),
                     upstream: tu.clone(),
                     tls_upstream: Some(tu).filter(|t| !t.trim().is_empty()),
-                    paths: Vec::new(),
-                    enabled: s.enabled,
                     bind_port: None,
                     bind_addr: None,
                     proto: None,
@@ -227,7 +220,7 @@ fn finalize_legacy_group(g: &LegacyGroup) -> TunnelCfg {
             LegacyBackend::Plain => {
                 tracing::warn!(
                     tunnel = %base,
-                    "disabled legacy https-only site: TLS termination was removed; enable TLS in the intranet service and configure tls_upstream, or use a port mapping"
+                    "migrated legacy https-only(plain) site to a plaintext domain; TLS termination was removed, so TLS connections are dropped"
                 );
                 let upstream = s.upstream.clone().or(s.local.clone()).unwrap_or_default();
                 TunnelCfg {
@@ -237,8 +230,6 @@ fn finalize_legacy_group(g: &LegacyGroup) -> TunnelCfg {
                     domains: s.domains.clone(),
                     upstream,
                     tls_upstream: None,
-                    paths: TunnelCfgRaw::convert_paths(s.paths.clone()),
-                    enabled: false,
                     bind_port: None,
                     bind_addr: None,
                     proto: None,
@@ -249,10 +240,6 @@ fn finalize_legacy_group(g: &LegacyGroup) -> TunnelCfg {
     }
 }
 
-/// Convert legacy site lines / v2 `mode` records into the two primitives.
-///
-/// Idempotent: records already in the `kind=domain`/`kind=port` shape pass
-/// through unchanged. Every legacy line logs what happened to it.
 pub(super) fn migrate_tunnels(raws: Vec<TunnelCfgRaw>) -> Vec<TunnelCfg> {
     enum Item {
         Direct(TunnelCfg),
@@ -284,8 +271,6 @@ pub(super) fn migrate_tunnels(raws: Vec<TunnelCfgRaw>) -> Vec<TunnelCfg> {
                 domains: Vec::new(),
                 upstream,
                 tls_upstream: None,
-                paths: Vec::new(),
-                enabled: raw.enabled,
                 bind_port: raw.bind_port,
                 bind_addr: raw.bind_addr.clone(),
                 proto: raw.proto,
@@ -307,7 +292,6 @@ pub(super) fn migrate_tunnels(raws: Vec<TunnelCfgRaw>) -> Vec<TunnelCfg> {
                 .clone()
                 .or(raw.local.clone())
                 .unwrap_or_default();
-            let paths = TunnelCfgRaw::convert_paths(raw.paths.clone());
             let tls_upstream = raw
                 .tls_upstream
                 .clone()
@@ -324,8 +308,6 @@ pub(super) fn migrate_tunnels(raws: Vec<TunnelCfgRaw>) -> Vec<TunnelCfg> {
                 domains: raw.domains.clone(),
                 upstream,
                 tls_upstream,
-                paths,
-                enabled: raw.enabled,
                 bind_port: raw.bind_port,
                 bind_addr: raw.bind_addr.clone(),
                 proto: raw.proto,
@@ -340,14 +322,6 @@ pub(super) fn migrate_tunnels(raws: Vec<TunnelCfgRaw>) -> Vec<TunnelCfg> {
                 "http" => {
                     raw.side = Some(LegacySide::Http);
                     raw.backend = Some(LegacyBackend::Plain);
-                    if raw.paths.is_empty() && !raw.path_prefix.is_empty() && raw.path_prefix != "/"
-                    {
-                        raw.paths.push(PathCfgRaw {
-                            prefix: raw.path_prefix.clone(),
-                            upstream: raw.local.clone(),
-                            local: None,
-                        });
-                    }
                 }
                 "https" => {
                     // v2 https served plaintext + TLS termination; only the
@@ -358,14 +332,6 @@ pub(super) fn migrate_tunnels(raws: Vec<TunnelCfgRaw>) -> Vec<TunnelCfg> {
                     );
                     raw.side = Some(LegacySide::Http);
                     raw.backend = Some(LegacyBackend::Plain);
-                    if raw.paths.is_empty() && !raw.path_prefix.is_empty() && raw.path_prefix != "/"
-                    {
-                        raw.paths.push(PathCfgRaw {
-                            prefix: raw.path_prefix.clone(),
-                            upstream: raw.local.clone(),
-                            local: None,
-                        });
-                    }
                 }
                 "tcp" => {
                     raw.side = Some(LegacySide::Https);
@@ -387,8 +353,6 @@ pub(super) fn migrate_tunnels(raws: Vec<TunnelCfgRaw>) -> Vec<TunnelCfg> {
                     .or(raw.local.clone())
                     .unwrap_or_default(),
                 tls_upstream: None,
-                paths: TunnelCfgRaw::convert_paths(raw.paths.clone()),
-                enabled: raw.enabled,
                 bind_port: None,
                 bind_addr: None,
                 proto: None,

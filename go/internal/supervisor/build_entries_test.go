@@ -15,7 +15,7 @@ func TestBuildConfigDomainAppliesOnEveryPublicEntry(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 	if err := st.CreateTunnel(store.Tunnel{
-		ID: "t-domain", Name: "nas", ClientID: "home", Kind: store.TunnelKindDomain, Enabled: true,
+		ID: "t-domain", Name: "nas", ClientID: "home", Kind: store.TunnelKindDomain,
 		CreatedAt: 1,
 		Domain: &store.Domain{
 			Domains:     []string{"nas.example.com"},
@@ -55,7 +55,7 @@ func TestBuildConfigSkipsSidesWhenPublicListenEmpty(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 	if err := st.CreateTunnel(store.Tunnel{
-		ID: "t-domain", Name: "web", ClientID: "home", Kind: store.TunnelKindDomain, Enabled: true,
+		ID: "t-domain", Name: "web", ClientID: "home", Kind: store.TunnelKindDomain,
 		Domain: &store.Domain{Domains: []string{"web.example.com"}, Upstream: "127.0.0.1:8080"},
 	}); err != nil {
 		t.Fatalf("create domain: %v", err)
@@ -80,7 +80,7 @@ func TestBuildConfigTLSPassthroughOnlyDomain(t *testing.T) {
 	defer func() { _ = st.Close() }()
 	// A tls-only domain (migrated from v2 tcp) carries no plaintext upstream.
 	if err := st.CreateTunnel(store.Tunnel{
-		ID: "t-tls", Name: "tls", ClientID: "home", Kind: store.TunnelKindDomain, Enabled: true,
+		ID: "t-tls", Name: "tls", ClientID: "home", Kind: store.TunnelKindDomain,
 		Domain: &store.Domain{Domains: []string{"tls.example.com"}, TLSUpstream: "127.0.0.1:8443"},
 	}); err != nil {
 		t.Fatalf("create domain: %v", err)

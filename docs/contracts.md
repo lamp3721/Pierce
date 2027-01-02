@@ -88,15 +88,14 @@ WebUI 默认只监听 **`127.0.0.1:8081`**（不暴露到局域网）。需要�
 
 **B. 乐观附着（多隧道客户端）**
 - 网关取空闲 work 连接 → 写 `ATTACH{tunnel,mode}` → **不等确认，立刻转发浏览器首包**（不流水线等待）。
-- 客户端收 ATTACH → 并行 dial local（超时 5s）→ dial 完成前到达的字节先缓冲（≤64 KiB）→ 成功即 flush 并双向转发；失败（dial 失败/未知隧道）→ 关闭该 work 连接（网关侧表现为 EOF：L7 回 502，直通模式关浏览器连接）。
+- 客户端收 ATTACH → 并行 dial local（超时 5s）→ dial 完成前到达的字节先缓冲（≤64 KiB）→ 成功即 flush 并双向转发；失败（dial 失败/未知隧道）→ 关闭该 work 连接（网关侧表现为 EOF 或 502）。
 - **没有 ATTACH_OK / ATTACH_ERR**（0x31/0x32 保留不用）。
-- 补池与借不到等待（frp 对照）：服务端空闲池不足时 control 发 `NEED_WORK{count}`（正常补池到 `pool_target`，`idle+inflight ≤ pool_max`）。**借不到 work 连接时最多等 `BORROW_WAIT_TIMEOUT`（默认 5s）**：立即发一次 `NEED_WORK`（绕过 100ms 限流）并在 pool 的 refill 通知上等待；每个新等待者都按当前等待数多要一条新连接（已 pending 的扣除，不重复发、不超 `pool_max`）。等待者超过 `BORROW_MAX_WAITERS`（256）或 `attached + idle >= pool_max` 时不等，直接失败（L7 503 `busy` / 直通 502）；超时仍未拿到则 502 并计 `errors`/`borrow_timeouts`。客户端收到 `NEED_WORK{n}` 立刻补建（受 `pool_max - attached` 限制，不受失败退避影响）；`borrow_waits`/`borrow_timeouts`/`wait_ms_*` 继续按实际等待累计。
+- 补池与借不到等待（frp 对照）：服务端空闲池不足时 control 发 `NEED_WORK{count}`（正常补池到 `pool_target`，`idle+inflight ≤ pool_max`）。**借不到 work 连接时最多等 `BORROW_WAIT_TIMEOUT`（默认 5s）**：立即发一次 `NEED_WORK`（绕过 100ms 限流）并在 pool 的 refill 通知上等待；每个新等待者都按当前等待数多要一条新连接（已 pending 的扣除，不重复发、不超 `pool_max`）。等待者超过 `BORROW_MAX_WAITERS`（256）或 `attached + idle >= pool_max` 时不等，直接失败（502 `busy`）；超时仍未拿到则 502 并计 `errors`/`borrow_timeouts`。客户端收到 `NEED_WORK{n}` 立刻补建（受 `pool_max - attached` 限制，不受失败退避影响）；`borrow_waits`/`borrow_timeouts`/`wait_ms_*` 继续按实际等待累计。
 - 心跳与重连：control 每 `heartbeat_sec`(15s) PING，`max(2×heartbeat, 20s)`（默认 30s）无 PONG 判死并重连；重连退避 1s→2s→4s→5s（上限 5s）；work 连接失败退避 0.5s→1s→2s→4s→5s（上限 5s）；同 `client_id` 新 control 登录**抢占**旧连接（旧连接收 `GOAWAY{reason:"replaced"}`）；work 连接数超 `pool_max` 回 `HELLO_ERR{code:"too_many"}`。
 - 所有 work 连接（空闲 / 就绪 / 已附着）**都不发应用层心跳、不设空闲超时**；存活由 TCP keepalive（30s 空闲开始探测、10s 间隔、3 次重试）负责。控制连接心跳（`heartbeat_sec` 15s、2× 判死）只用于判定客户端在线/离线，与数据连接无关。
 
-**C. HTTP 复用（仅 domain 配了 `paths` 的 L7 转发）**
-- 网关对该隧道维护「已附着、内网侧 keep-alive 仍有效」的连接池（上限 `reuse_max` 默认 32，空闲 60s 回收）。响应结束且内网侧未关闭（HTTP/1.1 默认长连接或 `Connection: keep-alive`）→ work 连接回该隧道复用池，**下一个请求直接复用，内网 TCP 都不重拨**。
-- 明文 1:1 直通（domain 未配 `paths`）与 TLS 直通：一条用户连接借一条 work 连接，随该连接结束而关闭，不回池；keep-alive 由浏览器↔内网端到端保持，不需要这层池。
+**C. HTTP 复用**
+- 路径分流（L7）已移除，域名只做整条 1:1 转发；不再有按隧道的 HTTP keep-alive 复用池。明文与 TLS 直通都是一条用户连接借一条 work 连接，随连接结束关闭；keep-alive 由浏览器↔内网端到端保持。
 
 ### 1.3 已移除：mux 传输
 
@@ -120,7 +119,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
   - ALPN 含 `pierce/1` → **隧道接入**：同一端口兼作隧道入口，TLS 之内跑 §1 协议（这是隧道传输层 TLS，与业务 TLS 无关）。
   - 否则按 SNI 找该域名的 **domain** 记录：有 `tls_upstream` → **原样直通**（端到端加密，证书在内网）；没有则**直接断开**。
 - 其它 → 明文 HTTP：读请求行与 `Host` 后找该域名的 **domain** 记录：
-  - 有 `paths` → 按最长前缀 L7 转发（补 `X-Forwarded-*`）；否则原样转发字节。
+  - 命中 domain → 原样转发字节到 `upstream`。
   - 不匹配 → `404` 中文页（写明 Host 与控制台地址）。
 - 都不匹配 → 明文 HTTP 回 `404`；TLS 直接断开。
 
@@ -134,7 +133,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
 
 | kind | 字段 | 语义 |
 |---|---|---|
-| `domain` | `domains`（必填）、`upstream`（必填）、`tls_upstream`（可选）、`paths[]`（可选） | 明文 HTTP 按 `Host` 转发到 `upstream`；TLS 按 SNI **原样直通**到 `tls_upstream`，不解密 |
+| `domain` | `domains`（必填）、`upstream`（必填）、`tls_upstream`（可选） | 明文 HTTP 按 `Host` 整条转发到 `upstream`；TLS 按 SNI **原样直通**到 `tls_upstream`，不解密 |
 | `port` | `bind_port`（必填，1–65535）、`bind_addr`、`proto`（`tcp`\|`udp`）、`upstream` | 独占绑定公开端口，accept 即搬字节；不参与 SNI/Host 路由 |
 
 domain 字段：
@@ -144,20 +143,17 @@ domain 字段：
 | `domains` | 必填；忽略大小写、去端口、支持 `*.example.com`（最长后缀优先，通配按字面比较） |
 | `upstream` | 必填；明文 HTTP 的上游，`host:port` 或 `unix:/path` |
 | `tls_upstream` | 可选；TLS 直通的上游，`host:port` 或 `unix:/path`；不写 = 该域名不支持 TLS（收到 TLS 直接断开） |
-| `paths[]` | 可选；`{prefix, upstream}`，按最长前缀 L7 分流，每项可有自己的上游 |
 
 > **端口选择与证书已移除**：`ports`、`http`/`https` 块、`backend`/`tls_verify`/`tls_sni`、`certs`/`default_cert` 全部不存在。请求体带非空 `ports` 返回 `400 ports_removed`；带旧 site 形状返回 `400 invalid_request`。v3.2 遗留的 `ports` 在启动迁移时清空。
 
 约束与校验：
 - **同一域名只能属于一条 domain 记录**（忽略大小写、去端口、通配按字面比较；精确与通配分别判定）。冲突返回 `409 conflict`，message 点名占用者的**设备名 + 隧道名**；更新时排除自身。
-- `paths` 内同一前缀重复 → `400`。
+- 请求体带非空 `paths` → `400 paths_removed`（域名只整条转发到一个上游）；非空 `enabled` 忽略并 `warn`（隧道存在即生效）。
 - 旧 site 形状（`http`/`https` 块、`backend`/`tls_verify`/`tls_sni`、`mode`/`local`/`path_prefix`）不再接受：`400 invalid_request`。
 
-### 直通与 L7 规则
+### 直通规则
 - 明文上游默认 1:1 直通：每条浏览器连接借一条 work 连接，之后**双向裸字节转发**（Linux 优先 splice），不改写任何字节；keep-alive 端到端保持。
 - TLS 直通（`tls_upstream`）：读 SNI 命中域名后借一条 work 连接，裸字节转发，**不解密**，证书来自内网。
-- L7（domain 配了 `paths`）：终止浏览器侧连接（h1 keep-alive 或 h2），向该路径的上游借 work 连接并**以 HTTP/1.1 转发**：补 `X-Forwarded-For` / `X-Forwarded-Proto` / `X-Forwarded-Host` / `Via: pierce`，去 hop-by-hop 头；响应流式回传。
-- 复用池：响应结束且内网侧未关 → work 连接回该隧道复用池（上限 `reuse_max`=32，空闲 60s 回收），下个请求直接复用，不重拨内网。
 - 无请求体的幂等请求（GET/HEAD）遇流已死重试一次；101 Upgrade 后该连接退化为裸字节转发。
 
 ### `kind=port`（端口映射，独占端口）
@@ -245,11 +241,10 @@ domain 字段：
                "pool_target":64,"pool_max":128,"direct":null,
                "update":{"version":"v1.5.0","url":"https://github.com/lamp3721/Pierce/releases/download/v1.5.0/pierce-client-v1.5.0-x86_64-unknown-linux-gnu.tar.gz","sha256":"<hex>","size":3208702,"timeout_sec":300}}],
   "tunnels": [
-    {"kind":"domain","name":"nas","client_id":"home","enabled":true,
+    {"kind":"domain","name":"nas","client_id":"home",
      "domains":["nas.example.com"],"local":"127.0.0.1:80",
-     "paths":[{"prefix":"/api","local":"127.0.0.1:8080"}],
      "tls_upstream":"127.0.0.1:8443"},
-    {"kind":"port","name":"nas-ssh","client_id":"home","enabled":true,
+    {"kind":"port","name":"nas-ssh","client_id":"home",
      "bind_port":2222,"bind_addr":"0.0.0.0","proto":"tcp","local":"127.0.0.1:22"}
   ],
   "port_range": ""
@@ -257,7 +252,7 @@ domain 字段：
 ```
 `tunnel_listen` / `public_listen` 是两个地址数组（见 §2），Go 直接按 settings 下发，不再做 ingress 开关解析。`allow_plain_token` 来自 `pierced.toml`（`PIERCE_ALLOW_PLAIN_TOKEN`，不是控制台设置项），决定数据面是否继续接受 v1 明文 token HELLO。`clients[]` 可选 `pool_target` / `pool_max`（`number|null`，`null` = 继承全局）与 `direct`（`bool|null`，`null` = 自动判定，`true/false` = 强制开/关绑定直连；控制台「客户端」页管理）。`clients[].update` 可选：仅当该客户端有一条尚未完成的服务端下发更新指令（`requested`/`updating`）时出现，字段固定为 `version`/`url`/`sha256`/`size`/`timeout_sec`；客户端完成（版本等于 `version`）、上报失败或超时后该字段不再下发。`port_range` 可为 `null` 或缺省。`apply` 必须**热生效**：新增/删除/改入口地址、端口、域名都无需重启进程。
 
-`tunnels[]` 是路由条目（见 `docs/model.md` §5）：一条 domain 就是一条——`kind=domain`、`domains`、`local`（明文上游）、可选 `paths[]`（各带自己的 `local`）与可选 `tls_upstream`；端口映射保持单条 `kind=port`，带 `bind_port`/`bind_addr`/`proto`/`local`。线路由**不带 `side`/`backend`/`ports`/证书字段**：域名路由在所有已绑定的 `public_listen` 端口上生效。数据面按条目名回报统计（与隧道名一致）。客户端视图**不单独下发**：数据面从同一份路由条目自行生成 `{name, local}`；L7 跨上游时由数据面在 `ATTACH` 里带可选 `upstream`。
+`tunnels[]` 是路由条目（见 `docs/model.md` §4）：一条 domain 就是一条——`kind=domain`、`domains`、`local`（明文上游）与可选 `tls_upstream`；端口映射保持单条 `kind=port`，带 `bind_port`/`bind_addr`/`proto`/`local`。线路由**不带 `side`/`backend`/`ports`/`paths`/`enabled`/证书字段**：域名路由在所有已绑定的 `public_listen` 端口上生效。数据面按条目名回报统计（与隧道名一致）。客户端视图**不单独下发**：数据面从同一份路由条目自行生成 `{name, local}`。
 
 ### StatsSnapshot
 ```json
@@ -346,11 +341,10 @@ domain 字段：
 
 ```ts
 Tunnel = { id:string, name:string, client_id:string, kind:"domain"|"port",
-           enabled:boolean, created_at:number, updated_at:number,
+           created_at:number, updated_at:number,
            domains:string[],                                  // kind=domain；kind=port 为 []
            upstream?:string,                                  // domain 明文上游 / port 拨号目标
            tls_upstream?:string,                              // domain 的 TLS 直通上游（无则不支持 TLS）
-           paths?:{prefix:string, upstream:string}[],         // domain 明文 L7 分流
            bind_port?:number, bind_addr?:string, proto?:"tcp"|"udp",   // kind=port
            stats?:{rx_bytes:number,tx_bytes:number,requests:number,errors:number,busy:number,active_streams:number,online:boolean,
                    error:string,reuse_hits:number,reuse_misses:number,splice_conns:number,copy_conns:number} }
@@ -383,7 +377,7 @@ Overview = { server:{uptime_sec:number,
                      apply:{ok:boolean, pending:boolean, error:string,
                             port_errors:{[tunnel_name:string]:string}, at:number},   // 最近一次 apply 的结果（at = Unix 秒，0 = 尚未 apply 过）
                      clients_online:number, clients_total:number, tunnels_total:number,
-                     tunnels_enabled:number, active_streams:number, rejected:number, rx_bps:number, tx_bps:number},   // rejected = 因下游连接上限被拒的累计数
+                     tunnels_enabled:number, active_streams:number, rejected:number, rx_bps:number, tx_bps:number},   // tunnels_enabled 恒等于 tunnels_total（没有停用状态）
              totals:{rx_bytes:number, tx_bytes:number, requests:number, errors:number},
              series:[{t:number, rx_bps:number, tx_bps:number, reqs:number}],   // 最近 60 点，2s 间隔
              tunnels:[Tunnel] }
@@ -426,17 +420,18 @@ Overview = { server:{uptime_sec:number,
 | 现在 | 迁移成 |
 |---|---|
 | v2 `mode=port` / 已是 `kind=port` | `kind=port`，`upstream=local`（`bind_port`/`bind_addr`/`proto` 原样） |
-| v2 `mode=http` | `kind=domain`：`upstream=local`，`path_prefix` 迁成 `paths=[{prefix, upstream=local}]` |
+| v2 `mode=http` | `kind=domain`：`upstream=local`；旧 `path_prefix` 丢弃并 `warn`（路径分流已移除） |
 | v2 `mode=https`（边缘终止） | `kind=domain`：`upstream=local`；`warn` 提示 TLS 终止已移除，需要 HTTPS 请写 `tls_upstream` 或用端口映射 |
 | v2 `mode=tcp`（SNI 直通） | `kind=domain`：`tls_upstream=local`（无明文上游） |
-| 现有 site 的 `http` 块 | `kind=domain`：`upstream`、`paths` 保留 |
+| 现有 site 的 `http` 块 | `kind=domain`：`upstream` 保留；旧 `paths` 清空并记录条数 |
 | 现有 site 的 `https backend=tls` | `tls_upstream`，与同域的 http 合并成一条 |
 | 现有 site 的 `https backend=plain` | **丢弃**并 `warn`：HTTPS 请在内网服务启用 TLS 后写 `tls_upstream`，或用端口映射 |
-| 只有 `https(plain)` 的 site | 停用并 `warn`（`enabled=false`，释放域名） |
-| 同域多条互补记录（http + tcp） | 合并成一条 domain；冲突（同域不同上游）保留先迁移者，另一条停用并 `warn` |
+| 只有 `https(plain)` 的 site | 删除并 `warn`（无法在不终止的前提下保留） |
+| 同域多条互补记录（http + tcp） | 合并成一条 domain；冲突（同域不同上游）保留先迁移者，另一条删除并 `warn` |
+| 旧 `enabled=false` 的隧道 | 删除并 `warn`（列出名称：停用状态已移除，需要恢复请重建） |
 | 证书 / `default_cert` | 停止使用；`data_dir/certs` 文件保留不删，API/快照不再涉及 |
 
-- 每条迁移写一行日志（迁移/合并/丢弃/停用各一条）；遗留 `ports` 一并清空并记录条数。
+- 每条迁移写一行日志（迁移/合并/丢弃/删除各一条）；遗留 `ports` / `paths` 一并清空并记录条数。
 - 只跑一次：成功后把 `settings.schema_version` 写成 `5`；后续启动看到版本号且没有残留旧形状就跳过。迁移中断留下的旧行会重跑修复，已转换的行不会被二次转换。
 - 迁移完成后行不再写 `mode`/`local`/`path_prefix`（更新时也会清空这三列）。
 
