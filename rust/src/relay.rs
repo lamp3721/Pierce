@@ -286,7 +286,10 @@ mod tests {
         browser_peer.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"res");
 
+        // Half-close semantics: relay keeps the other direction open until it
+        // sees EOF too, so the test drops both ends to end the relay.
         drop(browser_peer);
+        drop(tunnel_peer);
         let counts = tokio::time::timeout(Duration::from_secs(3), task)
             .await
             .expect("relay must finish")

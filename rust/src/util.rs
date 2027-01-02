@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::oneshot;
 
 fn start() -> &'static Instant {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -265,16 +266,36 @@ where
     let b_to_a = Arc::new(AtomicU64::new(0));
     let (act1, act2) = (act.clone(), act.clone());
     let (cnt1, cnt2) = (a_to_b.clone(), b_to_a.clone());
-    let mut t1 = tokio::spawn(async move { copy_dir(ar, bw, act1, cnt1).await });
-    let mut t2 = tokio::spawn(async move { copy_dir(br, aw, act2, cnt2).await });
+    // One direction reaching EOF only half-closes the opposite write end
+    // (copy_dir does that); the other direction keeps relaying until EOF.
+    // Only `cancel` aborts both.
+    let (done1_tx, mut done1_rx) = oneshot::channel();
+    let (done2_tx, mut done2_rx) = oneshot::channel();
+    let t1 = tokio::spawn(async move {
+        copy_dir(ar, bw, act1, cnt1).await;
+        let _ = done1_tx.send(());
+    });
+    let t2 = tokio::spawn(async move {
+        copy_dir(br, aw, act2, cnt2).await;
+        let _ = done2_tx.send(());
+    });
+    let mut a_done = false;
+    let mut b_done = false;
     let mut cancelled = false;
-    tokio::select! {
-        _ = &mut t1 => {}
-        _ = &mut t2 => {}
-        _ = cancel.cancelled() => { cancelled = true; }
+    loop {
+        tokio::select! {
+            _ = &mut done1_rx, if !a_done => a_done = true,
+            _ = &mut done2_rx, if !b_done => b_done = true,
+            _ = cancel.cancelled() => { cancelled = true; break; }
+        }
+        if cancelled || (a_done && b_done) {
+            break;
+        }
     }
-    t1.abort();
-    t2.abort();
+    if cancelled {
+        t1.abort();
+        t2.abort();
+    }
     let a_to_b = a_to_b.load(Ordering::Relaxed);
     let b_to_a = b_to_a.load(Ordering::Relaxed);
     tracing::debug!(a_to_b, b_to_a, cancelled, "cancellable copy finished");
@@ -294,24 +315,41 @@ where
     let b_to_a = Arc::new(AtomicU64::new(0));
     let (act1, act2) = (activity.clone(), activity.clone());
     let (cnt1, cnt2) = (a_to_b.clone(), b_to_a.clone());
-    let mut t1 = tokio::spawn(async move { copy_dir(ar, bw, act1, cnt1).await });
-    let mut t2 = tokio::spawn(async move { copy_dir(br, aw, act2, cnt2).await });
+    let (done1_tx, mut done1_rx) = oneshot::channel();
+    let (done2_tx, mut done2_rx) = oneshot::channel();
+    let t1 = tokio::spawn(async move {
+        copy_dir(ar, bw, act1, cnt1).await;
+        let _ = done1_tx.send(());
+    });
+    let t2 = tokio::spawn(async move {
+        copy_dir(br, aw, act2, cnt2).await;
+        let _ = done2_tx.send(());
+    });
 
     let idle_ms = idle.as_millis() as u64;
     let check = (idle_ms / 4).clamp(50, 5000);
+    let mut a_done = false;
+    let mut b_done = false;
+    let mut idle_expired = false;
     loop {
         tokio::select! {
-            _ = &mut t1 => break,
-            _ = &mut t2 => break,
+            _ = &mut done1_rx, if !a_done => a_done = true,
+            _ = &mut done2_rx, if !b_done => b_done = true,
             _ = tokio::time::sleep(Duration::from_millis(check)) => {
                 if now_ms().saturating_sub(activity.load(Ordering::Relaxed)) > idle_ms {
+                    idle_expired = true;
                     break;
                 }
             }
         }
+        if (a_done && b_done) || idle_expired {
+            break;
+        }
     }
-    t1.abort();
-    t2.abort();
+    if idle_expired {
+        t1.abort();
+        t2.abort();
+    }
     Ok((
         a_to_b.load(Ordering::Relaxed),
         b_to_a.load(Ordering::Relaxed),

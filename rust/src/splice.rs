@@ -19,6 +19,7 @@ mod imp {
     use std::time::Instant;
 
     use tokio::io::unix::AsyncFd;
+    use tokio::sync::oneshot;
     use tokio_util::sync::CancellationToken;
 
     const FLAGS: u32 = libc::SPLICE_F_NONBLOCK | libc::SPLICE_F_MOVE;
@@ -381,18 +382,45 @@ mod imp {
         // the tasks run; keep the Arc clones in the tasks.
         let (a1, b1, c1) = (a.clone(), b.clone(), cancel.clone());
         let (a2, b2, c2) = (a.clone(), b.clone(), cancel.clone());
-        let mut t1 = tokio::spawn(async move { splice_one_way(&a1, &b1, &c1, on_a_to_b).await });
-        let mut t2 = tokio::spawn(async move { splice_one_way(&b2, &a2, &c2, on_b_to_a).await });
+        // A direction reaching EOF half-closes the opposite write end inside
+        // `splice_one_way`; keep relaying the other direction until EOF.
+        // Only `cancel` aborts both directions.
+        let (done1_tx, mut done1_rx) = oneshot::channel();
+        let (done2_tx, mut done2_rx) = oneshot::channel();
+        let t1 = tokio::spawn(async move {
+            let n = splice_one_way(&a1, &b1, &c1, on_a_to_b).await;
+            let _ = done1_tx.send(n);
+        });
+        let t2 = tokio::spawn(async move {
+            let n = splice_one_way(&b2, &a2, &c2, on_b_to_a).await;
+            let _ = done2_tx.send(n);
+        });
 
         let mut a_to_b = 0u64;
         let mut b_to_a = 0u64;
-        tokio::select! {
-            r = &mut t1 => a_to_b = r.unwrap_or(Ok(0)).unwrap_or(0),
-            r = &mut t2 => b_to_a = r.unwrap_or(Ok(0)).unwrap_or(0),
-            _ = cancel.cancelled() => {}
+        let mut done1 = false;
+        let mut done2 = false;
+        let mut cancelled = false;
+        loop {
+            tokio::select! {
+                r = &mut done1_rx, if !done1 => {
+                    a_to_b = r.unwrap_or(Ok(0)).unwrap_or(0);
+                    done1 = true;
+                }
+                r = &mut done2_rx, if !done2 => {
+                    b_to_a = r.unwrap_or(Ok(0)).unwrap_or(0);
+                    done2 = true;
+                }
+                _ = cancel.cancelled() => { cancelled = true; break; }
+            }
+            if cancelled || (done1 && done2) {
+                break;
+            }
         }
-        t1.abort();
-        t2.abort();
+        if cancelled {
+            t1.abort();
+            t2.abort();
+        }
         Ok((a_to_b, b_to_a))
     }
 }
