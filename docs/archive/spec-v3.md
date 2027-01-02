@@ -2,17 +2,17 @@
 
 状态：已实施（v3.0.0）· 本文是 v3 的唯一契约来源，`contracts.md` 在实施时按本文改写
 
-> **v3.3 起**：公网入口回到单组 `public_listen`（同一端口按首字节嗅探同时接 HTTP 与 HTTPS），入站后再落到站点的明文块或 TLS 块；站点 `http` 块保留出站 TLS（`backend=tls` + `tls_verify`/`tls_sni`），出站仍是 2×2。入口与出站的完整设计见 `docs/spec-entry-2x2.md`，本文相关段落以该设计稿与 `contracts.md` 为准。
+> **v3.3 起**：公网入口回到单组 `public_listen`（同一端口按首字节嗅探同时接 HTTP 与 HTTPS），入站后再落到站点的明文块或 TLS 块；站点 `http` 块保留出站 TLS（`backend=tls` + `tls_verify`/`tls_sni`），出站仍是 2×2。入口与出站的完整设计见 `docs/archive/spec-entry-2x2.md`，本文相关段落以该设计稿与 `contracts.md` 为准。
 
 ## 0. 一句话
 
-把「隧道」从**边缘动作 + 一个上游**（v2 的四档 mode）重构成**一个对外暴露单元**：域名站点（一条记录同时管 80 与 443）与端口映射（独占端口）。用户只说要暴露什么、内网在哪，边缘怎么处理由「入口协议 × 内网协议」推导，不再让人选模式。
+把「隧道」从**Server 端动作 + 一个上游**（v2 的四档 mode）重构成**一个对外暴露单元**：域名站点（一条记录同时管 80 与 443）与端口映射（独占端口）。用户只说要暴露什么、内网在哪，Server 端怎么处理由「入口协议 × 内网协议」推导，不再让人选模式。
 
 ## 1. v2 不直接的地方（来自实际使用，不是假想）
 
-1. **一个网站要建两条隧道**：`mode=https`（内网 80）+ `mode=tcp`（内网 443）。而且必须知道「`https` 模式的内网侧是明文，`tcp` 模式才是 TLS 透传」——mode 名字描述的是边缘动作，不是内网说什么协议。
+1. **一个网站要建两条隧道**：`mode=https`（内网 80）+ `mode=tcp`（内网 443）。而且必须知道「`https` 模式的内网侧是明文，`tcp` 模式才是 TLS 透传」——mode 名字描述的是Server 端动作，不是内网说什么协议。
 2. **两条记录要成对维护**：域名、启用状态、删除都得成对改，改一条就半边不通；为此还额外长出一套「同域同类重复占路」校验规则。
-3. **没有「边缘终止后仍以 TLS 转给内网」这一档**，只能二选一。
+3. **没有「Server 端终止后仍以 TLS 转给内网」这一档**，只能二选一。
 4. **明文 / TLS 的分工隐含在模式类别里**，控制台无法直白表达「这个域名的 80 走这里、443 走那里」。
 
 ## 2. 新模型
@@ -33,12 +33,12 @@ paths    = [{ prefix = "/api", upstream = "127.0.0.1:8080" }]   # 可选：有 p
 
 [https]                      # 可选：公网 TLS 入口
 upstream = "127.0.0.1:443"
-backend  = "tls"             # tls = SNI 直通（证书在内网）；plain = 边缘终止（用托管证书）
+backend  = "tls"             # tls = SNI 直通（证书在内网）；plain = Server 端终止（用托管证书）
 ```
 
 **语义由两个协议推导，不需要选模式：**
 
-| 公网入口 | 内网侧（`backend`） | 边缘做什么 |
+| 公网入口 | 内网侧（`backend`） | Server 端做什么 |
 |---|---|---|
 | 明文 HTTP | —（内网必然是明文） | 原样转发字节；有 `paths` 时按 L7 解析并补 `X-Forwarded-*` |
 | TLS | `plain` | 用该域名的托管证书**终止** TLS，转明文；有 `paths` 时 L7 |
@@ -109,7 +109,7 @@ upstream  = "127.0.0.1:22"
 | P3 | **PROXY protocol**：`proxy_protocol = v1\|v2`，让 port/透传路径也能给内网真实源 IP | L7 已有 XFF；裸转发看不到源 IP 是实际短板 |
 | P4 | **访问控制**：IP 白名单 / Basic 鉴权（仅 L7） | 内网服务常常没鉴权 |
 | P5 | **按隧道限速** rx/tx | 共享带宽时的兜底 |
-| 不做 | mux、客户端插件体系、隐式子域名 | 已论证的过度设计（见 `frp-analysis.md`） |
+| 不做 | mux、客户端插件体系、隐式子域名 | 已论证的过度设计（见 `docs/archive/frp-analysis.md`） |
 
 ## 7. 验收（e2e 必须覆盖）
 
@@ -127,7 +127,7 @@ upstream  = "127.0.0.1:22"
 
 公网入口只有一组地址：`public_listen`（默认 `["0.0.0.0:80", "0.0.0.0:443"]`）。每个地址同时接 HTTP 与 HTTPS，协议按连接首字节嗅探；v3.2 的 `public_http_listen` / `public_https_listen` 仍可读入，合并成 `public_listen`（并集、去重、保序）并告警。快照 `entry[].role` 为 `tunnel` / `public`。保留端口 = `tunnel_listen ∪ public_listen ∪ 控制台 listen`。
 
-site 在控制面**展开**成一到两条「线路由条目」：明文块与 TLS 块各一条，`side` 与 `backend` 显式给出，数据面不需要再猜。入站协议（公网是否加密）× 出站协议（内网是否加密）构成 2×2 矩阵：`http+plain`（明文解析转发）、`http+tls`（L7 向内网重新加密）、`https+plain`（边缘终止）、`https+tls`（SNI 透传）。
+site 在控制面**展开**成一到两条「线路由条目」：明文块与 TLS 块各一条，`side` 与 `backend` 显式给出，数据面不需要再猜。入站协议（公网是否加密）× 出站协议（内网是否加密）构成 2×2 矩阵：`http+plain`（明文解析转发）、`http+tls`（L7 向内网重新加密）、`https+plain`（Server 端终止）、`https+tls`（SNI 透传）。
 
 ```json
 [
@@ -148,7 +148,7 @@ site 在控制面**展开**成一到两条「线路由条目」：明文块与 T
 ]
 ```
 
-- `side=http`：处理明文请求（或 TLS 终止/回落后的明文请求）；`backend` 可选 `plain`（默认：明文到内网）或 `tls`（边缘用 rustls 客户端向内网重新加密，转发 HTTP/1.1）。`paths` 可选，每项带自己的 `local`；`paths` 为空时用条目自身的 `local`。`backend=tls` 时 `tls_sni` 覆盖握手 SNI（默认取上游 host/IP），`tls_verify` 默认 `true`（用内置 `webpki-roots` 根证书校验；`false` 接受任意证书，仅测试/自签内网）；握手失败 502 + `errors`，坏连接不入复用池；成功的 TLS 上游连接照常进复用池（键仍 `tunnel\0upstream`）。
+- `side=http`：处理明文请求（或 TLS 终止/回落后的明文请求）；`backend` 可选 `plain`（默认：明文到内网）或 `tls`（Server 端用 rustls 客户端向内网重新加密，转发 HTTP/1.1）。`paths` 可选，每项带自己的 `local`；`paths` 为空时用条目自身的 `local`。`backend=tls` 时 `tls_sni` 覆盖握手 SNI（默认取上游 host/IP），`tls_verify` 默认 `true`（用内置 `webpki-roots` 根证书校验；`false` 接受任意证书，仅测试/自签内网）；握手失败 502 + `errors`，坏连接不入复用池；成功的 TLS 上游连接照常进复用池（键仍 `tunnel\0upstream`）。
 - `ports`：线路由**不再带** `ports` 字段；所有已绑定的 `public_listen` 入口端口对该站点生效（监听层自然只接受已绑定的端口）。控制面 build 时不再展开/过滤端口列表。
 - `side=https`：服务 TLS 请求；`backend=plain` 需该域名托管证书，`backend=tls` 直接透传（`paths` 在此侧无意义，忽略）。透传不接受 `tls_verify`/`tls_sni`，出现即 `invalid_config`。
 - TLS 回落（v3.0 行为）：该域名没有 `https` 块但有 `http` 块时，用该域名托管证书（没有则 `default_cert`）终止后按 `Host` 落到 `http` 块；无此域名时 `default_cert` 有则同样终止后按 `Host` 路由，否则断开。回落派发不再做入口端口过滤。
@@ -167,7 +167,7 @@ site 在控制面**展开**成一到两条「线路由条目」：明文块与 T
 
 ### 8.3 帧协议：`ATTACH` 增加可选 `upstream`
 
-L7 路径分流时不同前缀可能指向不同上游，边缘在借连接时把目标地址带上：
+L7 路径分流时不同前缀可能指向不同上游，Server 端在借连接时把目标地址带上：
 
 ```
 0x11 ATTACH  payload: {"tunnel":"nas", "mode":"http", "upstream":"127.0.0.1:8080"}   // upstream 可选

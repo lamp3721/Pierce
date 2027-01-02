@@ -46,7 +46,7 @@ export interface SiteHttp {
   ports?: number[];
   /** 有 paths 才做 L7；paths 只对明文/终止后的明文生效 */
   paths?: SitePath[];
-  /** 边缘向内网的出站协议：plain 明文（默认），tls 重新加密 */
+  /** Server 端向内网的出站协议：plain 明文（默认），tls 重新加密 */
   backend?: SiteBackend;
   /** 仅 backend=tls：是否校验上游证书，默认 true */
   tls_verify?: boolean;
@@ -54,10 +54,10 @@ export interface SiteHttp {
   tls_sni?: string;
 }
 
-/** 站点 TLS 侧：backend=plain 边缘终止，tls = SNI 直通 */
+/** 站点 TLS 侧：backend=plain 由 Server 端终止，tls = SNI 直通 */
 export interface SiteHttps {
   upstream: string;
-  /** 出站协议：plain 边缘终止（需托管证书），tls SNI 透传 */
+  /** 出站协议：plain 由 Server 端终止（需托管证书），tls SNI 透传 */
   backend: SiteBackend;
   /** 只在这些公网入口端口生效；空/缺省 = 全部入口端口 */
   ports?: number[];
@@ -180,9 +180,8 @@ export interface Settings {
   /** 公网入口地址列表：同一端口按首字节同时接 http/https */
   public_listen: string[];
   pool_target: number;
-  pool_low: number;
   pool_max: number;
-  http_idle_per_tunnel: number;
+  reuse_max: number;
   port_range: string;
   heartbeat_sec: number;
   /** 更新包保存目录（默认 ./update）；上传的包存在这里，也是客户端下载源 */

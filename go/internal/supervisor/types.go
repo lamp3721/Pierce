@@ -9,14 +9,13 @@ package supervisor
 // entry accepts both HTTP and HTTPS by first-byte sniff, so there is no typed
 // plaintext/TLS split.
 type ServerConfig struct {
-	TunnelListen      []string `json:"tunnel_listen"`
-	PublicListen      []string `json:"public_listen"`
-	PoolTarget        int      `json:"pool_target"`
-	PoolLow           int      `json:"pool_low"`
-	PoolMax           int      `json:"pool_max"`
-	HTTPIdlePerTunnel int      `json:"http_idle_per_tunnel"`
-	PortRange         string   `json:"port_range"`
-	HeartbeatSec      int      `json:"heartbeat_sec"`
+	TunnelListen []string `json:"tunnel_listen"`
+	PublicListen []string `json:"public_listen"`
+	PoolTarget   int      `json:"pool_target"`
+	PoolMax      int      `json:"pool_max"`
+	ReuseMax     int      `json:"reuse_max"`
+	PortRange    string   `json:"port_range"`
+	HeartbeatSec int      `json:"heartbeat_sec"`
 	// AllowPlainToken tells the data plane whether to keep accepting the v1
 	// HELLO shape (clear-text token). Default true for old clients.
 	AllowPlainToken bool         `json:"allow_plain_token"`

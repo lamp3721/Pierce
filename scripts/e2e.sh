@@ -108,9 +108,8 @@ tunnel_listen   = ["127.0.0.1:15000"]
 admin_user      = "admin"
 admin_password  = "admin123"
 pool_target     = 32
-pool_low        = 8
 pool_max        = 128
-http_idle_per_tunnel = 32
+reuse_max       = 32
 port_range      = "18081-18100"
 web_dir         = "$ROOT/web/dist"
 update_dir          = ""   # 留空：界面传包时自动落到 <data_dir>/update
@@ -779,6 +778,20 @@ if [ "$R" = "200" ]; then
 else
   bad "更新设置恢复失败：$R $(cat "$WORK/updset-restore.out")"
 fi
+# reuse_max 改名兼容：PUT 旧 JSON 字段 http_idle_per_tunnel 被接受，读回为新名 reuse_max；pool_low 被忽略。
+R=$(curl -s -o "$WORK/legacy-reuse.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"http_idle_per_tunnel":48,"pool_low":7}')
+if [ "$R" = "200" ]; then ok "PUT 旧字段 http_idle_per_tunnel=48 被接受（pool_low 忽略）"; else bad "PUT 旧字段失败：$R $(cat "$WORK/legacy-reuse.out")"; fi
+if curl -s "$API/api/settings" -H "$AUTH" | python3 -c '
+import sys,json
+s=json.load(sys.stdin)["settings"]
+sys.exit(0 if s.get("reuse_max")==48 and "http_idle_per_tunnel" not in s and "pool_low" not in s else 1)
+'; then
+  ok "GET /api/settings 回显 reuse_max=48，且不含 http_idle_per_tunnel / pool_low"
+else
+  bad "旧字段兼容未生效: $(curl -s "$API/api/settings" -H "$AUTH" | head -c 300)"
+fi
+curl -s -o /dev/null -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' -d '{"reuse_max":32}'
 
 say "9e. 自定义入口端口 + 明文入口→TLS 出站"
 R=$(curl -s -o "$WORK/entry-custom.out" -w '%{http_code}' -X PUT "$API/api/settings" -H "$AUTH" -H 'Content-Type: application/json' \

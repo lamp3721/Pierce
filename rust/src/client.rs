@@ -922,7 +922,7 @@ pub async fn run_until(
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
         }
-        backoff = (backoff * 2).min(30);
+        backoff = next_control_backoff(backoff);
     }
     pool.abort();
     Ok(())
@@ -984,6 +984,22 @@ async fn open_authed(
     }
 }
 
+/// Next control reconnect delay: 1 → 2 → 4 → 5 s (capped at 5 s).
+fn next_control_backoff(current_sec: u64) -> u64 {
+    (current_sec.saturating_mul(2)).min(crate::tuning::CONTROL_RECONNECT_MAX_SEC)
+}
+
+/// Next work dial backoff: 0 → 500 ms → 1 → 2 → 4 → 5 s (capped at 5 s).
+fn next_work_backoff(current_ms: u64) -> u64 {
+    if current_ms == 0 {
+        500
+    } else {
+        current_ms
+            .saturating_mul(2)
+            .min(crate::tuning::WORK_RECONNECT_MAX_MS)
+    }
+}
+
 async fn control_once(state: Arc<State>, status: SharedStatus) -> Result<()> {
     let (mut reader, mut wr, ok) = open_authed(&state, "control").await?;
     tracing::info!(
@@ -1000,7 +1016,7 @@ async fn control_once(state: Arc<State>, status: SharedStatus) -> Result<()> {
     }
 
     let heartbeat = Duration::from_secs(state.heartbeat_sec.load(Ordering::Relaxed).max(1));
-    let dead_after_ms = (heartbeat.as_secs() * 3).max(45) * 1000;
+    let dead_after_ms = crate::tuning::heartbeat_dead_after_ms(heartbeat.as_secs());
     let mut hb_ticker = tokio::time::interval(heartbeat);
     hb_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stats_ticker = tokio::time::interval(Duration::from_secs(5));
@@ -1052,18 +1068,11 @@ async fn control_once(state: Arc<State>, status: SharedStatus) -> Result<()> {
                         FrameType::NeedWork => {
                             let p: NeedWorkPayload = frame.json_payload()?;
                             tracing::debug!(count = p.count, "NEED_WORK");
-                            // Bound-direct has no frame for `Take`, so the
-                            // server's count is the only refill signal. An
-                            // unbound client sees ATTACH and already refills
-                            // itself; honoring the count there would double it.
-                            if state
-                                .binding
-                                .read()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .is_some()
-                            {
-                                state.need_work.fetch_add(p.count, Ordering::Relaxed);
-                            }
+                            // Both bound-direct and multi-tunnel clients honor
+                            // the server's demand count; the supervisor takes
+                            // max(local target shortfall, asked) and caps by
+                            // pool_max - attached.
+                            state.need_work.fetch_add(p.count, Ordering::Relaxed);
                             state.work_notify.notify_one();
                         }
                         FrameType::Ping => {
@@ -1141,7 +1150,7 @@ async fn pool_worker_supervisor(state: Arc<State>) {
             backoff_ms = if backoff_ms == 0 {
                 500
             } else {
-                (backoff_ms * 2).min(30_000)
+                next_work_backoff(backoff_ms)
             };
             retry_at = now_ms() + backoff_ms;
         }
@@ -1158,11 +1167,17 @@ async fn pool_worker_supervisor(state: Arc<State>) {
         // borrowed. `NEED_WORK{count}` is the server's explicit answer: add
         // that many on top of the local target, capped by `pool_max`.
         let asked = state.need_work.swap(0, Ordering::Relaxed) as usize;
-        let want = (target as usize)
-            .saturating_sub(slots.len())
-            .saturating_add(asked);
-        if want > 0 && now_ms() >= retry_at {
-            let room = (max as usize).saturating_sub(slots.len());
+        let shortfall = (target as usize).saturating_sub(slots.len());
+        // Server NEED_WORK is the extra demand beyond the local target for
+        // multi-tunnel clients (and the full demand for bound-direct, whose
+        // local shortfall is normally zero). Add it to the local shortfall,
+        // then cap by pool_max - attached - existing slots.
+        let want = shortfall.saturating_add(asked);
+        let urgent = asked > 0;
+        if want > 0 && (urgent || now_ms() >= retry_at) {
+            let room = (max as usize)
+                .saturating_sub(attached as usize)
+                .saturating_sub(slots.len());
             for _ in 0..want.min(room) {
                 let slot = WorkerSlot::new();
                 slots.push(slot.clone());
@@ -1942,5 +1957,30 @@ token = \"secret\"
         assert_eq!(got.version, "v99.0.0");
         assert_eq!(got.url, "https://example.test/v99.0.0.tar.gz");
         assert_eq!(got.sha256, "ab".repeat(32));
+    }
+    #[test]
+    fn reconnect_backoff_and_heartbeat_deadline_match_the_fast_profile() {
+        let mut c = 1u64;
+        let mut seq = vec![c];
+        for _ in 0..5 {
+            c = next_control_backoff(c);
+            seq.push(c);
+        }
+        assert_eq!(seq, vec![1, 2, 4, 5, 5, 5], "control backoff caps at 5 s");
+
+        let mut w = 0u64;
+        let mut wseq = vec![w];
+        for _ in 0..7 {
+            w = next_work_backoff(w);
+            wseq.push(w);
+        }
+        assert_eq!(
+            wseq,
+            vec![0, 500, 1000, 2000, 4000, 5000, 5000, 5000],
+            "work dial backoff caps at 5 s"
+        );
+        assert_eq!(crate::tuning::heartbeat_dead_after_ms(15), 30_000);
+        assert_eq!(crate::tuning::heartbeat_dead_after_ms(5), 20_000);
+        assert_eq!(crate::tuning::heartbeat_dead_after_ms(1), 20_000);
     }
 }

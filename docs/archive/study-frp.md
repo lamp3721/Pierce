@@ -166,7 +166,7 @@
 
 ## 5. 与 Pierce v3 的逐条对照
 
-> 「我们」指 `docs/design.md`（v2.2.0/v3）描述的当前实现：`tunnel_listen :5000` / `public_listen :80/:443`、Ready/Idle/Reusable 三态池、`pool_target 32`、`splice`、`proto=udp`、`local=unix:`。
+> 「我们」指 `docs/archive/design.md`（v2.2.0/v3）描述的当前实现：`tunnel_listen :5000` / `public_listen :80/:443`、Ready/Idle/Reusable 三态池、`pool_target 32`、`splice`、`proto=udp`、`local=unix:`。
 
 | # | 主题 | frp 怎么做 | Pierce 怎么做 | 谁更好 | 可借鉴 / 可验收建议 |
 |---|---|---|---|---|---|
@@ -200,14 +200,14 @@
 | 项 | 代码事实 | 不借鉴的理由 |
 |---|---|---|
 | yamux / TCPMux 默认开 | 默认 `true`（`pkg/config/v1/client.go:156`）；所有 workConn 是同一 TCP 上的 stream（`client/connector.go:142-149`） | 一条 TCP 上的所有流共享拥塞窗口与写锁；frp 自己要把初始窗口从 256 KiB 抬到 512 KiB、上限 6 MiB（`pkg/util/net/stream.go:32-33`）来缓解窗口爬升，说明默认多流在长肥管道上是要额外调参的。我们要的是可 `splice` 的 1:1 裸字节（`golib/io/io.go:56` 明确放弃 `ReadFrom`），两者目标冲突 |
-| 客户端级单一 workConn 池 | `workConnCh` 挂在 `Control` 上（`server/control.go:471`），所有代理共用 `ctl.GetWorkConn`（`:975-980`） | 没有 per-tunnel 隔离，一条隧道可耗尽全客户端池；我们的 Reusable 池按隧道计（`docs/design.md` §4.1）正是为了避免这个 |
+| 客户端级单一 workConn 池 | `workConnCh` 挂在 `Control` 上（`server/control.go:471`），所有代理共用 `ctl.GetWorkConn`（`:975-980`） | 没有 per-tunnel 隔离，一条隧道可耗尽全客户端池；我们的 Reusable 池按隧道计（`docs/archive/design.md` §4.1）正是为了避免这个 |
 | `poolCount+1` 重试 + 10 s/次 | `server/proxy/proxy.go:157`、`server/control.go:686` | 最坏 20–60 s 头阻塞，且每次重试都重新排队；我们的 2 s 预算 + 单次重试是可验收的尾延迟上限 |
 | 无并发上限的 accept goroutine | 每条用户连接一个 goroutine（`server/proxy/proxy.go:259`），池空时全部阻塞 | 高并发 + 慢客户端会同时占 FD/goroutine；我们需要在入口做并发/排队上限（否则 `pool_max` 只是间接约束） |
 | 限流 burst = 1 秒字节数 | `burst := min(bytes, maxInt)`（`pkg/util/limit/limiter.go:31`）；每块 `WaitN`（`conn.go:45-75`） | 100 MiB/s 的配置允许 100 MiB 瞬时突发，起不到「硬上限」作用；若做，burst 必须远小于 1 s |
 | 用字符串回错误 | `StartWorkConn.Error`（`server/service.go:674-676`） | 字符串即契约，改文案就破坏调用方；我们已统一 `PierceError`/错误码 |
 | 每连接加密 + 压缩包装 | `pkg/util/net/stream.go:44-59`、`:86-89`，两端各包一层 | 每字节多 1–2 次用户态拷贝，直接抵消 `splice`；我们的机密性放在 TLS/`pierce/1`，数据面保持裸字节 |
-| 端口管理 probe-then-bind | `server/ports/ports.go:201-240`：先 `Listen` 探测再关，真正监听在 `server/proxy/tcp.go:76-90` | 两段式存在 TOCTOU；我们一次 `bind` 原子占用，冲突进 `port_errors`（`docs/design.md` §3.7） |
-| 无健康检查的空闲池 | 只有写 `StartWorkConn` 失败才发现死连接（`server/proxy/proxy.go:192-199`） | 我们已有借出前 `probe_now`/重借一次（`docs/design.md` §4.4 的 C7），应保留而不是退回 frp 的「用时才发现」 |
+| 端口管理 probe-then-bind | `server/ports/ports.go:201-240`：先 `Listen` 探测再关，真正监听在 `server/proxy/tcp.go:76-90` | 两段式存在 TOCTOU；我们一次 `bind` 原子占用，冲突进 `port_errors`（`docs/archive/design.md` §3.7） |
+| 无健康检查的空闲池 | 只有写 `StartWorkConn` 失败才发现死连接（`server/proxy/proxy.go:192-199`） | 我们已有借出前 `probe_now`/重借一次（`docs/archive/design.md` §4.4 的 C7），应保留而不是退回 frp 的「用时才发现」 |
 
 ---
 

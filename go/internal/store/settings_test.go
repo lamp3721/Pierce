@@ -9,13 +9,12 @@ import (
 
 func testDefaults() RuntimeSettings {
 	return RuntimeSettings{
-		TunnelListen:      append([]string(nil), config.DefaultTunnelListen...),
-		PublicListen:      append([]string(nil), config.DefaultPublicListen...),
-		PoolTarget:        32,
-		PoolLow:           8,
-		PoolMax:           128,
-		HTTPIdlePerTunnel: 32,
-		HeartbeatSec:      15,
+		TunnelListen: append([]string(nil), config.DefaultTunnelListen...),
+		PublicListen: append([]string(nil), config.DefaultPublicListen...),
+		PoolTarget:   32,
+		PoolMax:      128,
+		ReuseMax:     32,
+		HeartbeatSec: 15,
 	}
 }
 
@@ -147,5 +146,53 @@ func TestEffectiveSettingsMigratesTypedPublicKeys(t *testing.T) {
 	}
 	if !reflect.DeepEqual(rs2, rs) {
 		t.Fatalf("second read differs: %+v vs %+v", rs2, rs)
+	}
+}
+
+func TestEffectiveSettingsMigratesLegacyReuseMaxKey(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Old stored key alone: mapped to reuse_max and rewritten under the new name.
+	if err := st.SaveSettings(map[string]string{
+		legacySettingReuseMax: "12",
+		"pool_low":            "3", // removed key: ignored, no error
+	}); err != nil {
+		t.Fatalf("seed legacy settings: %v", err)
+	}
+	rs, err := st.EffectiveSettings(testDefaults())
+	if err != nil {
+		t.Fatalf("effective settings: %v", err)
+	}
+	if rs.ReuseMax != 12 {
+		t.Fatalf("ReuseMax = %d, want 12 from legacy stored key", rs.ReuseMax)
+	}
+	vals, err := st.AllSettings()
+	if err != nil {
+		t.Fatalf("all settings: %v", err)
+	}
+	if _, ok := vals[legacySettingReuseMax]; ok {
+		t.Fatalf("legacy reuse_max key must be deleted: %v", vals)
+	}
+	if vals[SettingReuseMax] != "12" {
+		t.Fatalf("stored reuse_max = %q, want 12", vals[SettingReuseMax])
+	}
+
+	// New key wins when both are stored.
+	if err := st.SaveSettings(map[string]string{
+		legacySettingReuseMax: "12",
+		SettingReuseMax:       "40",
+	}); err != nil {
+		t.Fatalf("seed both settings: %v", err)
+	}
+	rs, err = st.EffectiveSettings(testDefaults())
+	if err != nil {
+		t.Fatalf("effective settings (both): %v", err)
+	}
+	if rs.ReuseMax != 40 {
+		t.Fatalf("ReuseMax = %d, want 40 (reuse_max wins)", rs.ReuseMax)
 	}
 }

@@ -67,7 +67,7 @@
   - `KeepAliveInterval = TCPMuxKeepaliveInterval`，`KeepAliveTimeout` 压到 interval（:36-38）；
   - `ConnectionWriteTimeout` 默认 10s（yamux `mux.go:70`）。
 - 开销：帧头 12 字节（version1 + type1 + flags2 + stream4 + length4，yamux `const.go:145-150`）；所有流的 DATA 与 WINDOW_UPDATE 共用同一个 session 写锁；**只有每流窗口，没有 session 级窗口**——慢流不会饿死别的流，但共享 TCP 的队头阻塞与拥塞丢包是全流共担的。
-- 关键结论：`TCPMux` 默认 true（`pkg/config/v1/client.go:155`），所以一个客户端所有并发流共用**一条 TCP 连接**，这是 frp 延迟抖动最大的来源。Pierce 只有 pool（一条 work 连接只跑一条请求连接、不分帧、无跨连接队头阻塞）；v1.1 删除了 mux，理由见 design.md §7。
+- 关键结论：`TCPMux` 默认 true（`pkg/config/v1/client.go:155`），所以一个客户端所有并发流共用**一条 TCP 连接**，这是 frp 延迟抖动最大的来源。Pierce 只有 pool（一条 work 连接只跑一条请求连接、不分帧、无跨连接队头阻塞）；v1.1 删除了 mux，理由见 docs/archive/design.md §7。
 
 ### 2.2 传输差异
 
@@ -130,7 +130,7 @@ HTTP CONNECT 复用：`TCPMuxHTTPConnectMuxer.Listen`（`server/proxy/tcpmux.go:
 1. **HTTP 转发是否复用后端连接：是**。全局单个 `http.Transport`（`pkg/util/vhost/http.go:58-84`），池键 = route 前缀 + endpoint（:88-128），`IdleConnTimeout 60s`（:60）、`MaxIdleConnsPerHost 64`（:62）、`MaxIdleConns 512`（:61）。同一条流会继续发下一个请求，local 侧 keep-alive 被保留。→ Pierce 保留复用，但做成**显式的按隧道附着复用池**（`http_idle_per_tunnel` 32、空闲 60s 回收，契约 §1.2.C），而不是只靠 transport 的空闲池。
 2. **新建一条后端连接的代价高**：control 往返 + 客户端建连 + 两条消息 + 客户端现拨内网；默认 `poolCount=1`，高并发下频繁走这条慢路径。→ Pierce：pool 模式预建 `pool_target` 32 条空闲 work 连接，低水位 8 触发 `NEED_WORK` **主动**补池；附着过的连接回池后下一个请求连 `ATTACH` 都不用。
 3. **yamux 初始窗口 512 KiB / 最大 6 MiB**（`stream.go:32-33`）：窗口涨起来之前吞吐被 BDP 卡住（50 ms RTT 下 512 KiB ≈ 10 MB/s）。→ Pierce 不做 mux（v1.1 删除），没有应用层窗口；大响应靠多条 TCP + 内核流控。
-4. **队头阻塞**：TCPMux 默认开 → 所有流共用一条 TCP + 一个 session 写锁，大响应抬高高优先级小请求的延迟。→ Pierce 一条 work 连接只跑一条请求连接，无跨连接队头阻塞；v1.1 直接把 mux 删掉（design.md §7），要多流就换 QUIC。
+4. **队头阻塞**：TCPMux 默认开 → 所有流共用一条 TCP + 一个 session 写锁，大响应抬高高优先级小请求的延迟。→ Pierce 一条 work 连接只跑一条请求连接，无跨连接队头阻塞；v1.1 直接把 mux 删掉（docs/archive/design.md §7），要多流就换 QUIC。
 5. **h2 支持**：明文 vhost 开了 h2c（`server/service.go:336`），但浏览器不对明文用 h2c；HTTPS 是透传，h2 端到端，网关看不到请求边界 → **无法把一条 h2 连接里的并发请求拆开**。→ Pierce 四档：`port` 独占端口（不嗅探）/ `tcp` 透传 / `https`（默认）终止后字节直通（同样不解析，但 h2 也就用不上）/ `http` 才终止 h2 并按请求借 work 连接。默认不解析 HTTP，解析是按需升档。
 6. **每请求额外开销**：路由查找（每次 map + 有序切片扫描，`router.go:117-160`）、往 ctx 塞 RouteInfo/RouteConfig（`http.go:311-314`）、`X-Forwarded-*` 生成、ReverseProxy 头复制。小请求（HTML/API）时这些就是主要成本。
 7. **缓冲偏小**：golib `io.Join` 用 16 KiB 缓冲（golib `io/io.go:34`），ReverseProxy 32 KiB（`http.go:138`）。→ Pierce 64 KiB 复用。
@@ -155,7 +155,7 @@ HTTP CONNECT 复用：`TCPMuxHTTPConnectMuxer.Listen`（`server/proxy/tcpmux.go:
 | HTTPS 处理 | 只做 SNI 透传，不终止 TLS（`pkg/util/vhost/https.go:38-50`） | 四档：`port` 独占端口 / `tcp` 透传 / `https`（默认）终止后字节直通 / `http` L7 转发；证书可托管（`certs[]`）也可留在内网（`tcp`） |
 | 证书 | 网关不持证书，全靠内网服务 | `certs[]` + `default_cert`，`apply` 热生效（契约 §3）；`mode=tcp` 时仍不持证书 |
 | HTTP 转发池 | 全局 `http.Transport`，键 = route+endpoint，64/host，60s 空闲 | 按隧道附着复用池：`http_idle_per_tunnel` 32、空闲 60s 回收，借/还显式记账（契约 §1.2.C） |
-| h2 到浏览器 | 明文 h2c 开了但无用；HTTPS 透传看不到请求 | 仅 `mode=http` 在边缘终止 h2，逐请求借 work 连接；默认 `https` 不解析（浏览器 6 条并行 h1） |
+| h2 到浏览器 | 明文 h2c 开了但无用；HTTPS 透传看不到请求 | 仅 `mode=http` 在Server 端终止 h2，逐请求借 work 连接；默认 `https` 不解析（浏览器 6 条并行 h1） |
 | 加密 | 可选 AEAD + 可选 TLS，默认全关；密钥 = token | 隧道侧不强制 TLS（契约 §1）；要机密性用 `pierce/1` 入口或 `mode=tcp`；网关侧强制 HTTPS + rustls 会话复用 |
 | 认证 | `md5(token+ts)` 常量时间比较，无新鲜度校验 | `HELLO.token` 比对（契约 §1.1），常量时间比较 |
 | 心跳 | 开 TCPMux 后靠 yamux keepalive 30s | control `PING` 15s、45s（3×）判死；未附着 work 连接 55s PING、90s 关闭（契约 §1.2.A/§1.2.B） |
@@ -167,15 +167,15 @@ HTTP CONNECT 复用：`TCPMuxHTTPConnectMuxer.Listen`（`server/proxy/tcpmux.go:
 
 ## 7. 抄袭审计：哪些抄、哪些不抄
 
-> 原 `docs/frp-copy-review.md` 已合并到本节；本文是 frp 机制与取舍的唯一文档（`docs/design.md` §10 只链接到这里）。
+> 原 frp-copy-review（已并入本节，独立文件已删除）；本文是 frp 机制与取舍的唯一文档（`docs/archive/design.md` §10 只链接到这里）。
 > 范围：`reference/frp`（只读）对照当前 `/workspace/pierce`（含 §12 已落地的 C5/C6/C7：`relay.rs:54` `probe_now`、`server/mod.rs:642/706/739` `acquire`/`acquire_live`/`maybe_replenish`、`pool.rs:520` `reconcile_refill`、`stats.rs:23-28` 的 reuse/splice 计数）。
-> 判定三选一：**抄**（值得直接做）/ **值得但不必须** / **不抄**。四条原则：① 边缘只做嗅探-路由-搬字节，默认不解析 HTTP；② 只有 pool（1:1 裸转发），不做 mux；③ 单端口 + 四档 `port/tcp/https/http`；④ 配置只从控制面 `apply` 下发。
+> 判定三选一：**抄**（值得直接做）/ **值得但不必须** / **不抄**。四条原则：① Server 端只做嗅探-路由-搬字节，默认不解析 HTTP；② 只有 pool（1:1 裸转发），不做 mux；③ 单端口 + 四档 `port/tcp/https/http`；④ 配置只从控制面 `apply` 下发。
 
 ### 7.1 主表
 
 | 候选设计 | frp 实现位置（文件:行） | Pierce 现状（代码位置/有无） | 可验证收益 | 与四条原则是否冲突 | 结论 |
 |---|---|---|---|---|---|
-| 1. 健康检查（tcp/http 探活，失败摘除/重启） | `client/health/health.go:70-110`（默认 interval 10s / timeout 3s / maxFailed 1）、`:131-186`（失败计数+阈值回调）、`:190-235`（tcp dial / http GET，`Proxy=nil` `:35-39`）；配置 `pkg/config/v1/proxy.go:72-100`；接线 `client/proxy/proxy_wrapper.go:123-129`、`:194-239`（Phase 状态机 + `CloseProxy`/`StartProxy` 重注册） | **无**。只有借出时对单条 work 连接做存活探测：`rust/src/relay.rs:54-96` `probe_now`、`rust/src/server/mod.rs:706-737` `acquire_live`（§12 C7）；隧道 online 仅等于客户端在线：`rust/src/server/mod.rs:124-128` `tunnel_online`；客户端上报只有 rx/tx/dial_errors：`rust/src/client.rs:481-495` | 服务宕机后 ≤ `interval×max_failed`（默认 10s）路由摘除，不再把请求送进死隧道（当前要等每请求失败/502 或客户端离线）；探活成本 = 每隧道每 interval 1 条 TCP/HTTP（<0.1 连接/s）；`mode=http` 可在 `StatsSnapshot.tunnels[].healthy/health_error` 直接验证 | 无（参数从 `apply` 下发、探活在客户端、不解析边缘字节） | **抄**（只抄「客户端探活 + 经现有 `STATS` 上报 + 服务端路由摘除」；不抄 frp 的 proxy 生命周期状态机与 `CloseProxy/StartProxy` 往返） |
+| 1. 健康检查（tcp/http 探活，失败摘除/重启） | `client/health/health.go:70-110`（默认 interval 10s / timeout 3s / maxFailed 1）、`:131-186`（失败计数+阈值回调）、`:190-235`（tcp dial / http GET，`Proxy=nil` `:35-39`）；配置 `pkg/config/v1/proxy.go:72-100`；接线 `client/proxy/proxy_wrapper.go:123-129`、`:194-239`（Phase 状态机 + `CloseProxy`/`StartProxy` 重注册） | **无**。只有借出时对单条 work 连接做存活探测：`rust/src/relay.rs:54-96` `probe_now`、`rust/src/server/mod.rs:706-737` `acquire_live`（§12 C7）；隧道 online 仅等于客户端在线：`rust/src/server/mod.rs:124-128` `tunnel_online`；客户端上报只有 rx/tx/dial_errors：`rust/src/client.rs:481-495` | 服务宕机后 ≤ `interval×max_failed`（默认 10s）路由摘除，不再把请求送进死隧道（当前要等每请求失败/502 或客户端离线）；探活成本 = 每隧道每 interval 1 条 TCP/HTTP（<0.1 连接/s）；`mode=http` 可在 `StatsSnapshot.tunnels[].healthy/health_error` 直接验证 | 无（参数从 `apply` 下发、探活在客户端、不解析Server 端字节） | **抄**（只抄「客户端探活 + 经现有 `STATS` 上报 + 服务端路由摘除」；不抄 frp 的 proxy 生命周期状态机与 `CloseProxy/StartProxy` 往返） |
 | 2. PROXY protocol（v1/v2 发给内网） | `pkg/util/net/proxyprotocol.go:25-44`（`pires/go-proxyproto` 生成头）；服务端把 `userConn` 源/目的塞进 `StartWorkConn`：`server/proxy/proxy.go:184`；客户端在拨通本地后、转发前写头：`client/proxy/proxy.go:248-250,278-283`；配置 `pkg/config/v1/proxy.go:43-46` | **无**。`mode=http` 用 `X-Forwarded-For/Proto/Host/Via`：`rust/src/server/gateway/forward.rs:242-255`；`mode=https/tcp/port` 裸转发，内网只看到 client 的本地地址：`gateway/mod.rs:202-234`、`ports.rs:92-117`；服务端已拿到的对端地址在 `gateway/mod.rs:52/67/146`，`ports.rs:74` 的 `_peer` 被丢弃 | 每连接 1 次 `write`（v1 约 28–100 B）即可让 `port/tcp/https` 内网看到真实源 IP（审计/ACL/日志）；不配置时 0 字节、0 系统调用 | 无（只写前缀字节，不解析；opt-in 配置来自 `apply`） | **值得但不必须**（只在 `port/tcp/https` 且内网服务明确支持 PROXY protocol 时启用；`http` 已有 XFF；可服务端直接写 work 连接前缀，不动帧协议/客户端，零帧直连不受影响） |
 | 3a. 自动子域名（subdomain） | `pkg/config/v1/proxy.go:110` `SubDomain`；`server/proxy/proxy.go:226-239` `buildDomains` 拼 `sub.<SubDomainHost>`；`pkg/config/v1/server.go:61-65` `SubDomainHost` | 显式 `domains: Vec<String>`：`rust/src/config.rs:73-74`；通配 `*.example.com` 匹配与证书：`routing.rs:49-58`、`tls.rs:163-193`；控制台可提示生成域名 | 只省一次域名手填（控制台可代劳） | 无 | **不抄**：隐式全局 `SubDomainHost` 命名约定（服务端全局配置 × 客户端本地字段拼域名）带来隐式耦合，且与证书/所有权不绑定；显式 `domains` 更可审计 |
 | 3b. 分组负载均衡（group / group_key） | 注册与错误：`server/group/group.go:22-30`；listener 类共享 `acceptCh` 扇出：`server/group/base.go:22-71`；HTTP 类原子游标轮询：`server/group/http.go:73-116,137-158,160-179`；配置 `pkg/config/v1/proxy.go:50-56` | **无**。同域名多条隧道只按 `path_prefix` 长度排序后取第一条匹配（`routing.rs:83-137`，同前缀按配置顺序，第二条被静默遮蔽）；无轮询、无健康回退 | 同域多客户端从「第二条不可用」变成可用；轮询为每请求 1 次原子自增（≈几 ns），不新增连接/系统调用 | 无 | **值得但不必须**（仅当要多客户端同域名 HA/扩容；实现不要抄 frp：group registry + 4 套 controller + `group_key` 鉴权 + stale-ref 重试 + listener 扇出是约千行状态；我们只需 `RouteTable` 对同 `(host,prefix)` 候选加 `AtomicUsize` 轮询 + 跳过 unhealthy（依赖第 1 项），不加 `group/group_key` 字段） |
@@ -183,9 +183,9 @@ HTTP CONNECT 复用：`TCPMuxHTTPConnectMuxer.Listen`（`server/proxy/tcpmux.go:
 | 4b. `host_header_rewrite`（改写发往内网的 Host） | `pkg/util/vhost/http.go:96-98`（`req.Host = rc.RewriteHost`）、`pkg/util/vhost/vhost.go:281-289`（非 http 路径用 conn 包装重写）；配置 `pkg/config/v1/proxy.go:323` | **无**：`rust/src/server/gateway/forward.rs:211-263` 固定保留原始 Host（`if !headers.contains_key(HOST)` 才补），只加 `X-Forwarded-*` | 后端按 Host 做 vhost 校验时无需改后端；每请求 1 次 `HeaderValue` 写入（O(1)）；未配置时零变化 | 无（仅 `mode=http`） | **抄**（只抄单个 `upstream_host` 字段；见 §2.2） |
 | 4c. 自定义请求/响应头改写 | `pkg/util/vhost/http.go:122-124`（请求头 set）、`:129-136`（响应头 set）；配置 `RouteConfig.Headers/ResponseHeaders` | **无**（只有固定转发头，`forward.rs:242-255`；响应侧只删 hop-by-hop `forward.rs:195-210`） | 省去为静态头改后端；每请求 O(配置头数) 次 HeaderMap 操作 | 无（仅 `mode=http`） | **值得但不必须**（加 `request_headers`/`response_headers` map 即可；必须放在 hop-by-hop 过滤之后并校验头名/值，避免注入 `Connection`/`Host`） |
 | 4d. `locations` 列表（一个代理多条路径） | `pkg/config/v1/proxy.go:320`；`server/proxy/http.go:62-65,76-103` 按 `locations` 注册多条路由 | 每条隧道单个 `path_prefix`（`config.rs:76`）；多路径 = 多条隧道（显式） | 只省重复写隧道；对路由/性能无影响 | 无 | **不抄**：配置糖——同一 local 多前缀写成多条隧道更显式，`locations []string` 是 frp「一个 proxy 只能一个 local」模型下的补丁，增加一维路由键与校验分支 |
-| 5a. HTTP Basic 认证（边缘） | `pkg/util/vhost/http.go:212-231`（校验 `Authorization`/`Proxy-Authorization`）、`:330-339`（401/407）；配置 `pkg/config/v1/proxy.go:321-322` | **无** | 只对 `mode=http` 生效 | **冲突①**（边缘多一层解析/鉴权；认证边界分裂：同域名 `https/tcp` 无法用） | **不抄**：在边缘复制一套明文账号密码 + 401/407 分支，只覆盖 L7 一档；鉴权应留给内网服务或前置网关，边缘保持只搬字节 |
-| 5b. 自定义 404 页 | `pkg/util/vhost/resource.go:86-144`（`NotFoundPage` 加载文件/内嵌资源）、`pkg/util/vhost/http.go:317-320` | 固定纯文本 404：`rust/src/server/gateway/sniff.rs:246-259` | 只改 404 文案 | 无硬冲突，但与「边缘只搬字节」的极简目标相悖 | **不抄**：把静态资源文件生命周期塞进数据面（读文件/校验/热更新），收益只是换一段文案；不优雅 |
-| 5c. HTTP CONNECT 隧道 | `pkg/util/vhost/http.go:233-278`（hijack 后把 CONNECT 转发给后端并 join） | **无**（`gateway/mod.rs:146-167` 明文只按 Host 路由，`forward.rs:403-460` 仅转发普通请求） | 可让浏览器把网关当 HTTP 代理用 | **冲突①③**（引入代理语义/第三套转发形态，与域名 vhost 模型冲突） | **不抄**：`CONNECT` 需要 hijack + 任意目标代理 + 另一套鉴权分支，而裸 TCP 已有 `mode=port/tcp`；边缘不该变成通用 HTTP 代理 |
+| 5a. HTTP Basic 认证（Server 端） | `pkg/util/vhost/http.go:212-231`（校验 `Authorization`/`Proxy-Authorization`）、`:330-339`（401/407）；配置 `pkg/config/v1/proxy.go:321-322` | **无** | 只对 `mode=http` 生效 | **冲突①**（Server 端多一层解析/鉴权；认证边界分裂：同域名 `https/tcp` 无法用） | **不抄**：在Server 端复制一套明文账号密码 + 401/407 分支，只覆盖 L7 一档；鉴权应留给内网服务或前置网关，Server 端保持只搬字节 |
+| 5b. 自定义 404 页 | `pkg/util/vhost/resource.go:86-144`（`NotFoundPage` 加载文件/内嵌资源）、`pkg/util/vhost/http.go:317-320` | 固定纯文本 404：`rust/src/server/gateway/sniff.rs:246-259` | 只改 404 文案 | 无硬冲突，但与「Server 端只搬字节」的极简目标相悖 | **不抄**：把静态资源文件生命周期塞进数据面（读文件/校验/热更新），收益只是换一段文案；不优雅 |
+| 5c. HTTP CONNECT 隧道 | `pkg/util/vhost/http.go:233-278`（hijack 后把 CONNECT 转发给后端并 join） | **无**（`gateway/mod.rs:146-167` 明文只按 Host 路由，`forward.rs:403-460` 仅转发普通请求） | 可让浏览器把网关当 HTTP 代理用 | **冲突①③**（引入代理语义/第三套转发形态，与域名 vhost 模型冲突） | **不抄**：`CONNECT` 需要 hijack + 任意目标代理 + 另一套鉴权分支，而裸 TCP 已有 `mode=port/tcp`；Server 端不该变成通用 HTTP 代理 |
 | 6. 客户端插件体系（10 个 plugin） | 接口/注册表 `pkg/plugin/client/plugin.go:39-75`；10 个实现：`http2http.go:26`、`http2https.go:26`、`https2http.go:26`、`https2https.go:26`、`http_proxy.go:38`、`socks5.go:30`、`static_file.go:31`、`tls2raw.go:33`、`unix_domain_socket.go:30`、`virtual_net.go:28`；热重载插件接口 `client/proxy/proxy_wrapper.go:273-320`；另有服务端 plugin 体系 | 客户端只有「TCP 拨 local」一种：`rust/src/client.rs:993-1003` `dial_local`；`local: String`（`config.rs:77`） | 不抄：省掉 10 套配置/校验/生命周期 | 无硬冲突，但典型过度设计 | **不抄**：插件注册表 + 每插件配置/校验/生命周期 + `reloadablePlugin` 状态，是为「客户端也要当小服务器」堆出来的框架；我们只需要「本地目标」一种职责。若需 unix socket，直接让 `local` 支持 `unix:/path`（`dial_local` 一处分支），不引入插件接口 |
 | 7a. Dashboard/Admin API 的批量操作 | `server/api_router.go:49`（`DELETE /api/proxies`）；`server/http/controller.go:224` `DeleteProxies` | 单条 CRUD：`go/internal/api/api.go:45-68`（tunnels/clients/certs 各 DELETE `{id}`）；无批量 | 控制台多选删除少 N-1 次请求；后端仍 N 次删除 | 无 | **值得但不必须**（加 `POST /api/tunnels/batch-delete {ids}` 或 `DELETE /api/tunnels?ids=`，10 行 Go；当前隧道量少，非瓶颈） |
 | 7b. 客户端 `/api/reload`、`/api/config` PUT、`/api/store/*` 文件配置 CRUD | `client/api_router.go:36-54`；`client/http/controller.go:71-88,114-140`；`client/service.go:627-664`；文件 store | **无**；配置唯一入口是控制台 REST → SQLite → `apply`（契约 §4） | 不抄 | **冲突④**（客户端本地文件/本地 API 成为第二真相源） | **不抄**：两套配置面 + 文件存储 CRUD + reload 语义，正是我们收敛掉的复杂度；我们「控制台保存即 apply」更少状态 |
@@ -207,7 +207,7 @@ HTTP CONNECT 复用：`TCPMuxHTTPConnectMuxer.Listen`（`server/proxy/tcpmux.go:
 | 13d. TLS 首字节 `0x17` 伪装 | `pkg/util/net/tls.go:24`（`FRPTLSHeadByte=0x17`）、`:29-70` 首字节分流；客户端开关 `pkg/config/v1/client.go:176-187`（v0.50 起默认关闭 `DisableCustomTLSFirstByte=true`） | 网关按 `0x16` 嗅探并解析 SNI/ALPN（`gateway/mod.rs:52-65`、`gateway/sniff.rs:160-206`） | 不抄：仅绕过只认 `0x16` 的中间盒；frp 自己也默认关了 | **冲突③**（非标准首字节会破坏 `0x16` 嗅探与标准 TLS 中间盒/工具） | **不抄**：非标准 TLS 伪装是历史包袱（frp 默认已关），与单端口按标准 `0x16`+ALPN 分流的模型直接冲突 |
 | 14a. mux（一条连接多路复用） | yamux session：`client/connector.go:122-152`；服务端每流起 goroutine：`server/service.go:901-922`；帧/流控见 `pkg/util/net/stream.go:30-41` | **已删除**：帧 `0x10–0x13` 保留不用（`docs/contracts.md §1.3`），`rust/src/proto.rs:19` 注明 codec 仍拒绝；池只有 1:1（`pool.rs`、`relay.rs`） | 不抄：删 mux 后省掉流控/公平调度/分帧拷贝，1:1 可 `splice` | **冲突②**（原则明确不做 mux） | **不抄**（确认结论）。重新考虑条件（三者同时成立才评估）：① 常驻连接数触顶（如每客户端 32 条 × 客户端数 > fd/NAT 预算）；② 已采用 QUIC 或必须 0-RTT 建流；③ 能实现按流公平调度与单流故障隔离——否则只是把队头阻塞和饿死请回来 |
 | 14b. tcpmux（HTTP CONNECT 多路复用入口） | `server/proxy/tcpmux.go:55-62`（`TCPMuxHTTPConnectMuxer`）；配置 `pkg/config/v1/proxy.go:403-410` | 无；同端口隧道入口用 ALPN `pierce/1`（`gateway/mod.rs:75-87`） | 不抄：与 ALPN 入口重复，且需上游 HTTP 代理支持 CONNECT | **冲突②③**（第二种多路复用协议/第二入口） | **不抄**：HTTP CONNECT 复用需要中间代理配合，又造一套多路复用入口与鉴权路径；我们的 ALPN `pierce/1` 在标准 TLS 内完成同一件事且更干净 |
-| 14c. xtcp（P2P 打洞） | `client/visitor/xtcp.go:292-340`（`nathole.Prepare` + `NatHoleVisitor` 消息）；服务端 handler `server/control.go:861-863,936-950`；`client/proxy/xtcp.go:213` | 无（v1 非目标，见 spec §1） | 直连省中转带宽/延迟（大文件/视频场景） | 无直接冲突，但属边缘之外的旁路模型 | **不抄（v1）**：STUN/NAT 类型/中继回退/保活状态多、成功率不稳，与「单端口网关」核心无关；spec §11 已列为 v2 选项（`ConnFactory` 抽象可承载） |
+| 14c. xtcp（P2P 打洞） | `client/visitor/xtcp.go:292-340`（`nathole.Prepare` + `NatHoleVisitor` 消息）；服务端 handler `server/control.go:861-863,936-950`；`client/proxy/xtcp.go:213` | 无（v1 非目标，见 spec §1） | 直连省中转带宽/延迟（大文件/视频场景） | 无直接冲突，但属Server 端之外的旁路模型 | **不抄（v1）**：STUN/NAT 类型/中继回退/保活状态多、成功率不稳，与「单端口网关」核心无关；spec §11 已列为 v2 选项（`ConnFactory` 抽象可承载） |
 
 **分组统计**：**抄 3 项**（1 健康检查、4b `upstream_host`、12a TLS 正确做法——其中 12a 已落地，实际新增 2 项）；**值得但不必须 10 项**（2、3b、4c、7a、7c、10a、10b、11、12c、12d）；**不抄 20 项**（3a、4a、4d、5a、5b、5c、6、7b、8a、8b、8c、9、12b、13a、13b、13c、13d、14a、14b、14c）。
 
@@ -275,9 +275,9 @@ HTTP CONNECT 复用：`TCPMuxHTTPConnectMuxer.Listen`（`server/proxy/tcpmux.go:
 - **3a 自动子域名**：全局 `SubDomainHost` × 本地 `subdomain` 拼域名的隐式耦合。
 - **4a frp router**：`HasPrefix` 按字符串匹配 + 通配/`*` 兜底/按用户路由叠在一张表靠顺序回退；我们已有更严实现，trie 是不必要的状态。
 - **4d `locations`**：一个代理多条路径的配置糖，多条隧道更显式。
-- **5a Basic 认证**：边缘复制账号密码，认证边界分裂且只覆盖 `http` 一档。
+- **5a Basic 认证**：Server 端复制账号密码，认证边界分裂且只覆盖 `http` 一档。
 - **5b 自定义 404**：把静态资源生命周期塞进数据面，只为换文案。
-- **5c HTTP CONNECT**：hijack + 任意目标代理 + 鉴权分支，边缘变成通用 HTTP 代理。
+- **5c HTTP CONNECT**：hijack + 任意目标代理 + 鉴权分支，Server 端变成通用 HTTP 代理。
 - **6 插件体系**：10 个插件 + 注册表 + 每插件配置/生命周期/热重载，典型过度设计；unix socket 只需 `local` 支持 `unix:` 一处分支。
 - **7b 客户端 reload/文件 store API**：客户端本地文件成为第二真相源，冲突原则④。
 - **8a diff 重启 reload**：`DeepEqual` 变化即 stop→recreate，杀掉在途连接且非事务；我们的原子快照更优。

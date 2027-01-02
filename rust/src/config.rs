@@ -119,7 +119,7 @@ pub struct TunnelCfg {
     /// Site only: which public side this line serves.
     #[serde(default)]
     pub side: Option<Side>,
-    /// Site `side=https`: `plain` = terminate at the edge, `tls` = passthrough.
+    /// Site `side=https`: `plain` = terminate at the Server side, `tls` = passthrough.
     #[serde(default)]
     pub backend: Option<Backend>,
     /// Local target: `host:port` or `unix:/path` (relative paths resolve
@@ -129,10 +129,6 @@ pub struct TunnelCfg {
     /// Site `side=http`: longest-prefix L7 split; empty = raw passthrough.
     #[serde(default)]
     pub paths: Vec<PathCfg>,
-    /// Public entry ports this line serves; empty = every entry port of the
-    /// side (spec v3 §8.1). Filtered by the accepted connection's local port.
-    #[serde(default)]
-    pub ports: Vec<u16>,
     /// `side=http backend=tls`: verify the intranet certificate (default true;
     /// `false` accepts any certificate, for lab/self-signed upstreams).
     #[serde(default)]
@@ -179,11 +175,11 @@ pub enum Side {
     Https,
 }
 
-/// How the edge reaches the internal service on the TLS side.
+/// How the Server side reaches the internal service on the TLS side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
-    /// Terminate TLS at the edge with the managed certificate, then plaintext.
+    /// Terminate TLS at the Server side with the managed certificate, then plaintext.
     Plain,
     /// Pass the TLS stream through untouched (certificate lives inside).
     Tls,
@@ -381,15 +377,11 @@ pub fn default_pool_target() -> u32 {
     32
 }
 
-pub fn default_pool_low() -> u32 {
-    8
-}
-
 pub fn default_pool_max() -> u32 {
     128
 }
 
-pub fn default_http_idle_per_tunnel() -> u32 {
+pub fn default_reuse_max() -> u32 {
     32
 }
 
@@ -407,15 +399,12 @@ pub struct ServerConfig {
     /// Idle work connections a client pre-builds and keeps warm.
     #[serde(default = "default_pool_target")]
     pub pool_target: u32,
-    /// Ask for more work connections when the idle pool drops below this.
-    #[serde(default = "default_pool_low")]
-    pub pool_low: u32,
     /// Upper bound for the client's idle pool.
     #[serde(default = "default_pool_max")]
     pub pool_max: u32,
     /// Attached, keep-alive work connections a http tunnel may keep for reuse.
-    #[serde(default = "default_http_idle_per_tunnel")]
-    pub http_idle_per_tunnel: u32,
+    #[serde(default = "default_reuse_max")]
+    pub reuse_max: u32,
     #[serde(default = "default_heartbeat_sec")]
     pub heartbeat_sec: u64,
     /// Accept v1 `HELLO.token` (plaintext) in addition to v2 HMAC. Default
@@ -441,9 +430,8 @@ impl Default for ServerConfig {
             tunnel_listen: default_tunnel_listen(),
             public_listen: default_public_listen(),
             pool_target: default_pool_target(),
-            pool_low: default_pool_low(),
             pool_max: default_pool_max(),
-            http_idle_per_tunnel: default_http_idle_per_tunnel(),
+            reuse_max: default_reuse_max(),
             heartbeat_sec: default_heartbeat_sec(),
             allow_plain_token: true,
             default_cert: None,
@@ -470,12 +458,13 @@ struct ServerConfigRaw {
     public_listen: Option<Vec<String>>,
     #[serde(default = "default_pool_target")]
     pool_target: u32,
-    #[serde(default = "default_pool_low")]
-    pool_low: u32,
     #[serde(default = "default_pool_max")]
     pool_max: u32,
-    #[serde(default = "default_http_idle_per_tunnel")]
-    http_idle_per_tunnel: u32,
+    #[serde(default)]
+    reuse_max: Option<u32>,
+    /// Legacy name accepted for one release; `reuse_max` wins when both exist.
+    #[serde(default)]
+    http_idle_per_tunnel: Option<u32>,
     #[serde(default = "default_heartbeat_sec")]
     heartbeat_sec: u64,
     #[serde(default = "default_true")]
@@ -522,6 +511,31 @@ fn resolve_public_listen(
     out
 }
 
+/// `reuse_max` with one-release compatibility for `http_idle_per_tunnel`.
+fn resolve_reuse_max(new: Option<u32>, old: Option<u32>) -> u32 {
+    if let Some(v) = new {
+        if old.is_some() {
+            static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+            WARN_ONCE.call_once(|| {
+                tracing::warn!(
+                    "both reuse_max and legacy http_idle_per_tunnel are set; reuse_max wins"
+                );
+            });
+        }
+        return v;
+    }
+    if let Some(v) = old {
+        static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+        WARN_ONCE.call_once(|| {
+            tracing::warn!(
+                "http_idle_per_tunnel is deprecated and renamed to reuse_max; please migrate"
+            );
+        });
+        return v;
+    }
+    default_reuse_max()
+}
+
 impl<'de> Deserialize<'de> for ServerConfig {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
@@ -537,9 +551,8 @@ impl<'de> Deserialize<'de> for ServerConfig {
             tunnel_listen: raw.tunnel_listen,
             public_listen,
             pool_target: raw.pool_target,
-            pool_low: raw.pool_low,
             pool_max: raw.pool_max,
-            http_idle_per_tunnel: raw.http_idle_per_tunnel,
+            reuse_max: resolve_reuse_max(raw.reuse_max, raw.http_idle_per_tunnel),
             heartbeat_sec: raw.heartbeat_sec,
             allow_plain_token: raw.allow_plain_token,
             default_cert: raw.default_cert,
@@ -874,9 +887,6 @@ mod tests {
         assert!(cfg.tunnels.iter().all(|t| !t.legacy));
         assert_eq!(cfg.tunnels[0].upstream_for("/api/x"), "127.0.0.1:8080");
         // `ports` is an integer array named `ports` (spec §8.1).
-        assert_eq!(cfg.tunnels[0].ports, vec![80]);
-        assert_eq!(cfg.tunnels[1].ports, vec![443]);
-        assert!(cfg.tunnels[2].ports.is_empty());
     }
 
     #[test]
@@ -893,9 +903,8 @@ mod tests {
             "missing public_listen falls back to the default public entries"
         );
         assert_eq!(cfg.pool_target, 32);
-        assert_eq!(cfg.pool_low, 8);
         assert_eq!(cfg.pool_max, 128);
-        assert_eq!(cfg.http_idle_per_tunnel, 32);
+        assert_eq!(cfg.reuse_max, 32);
         assert_eq!(cfg.heartbeat_sec, 15);
         assert!(
             cfg.allow_plain_token,
@@ -904,6 +913,31 @@ mod tests {
         assert!(cfg.default_cert.is_none());
         assert!(cfg.certs.is_empty());
         assert!(cfg.clients.is_empty());
+        assert!(cfg.tunnels.is_empty());
+    }
+
+    #[test]
+    fn reuse_max_accepts_new_and_legacy_keys() {
+        let cfg: ServerConfig = serde_json::from_str(r#"{"reuse_max":7}"#).unwrap();
+        assert_eq!(cfg.reuse_max, 7);
+
+        // Old name is still accepted for one release.
+        let legacy: ServerConfig = serde_json::from_str(r#"{"http_idle_per_tunnel":9}"#).unwrap();
+        assert_eq!(legacy.reuse_max, 9);
+
+        // If both are present the new key wins.
+        let both: ServerConfig =
+            serde_json::from_str(r#"{"reuse_max":5,"http_idle_per_tunnel":9}"#).unwrap();
+        assert_eq!(both.reuse_max, 5);
+    }
+
+    #[test]
+    fn removed_pool_low_key_is_ignored() {
+        let cfg: ServerConfig =
+            serde_json::from_str(r#"{"pool_target":6,"pool_low":99,"pool_max":12,"tunnels":[]}"#)
+                .unwrap();
+        assert_eq!(cfg.pool_target, 6);
+        assert_eq!(cfg.pool_max, 12);
         assert!(cfg.tunnels.is_empty());
     }
 

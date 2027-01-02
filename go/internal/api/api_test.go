@@ -867,8 +867,8 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	want := api.SettingsDTO{
 		TunnelListen: []string{"0.0.0.0:5000"},
 		PublicListen: []string{"0.0.0.0:80", "0.0.0.0:443"},
-		PoolTarget:   32, PoolLow: 8, PoolMax: 128,
-		HTTPIdlePerTunnel: 32, PortRange: "", HeartbeatSec: 15,
+		PoolTarget:   32, PoolMax: 128, ReuseMax: 32,
+		PortRange: "", HeartbeatSec: 15,
 		UpdateKeepBackups: 1,
 	}
 	if !reflect.DeepEqual(envelope.Settings, want) {
@@ -878,7 +878,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	// PUT a subset: unspecified fields stay unchanged.
 	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
 		"pool_target":         64,
-		"pool_low":            16,
+		"reuse_max":           40,
 		"port_range":          "10000-20000",
 		"heartbeat_sec":       20,
 		"update_keep_backups": 3,
@@ -889,7 +889,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		t.Fatalf("decode PUT settings: %v", err)
 	}
-	if envelope.Settings.PoolTarget != 64 || envelope.Settings.PoolLow != 16 ||
+	if envelope.Settings.PoolTarget != 64 || envelope.Settings.ReuseMax != 40 ||
 		envelope.Settings.PortRange != "10000-20000" || envelope.Settings.HeartbeatSec != 20 {
 		t.Fatalf("PUT response not updated: %+v", envelope.Settings)
 	}
@@ -898,8 +898,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	}
 	if !reflect.DeepEqual(envelope.Settings.TunnelListen, []string{"0.0.0.0:5000"}) ||
 		!reflect.DeepEqual(envelope.Settings.PublicListen, []string{"0.0.0.0:80", "0.0.0.0:443"}) ||
-		envelope.Settings.PoolMax != 128 ||
-		envelope.Settings.HTTPIdlePerTunnel != 32 {
+		envelope.Settings.PoolMax != 128 {
 		t.Fatalf("PUT changed unspecified fields: %+v", envelope.Settings)
 	}
 
@@ -911,7 +910,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		t.Fatalf("decode settings: %v", err)
 	}
-	if envelope.Settings.PoolTarget != 64 || envelope.Settings.PoolLow != 16 ||
+	if envelope.Settings.PoolTarget != 64 || envelope.Settings.ReuseMax != 40 ||
 		envelope.Settings.PortRange != "10000-20000" || envelope.Settings.HeartbeatSec != 20 {
 		t.Fatalf("GET settings after PUT = %+v", envelope.Settings)
 	}
@@ -927,17 +926,17 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	if sc.PoolTarget != 64 || sc.PoolLow != 16 || sc.PortRange != "10000-20000" ||
+	if sc.PoolTarget != 64 || sc.ReuseMax != 40 || sc.PortRange != "10000-20000" ||
 		sc.HeartbeatSec != 20 || sc.PoolMax != 128 {
 		t.Fatalf("apply config not updated from settings: %+v", sc)
 	}
 
 	// Change entry lists and other fields; apply and overview must follow.
 	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
-		"tunnel_listen":        []string{"127.0.0.1:15000"},
-		"public_listen":        []string{"127.0.0.1:18091", "127.0.0.1:18444"},
-		"pool_max":             96,
-		"http_idle_per_tunnel": 48,
+		"tunnel_listen": []string{"127.0.0.1:15000"},
+		"public_listen": []string{"127.0.0.1:18091", "127.0.0.1:18444"},
+		"pool_max":      96,
+		"reuse_max":     48,
 	}, token)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT settings entry lists: status %d body %s", resp.StatusCode, body)
@@ -948,7 +947,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	}
 	if !reflect.DeepEqual(sc.TunnelListen, []string{"127.0.0.1:15000"}) ||
 		!reflect.DeepEqual(sc.PublicListen, []string{"127.0.0.1:18091", "127.0.0.1:18444"}) ||
-		sc.PoolMax != 96 || sc.HTTPIdlePerTunnel != 48 {
+		sc.PoolMax != 96 || sc.ReuseMax != 48 {
 		t.Fatalf("apply config entry/pool fields not updated: %+v", sc)
 	}
 	resp, body = e.do(http.MethodGet, "/api/overview", nil, token)
@@ -979,9 +978,8 @@ func TestSettingsValidationRejected(t *testing.T) {
 		{"tunnel_listen": []string{"0.0.0.0:8080"}}, // console port
 		{"public_listen": []string{"not-host-port"}},
 		{"pool_target": 0},
-		{"pool_low": 0},
 		{"pool_max": 16}, // less than default pool_target=32
-		{"http_idle_per_tunnel": 0},
+		{"reuse_max": 0},
 		{"heartbeat_sec": -1},
 		{"port_range": "bad"},
 		{"pool_target": 200}, // greater than default pool_max=128
@@ -1016,7 +1014,7 @@ func TestSettingsValidationRejected(t *testing.T) {
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		t.Fatalf("decode settings: %v", err)
 	}
-	if envelope.Settings.PoolTarget != 32 || envelope.Settings.PoolLow != 8 ||
+	if envelope.Settings.PoolTarget != 32 ||
 		envelope.Settings.PoolMax != 128 || envelope.Settings.PortRange != "" {
 		t.Fatalf("failed validation changed settings: %+v", envelope.Settings)
 	}
@@ -1250,7 +1248,7 @@ func TestCertsAndStaticFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	if sc.PoolTarget != 32 || sc.PoolLow != 8 || sc.PoolMax != 128 || sc.HTTPIdlePerTunnel != 32 {
+	if sc.PoolTarget != 32 || sc.PoolMax != 128 || sc.ReuseMax != 32 {
 		t.Fatalf("server config pool fields: %+v", sc)
 	}
 	if len(sc.Certs) != 1 || sc.Certs[0].Domain != "app.example.com" || !filepath.IsAbs(sc.Certs[0].CertFile) {
@@ -1581,5 +1579,65 @@ func TestClientUpdateEndpoints(t *testing.T) {
 	}
 	if listClients()[b].Update != nil {
 		t.Fatalf("updated record should be removed by DELETE")
+	}
+}
+
+func TestSettingsLegacyReuseMaxAndRemovedPoolLow(t *testing.T) {
+	e := newTestEnv(t)
+	token := e.login("admin", "admin123")
+
+	// Removed pool_low in PATCH is silently ignored (no error, no stored key).
+	resp, body := e.do(http.MethodPut, "/api/settings", map[string]any{
+		"pool_low": 16,
+	}, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT with removed pool_low: status %d body %s", resp.StatusCode, body)
+	}
+	if v, ok, err := e.st.GetSetting("pool_low"); err != nil || ok {
+		t.Fatalf("pool_low must not be stored: value=%q ok=%v err=%v", v, ok, err)
+	}
+
+	// Deprecated JSON field http_idle_per_tunnel is accepted and stored as reuse_max.
+	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
+		"http_idle_per_tunnel": 48,
+	}, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT with legacy http_idle_per_tunnel: status %d body %s", resp.StatusCode, body)
+	}
+	var env struct {
+		Settings map[string]any `json:"settings"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	if env.Settings["reuse_max"] != float64(48) {
+		t.Fatalf("reuse_max = %v, want 48 from legacy field", env.Settings["reuse_max"])
+	}
+	if _, ok := env.Settings["http_idle_per_tunnel"]; ok {
+		t.Fatalf("response must not expose http_idle_per_tunnel: %s", body)
+	}
+	if _, ok := env.Settings["pool_low"]; ok {
+		t.Fatalf("response must not expose pool_low: %s", body)
+	}
+	if v, ok, err := e.st.GetSetting(store.SettingReuseMax); err != nil || !ok || v != "48" {
+		t.Fatalf("stored reuse_max = %q ok=%v err=%v", v, ok, err)
+	}
+	if v, ok, err := e.st.GetSetting("http_idle_per_tunnel"); err != nil || ok {
+		t.Fatalf("legacy key must not be stored: value=%q ok=%v err=%v", v, ok, err)
+	}
+
+	// When both are sent, reuse_max wins.
+	resp, body = e.do(http.MethodPut, "/api/settings", map[string]any{
+		"http_idle_per_tunnel": 12,
+		"reuse_max":            24,
+	}, token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT with both keys: status %d body %s", resp.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	if env.Settings["reuse_max"] != float64(24) {
+		t.Fatalf("reuse_max = %v, want 24 (new key wins)", env.Settings["reuse_max"])
 	}
 }

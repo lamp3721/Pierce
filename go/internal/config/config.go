@@ -57,9 +57,8 @@ type Config struct {
 	AdminUser         string   `toml:"admin_user"`
 	AdminPassword     string   `toml:"admin_password"`
 	PoolTarget        int      `toml:"pool_target"`
-	PoolLow           int      `toml:"pool_low"`
 	PoolMax           int      `toml:"pool_max"`
-	HTTPIdlePerTunnel int      `toml:"http_idle_per_tunnel"`
+	ReuseMax          int      `toml:"reuse_max"`
 	PortRange         string   `toml:"port_range"`
 	HeartbeatSec      int      `toml:"heartbeat_sec"`
 	WebDir            string   `toml:"web_dir"`
@@ -177,9 +176,8 @@ func Default() *Config {
 		AdminUser:         "admin",
 		AdminPassword:     "admin123",
 		PoolTarget:        32,
-		PoolLow:           8,
 		PoolMax:           128,
-		HTTPIdlePerTunnel: 32,
+		ReuseMax:          32,
 		PortRange:         "",
 		HeartbeatSec:      15,
 		AllowPlainToken:   true,
@@ -294,6 +292,7 @@ func Load(path string) (*Config, error) {
 			if err := mergeLegacyTypedPublic(raw, path); err != nil {
 				return nil, fmt.Errorf("parse config %s: %w", path, err)
 			}
+			migrateLegacyReuseMax(raw, path)
 			if err := decodeMap(raw, cfg); err != nil {
 				return nil, fmt.Errorf("parse config %s: %w", path, err)
 			}
@@ -485,6 +484,24 @@ func mergeLegacyTypedPublic(raw map[string]any, path string) error {
 	return nil
 }
 
+// migrateLegacyReuseMax drops the removed pool_low key (silently ignored) and
+// folds the renamed http_idle_per_tunnel key into reuse_max. The old name is
+// accepted with one warning; reuse_max always wins when both are present.
+func migrateLegacyReuseMax(raw map[string]any, path string) {
+	delete(raw, "pool_low")
+	old, hasOld := raw["http_idle_per_tunnel"]
+	if !hasOld {
+		return
+	}
+	delete(raw, "http_idle_per_tunnel")
+	if _, hasNew := raw["reuse_max"]; hasNew {
+		slog.Default().Warn("http_idle_per_tunnel is deprecated and ignored because reuse_max is set", "path", path)
+		return
+	}
+	raw["reuse_max"] = old
+	slog.Default().Warn("http_idle_per_tunnel is deprecated; use reuse_max", "path", path)
+}
+
 // toStringList accepts the two shapes a decoded TOML array takes.
 func toStringList(v any) ([]string, error) {
 	switch list := v.(type) {
@@ -674,14 +691,23 @@ func applyEnv(cfg *Config) error {
 	if err := intVal("PIERCE_POOL_TARGET", &cfg.PoolTarget); err != nil {
 		return err
 	}
-	if err := intVal("PIERCE_POOL_LOW", &cfg.PoolLow); err != nil {
-		return err
-	}
 	if err := intVal("PIERCE_POOL_MAX", &cfg.PoolMax); err != nil {
 		return err
 	}
-	if err := intVal("PIERCE_HTTP_IDLE_PER_TUNNEL", &cfg.HTTPIdlePerTunnel); err != nil {
+	if err := intVal("PIERCE_REUSE_MAX", &cfg.ReuseMax); err != nil {
 		return err
+	}
+	// Legacy env name for reuse_max: accepted when PIERCE_REUSE_MAX is absent,
+	// otherwise ignored; both cases warn once.
+	if v, ok := os.LookupEnv("PIERCE_HTTP_IDLE_PER_TUNNEL"); ok && strings.TrimSpace(v) != "" {
+		if nv, hasNew := os.LookupEnv("PIERCE_REUSE_MAX"); hasNew && strings.TrimSpace(nv) != "" {
+			slog.Default().Warn("PIERCE_HTTP_IDLE_PER_TUNNEL is deprecated and ignored because PIERCE_REUSE_MAX is set")
+		} else {
+			if err := intVal("PIERCE_HTTP_IDLE_PER_TUNNEL", &cfg.ReuseMax); err != nil {
+				return err
+			}
+			slog.Default().Warn("PIERCE_HTTP_IDLE_PER_TUNNEL is deprecated; use PIERCE_REUSE_MAX")
+		}
 	}
 	if err := intVal("PIERCE_HEARTBEAT_SEC", &cfg.HeartbeatSec); err != nil {
 		return err
@@ -821,17 +847,14 @@ func (c *Config) Validate() error {
 	if c.PoolTarget <= 0 {
 		return fmt.Errorf("pool_target must be > 0")
 	}
-	if c.PoolLow < 0 {
-		return fmt.Errorf("pool_low must be >= 0")
-	}
 	if c.PoolMax <= 0 {
 		return fmt.Errorf("pool_max must be > 0")
 	}
 	if c.PoolMax < c.PoolTarget {
 		return fmt.Errorf("pool_max must be >= pool_target")
 	}
-	if c.HTTPIdlePerTunnel <= 0 {
-		return fmt.Errorf("http_idle_per_tunnel must be > 0")
+	if c.ReuseMax <= 0 {
+		return fmt.Errorf("reuse_max must be > 0")
 	}
 	if strings.TrimSpace(c.PortRange) != "" {
 		if _, err := ParsePortRanges(c.PortRange); err != nil {

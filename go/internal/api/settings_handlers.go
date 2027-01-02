@@ -23,9 +23,8 @@ type SettingsDTO struct {
 	TunnelListen      []string `json:"tunnel_listen"`
 	PublicListen      []string `json:"public_listen"`
 	PoolTarget        int      `json:"pool_target"`
-	PoolLow           int      `json:"pool_low"`
 	PoolMax           int      `json:"pool_max"`
-	HTTPIdlePerTunnel int      `json:"http_idle_per_tunnel"`
+	ReuseMax          int      `json:"reuse_max"`
 	PortRange         string   `json:"port_range"`
 	HeartbeatSec      int      `json:"heartbeat_sec"`
 	UpdateDir         string   `json:"update_dir"`
@@ -34,17 +33,19 @@ type SettingsDTO struct {
 }
 
 type settingsPatch struct {
-	TunnelListen      *[]string `json:"tunnel_listen"`
-	PublicListen      *[]string `json:"public_listen"`
-	PoolTarget        *int      `json:"pool_target"`
-	PoolLow           *int      `json:"pool_low"`
-	PoolMax           *int      `json:"pool_max"`
-	HTTPIdlePerTunnel *int      `json:"http_idle_per_tunnel"`
-	PortRange         *string   `json:"port_range"`
-	HeartbeatSec      *int      `json:"heartbeat_sec"`
-	UpdateDir         *string   `json:"update_dir"`
-	UpdateBaseURL     *string   `json:"update_base_url"`
-	UpdateKeepBackups *int      `json:"update_keep_backups"`
+	TunnelListen *[]string `json:"tunnel_listen"`
+	PublicListen *[]string `json:"public_listen"`
+	PoolTarget   *int      `json:"pool_target"`
+	PoolMax      *int      `json:"pool_max"`
+	ReuseMax     *int      `json:"reuse_max"`
+	// HTTPIdlePerTunnel is the deprecated name for reuse_max; accepted on write
+	// with a warning and never stored or returned.
+	HTTPIdlePerTunnel *int    `json:"http_idle_per_tunnel"`
+	PortRange         *string `json:"port_range"`
+	HeartbeatSec      *int    `json:"heartbeat_sec"`
+	UpdateDir         *string `json:"update_dir"`
+	UpdateBaseURL     *string `json:"update_base_url"`
+	UpdateKeepBackups *int    `json:"update_keep_backups"`
 }
 
 func entryListOrEmpty(list []string) []string {
@@ -60,9 +61,8 @@ func settingsDTO(rs store.RuntimeSettings) SettingsDTO {
 		TunnelListen:      entryListOrEmpty(rs.TunnelListen),
 		PublicListen:      entryListOrEmpty(rs.PublicListen),
 		PoolTarget:        rs.PoolTarget,
-		PoolLow:           rs.PoolLow,
 		PoolMax:           rs.PoolMax,
-		HTTPIdlePerTunnel: rs.HTTPIdlePerTunnel,
+		ReuseMax:          rs.ReuseMax,
 		PortRange:         rs.PortRange,
 		HeartbeatSec:      rs.HeartbeatSec,
 		UpdateDir:         rs.UpdateDir,
@@ -81,9 +81,8 @@ func (s *Server) settingsDefaults() store.RuntimeSettings {
 		TunnelListen:      config.NormalizeEntryList(cfg.TunnelListen),
 		PublicListen:      config.NormalizeEntryList(cfg.PublicListen),
 		PoolTarget:        cfg.PoolTarget,
-		PoolLow:           cfg.PoolLow,
 		PoolMax:           cfg.PoolMax,
-		HTTPIdlePerTunnel: cfg.HTTPIdlePerTunnel,
+		ReuseMax:          cfg.ReuseMax,
 		PortRange:         cfg.PortRange,
 		HeartbeatSec:      cfg.HeartbeatSec,
 		UpdateDir:         strings.TrimSpace(cfg.UpdateDir),
@@ -99,14 +98,11 @@ func (s *Server) settingsDefaults() store.RuntimeSettings {
 	if rs.PoolTarget <= 0 {
 		rs.PoolTarget = def.PoolTarget
 	}
-	if rs.PoolLow <= 0 {
-		rs.PoolLow = def.PoolLow
-	}
 	if rs.PoolMax <= 0 {
 		rs.PoolMax = def.PoolMax
 	}
-	if rs.HTTPIdlePerTunnel <= 0 {
-		rs.HTTPIdlePerTunnel = def.HTTPIdlePerTunnel
+	if rs.ReuseMax <= 0 {
+		rs.ReuseMax = def.ReuseMax
 	}
 	if rs.HeartbeatSec <= 0 {
 		rs.HeartbeatSec = def.HeartbeatSec
@@ -206,17 +202,24 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		cur.PoolTarget = *patch.PoolTarget
 		updates[store.SettingPoolTarget] = strconv.Itoa(cur.PoolTarget)
 	}
-	if patch.PoolLow != nil {
-		cur.PoolLow = *patch.PoolLow
-		updates[store.SettingPoolLow] = strconv.Itoa(cur.PoolLow)
-	}
 	if patch.PoolMax != nil {
 		cur.PoolMax = *patch.PoolMax
 		updates[store.SettingPoolMax] = strconv.Itoa(cur.PoolMax)
 	}
-	if patch.HTTPIdlePerTunnel != nil {
-		cur.HTTPIdlePerTunnel = *patch.HTTPIdlePerTunnel
-		updates[store.SettingHTTPIdlePerTunnel] = strconv.Itoa(cur.HTTPIdlePerTunnel)
+	// reuse_max was renamed from http_idle_per_tunnel. Accept the old JSON field
+	// with one warning; reuse_max wins when both are sent; always store the new
+	// key.
+	switch {
+	case patch.ReuseMax != nil:
+		cur.ReuseMax = *patch.ReuseMax
+		updates[store.SettingReuseMax] = strconv.Itoa(cur.ReuseMax)
+		if patch.HTTPIdlePerTunnel != nil {
+			s.log.Warn("http_idle_per_tunnel is deprecated and ignored because reuse_max is set")
+		}
+	case patch.HTTPIdlePerTunnel != nil:
+		cur.ReuseMax = *patch.HTTPIdlePerTunnel
+		updates[store.SettingReuseMax] = strconv.Itoa(cur.ReuseMax)
+		s.log.Warn("http_idle_per_tunnel is deprecated; use reuse_max")
 	}
 	if patch.PortRange != nil {
 		cur.PortRange = strings.TrimSpace(*patch.PortRange)
@@ -290,17 +293,14 @@ func validateRuntimeSettings(rs store.RuntimeSettings, consoleListen string) err
 	if rs.PoolTarget <= 0 {
 		return fmt.Errorf("pool_target must be > 0")
 	}
-	if rs.PoolLow <= 0 {
-		return fmt.Errorf("pool_low must be > 0")
-	}
 	if rs.PoolMax <= 0 {
 		return fmt.Errorf("pool_max must be > 0")
 	}
 	if rs.PoolMax < rs.PoolTarget {
 		return fmt.Errorf("pool_max must be >= pool_target")
 	}
-	if rs.HTTPIdlePerTunnel <= 0 {
-		return fmt.Errorf("http_idle_per_tunnel must be > 0")
+	if rs.ReuseMax <= 0 {
+		return fmt.Errorf("reuse_max must be > 0")
 	}
 	if rs.HeartbeatSec <= 0 {
 		return fmt.Errorf("heartbeat_sec must be > 0")

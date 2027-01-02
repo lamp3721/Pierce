@@ -26,17 +26,13 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	if poolTarget <= 0 {
 		poolTarget = 32
 	}
-	poolLow := cfg.PoolLow
-	if poolLow < 0 {
-		poolLow = 8
-	}
 	poolMax := cfg.PoolMax
 	if poolMax <= 0 {
 		poolMax = 128
 	}
-	httpIdle := cfg.HTTPIdlePerTunnel
-	if httpIdle <= 0 {
-		httpIdle = 32
+	reuseMax := cfg.ReuseMax
+	if reuseMax <= 0 {
+		reuseMax = 32
 	}
 	heartbeat := cfg.HeartbeatSec
 	if heartbeat <= 0 {
@@ -48,14 +44,13 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	}
 	publicListen := config.NormalizeEntryList(cfg.PublicListen)
 	defaults := store.RuntimeSettings{
-		TunnelListen:      tunnelListen,
-		PublicListen:      publicListen,
-		PoolTarget:        poolTarget,
-		PoolLow:           poolLow,
-		PoolMax:           poolMax,
-		HTTPIdlePerTunnel: httpIdle,
-		PortRange:         cfg.PortRange,
-		HeartbeatSec:      heartbeat,
+		TunnelListen: tunnelListen,
+		PublicListen: publicListen,
+		PoolTarget:   poolTarget,
+		PoolMax:      poolMax,
+		ReuseMax:     reuseMax,
+		PortRange:    cfg.PortRange,
+		HeartbeatSec: heartbeat,
 	}
 	rs, err := st.EffectiveSettings(defaults)
 	if err != nil {
@@ -72,19 +67,18 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	hasPublicEntry := len(entryPorts(publicEntries)) > 0
 
 	sc := ServerConfig{
-		TunnelListen:      tunnelEntries,
-		PublicListen:      publicEntries,
-		PoolTarget:        rs.PoolTarget,
-		PoolLow:           rs.PoolLow,
-		PoolMax:           rs.PoolMax,
-		HTTPIdlePerTunnel: rs.HTTPIdlePerTunnel,
-		PortRange:         rs.PortRange,
-		HeartbeatSec:      rs.HeartbeatSec,
-		AllowPlainToken:   cfg.AllowPlainToken,
-		DefaultCert:       nil,
-		Certs:             make([]CertConfig, 0),
-		Clients:           make([]ClientCred, 0),
-		Tunnels:           make([]TunnelCfg, 0),
+		TunnelListen:    tunnelEntries,
+		PublicListen:    publicEntries,
+		PoolTarget:      rs.PoolTarget,
+		PoolMax:         rs.PoolMax,
+		ReuseMax:        rs.ReuseMax,
+		PortRange:       rs.PortRange,
+		HeartbeatSec:    rs.HeartbeatSec,
+		AllowPlainToken: cfg.AllowPlainToken,
+		DefaultCert:     nil,
+		Certs:           make([]CertConfig, 0),
+		Clients:         make([]ClientCred, 0),
+		Tunnels:         make([]TunnelCfg, 0),
 	}
 
 	certRecs, err := st.ListCerts()

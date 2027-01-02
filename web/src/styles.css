@@ -4537,17 +4537,17 @@ table.data-table tbody tr:hover td:first-child {
   color: var(--text-dim);
 }
 
-.update-grid {
+.setting-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   column-gap: 24px;
 }
 
-.update-grid .setting-row {
+.setting-grid .setting-row {
   padding: 10px 0;
 }
 
-.update-grid .setting-row:nth-child(-n + 2) {
+.setting-grid .setting-row:nth-child(-n + 2) {
   padding-top: 0;
 }
 
@@ -4586,11 +4586,11 @@ table.data-table tbody tr:hover td:first-child {
 }
 
 @media (max-width: 820px) {
-  .update-grid {
+  .setting-grid {
     grid-template-columns: 1fr;
   }
 
-  .update-grid .setting-row:nth-child(2) {
+  .setting-grid .setting-row:nth-child(2) {
     padding-top: 10px;
   }
 }

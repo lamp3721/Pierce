@@ -550,7 +550,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
                   <span className="hint">明文侧；有路径分流时按最长前缀命中</span>
                 ) : null}
                 <div className="field">
-                  <span className="field-label">出站协议（边缘 → 内网）</span>
+                  <span className="field-label">出站协议（Server 端 → 内网）</span>
                   <div className="seg" role="radiogroup" aria-label="明文侧出站协议">
                     {(['plain', 'tls'] as const).map((b) => (
                       <button
@@ -573,8 +573,8 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
                   </div>
                   <span className="hint">
                     {httpBackend === 'plain'
-                      ? '边缘以明文 HTTP 转发给内网'
-                      : '边缘向内网重新发起 TLS，适合内网只开 HTTPS 的服务'}
+                      ? 'Server 端以明文 HTTP 转发给内网'
+                      : 'Server 端向内网重新发起 TLS，适合内网只开 HTTPS 的服务'}
                   </span>
                 </div>
                 {httpBackend === 'tls' && (
@@ -679,7 +679,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
                   <span className="hint">TLS 侧会按下面的内网协议处理</span>
                 ) : null}
                 <div className="field">
-                  <span className="field-label">出站协议（边缘 → 内网）</span>
+                  <span className="field-label">出站协议（Server 端 → 内网）</span>
                   <div className="seg" role="radiogroup" aria-label="TLS 侧出站协议">
                     {(['plain', 'tls'] as const).map((b) => (
                       <button

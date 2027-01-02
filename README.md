@@ -9,7 +9,7 @@
 ## 特性
 
 - **两类入口，各管一件事**：`tunnel_listen`（默认 `0.0.0.0:5000`）只给 Pierce 客户端接入；`public_listen`（默认 `0.0.0.0:80` 与 `0.0.0.0:443`）只给浏览器/公网访问，每个端口同时接 HTTP 与 HTTPS（按连接首字节嗅探），再按 Host/SNI 把请求转发到对应站点。`public_listen` 可以留空 `[]`（纯隧道服务器）。
-- **两类隧道**：**域名站点**（`kind=site`，一条记录同时管明文与 TLS 两个入口块）+ **端口映射**（`kind=port`）。入口不再是写死的 80/443：每块从 `public_listen` 里选端口；出站协议由块里的 `backend` 决定——明文原样转发、`backend=tls` 重新加密到内网、TLS 入口 `plain` 终止 / `tls` 直通，正好是「入口是否加密 × 内网是否加密」的 2×2。
+- **两类隧道**：**域名站点**（`kind=site`，一条记录同时管明文与 TLS 两个入口块）+ **端口映射**（`kind=port`）。公网入口是一组 `public_listen` 地址（默认 80/443，可改可加，每个端口同时接 HTTP 与 HTTPS）；出站协议由块里的 `backend` 决定——明文原样转发、`backend=tls` 重新加密到内网、TLS 入口 `plain` 终止 / `tls` 直通，正好是「入口是否加密 × 内网是否加密」的 2×2。完整模型见 [`docs/model.md`](docs/model.md)。
 - **连接池零握手**：客户端启动即建满 `pool_target`(32) 条 work 连接；单隧道客户端是**绑定直连**（预拨内网，网关零帧 `splice` 直通），多隧道是**乐观 ATTACH**（不等确认就转发首包）。新连接 0 额外 RTT。
 - **网页快**：直通路径双向 `splice(2)` 零拷贝、`TCP_NODELAY`/`TCP_QUICKACK`/`SO_REUSEPORT`/backlog ≥ 4096、TLS 1.3 会话复用、响应流式不整包缓冲；站点配了 `http.paths` 做 L7 时有按隧道的 keep-alive 复用池（下个请求不重拨内网）。
 - **管理面**：JWT 登录 + 改密码、客户端 / 隧道 / 证书 / **设置**（`GET/PUT /api/settings`）、SSE 2s 实时流量；**配置的唯一入口是控制台**，保存即写 SQLite 并 `apply` 热生效（不重启、不断在途连接）。
@@ -33,11 +33,11 @@
 
 ## 站点与端口映射
 
-v3 只有两类隧道（`kind`），不再选「边缘模式」——边缘行为由「公网入口协议 × 内网协议」推导：
+v3 只有两类隧道（`kind`），不再选手工模式——Server 端行为由「公网入口协议 × 内网协议」推导：
 
 - **域名站点 `kind=site`**：一条记录同时管 80 与 443，按域名（SNI / Host）路由。两个入口块都可选：
-  - `http` 块 = **明文入口**：`upstream` 指内网目标；`backend=plain`（默认）原样转发 / 有 `paths[]` 时 L7 解析；`backend=tls` 则在边缘重新发起 TLS（`tls_verify` 默认校验、`tls_sni` 可覆盖）。站点在所有 `public_listen` 端口生效，没有按端口过滤（`ports` 已移除）。
-  - `https` 块 = **TLS 入口**：`backend=plain` 用该域名的托管证书在边缘终止后转明文；`backend=tls` 直接 SNI 直通，证书留在内网。同样在所有入口端口生效。
+  - `http` 块 = **明文入口**：`upstream` 指内网目标；`backend=plain`（默认）原样转发 / 有 `paths[]` 时 L7 解析；`backend=tls` 则在Server 端重新发起 TLS（`tls_verify` 默认校验、`tls_sni` 可覆盖）。站点在所有 `public_listen` 端口生效，没有按端口过滤（`ports` 已移除）。
+  - `https` 块 = **TLS 入口**：`backend=plain` 用该域名的托管证书在Server 端终止后转明文；`backend=tls` 直接 SNI 直通，证书留在内网。同样在所有入口端口生效。
   - 该域名只有 `http` 块时，TLS 流量仍可用托管证书（没有则 `default_cert`）终止后按 `Host` 落到 `http` 块（v3.0 行为）。
 - **端口映射 `kind=port`**：独占 `bind_port`，accept 即搬字节（不嗅探、不解析、不路由）；`proto=tcp|udp`，`upstream` 是内网拨号目标（`host:port` 或 `unix:/path`）。
 
@@ -51,7 +51,7 @@ v3 只有两类隧道（`kind`），不再选「边缘模式」——边缘行�
 
 公网 80 的明文请求转发到内网 80；443 直接透传到内网 443（TLS 在内网终止）。v2 要建 `https` + `tcp` 两条记录才能表达同一件事，v3 不需要。
 
-> **v3.0 是破坏性变更**：v2 的 `mode` / `local` / `path_prefix` 平铺字段不再接受（`POST/PUT /api/tunnels` 返回 400 并指向 `docs/spec-v3.md`）。已有数据库**启动时自动迁移**：`mode=https`/`http` → 站点（http + https/plain）、`mode=tcp` → 站点（https/tls）、`mode=port` → 端口映射；同域 `https` + `tcp` 两条会合并成一条站点，每条迁移都写日志（按 `settings.schema_version` 只跑一次）。
+> **v3.0 是破坏性变更**：v2 的 `mode` / `local` / `path_prefix` 平铺字段不再接受（`POST/PUT /api/tunnels` 返回 400 并指向已归档的 v3 规格，见 `docs/README.md` 归档索引）。已有数据库**启动时自动迁移**：`mode=https`/`http` → 站点（http + https/plain）、`mode=tcp` → 站点（https/tls）、`mode=port` → 端口映射；同域 `https` + `tcp` 两条会合并成一条站点，每条迁移都写日志（按 `settings.schema_version` 只跑一次）。
 
 ### 公网入口（Ingress）
 
@@ -230,7 +230,7 @@ insecure          = false
 
 > **发布包自包含，路径与 cwd 无关**：不传 `--config` 时配置写到 `<pierced 所在目录>/pierced.toml`；配置里的 `data_dir` / `web_dir` / `rust_bin` 相对路径都按**配置文件所在目录**解析（默认 `./data`、`./web`、`./pierce-server`），所以解压到任意目录、在里面或从任何 cwd 启动，配置/数据/web/数据面二进制都留在解压目录内。绝对路径原样使用；`rust_bin` 写了绝对路径但不存在时，只会去 `pierced` 同目录找同名文件（并 warn），找不到就启动失败并提示放同目录或改 `rust_bin`。
 
-> **配置的唯一入口是服务端控制台**：客户端本地只填「连哪个服务端 + 身份」（`server` / `client_id` / `token`）；连上之后隧道、连接池等全部在服务端控制台操作，通过 `CONFIG` 帧下发到客户端热生效并自动写回客户端本地的 `client.toml`——客户端连上之后就不用再管了。启动后打开 `http://127.0.0.1:8080`，在「**设置**」里改 `tunnel_listen` / `public_listen` / `pool_target` / `pool_low` / `pool_max` / `http_idle_per_tunnel` / `port_range` / `heartbeat_sec`（`PUT /api/settings`，写 SQLite 后立刻 `apply` 热生效）；在「隧道 / 客户端 / 证书」页管理对应资源。
+> **配置的唯一入口是服务端控制台**：客户端本地只填「连哪个服务端 + 身份」（`server` / `client_id` / `token`）；连上之后隧道、连接池等全部在服务端控制台操作，通过 `CONFIG` 帧下发到客户端热生效并自动写回客户端本地的 `client.toml`——客户端连上之后就不用再管了。启动后打开 `http://127.0.0.1:8080`，在「**设置**」里改 `tunnel_listen` / `public_listen` / `pool_target` / `pool_max` / `reuse_max` / `port_range` / `heartbeat_sec`（`PUT /api/settings`，写 SQLite 后立刻 `apply` 热生效）；在「隧道 / 客户端 / 证书」页管理对应资源。
 > `pierced.toml` 里的同名运行字段（`tunnel_listen`、`public_listen`、`pool_*` 等）只作为**首次启动的默认值**（settings 表为空时采用），不必手改；也可用 REST 等价操作：`GET/PUT /api/settings`、`POST /api/auth/password`。
 
 `client.toml`（服务端 `CONFIG` 帧优先，这里只是兜底）：
@@ -286,7 +286,7 @@ curl -s -X POST http://127.0.0.1:8080/api/auth/password -H "Authorization: Beare
   -H 'Content-Type: application/json' -d '{"old_password":"admin123","new_password":"…"}'
 ```
 
-证书：`POST /api/certs {domain, cert_pem, key_pem}`（站点的 `https` 块 `backend=plain` 用该域名的托管证书在边缘终止 TLS；`backend=tls` 不需要证书，TLS 留在内网）。没配 `default_cert` 时服务端启动自动生成自签证书，可直接支撑同端口 `pierce/1` 入口。
+证书：`POST /api/certs {domain, cert_pem, key_pem}`（站点的 `https` 块 `backend=plain` 用该域名的托管证书在Server 端终止 TLS；`backend=tls` 不需要证书，TLS 留在内网）。没配 `default_cert` 时服务端启动自动生成自签证书，可直接支撑同端口 `pierce/1` 入口。
 
 ## 目录与文档
 
@@ -294,29 +294,29 @@ curl -s -X POST http://127.0.0.1:8080/api/auth/password -H "Authorization: Beare
 rust/      pierce-server / pierce-client：数据面两个独立二进制（pool 连接池、站点/端口映射两模型、控制口）
 go/        pierced：控制面（REST+JWT、SQLite、监督 pierce-server、托管 web/dist）
 web/       pierce-console：React + Vite + TS 控制台
-scripts/   e2e.sh（端到端验收）· bench.sh（数据面基线/优化测量，基线见 docs/spec.md §12）
+scripts/   e2e.sh（端到端验收）· bench.sh（数据面基线/优化测量，基线见 docs/bench-v3.json）
 deploy/    pierced.toml.example · client.toml.example · pierced.docker.toml
 构建/发布  Dockerfile.server · Dockerfile.client · docker-compose.yml · .github/workflows/{ci,docker,release}.yml
-docs/      contracts.md · spec.md · design.md · protocol.md · frp-analysis.md · e2e.md · shots/ · audit/
+docs/      contracts.md · protocol.md · model.md · ops.md · e2e.md · stability-soak.md · README.md · shots/ · archive/
 reference/ frp 上游源码（只读参考，不入库）
 ```
 
 | 文档 | 一句话 |
 |---|---|
-| `docs/contracts.md` | 接口契约（**唯一真相**）：线协议帧表与字段、pool 生命周期、网关路由、控制口、REST（含 `/api/settings`、`/api/auth/password`）、配置字段与默认值、版本清单 |
-| `docs/spec.md` | 需求 → 指标 → 验收：R1–R7、ADR（D1–D8）、P1–P11、v1.1 交付清单（历史）、通信优化基线（需求与验收的唯一口径） |
-| `docs/design.md` | 设计取舍：为什么边缘不解析 HTTP、数据面 `open(tunnel)->Conn`、一个 Pool 三态、为什么不做 mux、快路径清单、路线图 |
-| `docs/protocol.md` | 线协议细化：握手/附着时序、池生命周期、超时、重连退避、错误码、SNI/ALPN/转发头规则；§13 是 17 条裁定的唯一记录 |
-| `docs/frp-analysis.md` | frp 源码对照（连接模型 / 多路复用 / vhost / 加密）+ frp 机制 → Pierce 的取舍与「抄 / 不抄」审计（原 frp-copy-review 已并入 §7） |
-| `docs/e2e.md` | 端到端验收记录（归档）：45/45 断言通过、复现方式、P1–P11 实测与未达项 |
-| `docs/shots/` | 控制台截图：`01-login.png` … `14-settings-mock.png`（登录/概览/隧道/抽屉/客户端/证书/设置），另有 `preview-*`、`version-*`、`c5-*`、`boot-*` 为各版本视觉验收留档 |
-| `docs/audit/` | 代码与文档契约一致性审计（一次性产物，`code.md` / `docs.md`） |
+| `docs/contracts.md` | 接口契约（**唯一真相**）：线协议帧表与字段、公网入口与站点、控制口、REST、配置字段与默认值、更新、快照 |
+| `docs/protocol.md` | 数据面线协议细节：握手/认证、ATTACH、池生命周期、超时、重连退避、错误码、SNI/ALPN/转发头 |
+| `docs/model.md` | 隧道与入口模型：站点/端口映射、入口单组不分组、出站 2×2、路由与路径、控制面展开 |
+| `docs/ops.md` | 运维手册：部署、更新（上传包）、排障（日志/指标、502/503、证书警告与 404、重连） |
+| `docs/e2e.md` | 验收脚本说明：`scripts/e2e.sh` 覆盖范围、复现方式、性能基线与已知差距 |
+| `docs/stability-soak.md` | 压测报告：15 分钟混合负载的稳定性数据 |
+| `docs/archive/` | 历史归档（旧 spec/design/研究/性能/审计），索引见 [`docs/README.md`](docs/README.md) |
+| `docs/shots/` | 控制台截图：`01-login.png` … `14-settings-mock.png`，另有 `preview-*`、`version-*`、`c5-*`、`boot-*` 为各版本视觉验收留档 |
 
 ## 已知限制与路线图
 
 - **不做 mux**：v1.1 删掉了「一条 TCP 多路复用」（队头阻塞、饿死小请求、无法 `splice`）；并发靠多条连接 + 预热池。要多流就换传输层，见下。
 - **传输层**：目前只有 TCP。**QUIC（quinn）** 在路线图——原生多流、0-RTT、连接迁移，但国内 UDP 常被限速，需先做可达性探测。
-- **加密性能**：TLS 1.3 + session tickets 已有；**kTLS** 未做，所以站点 `https` 块 `backend=plain`（边缘终止）与 L7 转发的加密连接还不能 `splice` 零拷贝（`backend=tls` 直通与端口映射已 `splice`）。
+- **加密性能**：TLS 1.3 + session tickets 已有；**kTLS** 未做，所以站点 `https` 块 `backend=plain`（Server 端终止）与 L7 转发的加密连接还不能 `splice` 零拷贝（`backend=tls` 直通与端口映射已 `splice`）。
 - **证书**：手动上传 + 自签兜底；**ACME 自动签发/续期**（TLS-ALPN-01 与 `pierce/1` 的 ALPN 优先级要定）在路线图。
 - **P2P 打洞**（类 frp xtcp）不在 v1 范围；`ConnFactory` 抽象已留插槽。
 - 其他待办：`io_uring`（先量后改）、池大小自适应、站点 `http.paths` L7 的 gzip/brotli。

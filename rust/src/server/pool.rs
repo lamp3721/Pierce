@@ -146,6 +146,11 @@ struct ClientSlot {
     borrow_hits: u64,
     borrow_waits: u64,
     borrow_timeouts: u64,
+    /// Borrow callers currently waiting for a fresh work connection.
+    borrow_waiters: u32,
+    /// `Some(true)` = bound-direct work connections, `Some(false)` = generic
+    /// multi-tunnel pool, `None` = no work registered yet.
+    bound_direct: Option<bool>,
     wait_us_sum: u64,
     wait_us_max: u64,
 }
@@ -170,6 +175,8 @@ impl Default for ClientSlot {
             borrow_hits: 0,
             borrow_waits: 0,
             borrow_timeouts: 0,
+            borrow_waiters: 0,
+            bound_direct: None,
             wait_us_sum: 0,
             wait_us_max: 0,
         }
@@ -188,6 +195,16 @@ impl ClientSlot {
         self.ready
             .retain(|(id, _)| works.iter().any(|w| w.id == *id));
     }
+}
+
+/// Why a caller was refused permission to wait for a work connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitReject {
+    /// The per-client waiter cap was reached.
+    TooManyWaiters,
+    /// `attached + idle` already reaches `pool_max`; a new connection
+    /// cannot be added, so waiting is pointless.
+    AtCapacity,
 }
 
 #[derive(Default)]
@@ -335,9 +352,11 @@ impl Pool {
     ) -> (u64, mpsc::UnboundedReceiver<WorkCmd>) {
         let id = self.next_id();
         let (tx, rx) = mpsc::unbounded_channel();
+        let is_bound = bound.is_some();
         let notify = {
             let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let slot = map.entry(client_id.to_string()).or_default();
+            slot.bound_direct = Some(is_bound);
             match bound {
                 Some(tunnel) => {
                     slot.works.push(WorkEntry {
@@ -597,6 +616,36 @@ impl Pool {
         true
     }
 
+    /// Register one borrow waiter. The caller must call [`Self::end_borrow_wait`]
+    /// (via an RAII guard) when it stops waiting.
+    pub fn begin_borrow_wait(&self, client_id: &str, pool_max: u32) -> Result<(), WaitReject> {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = map.entry(client_id.to_string()).or_default();
+        slot.prune();
+        if slot.borrow_waiters >= crate::tuning::BORROW_MAX_WAITERS {
+            return Err(WaitReject::TooManyWaiters);
+        }
+        if slot.works.len() as u32 >= pool_max.max(1) {
+            return Err(WaitReject::AtCapacity);
+        }
+        slot.borrow_waiters += 1;
+        Ok(())
+    }
+
+    /// Drop one borrow waiter (saturating, safe if the client disappeared).
+    pub fn end_borrow_wait(&self, client_id: &str) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = map.get_mut(client_id) {
+            slot.borrow_waiters = slot.borrow_waiters.saturating_sub(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn borrow_waiters_for_test(&self, client_id: &str) -> u32 {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(client_id).map(|s| s.borrow_waiters).unwrap_or(0)
+    }
+
     /// Record a borrow that was satisfied without waiting (C5).
     pub fn note_borrow_hit(&self, client_id: &str) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -640,9 +689,23 @@ impl Pool {
         let idle = (slot.idle.len() + slot.ready.len()) as u32;
         let total = slot.works.len() as u32;
         let pending = slot.pending_refill;
-        let want = pool_target
-            .saturating_sub(idle + pending)
-            .min(pool_max.saturating_sub(total + pending));
+        // Demand refill (frp-style): enough new connections for the normal
+        // pool target and for every active borrow waiter.
+        //
+        // A multi-tunnel client already refills its local `pool_target` on
+        // its own, so the server only asks for the *extra* waiters beyond
+        // `max(pool_target, idle)`; bound-direct clients cannot see `Take`, so
+        // the server sends the full desired count. Pending requests are
+        // subtracted to avoid double-asking, and the batch stays under
+        // pool_max.
+        let desired_new = pool_target.max(slot.borrow_waiters).saturating_sub(idle);
+        let request = if slot.bound_direct == Some(false) {
+            slot.borrow_waiters.saturating_sub(pool_target.max(idle))
+        } else {
+            desired_new
+        };
+        let cap = pool_max.saturating_sub(total + pending);
+        let want = request.saturating_sub(pending).min(cap);
         if want == 0 {
             return None;
         }
@@ -944,6 +1007,49 @@ mod tests {
         assert_eq!(pool.reap_reuse(), 0);
         assert_eq!(pool.reuse_count("fresh"), 1);
         drop((task1, task2));
+    }
+
+    #[test]
+    fn waiters_are_capped_and_pool_max_blocks_waiting() {
+        let pool = Pool::default();
+        for _ in 0..crate::tuning::BORROW_MAX_WAITERS {
+            pool.begin_borrow_wait("home", 512).expect("below cap");
+        }
+        assert_eq!(
+            pool.begin_borrow_wait("home", 512),
+            Err(WaitReject::TooManyWaiters)
+        );
+        assert_eq!(
+            pool.borrow_waiters_for_test("home"),
+            crate::tuning::BORROW_MAX_WAITERS
+        );
+        for _ in 0..crate::tuning::BORROW_MAX_WAITERS {
+            pool.end_borrow_wait("home");
+        }
+        assert_eq!(pool.borrow_waiters_for_test("home"), 0);
+
+        let (_id, _rx) = pool.register_work("home", Some("web1".into()));
+        assert_eq!(
+            pool.begin_borrow_wait("home", 1),
+            Err(WaitReject::AtCapacity)
+        );
+    }
+
+    #[test]
+    fn reconcile_refill_requests_one_connection_per_waiter_without_doubling() {
+        let pool = Pool::default();
+        // target=1: the normal shortfall asks for one.
+        assert_eq!(pool.reconcile_refill("home", 1, 4, 1_000), Some(1));
+        assert_eq!(pool.pending_refill_for_test("home"), 1);
+        // Three more waiters join: demand rises to four, pending already one,
+        // so exactly three more are requested (never four).
+        for _ in 0..4 {
+            pool.begin_borrow_wait("home", 4).unwrap();
+        }
+        assert_eq!(pool.reconcile_refill("home", 1, 4, 1_001), Some(3));
+        assert_eq!(pool.pending_refill_for_test("home"), 4);
+        // Repeating with the same waiter set asks for nothing more.
+        assert_eq!(pool.reconcile_refill("home", 1, 4, 1_002), None);
     }
 
     #[test]

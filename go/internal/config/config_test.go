@@ -26,9 +26,8 @@ public_listen = ["127.0.0.1:18091"]
 	t.Setenv("PIERCE_LISTEN", "127.0.0.1:7777")
 	t.Setenv("PIERCE_HEARTBEAT_SEC", "30")
 	t.Setenv("PIERCE_POOL_TARGET", "8")
-	t.Setenv("PIERCE_POOL_LOW", "2")
 	t.Setenv("PIERCE_POOL_MAX", "32")
-	t.Setenv("PIERCE_HTTP_IDLE_PER_TUNNEL", "16")
+	t.Setenv("PIERCE_REUSE_MAX", "16")
 	t.Setenv("PIERCE_PORT_RANGE", "10000-20000")
 	t.Setenv("PIERCE_ALLOW_PLAIN_TOKEN", "false")
 	t.Setenv("PIERCE_TUNNEL_LISTEN", "127.0.0.1:16000")
@@ -65,9 +64,9 @@ public_listen = ["127.0.0.1:18091"]
 	if cfg.HeartbeatSec != 30 {
 		t.Fatalf("env heartbeat_sec override = %d", cfg.HeartbeatSec)
 	}
-	if cfg.PoolTarget != 8 || cfg.PoolLow != 2 || cfg.PoolMax != 32 || cfg.HTTPIdlePerTunnel != 16 {
-		t.Fatalf("env pool overrides = %d/%d/%d/%d",
-			cfg.PoolTarget, cfg.PoolLow, cfg.PoolMax, cfg.HTTPIdlePerTunnel)
+	if cfg.PoolTarget != 8 || cfg.PoolMax != 32 || cfg.ReuseMax != 16 {
+		t.Fatalf("env pool overrides = %d/%d/%d",
+			cfg.PoolTarget, cfg.PoolMax, cfg.ReuseMax)
 	}
 	if cfg.PortRange != "10000-20000" {
 		t.Fatalf("env port_range override = %q", cfg.PortRange)
@@ -105,7 +104,7 @@ func TestLoadMissingFileUsesDefaults(t *testing.T) {
 			t.Fatalf("default lists must not contain 8443/7000: %v", addr)
 		}
 	}
-	if cfg.PoolTarget != 32 || cfg.PoolLow != 8 || cfg.PoolMax != 128 || cfg.HTTPIdlePerTunnel != 32 {
+	if cfg.PoolTarget != 32 || cfg.PoolMax != 128 || cfg.ReuseMax != 32 {
 		t.Fatalf("unexpected pool defaults: %+v", cfg)
 	}
 	if cfg.PortRange != "" {
@@ -308,12 +307,12 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 		t.Fatalf("read generated config: %v", err)
 	}
 	text := string(data)
-	for _, want := range []string{"# pierced", "listen = ", "tunnel_listen = ", "public_listen = ", "allow_plain_token = ", "[update]", "dir = ", "base_url = ", "keep_backups = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
+	for _, want := range []string{"# pierced", "listen = ", "tunnel_listen = ", "public_listen = ", "allow_plain_token = ", "pool_target = ", "pool_max = ", "reuse_max = ", "[update]", "dir = ", "base_url = ", "keep_backups = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("generated config missing %q:\n%s", want, text)
 		}
 	}
-	for _, gone := range []string{"gateway_listen", "ingress_enabled", "ingress_http_listen", "ingress_https_listen", "entry_listen", "update_url = ", "update_dir = ", "update_base_url = ", "update_timeout_sec = "} {
+	for _, gone := range []string{"gateway_listen", "ingress_enabled", "ingress_http_listen", "ingress_https_listen", "entry_listen", "pool_low", "http_idle_per_tunnel", "update_url = ", "update_dir = ", "update_base_url = ", "update_timeout_sec = "} {
 		if strings.Contains(text, gone) {
 			t.Fatalf("generated config must not contain removed key %q:\n%s", gone, text)
 		}
@@ -334,8 +333,8 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 		!reflect.DeepEqual(cfg.PublicListen, want.PublicListen) ||
 		cfg.AdminUser != want.AdminUser ||
 		cfg.AdminPassword != want.AdminPassword || cfg.PoolTarget != want.PoolTarget ||
-		cfg.PoolLow != want.PoolLow || cfg.PoolMax != want.PoolMax ||
-		cfg.HTTPIdlePerTunnel != want.HTTPIdlePerTunnel || cfg.PortRange != want.PortRange ||
+		cfg.PoolMax != want.PoolMax ||
+		cfg.ReuseMax != want.ReuseMax || cfg.PortRange != want.PortRange ||
 		cfg.HeartbeatSec != want.HeartbeatSec || cfg.AllowPlainToken != want.AllowPlainToken ||
 		cfg.WebDir != want.WebDir ||
 		cfg.UpdateKeepBackups != want.UpdateKeepBackups || cfg.UpdateDir != want.UpdateDir ||
@@ -690,5 +689,80 @@ func TestLoadAllowPlainToken(t *testing.T) {
 	}
 	if !cfg.AllowPlainToken {
 		t.Fatalf("default allow_plain_token = false, want true")
+	}
+}
+
+func TestLoadReuseMaxLegacyKeyCompat(t *testing.T) {
+	clearPierceEnv(t)
+	dir := t.TempDir()
+
+	// Legacy key alone: accepted and mapped to reuse_max, with a warning.
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(old)
+	cfg, err := config.Load(writeConfigFile(t, dir, "legacy.toml", "http_idle_per_tunnel = 12\n"))
+	if err != nil {
+		t.Fatalf("load legacy key: %v", err)
+	}
+	if cfg.ReuseMax != 12 {
+		t.Fatalf("ReuseMax = %d, want 12 from legacy key", cfg.ReuseMax)
+	}
+	if !strings.Contains(logs.String(), "http_idle_per_tunnel") {
+		t.Fatalf("expected deprecation warning, got: %s", logs.String())
+	}
+
+	// New key wins when both are present.
+	cfg, err = config.Load(writeConfigFile(t, dir, "both.toml", "http_idle_per_tunnel = 12\nreuse_max = 40\n"))
+	if err != nil {
+		t.Fatalf("load both keys: %v", err)
+	}
+	if cfg.ReuseMax != 40 {
+		t.Fatalf("ReuseMax = %d, want 40 (reuse_max wins)", cfg.ReuseMax)
+	}
+
+	// Removed pool_low is silently ignored (no error), including negative.
+	if _, err := config.Load(writeConfigFile(t, dir, "pool_low.toml", "pool_low = -5\n")); err != nil {
+		t.Fatalf("pool_low must be ignored, got error: %v", err)
+	}
+}
+
+func TestLoadReuseMaxLegacyEnvCompat(t *testing.T) {
+	clearPierceEnv(t)
+	dir := t.TempDir()
+	path := writeConfigFile(t, dir, "env.toml", "")
+
+	// Legacy env alone is accepted and mapped to reuse_max.
+	t.Setenv("PIERCE_HTTP_IDLE_PER_TUNNEL", "14")
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load legacy env: %v", err)
+	}
+	if cfg.ReuseMax != 14 {
+		t.Fatalf("ReuseMax = %d, want 14 from legacy env", cfg.ReuseMax)
+	}
+
+	// New env wins when both are set.
+	t.Setenv("PIERCE_REUSE_MAX", "24")
+	cfg, err = config.Load(path)
+	if err != nil {
+		t.Fatalf("load both env: %v", err)
+	}
+	if cfg.ReuseMax != 24 {
+		t.Fatalf("ReuseMax = %d, want 24 (PIERCE_REUSE_MAX wins)", cfg.ReuseMax)
+	}
+
+	// Removed pool_low env is ignored.
+	t.Setenv("PIERCE_POOL_LOW", "-1")
+	if _, err := config.Load(path); err != nil {
+		t.Fatalf("PIERCE_POOL_LOW must be ignored, got error: %v", err)
+	}
+}
+
+func TestReuseMaxValidation(t *testing.T) {
+	clearPierceEnv(t)
+	dir := t.TempDir()
+	if _, err := config.Load(writeConfigFile(t, dir, "zero.toml", "reuse_max = 0\n")); err == nil {
+		t.Fatalf("reuse_max = 0 must be rejected")
 	}
 }

@@ -1,6 +1,6 @@
 # Pierce 项目再思考：从 frp / ProxyDeck 的代码研究到我们的设计
 
-> 输入：`docs/study-frp.md`、`docs/study-proxydeck.md`、`docs/perf-code-read.md`（都是**代码级**，结论带 `文件:行`）。
+> 输入：`docs/archive/study-frp.md`、`docs/archive/study-proxydeck.md`、`docs/archive/perf-code-read.md`（都是**代码级**，结论带 `文件:行`）。
 > 本文不做研究复述（去那两个文件看），只写**我们的取舍、分层预算与实施顺序**。
 > 状态：决策已定，实施按 §5 批次走；每条验收都可测。
 
@@ -73,11 +73,11 @@
 
 | 不做 | 理由 |
 |---|---|
-| 上游 h2c / h2 多路复用（一条上游连接承载多流） | ProxyDeck 做得到（`tls.rs:393-423`），但**每 host 无配额**，FD 边界从「每流一条」变成「每 host 一条」，而 `pool_max` 是我们唯一有效的总闸（`study-proxydeck.md` §6-3）。要做必须先有配额设计，不在本轮 |
+| 上游 h2c / h2 多路复用（一条上游连接承载多流） | ProxyDeck 做得到（`tls.rs:393-423`），但**每 host 无配额**，FD 边界从「每流一条」变成「每 host 一条」，而 `pool_max` 是我们唯一有效的总闸（`docs/archive/study-proxydeck.md` §6-3）。要做必须先有配额设计，不在本轮 |
 | thread-per-core 重写（每 worker 一个 runtime + 自己的 listener） | ProxyDeck 的模型（`main.rs:1565-1618`）确实更亲和，但会推翻我们的 `select!`/`CancellationToken` 结构，成本高。**先做池分片**（`Pool.inner` → `[Mutex<..>; N]`，按 `client_id` 哈希），不改线程模型 |
 | 限流功能（frp 有、我们无） | 功能缺口，不是性能；要做就照 `limiter==nil` 的零成本骨架，且 burst 必须远小于 1 s（frp 的 burst = 1 秒字节数等于没硬上限） |
 | PROXY protocol / mTLS | 功能缺口，不是本轮性能工作 |
-| DPDK / XDP、io_uring、自适应池、写死缓冲区 | 沿用 `docs/spec.md` §12.4 的实测否定 |
+| DPDK / XDP、io_uring、自适应池、写死缓冲区 | 沿用 `docs/archive/spec.md` §12.4 的实测否定 |
 
 ## 5. 实施批次（验收逐条可测）
 
@@ -92,8 +92,8 @@
 
 ## 6. 与既有文档的关系
 
-- `docs/perf-v3.md`：性能设计与阶段。本文 §3 的四个预算是它的**补强**（原文只讲「按流量类别分预算」，这里把**连接数、并发、内存**也变成显式预算）。
-- `docs/perf-code-read.md`：我们自己代码的逐行问题（L1–L7）。A/B 批已覆盖其 L1、L5、L6、L3、L4，D 批覆盖 L2。
+- `docs/archive/perf-v3.md`：性能设计与阶段。本文 §3 的四个预算是它的**补强**（原文只讲「按流量类别分预算」，这里把**连接数、并发、内存**也变成显式预算）。
+- `docs/archive/perf-code-read.md`：我们自己代码的逐行问题（L1–L7）。A/B 批已覆盖其 L1、L5、L6、L3、L4，D 批覆盖 L2。
 - 两份研究文档不在此重复，作为事实来源引用。
 
 ## 7. 风险与边界

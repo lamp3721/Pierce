@@ -85,7 +85,7 @@ client                                              server(:7000 或 :8443/ALPN 
   │                                                       │
   │  <── CONFIG {tunnels:[{name,mode,local}…]} ───────────│ 完整隧道表（可重复下发）
   │  <── PING(8B) ────────────────────────────────────────│ 每 heartbeat_sec=15s
-  │  ── PONG(8B) ────────────────────────────────────────>│ 45s（3×）无 PONG 判死并重连
+  │  ── PONG(8B) ────────────────────────────────────────>│ 30s（2×，最小 20s）无 PONG 判死并重连
   │  ── STATS {tunnels:{…}} ─────────────────────────────>│ 每 5s
   │                                                       │
   │  <── 浏览器字节（网关 splice 直写，**零帧**）─────────│
@@ -168,7 +168,7 @@ FREE（空闲池）──borrow + 写 ATTACH{tunnel,mode} + 立刻转发浏览�
 - 客户端失败（dial 失败 / 未知隧道）→ **关闭该 work 连接**；网关侧表现为 EOF：`mode=http` 回 `502`，直通模式关浏览器连接。（契约 §1.2.B）
 - **没有 `ATTACH_OK` / `ATTACH_ERR`**（0x31/0x32 保留不用）。
 - 网关写 `ATTACH` 后即进入裸字节模式：**`ATTACH` 之后不再有任何帧**（含 `PING`）。
-- 补池：服务端空闲池 < `pool_low`(8) → control 发 `NEED_WORK{count = pool_target - idle}`（去抖 ≤ 1 次/秒，`idle + inflight ≤ pool_max` 128，§13 裁定 7）；客户端本地也保证空闲池 ≥ `pool_target`。
+- 补池与等待：服务端空闲池不足时 control 发 `NEED_WORK{count}`（正常补到 `pool_target`，`idle + inflight ≤ pool_max`）；借不到 work 连接时最多等 `BORROW_WAIT_TIMEOUT` 5s，每个新等待者按等待数要求客户端多拨一条（扣除 pending、不超 `pool_max`），等待者 >256 或 `attached + idle ≥ pool_max` 立即失败。客户端收到 `NEED_WORK{n}` 立刻补建 n 条（受 `pool_max - attached` 限制，不受失败退避影响）。
 
 ### 3.4 C. HTTP 复用（仅 `mode=http`，契约 §1.2.C）
 
@@ -178,7 +178,7 @@ FREE（空闲池）──borrow + 写 ATTACH{tunnel,mode} + 立刻转发浏览�
 
 ### 3.5 通用规则
 
-- 心跳与重连：control 每 `heartbeat_sec`(15s) `PING`，45s（3×）无 `PONG` 判死并重连；重连退避 1s→2s→…→30s（契约 §1.2.B）。
+- 心跳与重连：control 每 `heartbeat_sec`(15s) `PING`，`max(2×heartbeat, 20s)`（默认 30s）无 `PONG` 判死并重连；重连退避 1s→2s→4s→5s（上限 5s，契约 §1.2.B）。
 - 抢占：同 `client_id` 新 control 登录顶掉旧的（旧的收 `GOAWAY{"reason":"replaced"}`）。
 - 容量：work 连接数超 `pool_max`(128) → `HELLO_ERR{code:"too_many"}`。
 - 所有 work 连接（空闲池 + 就绪池 + 已附着）**都不发应用层心跳、不设空闲超时**；存活由 TCP keepalive 负责（30s 空闲开始探测、10s 间隔、3 次重试）。控制连接心跳只用于判定客户端在线/离线。
@@ -188,7 +188,7 @@ FREE（空闲池）──borrow + 写 ATTACH{tunnel,mode} + 立刻转发浏览�
 
 ## 4. 已移除：mux（0x10–0x13 保留不用）
 
-v1.1 删掉了 mux（一条连接多路复用）实现：它带来跨连接队头阻塞、大文件饿死小请求、两端用户态分帧拷贝，而连接池 + 乐观 ATTACH 已能覆盖并发（论证见 design.md §7）。`transport` / `stream_window` 配置字段一并删除；`0x10`–`0x13` 帧号保留不用，收到即按错模式帧处理（`GOAWAY{"reason":"wrong_mode_frame"}` 后断连）。
+v1.1 删掉了 mux（一条连接多路复用）实现：它带来跨连接队头阻塞、大文件饿死小请求、两端用户态分帧拷贝，而连接池 + 乐观 ATTACH 已能覆盖并发（论证见 docs/archive/design.md §7）。`transport` / `stream_window` 配置字段一并删除；`0x10`–`0x13` 帧号保留不用，收到即按错模式帧处理（`GOAWAY{"reason":"wrong_mode_frame"}` 后断连）。
 
 - 不再有流 ID、流状态机、`OPEN`/`DATA`/`WINDOW`/`CLOSE`、每流窗口。
 - 不再有 `CLOSE.reason` 语义（连接结束由字节流 EOF/错误决定，见 §3）。
@@ -201,9 +201,9 @@ v1.1 删掉了 mux（一条连接多路复用）实现：它带来跨连接队�
 | 项 | 值 | 来源 |
 |---|---|---|
 | control `PING` 间隔 | `heartbeat_sec` = **15s** | 契约 §1.1 / §1.2.B |
-| control 判死 | **45s**（3×`heartbeat_sec`）无 `PONG` → 关连接并重连 | 契约 §1.2.B |
+| control 判死 | **max(2×`heartbeat_sec`, 20s)**（默认 30s）无 `PONG` → 关连接并重连 | 契约 §1.2.B |
 | 所有数据连接（空闲 / 就绪 / 已附着） | 应用层**无心跳、无空闲超时**；`SO_KEEPALIVE` **30s** 空闲开始探测、**10s** 间隔、**3** 次重试（非 windows/apple） | 契约 §1.2.A/B |
-| 控制连接 | 仍按 `heartbeat_sec`=15s `PING`、45s 无 `PONG` 判死（仅判在线/离线） | 契约 §1.2.B |
+| 控制连接 | 仍按 `heartbeat_sec`=15s `PING`、30s 无 `PONG` 判死（仅判在线/离线） | 契约 §1.2.B |
 | 客户端 `dial local` | **5s**（绑定直连预拨、乐观附着同） | 契约 §1.2.A/B |
 | 乐观附着首包缓冲 | **≤ 64 KiB**（dial 完成前到达的字节） | 契约 §1.2.B |
 | HTTP 复用池空闲回收 | **60s** | 契约 §1.2.C / §2 |
@@ -228,7 +228,7 @@ v1.1 删掉了 mux（一条连接多路复用）实现：它带来跨连接队�
 - 认证仍靠 HELLO（默认 v2 HMAC 挑战应答，兼容 v1 token；TLS 只提供机密性）；自签场景 **【约定】** 客户端默认不校验证书链，可选支持 SHA-256 指纹固定（控制台显示指纹）。
 - 入口只承载 control / work 连接，帧与 §1 完全一致（含 `HELLO.tunnel` 绑定直连）；`too_many` 等错误码口径相同。
 - 客户端 `ca_file`（可选）用于校验服务端证书；缺省不校验证书链（适配自签），可配 SHA-256 指纹固定。
-- 与 `:7000` 的差别：**只多一层 TLS**（省一个端口暴露，代价是握手 1 RTT 与边缘 TLS CPU）；两种入口协议完全相同，e2e 覆盖「只用网关一个端口完成客户端接入 + 四档模式」。
+- 与 `:7000` 的差别：**只多一层 TLS**（省一个端口暴露，代价是握手 1 RTT 与Server 端 TLS CPU）；两种入口协议完全相同，e2e 覆盖「只用网关一个端口完成客户端接入 + 四档模式」。
 
 ---
 
@@ -244,11 +244,11 @@ v1.1 删掉了 mux（一条连接多路复用）实现：它带来跨连接队�
 
 ## 8. 重连与退避
 
-- control：指数退避 **1s → 2s → 4s → 8s → 16s → 30s**（上限 30s，契约 §1.2.B）+ **【约定】** ±20% 抖动；成功 `HELLO_OK` 后清零。
+- control：指数退避 **1s → 2s → 4s → 5s**（上限 5s，契约 §1.2.B）；成功 `HELLO_OK` 后清零。
 - `HELLO_ERR`（含 `auth_failed`）：同样退避，但日志限速（同一条 ≤ 1 条/60s）；`too_many` 退避起点提到 5s。
 - `GOAWAY{"reason":"replaced"}`：不退避，立即退出并提示同 `client_id` 冲突。
 - control 重连成功后：重新 `HELLO(role=control)` → 拿新 `session`/`pool_target` → **重建全部 work 连接**（不复用）→ 等 `CONFIG`。
-- work 连接重拨：退避 **0.5s → 1s → 2s → 4s**（上限 10s，加抖动）；绑定直连时重拨成功后还要重走 `dial local`（失败继续退避，不进就绪池）。
+- work 连接重拨：退避 **0.5s → 1s → 2s → 4s → 5s**（上限 5s）；收到 `NEED_WORK` 时立刻补拨、不受退避限制；绑定直连时重拨成功后还要重走 `dial local`（失败继续退避，不进就绪池）。
 - 服务端：客户端离线后保留隧道配置（来自 `apply`），只置 `online=false`，不删路由。
 
 ---
@@ -260,7 +260,7 @@ v1.1 删掉了 mux（一条连接多路复用）实现：它带来跨连接队�
 | code | 触发 | 客户端行为 |
 |---|---|---|
 | `auth_failed` | `client_id` 不存在 / `token` 或 MAC 不匹配（常数时间比较）/ `allow_plain_token=false` 时收到 v1 | 退避重试，日志限速；hmac 客户端按 §2.0 在版本不支持时降级 |
-| `bad_request` | `magic != "PIERCE"`、`version` 不是 1/2、JSON 解析失败、首帧非 `HELLO`、`role` 非法、**`tunnel` 不存在/不属于该 client/未 enabled** | 带 `tunnel` 时去掉它重连一次退回多隧道模式；v2 版本不支持时按 §2.0 降级 v1；否则长退避（30s） |
+| `bad_request` | `magic != "PIERCE"`、`version` 不是 1/2、JSON 解析失败、首帧非 `HELLO`、`role` 非法、**`tunnel` 不存在/不属于该 client/未 enabled** | 带 `tunnel` 时去掉它重连一次退回多隧道模式；v2 版本不支持时按 §2.0 降级 v1；否则长退避（上限 5s） |
 | `too_many` | work 连接数超 `pool_max`；或超单 IP 连接配额 | 退避起点 5s |
 
 > v3 起**没有 `ATTACH_ERR`**（0x32 保留不用）。客户端 dial 失败/未知隧道的可观测结果是**关闭该 work 连接**，网关侧表现为 EOF。
@@ -292,11 +292,11 @@ v1.1 删掉了 mux（一条连接多路复用）实现：它带来跨连接队�
 
 ### 10.2 每档的 ALPN 与字节处理
 
-| mode | 边缘 ALPN | 边缘对字节 | 证书 | 复用池 |
+| mode | Server 端 ALPN | Server 端对字节 | 证书 | 复用池 |
 |---|---|---|---|---|
 | `tcp` | **不终止**（透传，ALPN 由内网与浏览器协商） | 原样 | 内网自带 | 无 |
-| `https`（默认） | 只宣告 `http/1.1`（浏览器只给 h2 时也回落 h1） | 终止 TLS 后**原样**转发，不改一个字节 | 边缘托管 | 无（连接级端到端复用） |
-| `http` | `h2` → `http/1.1`（服务端偏好序） | 解析/改写 HTTP（h2 或 h1 → 内网 h1） | 边缘托管 | 有（32/60s） |
+| `https`（默认） | 只宣告 `http/1.1`（浏览器只给 h2 时也回落 h1） | 终止 TLS 后**原样**转发，不改一个字节 | Server 端托管 | 无（连接级端到端复用） |
+| `http` | `h2` → `http/1.1`（服务端偏好序） | 解析/改写 HTTP（h2 或 h1 → 内网 h1） | Server 端托管 | 有（32/60s） |
 
 - 浏览器没带 ALPN → 按 `http/1.1`；只带未知协议 → 也按 `http/1.1`（不失败）。
 - 证书选择：`certs[]` 精确域名 → 通配（最长后缀）→ `default_cert`；都无 → 断开。
@@ -350,7 +350,7 @@ v1.1 删掉了 mux（一条连接多路复用）实现：它带来跨连接队�
 ### 11.1 单隧道（绑定直连，就绪池）
 
 ```
-t0  浏览器 → 边缘：TCP + TLS（session 复用则 0 RTT）                1 RTT
+t0  浏览器 → Server 端：TCP + TLS（session 复用则 0 RTT）                1 RTT
 t0  h2 HEADERS × 30 到达                                            ——
  ①  路由 + 查 web1 复用池（空）                                     0 额外 RTT（内存）
  ②  从就绪池取 30 条（池里 32 条已拨好 local、已绑定 web1）           0 额外 RTT（零帧、零握手）
@@ -375,8 +375,8 @@ t1  页面后续请求 31..60
 **0 额外 RTT 的步骤**：①②③（网关侧）④⑤ 与全部复用池命中。**唯一要付 RTT 的**是 ③ 之后的内网拨号（仅冷连接、且仅 `mode=http` 多隧道/首屏）与补池（`NEED_WORK`）。
 
 对照（同一页面，另两档）：
-- `mode=https`：浏览器并行 6 条连接 → 6 次借连接（绑定直连零帧 / 多隧道 1 次 `ATTACH`）→ 30 个请求在这 6 条连接上按 h1 keep-alive 顺序发，边缘 0 解析、可 splice。
-- `mode=tcp`：同 `https`，但 TLS 由内网终止（边缘不终止，少一次握手 CPU）。
+- `mode=https`：浏览器并行 6 条连接 → 6 次借连接（绑定直连零帧 / 多隧道 1 次 `ATTACH`）→ 30 个请求在这 6 条连接上按 h1 keep-alive 顺序发，Server 端 0 解析、可 splice。
+- `mode=tcp`：同 `https`，但 TLS 由内网终止（Server 端不终止，少一次握手 CPU）。
 
 **并发与池的匹配**（建议）：网关在 h2 `SETTINGS` 里宣告 `MAX_CONCURRENT_STREAMS = pool_target`（32），把浏览器并发压到池能承接的量，避免每屏都触发补池；要更高并发就把 `pool_target` 提到 ≥ 首屏并发（≤ `pool_max` 128）。
 
@@ -388,8 +388,8 @@ t1  页面后续请求 31..60
 |---|---|---|---|---|
 | `ATTACH.mode` | `port` | `tcp` | `https` | `http` |
 | 入口 | **独占 `bind_port`**（不经 8443 嗅探） | `:8443` + SNI 路由 | `:8443` + SNI 路由 | `:8443` + SNI/Host 路由 |
-| 边缘是否终止 TLS | 否 | 否 | 是（只宣告 h1） | 是（h2 + h1） |
-| 边缘是否解析 HTTP | 否 | 否 | 否 | 是 |
+| Server 端是否终止 TLS | 否 | 否 | 是（只宣告 h1） | 是（h2 + h1） |
+| Server 端是否解析 HTTP | 否 | 否 | 否 | 是 |
 | 复用池 | 无 | 无 | 无 | 有（32/60s） |
 | 空闲超时 | 无 | 无 | 无 | 流/连接空闲 60s（复用池回收） |
 | 统计 `requests` | 0 | 0 | 0 | 计数 |
@@ -399,7 +399,7 @@ t1  页面后续请求 31..60
 
 ## 13. 已裁定项与 v3 / v1.1 变更
 
-本表是 17 条裁定的**唯一记录**（`docs/spec.md` §10 只链接到这里）；契约 v3（§1.2 直连优先零握手）覆盖了其中 3、8 两条的执行方式：
+本表是 17 条裁定的**唯一记录**（`docs/archive/spec.md` §10 只链接到这里）；契约 v3（§1.2 直连优先零握手）覆盖了其中 3、8 两条的执行方式：
 
 | # | 裁定 / 变更 | 落点 |
 |---|---|---|
@@ -408,8 +408,8 @@ t1  页面后续请求 31..60
 | 3 | **v3 覆盖**：不再「等 `ATTACH_OK`」——`ATTACH` 单向、不等确认即转发首包；**绑定直连更是零帧**；连接进入裸字节后不再有帧、也不再有 `PING` | §3.2、§3.3 |
 | 4 | 应用层不做空闲保活；传输层 `SO_KEEPALIVE` 对**包括已附着在内**的所有数据连接生效 | §3.5、§5 |
 | 5 | 超时：握手 5s、写 10s、上游响应头 60s、嗅探 5s、`STATS` 5s | §5 |
-| 6 | control 判死 45s（3×`heartbeat_sec`）、重连退避 1s→30s（契约 §1.2.B 已回填） | §5、§8 |
-| 7 | `NEED_WORK.count = pool_target - idle`；去抖 ≤ 1 次/秒；`idle + inflight ≤ pool_max` | §3.3 |
+| 6 | control 判死 `max(2×heartbeat_sec, 20s)`（默认 30s）、重连退避 1s→5s（契约 §1.2.B 已回填） | §5、§8 |
+| 7 | `NEED_WORK` 补到 `pool_target` 并按等待者数加拨；借不到最多等 5s；等待者上限 256；`idle + inflight ≤ pool_max` | §3.3 |
 | 8 | **v3 覆盖**：`ATTACH_ERR` 已删除；dial 失败 = 关闭 work 连接 → 网关见 EOF → `mode=http` 回 502 / 直通关浏览器连接 | §9 |
 | 9 | 同 `client_id` 新 control 登录**抢占**旧的（`GOAWAY{reason:"replaced"}`）；超 `pool_max` 回 `HELLO_ERR{code:"too_many"}` | §2、§9 |
 | 10 | 通配域名只匹配左侧单标签；`path_prefix` 按路径段边界匹配；仅 `mode=http` 生效 | §10.2 |
@@ -445,7 +445,7 @@ t1  页面后续请求 31..60
 
 池大小 = 并发连接数：h1.1 一个页面约 6 条连接，3 个页面 ≈ 18 并发，32 条覆盖 ~5 个页面；不够时 `NEED_WORK` 补到 128。同时池也是吞吐聚合单位——单条 TCP 受 cwnd/RTT 与丢包限制（Mathis：`吞吐 ≈ MSS/(RTT·√p)`，30 ms RTT + 1% 丢包单流 ≈ 4 Mbps），16 条流可聚合到 ~60 Mbps（spec P10）。
 
-### v1.1 变更（已按契约 v1.1 与 spec §11 落到正文）
+### v1.1 变更（已按契约 v1.1 与 `docs/archive/spec.md` §11 落到正文）
 
 1. **删除 mux**：帧 `0x10`–`0x13` 保留不用（收到按错模式帧 → `GOAWAY` 断连）；`transport` / `stream_window` 字段删除；`HELLO_OK` 只含 `session` / `heartbeat_sec` / `pool_target`；不再有流级状态机、流控与 `CLOSE.reason`。
 2. **同端口隧道入口 `pierce/1` 已实现**（§6）：`default_cert` 缺省时服务端启动自动生成自签证书；client TOML 支持 `tls = true` 与 `ca_file`。

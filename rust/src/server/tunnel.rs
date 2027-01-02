@@ -239,7 +239,7 @@ async fn run_control(
     tracing::info!(client = %client_id, %peer, "control connection established");
 
     let heartbeat = Duration::from_secs(active.heartbeat_sec.max(1));
-    let dead_after_ms = (active.heartbeat_sec.max(1) * 3).max(45) * 1000;
+    let dead_after_ms = crate::tuning::heartbeat_dead_after_ms(active.heartbeat_sec);
     let mut ticker = tokio::time::interval(heartbeat);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_rx = now_ms();

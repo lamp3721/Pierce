@@ -1,9 +1,9 @@
-//! TLS at the edge: pick the certificate/ALPN profile for a ClientHello and
+//! TLS at the Server entry: pick the certificate/ALPN profile for a ClientHello and
 //! perform the handshake.
 //!
 //! Three ALPN profiles exist (preference `pierce/1` > `h2` > `http/1.1`):
 //! * `pierce/1` — the connection becomes a tunnel entry (§1 frames inside TLS),
-//! * `h2` + `http/1.1` — `mode=http`: the edge parses HTTP,
+//! * `h2` + `http/1.1` — `mode=http`: the Server parses HTTP,
 //! * `http/1.1` only — `mode=https` / `default_cert`: bytes are passed through.
 
 use std::sync::Arc;

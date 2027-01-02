@@ -13,6 +13,9 @@ pub enum PierceError {
     /// No work connection available for this client/tunnel.
     #[error("no idle work connection")]
     NoIdle,
+    /// Pool capacity or waiter limit exhausted (HTTP 503 busy).
+    #[error("pool busy")]
+    Busy,
     /// The client refused to attach (dial failed, unknown tunnel, …).
     #[error("attach failed: {0}")]
     Attach(String),

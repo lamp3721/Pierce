@@ -1,7 +1,7 @@
 # Pierce 规格说明（SPEC v1.0）
 
-> 接口字段以 `docs/contracts.md` 为准；线协议细节见 `docs/protocol.md`；设计取舍见 `docs/design.md`；
-> frp 对照见 `docs/frp-analysis.md`。本文是**需求 → 指标 → 验收**的权威口径。
+> 接口字段以 `docs/contracts.md` 为准；线协议细节见 `docs/protocol.md`；设计取舍见 `docs/archive/design.md`；
+> frp 对照见 `docs/archive/frp-analysis.md`。本文是**需求 → 指标 → 验收**的权威口径。
 
 ## 1. 背景与目标
 
@@ -22,7 +22,7 @@
 | R3 | **网页打开快**：无多余握手、连接复用、零拷贝、流式转发 | 见 §7 指标，全部实测记录在 `docs/e2e.md` |
 | R4 | **管理面**：登录、客户端、隧道、证书、实时流量 | React 控制台全流程可用，SSE 2s 刷新 |
 | R5 | **部署简单**：服务端 `pierced` 拉起 `pierce-server`；客户端单二进制 `pierce-client` + TOML | 两条命令起全栈 |
-| R6 | **安全**：控制面 JWT+bcrypt；隧道 token；TLS 证书可托管在边缘或留在内网 | 未授权访问被拒；私钥可不出内网（`mode=tcp`） |
+| R6 | **安全**：控制面 JWT+bcrypt；隧道 token；TLS 证书可托管在Server 端或留在内网 | 未授权访问被拒；私钥可不出内网（`mode=tcp`） |
 | R7 | **热生效**：改隧道/客户端/证书不需要重启进程 | 控制台改配置后 1s 内生效 |
 
 ## 3. 架构与模块边界
@@ -67,7 +67,7 @@ React 控制台 (web/)  ──REST+SSE──▶  pierced (go/)  ──unix NDJSO
 | # | 决策 | 理由 |
 |---|---|---|
 | D1 | 数据面只有 `pool`（用了就补的连接池）；v1.1 起 **mux 已删除** | 无跨连接队头阻塞、大文件不饿死页面请求、1:1 可 `splice` 零拷贝；frp 的 `poolCount` 只在 `tcpMux=false` 生效（`client/connector.go:141-149`） |
-| D2 | **边缘默认不解析 HTTP** | 省掉 h2↔h1.1 转换与 hop-by-hop/chunked/Upgrade 的实现与 bug 面；CPU、延迟都更低 |
+| D2 | **Server 端默认不解析 HTTP** | 省掉 h2↔h1.1 转换与 hop-by-hop/chunked/Upgrade 的实现与 bug 面；CPU、延迟都更低 |
 | D3 | 四档模式 `port`/`tcp`/`https`/`http`，默认 `https` | 端口 1:1→port；内网有证书→透传；内网只有 HTTP→终止直通；要 h2/path/XFF→L7 |
 | D4 | Rust 数据面 + Go 控制面 + React 控制台 | 转发热点给 Rust（tokio 多线程、零拷贝）；管理面给 Go（生态与开发效率）；控制台独立构建、由 Go 托管 |
 | D5 | 单端口兼作隧道入口（TLS ALPN `pierce/1`，v1.1 落地） | 防火墙只开一个口；与浏览器 ALPN 分流，不影响正常 HTTPS |
@@ -120,7 +120,7 @@ React 控制台 (web/)  ──REST+SSE──▶  pierced (go/)  ──unix NDJSO
 
 | 里程碑 | 产出 | 状态 |
 |---|---|---|
-| M1 分析与设计 | `docs/frp-analysis.md`、`design.md`、`protocol.md`、`contracts.md`、本文件 | 完成 |
+| M1 分析与设计 | `docs/archive/frp-analysis.md`、`docs/archive/design.md`、`protocol.md`、`contracts.md`、本文件 | 完成 |
 | M2 Rust 数据面 | `rust/`（`pierce-server` / `pierce-client` 两个二进制、四档模式、控制口、集成测试） | 完成 |
 | M3 Go 控制面 | `go/pierced`（REST+JWT+SQLite+supervisor+SSE） | 完成（build/test/race 通过） |
 | M4 React 控制台 | `web/pierce-console`（登录/概览/客户端/隧道/证书/设置） | 完成 |

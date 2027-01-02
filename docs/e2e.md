@@ -3,7 +3,8 @@
 - 日期：2027-01-01（v1.2 ingress + v1.3 通信优化 + v1.4 自动更新 + v1.4.1 白屏修复 + v1.4.2 四模式详解 + v1.4.3 手动检查 + v1.4.4 配置自动生成 + v1.5.0 服务端下发客户端更新/居中弹窗复测）
 - 环境：本机环回，12 核，Linux 容器；`pierce-server` / `pierce-client` release、`pierced`、`web/dist` 均为当前 HEAD 构建
 - 结论：**45/45 断言 PASS**（`scripts/e2e.sh` 当前 45 个 `ok`/`check` 断言；脚本退出码 0）
-- 复现：`bash scripts/e2e.sh`（或 `make e2e`，会先 `make build`），退出码 0 = 全过
+- 复现：`bash scripts/e2e.sh`（或 `make e2e`，会先 `make build`），退出码 0 = 全过；逐条断言以 `scripts/e2e.sh` 为准
+- 排障（502/503、证书与 404、重连）：见 [`ops.md`](ops.md)
 - 前置条件：`go`、`cargo`（release 二进制不存在时编译）、`npm`（`web/dist` 不存在时构建）、`python3`、`curl`、`openssl`；需空闲端口 `18080`、`18081–18100`、`18091`、`18092`、`18443`、`18444`、`17000`、`19001–19003`
 - 截图：`docs/shots/`（Chromium 无头实拍；索引见根 `README.md`）
 
@@ -42,12 +43,9 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 - **服务端下发客户端更新**：`POST /api/clients/{id}/update` 从 `update_dir` 的本地 client 包构造指令 202（`version=v77.0.0, requested=1, skipped=[]`）；`/api/clients` 显示 `update.state=requested` 与 `target_version`；`DELETE` 204（已开始 409 `update_in_progress`）；批量 `POST /api/clients/update` 与批量取消；下发失败不写 `skipped_version`。
 - **质量门**：`cargo test` 57 单测 + 16 集成 + 4 更新演练全绿；`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`go vet`、`go test -race`、`npx tsc --noEmit` 全绿。
 
-## 3. 更新要点
+## 3. 更新验收结论
 
-- **服务端**：控制台上传 server 包落 `update_dir`，`InstallLocal` 安装：校验 sha256 → 替换 `pierce-server`（旧文件留 `.bak`）→ 安装包内 `web/` → 原子替换 `pierced` → 由 `pierce-server-init` 重启/健康检查 → 通过记 `updated`，失败回滚记 `rolled_back`。`GET /api/version` + SSE `version` 事件。产品不再读取远程清单。
-- **客户端**：更新只来自服务端下发的 `CONFIG.update`（`GET /api/update` + `/api/status` 内嵌 `update`，状态落盘 `update_state.json`，重启继承）；客户端不再自检远程清单。
-- **服务端下发**：`POST /api/clients/{id}/update` 与批量接口从 `update_dir` 的本地 client 包构造指令，随 `apply` 的 `clients[].update` 下发；客户端收到 `CONFIG.update` 先版本门控，再走下载 → sha256 → 备份轮转 → fsync+rename 原子替换 → 重启 → 5s 存活判定 → 失败回滚；状态经 `STATS.update` 回报（`updating/updated/failed`），服务端版本对上即清指令，超 15 分钟记 `timeout`。没有远程回落。
-- **工作流**：`docker.yml` 镜像推送成功后 POST Portainer stack webhook（`vars.DEPLOY_WEBHOOK`）；`release.yml` 生成 `dist/manifest.json` 随 Release 资产发布。
+更新流程（控制台上传 server/client 包、校验与回滚、状态与接口）见 [`ops.md`](ops.md) §2。本脚本覆盖的结论：上传 server 包 → `state=updated`、`current_version=v99.0.0`、`.bak` 保留、失败记 `rolled_back`；上传 client 包并下发 → `update.state=requested`、`DELETE` 204 / 已开始 409 `update_in_progress`、批量下发与取消。产品不读取远程清单。
 
 ## 4. 通信优化与性能基线（`scripts/bench.sh`，基线见 `docs/bench-baseline.json`）
 
@@ -66,7 +64,7 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 - **C6 池饥饿**：`ServerState::acquire()` 统一借连接——先试一次，池空则强制补池并 15ms 重试、2 秒预算；借出即 `reconcile_refill`（100ms 去抖）；客户端收 `NEED_WORK` 用 `notify_one()` 立即补池。
 - **C7 就绪池死连接重试**：`probe_now()` 提交前非阻塞探测隧道侧；已死就绪连接丢弃、重借一次并重放首包，只重试一次，`errors` 不虚增。
 - **C5 指标**：快照新增 `relay{splice_enabled,pipe_capacity,splice_conns,copy_conns}`、`clients[]{ready_conns,reuse_conns,borrow_hits,borrow_waits,borrow_timeouts,wait_ms_avg,wait_ms_max}`、`tunnels[]{reuse_hits,reuse_misses,splice_conns,copy_conns}`；控制台概览/客户端/隧道三页展示。
-- 本容器 pipe 8 KiB 且 `F_SETPIPE_SZ` 被拒 → `splice_enabled=false`、走用户态 copy；生产机 pipe ≥64 KiB 时自动切 splice。明确不做：mux 回退、多连接分片、kTLS、io_uring、控制连接写合并、缓冲池化（理由见 `docs/spec.md` §12.4）。
+- 本容器 pipe 8 KiB 且 `F_SETPIPE_SZ` 被拒 → `splice_enabled=false`、走用户态 copy；生产机 pipe ≥64 KiB 时自动切 splice。明确不做：mux 回退、多连接分片、kTLS、io_uring、控制连接写合并、缓冲池化（理由见 `docs/archive/spec.md` §12.4）。
 
 性能实测（环回；机器上有其它负载，逐次波动 ±30%）：
 
@@ -105,8 +103,8 @@ pierced :18080（REST+JWT+SSE+控制台）──unix control.sock──▶ pierc
 
 ## 6. 未实现 / 已知问题
 
-1. **kTLS 未做**：`mode=https` 在边缘是 rustls 用户态加解密（~1.2 GB/s，45% 直连）；kTLS 才能让加密连接也走 splice。
-2. **ACME 自动证书、QUIC 传输、P2P 打洞**：路线图（`docs/design.md` §12）。
+1. **kTLS 未做**：`mode=https` 在Server 端是 rustls 用户态加解密（~1.2 GB/s，45% 直连）；kTLS 才能让加密连接也走 splice。
+2. **ACME 自动证书、QUIC 传输、P2P 打洞**：路线图（`docs/archive/design.md` §12）。
 3. **`splice` 依赖 pipe 容量**：容器/受限环境下自动退回 copy 循环（有启动日志可查）。
 4. **统计口径**：`requests` 仅 `mode=http` 计数；`https/tcp/port` 只记字节与并发连接。
 5. **控制台**：功能与渲染已验证（截图 + DOM 文本），未做浏览器自动化交互回归。

@@ -820,6 +820,56 @@ async fn tls_connect(
 }
 
 #[tokio::test]
+async fn small_pool_waits_for_new_work_instead_of_502() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("poolwait");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let local = format!("127.0.0.1:{}", backend.port);
+
+    let (gw_port, tun_port, _) = apply_with_ports(&server.control, |gw, tun| {
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [format!("127.0.0.1:{gw}")],
+            "pool_target": 1, "pool_low": 1, "pool_max": 4,
+            "clients": [{"id":"home","token":"tok-pw"}],
+            "tunnels": [{
+                "name":"web1","client_id":"home","mode":"http",
+                "domains":["pool.test.example"],
+                "path_prefix":"/","local":local,"enabled":true
+            }]
+        })
+    })
+    .await;
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-pw",
+        1,
+        &[("web1", "http", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+
+    // Four simultaneous browser connections against target=1 / pool_max=4.
+    // The pool must ask for and wait on fresh work connections instead of
+    // failing three of the four with 502.
+    let (a, b, c, d) = tokio::join!(
+        plain_http(gw_port, "pool.test.example", "/1"),
+        plain_http(gw_port, "pool.test.example", "/2"),
+        plain_http(gw_port, "pool.test.example", "/3"),
+        plain_http(gw_port, "pool.test.example", "/4"),
+    );
+    let results = [a, b, c, d];
+    let bad: Vec<_> = results
+        .iter()
+        .filter(|(status, _, _)| *status != 200)
+        .collect();
+    assert!(bad.is_empty(), "expected all 200, got: {results:?}");
+}
+
+#[tokio::test]
 async fn tls_termination_http1_and_h2() {
     pierce_core::server::tls::init_crypto_provider();
     let dir = TempDir::new("tls");

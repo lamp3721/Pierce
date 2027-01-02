@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 
@@ -13,13 +14,16 @@ const (
 	SettingTunnelListen = "tunnel_listen"
 	// SettingPublicListen is the single browser/public entry list. Every entry
 	// accepts both HTTP and HTTPS (first-byte sniff), so there is no typed split.
-	SettingPublicListen      = "public_listen"
-	SettingPoolTarget        = "pool_target"
-	SettingPoolLow           = "pool_low"
-	SettingPoolMax           = "pool_max"
-	SettingHTTPIdlePerTunnel = "http_idle_per_tunnel"
-	SettingPortRange         = "port_range"
-	SettingHeartbeatSec      = "heartbeat_sec"
+	SettingPublicListen = "public_listen"
+	SettingPoolTarget   = "pool_target"
+	SettingPoolMax      = "pool_max"
+	// SettingReuseMax is the per-tunnel reuse connection cap (renamed from the
+	// mode=http era http_idle_per_tunnel; the old key is migrated on read).
+	SettingReuseMax     = "reuse_max"
+	SettingPortRange    = "port_range"
+	SettingHeartbeatSec = "heartbeat_sec"
+	// legacySettingReuseMax is the old stored key migrated to SettingReuseMax.
+	legacySettingReuseMax = "http_idle_per_tunnel"
 	// v3.2 typed public keys; merged into SettingPublicListen once and deleted.
 	legacySettingPublicHTTPListen  = "public_http_listen"
 	legacySettingPublicHTTPSListen = "public_https_listen"
@@ -40,14 +44,13 @@ const (
 
 // RuntimeSettings are the data-plane settings editable from the console.
 type RuntimeSettings struct {
-	TunnelListen      []string
-	PublicListen      []string
-	PoolTarget        int
-	PoolLow           int
-	PoolMax           int
-	HTTPIdlePerTunnel int
-	PortRange         string
-	HeartbeatSec      int
+	TunnelListen []string
+	PublicListen []string
+	PoolTarget   int
+	PoolMax      int
+	ReuseMax     int
+	PortRange    string
+	HeartbeatSec int
 	// UpdateDir is the self-hosted release directory (absolute); empty
 	// disables self-hosting.
 	UpdateDir string
@@ -262,6 +265,21 @@ func (s *Store) EffectiveSettings(defaults RuntimeSettings) (RuntimeSettings, er
 			return out, fmt.Errorf("drop legacy public settings: %w", err)
 		}
 	}
+
+	// Legacy rename: http_idle_per_tunnel -> reuse_max. Migrate once, write the
+	// new key and delete the old so all future writes use reuse_max.
+	if old, ok := vals[legacySettingReuseMax]; ok {
+		if _, hasNew := vals[SettingReuseMax]; !hasNew {
+			vals[SettingReuseMax] = old
+		}
+		if err := s.SaveSettings(map[string]string{SettingReuseMax: vals[SettingReuseMax]}); err != nil {
+			return out, fmt.Errorf("migrate reuse_max setting: %w", err)
+		}
+		if err := s.DeleteSettings(legacySettingReuseMax); err != nil {
+			return out, fmt.Errorf("drop legacy reuse_max setting: %w", err)
+		}
+		slog.Default().Warn("stored setting http_idle_per_tunnel is deprecated; migrated to reuse_max")
+	}
 	if v, ok := vals[SettingPortRange]; ok {
 		out.PortRange = v
 	}
@@ -293,13 +311,10 @@ func (s *Store) EffectiveSettings(defaults RuntimeSettings) (RuntimeSettings, er
 	if err := parseInt(SettingPoolTarget, &out.PoolTarget); err != nil {
 		return out, err
 	}
-	if err := parseInt(SettingPoolLow, &out.PoolLow); err != nil {
-		return out, err
-	}
 	if err := parseInt(SettingPoolMax, &out.PoolMax); err != nil {
 		return out, err
 	}
-	if err := parseInt(SettingHTTPIdlePerTunnel, &out.HTTPIdlePerTunnel); err != nil {
+	if err := parseInt(SettingReuseMax, &out.ReuseMax); err != nil {
 		return out, err
 	}
 	if err := parseInt(SettingHeartbeatSec, &out.HeartbeatSec); err != nil {

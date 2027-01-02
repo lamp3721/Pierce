@@ -43,7 +43,7 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// HTTP/2 keep-alive PING interval for L7 connections.
 ///
-/// With no keep-alive, an idle browser→edge h2 connection can be silently
+/// With no keep-alive, an idle browser→Server h2 connection can be silently
 /// reaped by a NAT/firewall and only fail on the next write. 30 s probes the
 /// peer before that happens.
 pub const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -202,6 +202,39 @@ pub fn upstream_permit_wait() -> Duration {
         .filter(|v| *v > 0)
         .map(Duration::from_millis);
     ms.unwrap_or(UPSTREAM_PERMIT_WAIT)
+}
+
+/// How long a borrow waits for a fresh work connection when the pool is empty.
+///
+/// frp's pool asks the client for a new work connection and waits up to 10 s
+/// before failing; 5 s is long enough for a local dial + TLS/HTTP handshake on
+/// a slow link, while still failing a browser request well before its own
+/// timeout. Waiting is event-driven (`Pool::refill_notify`), not polling.
+pub const BORROW_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum simultaneous borrow waiters per client. Past this, new requests
+/// fail immediately (`pool busy`) instead of piling up and timing out in a
+/// thundering herd.
+pub const BORROW_MAX_WAITERS: u32 = 256;
+
+/// Control-connection reconnect backoff ceiling (starts at 1 s).
+pub const CONTROL_RECONNECT_MAX_SEC: u64 = 5;
+
+/// Work-connection dial failure backoff ceiling (starts at 500 ms).
+pub const WORK_RECONNECT_MAX_MS: u64 = 5_000;
+
+/// Control heartbeat is considered dead after `max(heartbeat*2, 20 s)`
+/// without any frame (default heartbeat 15 s -> 30 s).
+pub const HEARTBEAT_MISSES: u64 = 2;
+pub const HEARTBEAT_MIN_TIMEOUT_SEC: u64 = 20;
+
+/// Control-connection dead threshold: `max(heartbeat*2, 20 s)`.
+pub fn heartbeat_dead_after_ms(heartbeat_sec: u64) -> u64 {
+    heartbeat_sec
+        .max(1)
+        .saturating_mul(HEARTBEAT_MISSES)
+        .max(HEARTBEAT_MIN_TIMEOUT_SEC)
+        .saturating_mul(1000)
 }
 
 /// Handshake budget for `side=http backend=tls` upstream connections.

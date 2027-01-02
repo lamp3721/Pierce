@@ -1,0 +1,175 @@
+# Pierce 运维手册（部署 · 更新 · 排障）
+
+> 字段与接口形状以 [`contracts.md`](contracts.md) 为准；隧道/入口模型见 [`model.md`](model.md)；线协议细节见 [`protocol.md`](protocol.md)。本文只写「怎么做、看哪里、怎么查」。
+
+## 1. 部署
+
+### 1.1 两个包、两个镜像
+
+| 产物 | 内容 | 装在哪 |
+|---|---|---|
+| 服务端包 / 镜像 `ghcr.io/lamp3721/pierce-server` | `pierce-server-init`（常驻启动器，拉起并守护 `pierced`）、`pierced`、`pierce-server`、`web/`、`pierced.toml.example` | 公网服务器 |
+| 客户端包 / 镜像 `ghcr.io/lamp3721/pierce-client` | `pierce-client-init`、`pierce-client`、`client.toml.example` | 内网机器（纯出站） |
+
+服务端镜像布局：`/usr/local/bin/{pierce-server-init,pierced,pierce-server}`、`/app/web`、配置 `/etc/pierce/pierced.toml`、数据卷 `/data`。
+
+### 1.2 端口与默认入口
+
+| 端口 | 用途 | 说明 |
+|---|---|---|
+| `80` / `443` | `public_listen` | 公网入口；每个端口同时接 HTTP 与 HTTPS（首字节嗅探），按 Host/SNI 路由到站点 |
+| `5000` | `tunnel_listen` | 只收 Pierce 客户端（明文帧 `0x01` 或 TLS + ALPN `pierce/1`） |
+| `8080` | 控制台 + REST/SSE | `pierced` 监听，独立于入口 |
+| `8081` | 客户端本地配置 WebUI | 默认只监听 `127.0.0.1`；远程配置用 `ssh -L 8081:127.0.0.1:8081` 或显式 `--webui-listen 0.0.0.0:8081` |
+| `bind_port` | 端口映射 | 按隧道独占，按需在防火墙/`-p` 放开 |
+
+`public_listen` / `tunnel_listen` 都是地址数组，可在控制台「设置」里改端口、加地址、删地址（热生效）；`public_listen = []` 即纯隧道服务器。保留端口 = 两个入口列表 + 控制台 `listen`，端口映射不能占用。
+
+### 1.3 启动
+
+```bash
+# 服务端（二进制包，解压即用；所有默认路径都锚定解压目录，与 cwd 无关）
+./pierce-server-init --config pierced.toml.example   # 控制台 http://<host>:8080，admin / admin123
+
+# 客户端（内网机器）：无配置文件也能起，浏览器打开 http://127.0.0.1:8081 配置，保存即生成 client.toml 并热生效
+./pierce-client-init                                  # 启动器拉起 pierce-client
+```
+
+```bash
+# Docker
+docker compose up -d                                  # 服务端
+docker compose --profile client up -d pierce-client   # 客户端（可选）
+```
+
+- **常驻启动器**：服务端由 `pierce-server-init` 拉起 `pierced`（主体退出码 76 立即重启，其它退出码同码跟退）；客户端由 `pierce-client-init` 拉起 `pierce-client`。systemd 示例见 `deploy/pierce.service`、`deploy/pierce-client.service`（`ExecStart` 指向 `-init`，不要单独把 `pierced` / `pierce-client` 当主进程）。
+- **首次启动自动生成配置**：不传 `--config` 会在 `<exeDir>/pierced.toml` 生成带中文注释的默认配置（0600）；**已存在的文件永不覆盖**。
+- **路径规则**（发布包自包含，不依赖 cwd）：`--config` 相对路径按 `pierced` 可执行文件目录解析；`data_dir` / `web_dir` / `rust_bin` 相对路径按配置文件所在目录解析；`rust_bin` 绝对路径失效时只在 `pierced` 同目录找同名文件。完整表见 `contracts.md` §5「路径解析规则」。
+- **客户端配置**：`--config` 相对路径按 `pierce-client` 可执行文件目录解析（默认 `client.toml`），`update_state.json` 与配置同目录。客户端本地只填接入信息（`server` / `client_id` / `token` / `auth` / `tls` / `ca_file`），隧道与池由服务端 `CONFIG` 帧下发并写回。
+- **配置唯一真相**：运行参数在 SQLite `settings` 表，控制台「设置」里改；`pierced.toml` 只留启动最小项（`listen`、`data_dir`、`rust_bin`、`web_dir`、首次启动的 `admin_*`、`[update]`）。改完保存即 `apply` 热生效。
+- **本地构建 / 质量门**：`make build` / `make check` / `make e2e` / `make bench` / `make dev`（见 `Makefile` 与根 `README.md`）。
+
+### 1.4 客户端首次接入
+
+1. 控制台「客户端」页新建客户端，拿到**只显示一次**的 `token`。
+2. 在客户端 WebUI 填 `server`（服务端地址 + `tunnel_listen` 端口，默认 `:5000`）、`client_id`、`token`；走 TLS 入口时勾 `tls`（ALPN `pierce/1`），需要校验证书时填 `ca_file`。
+3. 保存即写 `client.toml` 并热生效；客户端上线后 `GET /api/clients` 显示 `online:true`、`work_conns` 接近 `pool_target`。
+
+## 2. 更新（控制台上传包，本地安装）
+
+产品**不再从远程清单自动下载**：唯一入口是控制台「更新」页 / `POST /api/update/upload`。发布流水线仍生成 GitHub release 资产，供人工下载后上传。
+
+### 2.1 前置配置
+
+| 项 | 默认 | 说明 |
+|---|---|---|
+| `[update] dir`（`PIERCE_UPDATE_DIR`） | `./update`（相对配置文件目录） | 更新包目录：上传落盘 + 客户端下载源；**留空 = 关闭更新** |
+| `[update] base_url`（`PIERCE_UPDATE_BASE_URL`） | `""` | 客户端可达的基础 URL（如 `http://<公网IP>:8080`）；留空按请求 scheme+Host 推导；回环/未指定时下发会 `409 update_base_unreachable` |
+| `[update] keep_backups`（`PIERCE_UPDATE_KEEP_BACKUPS`） | `1` | 保留 `.bak` 个数（0–10） |
+
+### 2.2 服务端更新（上传 server 包）
+
+1. 上传 `kind=server` 的包（`.zip`/`.tar.gz`/`.tgz`/`.tar`，≤256 MiB，包内必须有 `manifest.json`）。
+2. 校验顺序：包完整性/版本格式/必需文件 → `kind` 一致 → `target` 等于本机 → 版本比当前新；任一失败 400（`bad_package` / `wrong_package_kind` / `wrong_target` / `version_not_newer`）；正在安装或已有上传 → 409 `update_in_progress`；超限 → 413 `payload_too_large`。
+3. 包转存到 `update_dir`（`pierce-server-<version>-<target>.tar.gz`），随后 `InstallLocal`：
+   - 校验 sha256/size → 替换 `pierce-server`（旧文件留 `.bak`）→ 包内有 `web/` 时原子切换控制台静态产物 → 重启数据面；
+   - 包内带 `pierced` 时备份旧控制面、原子替换、写 `<data_dir>/update_pending.json` 并以**退出码 76** 退出 → `pierce-server-init` 重启 `pierced` 并做健康检查；
+   - 健康通过记 `updated` 并清理备份；失败还原 `pierced` 与 `web` 记 `rolled_back`。
+4. 状态看 `GET /api/version` 或 SSE `event: version`：`state` ∈ `idle | installing | updated | failed | rolled_back`，带 `current_version` / `latest_version` / `latest_client_version` / `last_error` / `note`。
+
+> 不再有 `POST /api/version/check`；`latest_version` 只来自 `update_dir` 里的本地包。
+
+### 2.3 客户端更新（上传 client 包并下发）
+
+1. 上传 `kind=client` 的包（校验同上）；落盘后**自动对当前在线客户端批量下发一次**，响应带 `pushed` / `skipped`（离线）与可选 `warning`。
+2. 也可手动：`POST /api/clients/{id}/update`、`POST /api/clients/update`（默认只发在线；显式 `ids` 可离线保存）、`DELETE /api/clients/{id}/update`（取消未开始，已开始 409 `update_in_progress`）。
+3. 指令经 `apply` 的 `clients[].update` 下发（`url = <base>/update/<包名>`，sha/size 本地算，`timeout_sec` 基值 600 s、每 MiB +1 s、上限 3600 s）；客户端下载 → sha256 → 备份轮转 → 原子替换 → 重启 → 5 s 存活判定 → 失败回滚，经 `STATS.update` 回报 `updating/updated/failed`，超 15 分钟记 `timeout`。
+4. 自托管下载源：`GET /update/manifest.json`（实时生成，无包 404）、`GET /update/<name>`（公开免 JWT，仅 `.tar.gz`/`.json`/`.txt`，拒绝 `..`）。
+5. `update_dir` 为空或没有本 target 的客户端包 → `409 update_disabled`；`base_url` 是回环/未指定 → `409 update_base_unreachable`（message 提示设置 `update_base_url`）。
+
+完整字段、响应与失败语义见 `contracts.md` §7。
+
+## 3. 排障
+
+### 3.1 先看哪里
+
+| 看什么 | 接口 | 关键字段 |
+|---|---|---|
+| 存活探针（免鉴权） | `GET /api/health` | `{ok:true}` |
+| 总览 | `GET /api/overview` | `server.entry[]`（`addr`/`role`/`listening`/`error`）、`server.apply.{ok,pending,error,port_errors}`、`server.relay.{splice_enabled,pipe_capacity}`、`server.rejected`、`totals`、`tunnels[]` |
+| 隧道 | `GET /api/tunnels` | 每条 `stats.{online,error,errors,busy,active_streams,reuse_hits,reuse_misses}` |
+| 客户端 | `GET /api/clients` | `online`、`work_conns`/`idle_conns`/`ready_conns`/`reuse_conns`、`borrow_hits`/`borrow_waits`/`borrow_timeouts`、`wait_ms_avg`/`wait_ms_max`、`version`、`update` |
+| 更新 | `GET /api/version` + SSE `event: version` | `state`、`current_version`、`latest_version`、`last_error` |
+| 日志（受保护） | `GET /api/logs?limit=&level=&since=` | `{lines:[{ts,level,source,msg}]}`，正序；`level` 按 ≥ 过滤（debug/info/warn/error）；limit 默认 200、上限 2000 |
+| 实时日志 | `GET /api/logs/follow?level=` | SSE `event: log`：先回放最近 200 行，之后实时推，20 s 一次注释心跳 |
+| 实时统计 | `GET /api/events` | SSE `event: stats`（Overview，每 2 s）与 `event: version` |
+| 数据面自检 | `GET /api/overview` 的 `relay` | `splice_enabled=false` 时看 `pipe_capacity`（容器里 pipe < 64 KiB 会退回用户态 copy，见 `e2e.md` §4） |
+
+**先分三层**：入口没起来（`entry[].listening=false` + `error`）→ 看端口占用/权限/保留端口；数据面没生效（`apply.ok=false` 或 `port_errors` 非空）→ 看配置校验与绑定冲突；链路不通（`online` 正常但请求失败）→ 看客户端 `online`、隧道 `error`/`busy`/`errors` 与日志。
+
+### 3.2 502 Bad Gateway
+
+| 触发 | 证据 | 处理 |
+|---|---|---|
+| `http.paths` L7 借不到 work 连接（5 s 超时 / 等待者 >256 / `attached+idle >= pool_max`） | 客户端 `borrow_timeouts` 增长、`wait_ms_max` 升高；直通模式此时是**关连接**不是 502 | 调高 `pool_max` / 客户端 `pool_target`；看 `work_conns` 是否接近 `pool_max`；减少并发或给该客户端单独调池 |
+| 客户端 `dial local` 失败（上游不可达/超时 5 s）或隧道未知 | 日志 `connect to local` / 隧道 `errors`；`client` 侧日志 | 在客户端机器上验证 `upstream` 可达；`unix:` 路径检查文件与权限；`proto=udp` 只支持 `host:port` |
+| `http.backend=tls` 握手失败（上游证书校验失败、SNI 不对） | 日志 `upstream TLS` / 隧道 `errors`；坏连接不进复用池 | 自签上游设 `tls_verify=false`；证书名不一致设 `tls_sni` |
+| 上游响应头 60 s 超时 | 504（不是 502） | 查上游服务本身 |
+| 复用池连接已死（内网关了） | 幂等无体重试一次；非幂等 502 | 正常自愈；频繁出现看上游 keep-alive 配置 |
+
+- L7 对 `GET/HEAD` 无请求体遇流已死**重试一次**；直通（`backend=tls` / `https.backend=tls` / 端口映射）不重试，直接关连接。
+- 502 计入隧道 `errors`（`busy` 只记 503）。
+
+### 3.3 503 Service Unavailable（`upstream busy`）
+
+- **每隧道上游配额**：默认 `64` 条（`PIERCE_UPSTREAM_MAX_PER_TUNNEL`），超过后等 5 s（`PIERCE_UPSTREAM_PERMIT_WAIT_MS`）仍拿不到就回 `503 upstream busy`，计入该隧道 `busy`（不是 `errors`）。
+- 触发：单隧道并发持续打满；h2 单连接可能开大量流。缓解：调高 `PIERCE_UPSTREAM_MAX_PER_TUNNEL`、分散域名/路径到多条隧道、降客户端并发；h2 侧服务端按 `pool_max/2` 给每槽流数做上限，避免一条 h2 连接吃光池。
+- 与 502 的分界：**借不到 work 连接是 502，拿到 work 连接但上游并发配额满了是 503**。
+
+### 3.4 证书警告与 404
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 证书页显示「已过期」/「15 天内到期」 | 按 `not_after` 判定 | 重新上传新证书（`POST /api/certs`）；同域名已有证书会 `409 conflict`，先删旧证 |
+| 上传证书报 `400 invalid_certificate` | PEM 解析失败或 cert/key 不匹配 | 检查 PEM 内容与 key 是否一对 |
+| `https.backend=plain` 的站点 TLS 入口不通、隧道 `error`/`port_errors` 提示缺证书 | 该域名没有托管证书 → `tls_unavailable`（TLS 直接断开，不进路由） | 上传该域名证书（或配 `default_cert`）后重新保存 |
+| 浏览器证书不受信（自签） | 未配 `default_cert` 时服务端自动生成自签证书 | 客户端/浏览器显式信任，或上传正式证书；客户端 `ca_file` 可选校验证书（缺省不校验） |
+| 访问返回 404 HTML 页「没有匹配的站点」 | Host/SNI 没有对应站点，或站点 `enabled=false`、客户端离线 | 核对域名拼写（忽略大小写、去端口）、站点是否启用、客户端是否 `online`；页面提示控制台在 `pierced` 的 `:8080`，不是公网入口 |
+| 明文请求 404，但该域名有 `https` 块 | 该域名只有 `https` 块（没有 `http` 块）时明文按设计 404 | 需要明文访问就补 `http` 块 |
+| 同域创建/修改报 `409 conflict` | 同一域名只能属于一个 site | 把多路径写进该站点 `http.paths`，443 透传写进 `https.backend=tls` |
+| 请求体带 `ports` 报 `400 ports_removed` | v3.3+ 已移除按隧道选端口 | 删掉 `ports`；站点在所有 `public_listen` 端口生效 |
+
+### 3.5 入口与端口
+
+- `server.entry[]` 每个地址一条 `{addr, role:"tunnel"|"public", listening, error}`：绑定失败只影响该地址（`error` 形如 `bind_failed: address in use`），不阻断 `apply`；全部失败也不阻断（控制台仍可改配置）。
+- `server.apply.{ok,pending,error,port_errors}` 是最近一次 `apply` 的结果：`ok:false` 时旧配置继续生效；`port_errors` 非空表示部分端口映射/证书入口没绑上（`bind_failed` / `port_not_allowed` / `port_reserved` / 缺证书）。
+- 端口映射申请保留端口：API 直接 `400 port_reserved`（保留 = `tunnel_listen` ∪ `public_listen` ∪ 控制台 `listen`）；从列表里删掉某地址，它的端口立刻释放。
+- 入口地址同址跨列表、列表内重复、撞控制台端口：配置校验直接报错（`apply` 失败，旧配置继续生效）。
+
+### 3.6 重连与认证
+
+- **控制面判死**：`max(2×heartbeat_sec, 20 s)` 没有任何帧即判死（默认 `heartbeat_sec=15` → 30 s）。
+- **客户端重连退避**：control 1 s 起、上限 5 s；work 连接 dial 失败 500 ms 起、上限 5 s。
+- **同 `client_id` 新登录抢占旧连接**：旧连接收 `GOAWAY{reason:"replaced"}`，客户端日志可见；同一 `client_id` 不要同时在两台机器跑。
+- **`HELLO_ERR`**：`auth_failed`（token/`client_id` 不对，或 `allow_plain_token=false` 时 v1 客户端）→ 核对凭据/升级客户端；`bad_request`（`tunnel` 不存在/不属于该 client/未启用）→ 客户端自动去掉 `tunnel` 重连一次退回多隧道；`too_many`（work 连接超 `pool_max` 或单 IP 配额）→ 退避 5 s 起。
+- **绑定直连**只在客户端只有 1 条启用隧道（或 `direct=true`）时启用；隧道数量变化会重建池并重新 `HELLO`，日志可见一次重连。
+
+### 3.7 更新失败速查
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| `409 update_disabled` | `update_dir` 为空/被留空，或目录里没有本 target 的客户端包；先上传包并确认 `[update] dir` |
+| `409 update_base_unreachable` | `update_base_url` 为空被推导成回环，或本身是回环地址；设置客户端可达的 `base_url` |
+| `400 version_not_newer` | 包版本不比当前新 |
+| `400 wrong_target` / `wrong_package_kind` | 包目标架构/类型不对；用对应平台与 `kind` 的包 |
+| `state=rolled_back` | 新控制面/数据面健康检查失败已回滚；看 `last_error` 与 `/api/logs`（含子进程 `source=rust.stderr`） |
+| 客户端 `update.state=failed` | 看客户端 `error` 字段（下载/校验/重启存活判定）；15 分钟未完成记 `timeout`，可重新下发 |
+| 上传 409 `update_in_progress` | 上一次上传/安装还没结束，等它完成 |
+
+## 4. 相关文档
+
+- 接口与配置字段：[`contracts.md`](contracts.md)
+- 隧道与入口模型：[`model.md`](model.md)
+- 线协议与时序：[`protocol.md`](protocol.md)
+- 验收脚本与基线：[`e2e.md`](e2e.md)（跑法、性能基线、已知差距）
+- 压测报告：[`stability-soak.md`](stability-soak.md)
+- 历史/研究/审计文档：[`archive/`](archive/)（索引见 [`docs/README.md`](README.md)）

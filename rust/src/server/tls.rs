@@ -67,7 +67,7 @@ fn build_base(cert_file: &str, key_file: &str) -> Result<TlsServerConfig> {
 }
 
 /// One certificate, three ALPN profiles:
-/// * `l7` advertises `h2` + `http/1.1` (used by `mode=http`, where the edge
+/// * `l7` advertises `h2` + `http/1.1` (used by `mode=http`, where the Server
 ///   parses HTTP and can speak h2 to the browser).
 /// * `h1` advertises only `http/1.1` (used by `mode=https` / default cert,
 ///   where the decrypted bytes are passed through verbatim to the backend).

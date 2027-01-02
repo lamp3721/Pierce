@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Download, HeartPulse, KeyRound, Layers, Network, Plus, RotateCcw, Save, Server, ShieldAlert, Trash2 } from 'lucide-react';
+import { Download, KeyRound, Layers, Network, Plus, RotateCcw, Save, Server, ShieldAlert, Trash2 } from 'lucide-react';
 import { AddressInput } from '../components/AddressInput';
 import { Card } from '../components/Card';
 import { PageHeader } from '../components/PageHeader';
@@ -99,19 +99,12 @@ const portRangeErr = (v: string) => {
   return '';
 };
 
-const POOL_FIELDS: FieldDef[] = [
+const CONNECTION_FIELDS: FieldDef[] = [
   {
     key: 'pool_target',
     kind: 'number',
     example: '32',
     hint: '预建的空闲连接数，一个网页约 6 条连接',
-    validate: intRange(1, 512),
-  },
-  {
-    key: 'pool_low',
-    kind: 'number',
-    example: '8',
-    hint: '空闲池低于此值就通知客户端补池，需 ≤ pool_target',
     validate: intRange(1, 512),
   },
   {
@@ -122,11 +115,18 @@ const POOL_FIELDS: FieldDef[] = [
     validate: intRange(1, 2048),
   },
   {
-    key: 'http_idle_per_tunnel',
+    key: 'reuse_max',
     kind: 'number',
     example: '32',
     hint: '每条 http 隧道复用的内网连接上限，空闲 60 秒回收',
     validate: intRange(0, 1024),
+  },
+  {
+    key: 'heartbeat_sec',
+    kind: 'number',
+    example: '15',
+    hint: 'control 连接心跳间隔（秒），45 秒无 PONG 判死重连',
+    validate: intRange(5, 300),
   },
 ];
 
@@ -137,16 +137,6 @@ const LIMIT_FIELDS: FieldDef[] = [
     example: '10000-20000（留空 = 不限制）',
     hint: 'port 模式的 bind_port 必须落在该范围；入口端口与控制台端口永远保留，port 模式不能占用',
     validate: portRangeErr,
-  },
-];
-
-const HEARTBEAT_FIELDS: FieldDef[] = [
-  {
-    key: 'heartbeat_sec',
-    kind: 'number',
-    example: '15',
-    hint: 'control 连接心跳间隔（秒），45 秒无 PONG 判死重连',
-    validate: intRange(5, 300),
   },
 ];
 
@@ -189,7 +179,7 @@ const UPDATE_GROUPS: { title: string; fields: FieldDef[] }[] = [
 
 const UPDATE_FIELD_KEYS = UPDATE_FIELDS.map((f) => f.key as string);
 
-const ALL_FIELDS: FieldDef[] = [...POOL_FIELDS, ...LIMIT_FIELDS, ...HEARTBEAT_FIELDS, ...UPDATE_FIELDS];
+const ALL_FIELDS: FieldDef[] = [...CONNECTION_FIELDS, ...LIMIT_FIELDS, ...UPDATE_FIELDS];
 
 const TUNNEL_QUICK = ['5000'];
 const PUBLIC_QUICK = ['80', '443'];
@@ -197,9 +187,8 @@ const PUBLIC_QUICK = ['80', '443'];
 const toDraft = (s: Settings): Draft => ({
   fields: {
     pool_target: String(s.pool_target),
-    pool_low: String(s.pool_low),
     pool_max: String(s.pool_max),
-    http_idle_per_tunnel: String(s.http_idle_per_tunnel),
+    reuse_max: String(s.reuse_max),
     port_range: s.port_range,
     heartbeat_sec: String(s.heartbeat_sec),
     update_dir: s.update_dir ?? './update',
@@ -379,10 +368,8 @@ function EntryListCard({
 const SETTING_GROUPS = [
   { id: 'entries', label: '入口' },
   { id: 'update', label: '更新' },
-  { id: 'pool', label: '连接池' },
-  { id: 'limit', label: '访问限制' },
-  { id: 'heartbeat', label: '心跳' },
-  { id: 'password', label: '密码' },
+  { id: 'connection', label: '连接' },
+  { id: 'security', label: '安全与限制' },
 ] as const;
 type GroupId = (typeof SETTING_GROUPS)[number]['id'];
 
@@ -414,7 +401,6 @@ export function SettingsPage() {
       const e = f.validate?.(draft.fields[f.key].trim()) ?? '';
       if (e) out[f.key] = e;
     }
-    if (!out.pool_low && Number(draft.fields.pool_low) > Number(draft.fields.pool_target)) out.pool_low = 'pool_low 不能大于 pool_target';
     if (!out.pool_max && Number(draft.fields.pool_max) < Number(draft.fields.pool_target)) out.pool_max = 'pool_max 不能小于 pool_target';
     return out;
   }, [draft]);
@@ -615,7 +601,7 @@ export function SettingsPage() {
               {UPDATE_GROUPS.map((g) => (
                 <section className="update-group" key={g.title}>
                   <h3 className="update-group-title">{g.title}</h3>
-                  <div className="update-grid">
+                  <div className="setting-grid">
                     {g.fields.map((f) => (
                       <SettingRow
                         key={f.key}
@@ -636,25 +622,25 @@ export function SettingsPage() {
           </Card>
         </div>
 
-        <div className={cellClass('pool')} data-group="pool">
+        <div className={cellClass('connection')} data-group="connection">
           <Card
             title={
               <>
-                连接池
-                {dirty(['pool_target', 'pool_low', 'pool_max', 'http_idle_per_tunnel']) && (
+                连接
+                {dirty(['pool_target', 'pool_max', 'reuse_max', 'heartbeat_sec']) && (
                   <span className="dirty-mark"> · 未保存</span>
                 )}
               </>
             }
-            subtitle="客户端预建的 work 连接数，决定首包要不要等建连"
+            subtitle="客户端连接池与心跳保活：预建连接数决定首包要不要等建连"
             actions={
               <span className="stat-icon" style={{ width: 30, height: 30 }}>
                 <Layers size={16} />
               </span>
             }
           >
-            <div className="setting-list">
-              {POOL_FIELDS.map((f) => (
+            <div className="setting-grid">
+              {CONNECTION_FIELDS.map((f) => (
                 <SettingRow
                   key={f.key}
                   field={f}
@@ -667,11 +653,11 @@ export function SettingsPage() {
           </Card>
         </div>
 
-        <div className={cellClass('limit')} data-group="limit">
+        <div className={cellClass('security')} data-group="security">
           <Card
             title={
               <>
-                访问限制
+                端口限制
                 {dirty(['port_range']) && <span className="dirty-mark"> · 未保存</span>}
               </>
             }
@@ -696,36 +682,7 @@ export function SettingsPage() {
           </Card>
         </div>
 
-        <div className={cellClass('heartbeat')} data-group="heartbeat">
-          <Card
-            title={
-              <>
-                心跳
-                {dirty(['heartbeat_sec']) && <span className="dirty-mark"> · 未保存</span>}
-              </>
-            }
-            subtitle="控制连接保活，3 次无响应即判死并重连"
-            actions={
-              <span className="stat-icon" style={{ width: 30, height: 30 }}>
-                <HeartPulse size={16} />
-              </span>
-            }
-          >
-            <div className="setting-list">
-              {HEARTBEAT_FIELDS.map((f) => (
-                <SettingRow
-                  key={f.key}
-                  field={f}
-                  value={draft?.fields[f.key] ?? ''}
-                  error={fieldError(f.key)}
-                  onChange={(v) => onChange(f.key, v)}
-                />
-              ))}
-            </div>
-          </Card>
-        </div>
-
-        <div className={cellClass('password')} data-group="password">
+        <div className={cellClass('security')} data-group="security">
           <PasswordCard />
         </div>
       </div>

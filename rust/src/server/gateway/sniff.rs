@@ -1,6 +1,6 @@
 //! Sniffing helpers: TLS ClientHello (SNI + ALPN) and the plaintext HTTP head.
 //!
-//! The edge must classify a connection before it knows what it is, so both
+//! The Server entry must classify a connection before it knows what it is, so both
 //! sniffers read the smallest possible prefix and hand the consumed bytes back
 //! (as a [`crate::io::PrefixedStream`]) so nothing is lost.
 

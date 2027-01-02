@@ -48,10 +48,6 @@ impl ApplyError {
     }
 }
 
-/// How long a passthrough request waits for the client to refill its pool
-/// before giving up (§12 C6). Matches the `mode=http` checkout budget.
-const BORROW_WAIT: Duration = Duration::from_secs(2);
-
 /// Everything derived from one `apply`, swapped atomically.
 pub struct ActiveConfig {
     pub cfg: ServerConfig,
@@ -61,9 +57,8 @@ pub struct ActiveConfig {
     pub tunnels: Vec<TunnelCfg>,
     pub client_ids: Vec<String>,
     pub pool_target: u32,
-    pub pool_low: u32,
     pub pool_max: u32,
-    pub http_idle_per_tunnel: u32,
+    pub reuse_max: u32,
     pub heartbeat_sec: u64,
     /// v1 plaintext-token compatibility (`ServerConfig.allow_plain_token`).
     pub allow_plain_token: bool,
@@ -246,6 +241,19 @@ fn bind_listeners(addr: &str, n: usize) -> std::io::Result<Vec<TcpListener>> {
     Ok(out)
 }
 
+/// Decrements the per-client borrow waiter count on every exit path,
+/// including cancellation/drop of the acquire future.
+struct WaitGuard<'a> {
+    state: &'a ServerState,
+    client_id: &'a str,
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        self.state.pool.end_borrow_wait(self.client_id);
+    }
+}
+
 pub struct ServerState {
     pub started_at: u64,
     active: RwLock<Arc<ActiveConfig>>,
@@ -303,9 +311,8 @@ impl ServerState {
                 tunnels: Vec::new(),
                 client_ids: Vec::new(),
                 pool_target: crate::config::default_pool_target(),
-                pool_low: crate::config::default_pool_low(),
                 pool_max: crate::config::default_pool_max(),
-                http_idle_per_tunnel: crate::config::default_http_idle_per_tunnel(),
+                reuse_max: crate::config::default_reuse_max(),
                 heartbeat_sec: crate::config::default_heartbeat_sec(),
                 allow_plain_token: true,
             })),
@@ -413,9 +420,8 @@ impl ServerState {
 
         let active = Arc::new(ActiveConfig {
             pool_target: cfg.pool_target.max(1),
-            pool_low: cfg.pool_low,
             pool_max: cfg.pool_max.max(1),
-            http_idle_per_tunnel: cfg.http_idle_per_tunnel.max(1),
+            reuse_max: cfg.reuse_max.max(1),
             heartbeat_sec: cfg.heartbeat_sec.max(1),
             allow_plain_token: cfg.allow_plain_token,
             cfg: cfg.clone(),
@@ -760,13 +766,14 @@ impl ServerState {
         EntryListener { cancel, handles }
     }
 
-    /// Borrow one work connection for a passthrough path, waiting for the
-    /// pool to refill when it is momentarily empty (§12 C6).
+    /// Borrow one work connection, waiting for the client to supply a fresh
+    /// one when the pool is momentarily empty (frp-style pool wait).
     ///
-    /// Without a wait a pool drained by sequential new connections made every
-    /// borrow fail instantly (468 of 500 attempts in the baseline). The wait is
-    /// bounded and nudges the client with `NEED_WORK` on every round, so a
-    /// burst heals itself instead of failing browser connections.
+    /// The first miss registers a waiter, immediately sends `NEED_WORK`
+    /// (forced past the 100 ms debounce), and waits on the pool's refill
+    /// notification for at most [`crate::tuning::BORROW_WAIT_TIMEOUT`]. Every
+    /// new waiter increases the requested count so a burst asks for one fresh
+    /// work connection per concurrent request, capped by `pool_max`.
     pub async fn acquire(
         &self,
         client_id: &str,
@@ -775,10 +782,12 @@ impl ServerState {
         proto: &str,
         upstream: Option<&str>,
     ) -> Result<Borrowed, PierceError> {
-        let deadline = Instant::now() + BORROW_WAIT;
+        let pool_max = self.active().pool_max_for(client_id);
         let notify = self.pool.refill_waiter(client_id);
         let session_cancel = self.pool.session_token(client_id);
         let mut wait_started: Option<Instant> = None;
+        let mut wait_guard: Option<WaitGuard<'_>> = None;
+
         loop {
             // Arm the wakeup *before* checking the pool. `notify_waiters()`
             // leaves no permit, so a work connection registered between a
@@ -793,6 +802,7 @@ impl ServerState {
                 .await
             {
                 Ok(b) => {
+                    drop(wait_guard.take());
                     if let Some(t0) = wait_started {
                         let us = t0.elapsed().as_micros() as u64;
                         self.pool.note_borrow_wait(client_id, us);
@@ -803,19 +813,51 @@ impl ServerState {
                 }
                 Err(e) => {
                     if wait_started.is_none() {
-                        wait_started = Some(Instant::now());
+                        match self.pool.begin_borrow_wait(client_id, pool_max) {
+                            Ok(()) => {
+                                wait_guard = Some(WaitGuard {
+                                    state: self,
+                                    client_id,
+                                });
+                                wait_started = Some(Instant::now());
+                            }
+                            Err(crate::server::pool::WaitReject::TooManyWaiters) => {
+                                tracing::warn!(
+                                    client_id,
+                                    "borrow waiter limit reached; failing fast"
+                                );
+                                return Err(PierceError::Busy);
+                            }
+                            Err(crate::server::pool::WaitReject::AtCapacity) => {
+                                tracing::debug!(
+                                    client_id,
+                                    pool_max,
+                                    "pool at capacity; not waiting for a work connection"
+                                );
+                                return Err(PierceError::Busy);
+                            }
+                        }
                     }
+                    // Reconcile on every failed pass: new waiters and
+                    // consumed pending counts both change the shortfall.
+                    self.maybe_replenish(client_id, true);
+
+                    let start = wait_started.expect("wait started above");
+                    let deadline = start + crate::tuning::BORROW_WAIT_TIMEOUT;
                     let now = Instant::now();
                     if now >= deadline {
-                        let us = wait_started
-                            .map(|t| t.elapsed().as_micros() as u64)
-                            .unwrap_or(0);
+                        let us = start.elapsed().as_micros() as u64;
+                        drop(wait_guard.take());
                         self.pool.note_borrow_wait(client_id, us);
                         self.pool.note_borrow_timeout(client_id);
+                        tracing::debug!(
+                            client_id,
+                            waited_ms = us / 1000,
+                            "borrow wait timed out; pool still empty"
+                        );
                         return Err(e);
                     }
-                    // Ask for a replacement right away; the pool is dry now.
-                    self.maybe_replenish(client_id, true);
+
                     let remaining = deadline.saturating_duration_since(now);
                     let woke = match &session_cancel {
                         Some(tok) => {
@@ -823,10 +865,13 @@ impl ServerState {
                                 _ = &mut notified => true,
                                 _ = tokio::time::sleep(remaining) => false,
                                 _ = tok.cancelled() => {
-                                    let us = wait_started
-                                        .map(|t| t.elapsed().as_micros() as u64)
-                                        .unwrap_or(0);
+                                    let us = start.elapsed().as_micros() as u64;
+                                    drop(wait_guard.take());
                                     self.pool.note_borrow_wait(client_id, us);
+                                    tracing::debug!(
+                                        client_id,
+                                        "borrow wait cancelled: client session ended"
+                                    );
                                     return Err(PierceError::NoIdle);
                                 }
                             }
@@ -839,16 +884,20 @@ impl ServerState {
                         }
                     };
                     if !woke {
-                        let us = wait_started
-                            .map(|t| t.elapsed().as_micros() as u64)
-                            .unwrap_or(0);
+                        let us = start.elapsed().as_micros() as u64;
+                        drop(wait_guard.take());
                         self.pool.note_borrow_wait(client_id, us);
                         self.pool.note_borrow_timeout(client_id);
+                        tracing::debug!(
+                            client_id,
+                            waited_ms = us / 1000,
+                            "borrow wait timed out; pool still empty"
+                        );
                         return Err(e);
                     }
                     // 1 ms floor: notifications arrive one per registered work
                     // connection; avoid a tight retry storm while still waking
-                    // well before the old 15 ms poll.
+                    // well before any polling interval.
                     let floor = Duration::from_millis(1);
                     let since = now.elapsed();
                     if since < floor {
@@ -902,10 +951,10 @@ impl ServerState {
 
     /// Top the client's idle pool back up to `pool_target` (§1.2.4).
     ///
-    /// Reconciliation instead of a low-water trigger: a borrow removes exactly
-    /// one connection, and with `pool_low = 8` out of 32 the water mark never
-    /// fired, so the pool drained and every request after that failed (§12 C6).
-    /// `pool_low` is kept only as an advisory early trigger.
+    /// Reconciliation instead of a low-water trigger: each borrow removes one
+    /// connection, so the shortfall is measured against `pool_target` (the old
+    /// advisory watermark never fired at its 8/32 ratio).
+    ///
     /// Periodic repair for lost `NEED_WORK` batches (F2).
     ///
     /// A client dial failure has no reply; after `REFILL_REPAIR_AFTER` (one
@@ -1170,7 +1219,6 @@ mod tests {
             backend: Some(Backend::Plain),
             local: "127.0.0.1:80".into(),
             paths: Vec::new(),
-            ports: Vec::new(),
             tls_verify: None,
             tls_sni: None,
             enabled: true,
@@ -1278,9 +1326,8 @@ mod tests {
             tunnels: cur.tunnels.clone(),
             client_ids: cur.client_ids.clone(),
             pool_target: target,
-            pool_low: cur.pool_low,
             pool_max: max,
-            http_idle_per_tunnel: cur.http_idle_per_tunnel,
+            reuse_max: cur.reuse_max,
             heartbeat_sec: cur.heartbeat_sec,
             allow_plain_token: cur.allow_plain_token,
         });
@@ -1417,7 +1464,7 @@ mod tests {
         spawn_refill_client(&state, rx, "home");
 
         let mut set = tokio::task::JoinSet::new();
-        for _ in 0..500 {
+        for _ in 0..200 {
             let st = state.clone();
             set.spawn(async move { st.acquire("home", "web1", "port", "", None).await });
         }
@@ -1427,11 +1474,11 @@ mod tests {
                 held.push(b);
             }
         }
-        assert_eq!(held.len(), 500, "all 500 concurrent borrows must be served");
+        assert_eq!(held.len(), 200, "all 200 concurrent borrows must be served");
         let snap = state.pool.snapshot(&[]);
         let wait_ms_max = snap["home"].wait_ms_max;
         println!(
-            "500 concurrent borrows: wait_ms_max={wait_ms_max} waits={} timeouts={}",
+            "200 concurrent borrows: wait_ms_max={wait_ms_max} waits={} timeouts={}",
             snap["home"].borrow_waits, snap["home"].borrow_timeouts
         );
         assert!(
@@ -1463,5 +1510,58 @@ mod tests {
         assert_eq!(snap["home"].borrow_waits, 1, "{:?}", snap["home"]);
         assert_eq!(snap["home"].borrow_timeouts, 0, "{:?}", snap["home"]);
         assert!(snap["home"].wait_ms_avg > 0.0, "{:?}", snap["home"]);
+    }
+    #[tokio::test]
+    async fn target_one_serves_four_concurrent_borrows_by_waiting_for_need_work() {
+        let state = ServerState::new();
+        set_pool_limits(&state, 1, 4);
+        let (tx, rx) = mpsc::unbounded_channel();
+        state
+            .pool
+            .register_control("home", "127.0.0.1:1", "test", tx);
+        spawn_refill_client(&state, rx, "home");
+
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let st = state.clone();
+            set.spawn(async move { st.acquire("home", "web1", "port", "", None).await });
+        }
+        let mut held = Vec::new();
+        while let Some(r) = set.join_next().await {
+            if let Ok(Ok(b)) = r {
+                held.push(b);
+            }
+        }
+        assert_eq!(held.len(), 4, "all four borrows must be served");
+        let snap = state.pool.snapshot(&[]);
+        assert_eq!(snap["home"].borrow_timeouts, 0, "{:?}", snap["home"]);
+        assert!(snap["home"].work_conns <= 4, "{:?}", snap["home"]);
+    }
+
+    #[tokio::test]
+    async fn acquire_fails_fast_when_pool_max_is_reached() {
+        let state = ServerState::new();
+        set_pool_limits(&state, 1, 1);
+        online_client(&state, "home");
+        serve_work(&state, "home", false).await;
+        let first = state
+            .acquire("home", "web1", "port", "", None)
+            .await
+            .expect("first borrow takes the only work connection");
+        let t0 = Instant::now();
+        let err = match state.acquire("home", "web1", "port", "", None).await {
+            Ok(_) => panic!("second borrow must fail fast at pool_max"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, PierceError::Busy),
+            "expected Busy, got {err:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "at pool_max must not wait: {:?}",
+            t0.elapsed()
+        );
+        drop(first);
     }
 }

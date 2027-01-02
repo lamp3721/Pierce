@@ -1,4 +1,4 @@
-//! `mode=http`: terminate HTTP at the edge (h1 keep-alive or h2) and forward
+//! `mode=http`: the Server terminates HTTP (h1 keep-alive or h2) and forwards
 //! each request as HTTP/1.1 over a borrowed work connection.
 //!
 //! The upstream connection is kept alive across requests and parked in the
@@ -240,7 +240,7 @@ impl Drop for PooledBody {
                     &self.reuse_key,
                     sender,
                     self.counters.clone(),
-                    active.http_idle_per_tunnel as usize,
+                    active.reuse_max as usize,
                 );
             }
         }
@@ -458,6 +458,10 @@ async fn checkout(
         .await
     {
         Ok(b) => b,
+        Err(crate::error::PierceError::Busy) => {
+            tracing::debug!(tunnel, "pool busy (waiter cap or pool_max reached)");
+            return Err(CheckoutError::Busy);
+        }
         Err(e) => {
             tracing::debug!(error = %e, tunnel, "no work connection");
             return Err(CheckoutError::Offline);

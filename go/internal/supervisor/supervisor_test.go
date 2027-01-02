@@ -16,17 +16,16 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 	bindPort := 15000
 	provider := func() (ServerConfig, error) {
 		return ServerConfig{
-			TunnelListen:      []string{"0.0.0.0:5000"},
-			PublicListen:      []string{"0.0.0.0:80", "0.0.0.0:443"},
-			PoolTarget:        32,
-			PoolLow:           8,
-			PoolMax:           128,
-			HTTPIdlePerTunnel: 32,
-			PortRange:         "10000-20000",
-			HeartbeatSec:      15,
-			AllowPlainToken:   true,
-			Certs:             []CertConfig{},
-			Clients:           []ClientCred{{ID: "home", Token: "tok"}},
+			TunnelListen:    []string{"0.0.0.0:5000"},
+			PublicListen:    []string{"0.0.0.0:80", "0.0.0.0:443"},
+			PoolTarget:      32,
+			PoolMax:         128,
+			ReuseMax:        32,
+			PortRange:       "10000-20000",
+			HeartbeatSec:    15,
+			AllowPlainToken: true,
+			Certs:           []CertConfig{},
+			Clients:         []ClientCred{{ID: "home", Token: "tok"}},
 			Tunnels: []TunnelCfg{
 				{
 					Kind: "site", Name: "web1", ClientID: "home", Side: "http", Backend: "plain",
@@ -112,9 +111,14 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 	if _, ok := cfg["vhost_https_listen"]; ok {
 		t.Fatalf("apply config must not contain vhost_https_listen: %v", cfg)
 	}
-	if cfg["pool_target"] != float64(32) || cfg["pool_low"] != float64(8) ||
-		cfg["pool_max"] != float64(128) || cfg["http_idle_per_tunnel"] != float64(32) {
+	if cfg["pool_target"] != float64(32) || cfg["pool_max"] != float64(128) ||
+		cfg["reuse_max"] != float64(32) {
 		t.Fatalf("apply config pool fields: %v", cfg)
+	}
+	for _, gone := range []string{"pool_low", "http_idle_per_tunnel"} {
+		if _, ok := cfg[gone]; ok {
+			t.Fatalf("apply config must not contain removed/renamed key %q: %v", gone, cfg)
+		}
 	}
 	if _, ok := cfg["transport"]; ok {
 		t.Fatalf("apply config must not contain transport: %v", cfg)
@@ -289,16 +293,15 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 func TestApplySendsLatestProviderConfig(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	current := ServerConfig{
-		TunnelListen:      []string{"0.0.0.0:5000"},
-		PublicListen:      []string{"0.0.0.0:80", "0.0.0.0:443"},
-		PoolTarget:        32,
-		PoolLow:           8,
-		PoolMax:           128,
-		HTTPIdlePerTunnel: 32,
-		HeartbeatSec:      15,
-		Certs:             []CertConfig{},
-		Clients:           []ClientCred{},
-		Tunnels:           []TunnelCfg{},
+		TunnelListen: []string{"0.0.0.0:5000"},
+		PublicListen: []string{"0.0.0.0:80", "0.0.0.0:443"},
+		PoolTarget:   32,
+		PoolMax:      128,
+		ReuseMax:     32,
+		HeartbeatSec: 15,
+		Certs:        []CertConfig{},
+		Clients:      []ClientCred{},
+		Tunnels:      []TunnelCfg{},
 	}
 	provider := func() (ServerConfig, error) { return current, nil }
 	s := New(Options{
@@ -355,9 +358,8 @@ func TestApplySendsLatestProviderConfig(t *testing.T) {
 	current.TunnelListen = []string{"127.0.0.1:15000"}
 	current.PublicListen = []string{"127.0.0.1:18091", "127.0.0.1:18444"}
 	current.PoolTarget = 64
-	current.PoolLow = 16
 	current.PoolMax = 192
-	current.HTTPIdlePerTunnel = 48
+	current.ReuseMax = 48
 	current.HeartbeatSec = 20
 	line := applyWithAck(t, s, server, next)
 	cfg, ok := line["config"].(map[string]any)
@@ -368,9 +370,8 @@ func TestApplySendsLatestProviderConfig(t *testing.T) {
 	pl, _ := cfg["public_listen"].([]any)
 	if len(tl) != 1 || tl[0] != "127.0.0.1:15000" || len(pl) != 2 ||
 		pl[0] != "127.0.0.1:18091" || pl[1] != "127.0.0.1:18444" ||
-		cfg["pool_target"] != float64(64) ||
-		cfg["pool_low"] != float64(16) || cfg["pool_max"] != float64(192) ||
-		cfg["http_idle_per_tunnel"] != float64(48) || cfg["heartbeat_sec"] != float64(20) {
+		cfg["pool_target"] != float64(64) || cfg["pool_max"] != float64(192) ||
+		cfg["reuse_max"] != float64(48) || cfg["heartbeat_sec"] != float64(20) {
 		t.Fatalf("apply config did not pick up new settings: %v", cfg)
 	}
 }

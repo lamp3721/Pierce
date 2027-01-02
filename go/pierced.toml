@@ -13,9 +13,8 @@ ingress_https_listen = "0.0.0.0:443" # HTTPS 按 SNI（启用且留空时用默�
 admin_user      = "admin"
 admin_password  = "admin123"        # seeded into SQLite (bcrypt) on first start
 pool_target     = 32
-pool_low        = 8
 pool_max        = 128
-http_idle_per_tunnel = 32
+reuse_max       = 32
 port_range      = ""                 # optional bind_port allowlist, e.g. "10000-20000"; empty = unrestricted
 heartbeat_sec   = 15
 web_dir         = "../web/dist"

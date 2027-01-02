@@ -327,7 +327,6 @@ mod tests {
                     reuse_key: Arc::from(""),
                 })
                 .collect(),
-            ports: Vec::new(),
             tls_verify: None,
             tls_sni: None,
             enabled: true,
@@ -476,13 +475,13 @@ mod tests {
 
     #[test]
     fn site_matches_on_every_public_entry_port_ignoring_ports() {
-        // `ports` is no longer part of line routing: a site configured with a
-        // subset of ports is still reachable on every bound public entry port.
-        let mut web = http("web", &["app.example.com"], "127.0.0.1:80");
-        web.ports = vec![80];
-        let mut tls = https_tls("web#https", &["app.example.com"], "127.0.0.1:443");
-        tls.ports = vec![443];
-        let table = RouteTable::build(&[web, tls]);
+        // Entry-port filtering has been removed from line routing: a site is
+        // reachable on every bound public entry port (the listener still only
+        // accepts ports from `public_listen`).
+        let table = RouteTable::build(&[
+            http("web", &["app.example.com"], "127.0.0.1:80"),
+            https_tls("web#https", &["app.example.com"], "127.0.0.1:443"),
+        ]);
         for port in [80, 443, 8080, 8443, 9443] {
             assert!(
                 table.lookup_plain("app.example.com", "/").is_some(),
@@ -500,8 +499,7 @@ mod tests {
         // The site has a working plaintext side and a declared https side that
         // cannot be served (e.g. no managed certificate).
         let http = http("nas", &["nas.example.com"], "127.0.0.1:80");
-        let mut https = https_plain("nas#https", &["nas.example.com"], "127.0.0.1:80");
-        https.ports = vec![443];
+        let https = https_plain("nas#https", &["nas.example.com"], "127.0.0.1:80");
         let table = RouteTable::build_full(&[http], &[https]);
         // Plaintext still works.
         assert_eq!(
@@ -523,8 +521,7 @@ mod tests {
     #[test]
     fn routable_https_side_wins_over_the_fail_marker() {
         let routable = https_tls("raw#https", &["nas.example.com"], "127.0.0.1:443");
-        let mut unavailable = https_plain("nas#https", &["nas.example.com"], "127.0.0.1:80");
-        unavailable.ports = vec![443];
+        let unavailable = https_plain("nas#https", &["nas.example.com"], "127.0.0.1:80");
         let table = RouteTable::build_full(&[routable], &[unavailable]);
         let entry = table.lookup_tls("nas.example.com").unwrap();
         assert!(!entry.tls_unavailable);
