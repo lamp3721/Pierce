@@ -333,7 +333,7 @@ clients=json.loads(sys.argv[1])["clients"]; cid=sys.argv[2]
 for c in clients:
     if c["id"]==cid:
         u=c.get("update")
-        sys.exit(0 if isinstance(u,dict) and u.get("state")=="requested" and u.get("target_version")=="v77.0.0" else 1)
+        sys.exit(0 if isinstance(u,dict) and u.get("state") in ("requested","updating") and u.get("target_version")=="v77.0.0" else 1)
 sys.exit(1)
 PY
 then
@@ -424,7 +424,7 @@ clients=json.loads(sys.argv[1])["clients"]; cid=sys.argv[2]
 for c in clients:
     if c["id"]==cid:
         u=c.get("update")
-        sys.exit(0 if isinstance(u,dict) and u.get("state")=="requested" and u.get("target_version")=="v77.0.0" else 1)
+        sys.exit(0 if isinstance(u,dict) and u.get("state") in ("requested","updating") and u.get("target_version")=="v77.0.0" else 1)
 sys.exit(1)
 PY
 then

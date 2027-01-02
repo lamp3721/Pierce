@@ -380,7 +380,6 @@ export function Tunnels() {
         editing={editing}
         clients={clients}
         tunnels={tunnels}
-        settings={settings}
         onClose={() => setDrawerOpen(false)}
         onSaved={handleSaved}
       />

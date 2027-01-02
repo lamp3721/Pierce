@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Download, HeartPulse, KeyRound, Layers, Network, Plus, RotateCcw, Save, Server, ShieldAlert, Trash2 } from 'lucide-react';
+import { AddressInput } from '../components/AddressInput';
 import { Card } from '../components/Card';
 import { PageHeader } from '../components/PageHeader';
 import { ErrorBanner, LoadingState } from '../components/State';
@@ -377,18 +378,20 @@ function EntryListCard({
         {list.map((addr, i) => {
           const st = entryState(addr, live);
           const err = errors[i] ?? '';
+          const [phHost, phPort] = placeholder.split(':');
+          const showErr = !!err && !/^(地址不能为空|格式应为|端口必须|请填写)/.test(err);
           return (
             <div className="entry-row" key={i}>
               <StatusDot state={st.state} title={st.title} />
               <div className="entry-input">
-                <input
-                  className={`input mono${err ? ' invalid' : ''}`}
+                <AddressInput
                   value={addr}
-                  placeholder={placeholder}
-                  aria-label={`${title} ${i + 1}`}
-                  onChange={(e) => onChange(i, e.target.value)}
+                  onChange={(v) => onChange(i, v)}
+                  hostPlaceholder={phHost || '0.0.0.0'}
+                  portPlaceholder={phPort || '80'}
+                  invalid={!!err}
                 />
-                {err && <div className="field-error">{err}</div>}
+                {showErr && <div className="field-error">{err}</div>}
               </div>
               <span className={`entry-state${st.state === 'err' ? ' is-err' : ''}`}>{st.text}</span>
               <button
@@ -567,7 +570,7 @@ export function SettingsPage() {
   };
 
   const addEntry = (which: EntryListKey) => {
-    patchList(which, (list) => [...list, '']);
+    patchList(which, (list) => [...list, '0.0.0.0:']);
   };
 
   const addQuickEntry = (which: EntryListKey, port: string) => {

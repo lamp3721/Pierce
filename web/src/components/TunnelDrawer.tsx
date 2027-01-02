@@ -3,19 +3,18 @@ import { Check, ChevronDown, Globe, Plug, Plus, X } from 'lucide-react';
 import { Modal } from './Modal';
 import { StatusDot } from './StatusDot';
 import { Switch } from './Switch';
+import { AddressInput } from './AddressInput';
 import { TunnelPreview } from './TunnelPreview';
 import { useToast } from './Toast';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
-import type { Client, Settings, SiteBackend, SitePath, Tunnel, TunnelInput, TunnelKind, TunnelProto } from '../lib/types';
-import { listenPorts, parsePortsText } from '../lib/entryPorts';
+import type { Client, SiteBackend, SitePath, Tunnel, TunnelInput, TunnelKind, TunnelProto } from '../lib/types';
 
 interface TunnelDrawerProps {
   open: boolean;
   editing: Tunnel | null;
   clients: Client[];
   tunnels: Tunnel[];
-  settings?: Settings | null;
   onClose: () => void;
   onSaved: (tunnel: Tunnel, created: boolean) => void;
 }
@@ -125,60 +124,7 @@ function ClientPicker({ clients, value, onChange, error }: ClientPickerProps) {
   );
 }
 
-interface PortSelectorProps {
-  label: string;
-  candidates: number[];
-  selected: number[];
-  manual: string;
-  onToggle: (port: number) => void;
-  onManual: (v: string) => void;
-  error?: string;
-}
-
-function PortSelector({ label, candidates, selected, manual, onToggle, onManual, error }: PortSelectorProps) {
-  if (candidates.length > 0) {
-    return (
-      <div className="field">
-        <span className="field-label">入口端口（{label}）</span>
-        <div className="port-chips" role="group" aria-label={`${label}入口端口`}>
-          {candidates.map((p) => {
-            const on = selected.includes(p);
-            return (
-              <button
-                key={p}
-                type="button"
-                aria-pressed={on}
-                className={`port-chip${on ? ' active' : ''}`}
-                onClick={() => onToggle(p)}
-              >
-                :{p}
-              </button>
-            );
-          })}
-        </div>
-        {error ? (
-          <div className="field-error">{error}</div>
-        ) : (
-          <span className="hint">默认全选设置里的{label}端口；提交时写入显式端口列表，不选则不生效</span>
-        )}
-      </div>
-    );
-  }
-  return (
-    <div className="field">
-      <label>入口端口（{label}，手填）</label>
-      <input
-        className={`input mono${error ? ' invalid' : ''}`}
-        value={manual}
-        onChange={(e) => onManual(e.target.value)}
-        placeholder={label === '明文侧' ? '80 或 80,8080' : '443 或 443,8443'}
-      />
-      {error ? <div className="field-error">{error}</div> : <span className="hint">读取不到公共入口设置，手填端口（逗号分隔，1–65535）</span>}
-    </div>
-  );
-}
-
-export function TunnelDrawer({ open, editing, clients, tunnels, settings, onClose, onSaved }: TunnelDrawerProps) {
+export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved }: TunnelDrawerProps) {
   const toast = useToast();
 
   const [kind, setKind] = useState<TunnelKind>('site');
@@ -194,12 +140,8 @@ export function TunnelDrawer({ open, editing, clients, tunnels, settings, onClos
   const [httpBackend, setHttpBackend] = useState<SiteBackend>('plain');
   const [httpTlsVerify, setHttpTlsVerify] = useState(true);
   const [httpSni, setHttpSni] = useState('');
-  const [httpPorts, setHttpPorts] = useState<number[]>([]);
-  const [httpPortsManual, setHttpPortsManual] = useState('');
   const [httpsUpstream, setHttpsUpstream] = useState('127.0.0.1:443');
   const [httpsBackend, setHttpsBackend] = useState<SiteBackend>('plain');
-  const [httpsPorts, setHttpsPorts] = useState<number[]>([]);
-  const [httpsPortsManual, setHttpsPortsManual] = useState('');
 
   // port
   const [bindPort, setBindPort] = useState('');
@@ -212,18 +154,11 @@ export function TunnelDrawer({ open, editing, clients, tunnels, settings, onClos
   const [generalError, setGeneralError] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const settingsRef = useRef(settings);
-  settingsRef.current = settings;
-  const publicPorts = listenPorts(settings?.public_listen);
-
   useEffect(() => {
     if (!open) return;
     setErrors({});
     setGeneralError('');
     setDomainInput('');
-
-    const s0 = settingsRef.current;
-    const allPorts = listenPorts(s0?.public_listen);
 
     if (editing && editing.kind === 'site') {
       setKind('site');
@@ -237,14 +172,8 @@ export function TunnelDrawer({ open, editing, clients, tunnels, settings, onClos
       setHttpBackend(editing.http?.backend === 'tls' ? 'tls' : 'plain');
       setHttpTlsVerify(editing.http?.tls_verify !== false);
       setHttpSni(editing.http?.tls_sni ?? '');
-      const hp = editing.http?.ports?.length ? [...editing.http.ports] : allPorts;
-      setHttpPorts(hp);
-      setHttpPortsManual((editing.http?.ports?.length ? editing.http.ports : allPorts).join(','));
       setHttpsUpstream(editing.https?.upstream ?? '');
       setHttpsBackend(editing.https?.backend ?? 'plain');
-      const sp = editing.https?.ports?.length ? [...editing.https.ports] : allPorts;
-      setHttpsPorts(sp);
-      setHttpsPortsManual((editing.https?.ports?.length ? editing.https.ports : allPorts).join(','));
     } else {
       if (editing?.kind !== 'port') setKind('site');
       setName(editing?.name ?? '');
@@ -257,12 +186,8 @@ export function TunnelDrawer({ open, editing, clients, tunnels, settings, onClos
       setHttpBackend('plain');
       setHttpTlsVerify(true);
       setHttpSni('');
-      setHttpPorts(allPorts);
-      setHttpPortsManual(allPorts.join(','));
       setHttpsUpstream('127.0.0.1:443');
       setHttpsBackend('plain');
-      setHttpsPorts(allPorts);
-      setHttpsPortsManual(allPorts.join(','));
     }
 
     if (editing && editing.kind === 'port') {
@@ -354,24 +279,10 @@ export function TunnelDrawer({ open, editing, clients, tunnels, settings, onClos
       if (http) {
         const e = checkUpstream(http, '明文侧');
         if (e) nextErrors.httpUpstream = e;
-        if (publicPorts.length > 0) {
-          if (httpPorts.length === 0) nextErrors.httpPorts = '至少选择一个明文侧端口';
-        } else {
-          const parsed = parsePortsText(httpPortsManual);
-          if (parsed.error) nextErrors.httpPorts = parsed.error;
-          else if (parsed.ports.length === 0) nextErrors.httpPorts = '请填写明文侧端口，例如 80 或 8080';
-        }
       }
       if (https) {
         const e = checkUpstream(https, 'TLS 侧');
         if (e) nextErrors.httpsUpstream = e;
-        if (publicPorts.length > 0) {
-          if (httpsPorts.length === 0) nextErrors.httpsPorts = '至少选择一个 TLS 侧端口';
-        } else {
-          const parsed = parsePortsText(httpsPortsManual);
-          if (parsed.error) nextErrors.httpsPorts = parsed.error;
-          else if (parsed.ports.length === 0) nextErrors.httpsPorts = '请填写 TLS 侧端口，例如 443 或 8443';
-        }
       }
       const seen = new Set<string>();
       httpPaths.forEach((p, i) => {
@@ -406,11 +317,6 @@ export function TunnelDrawer({ open, editing, clients, tunnels, settings, onClos
       .map((p) => ({ prefix: p.prefix.trim(), upstream: p.upstream.trim() }))
       .filter((p) => p.prefix || p.upstream);
 
-    const httpSelected =
-      publicPorts.length > 0 ? [...httpPorts].sort((a, b) => a - b) : parsePortsText(httpPortsManual).ports;
-    const httpsSelected =
-      publicPorts.length > 0 ? [...httpsPorts].sort((a, b) => a - b) : parsePortsText(httpsPortsManual).ports;
-
     const payload: TunnelInput =
       kind === 'site'
         ? {
@@ -424,7 +330,6 @@ export function TunnelDrawer({ open, editing, clients, tunnels, settings, onClos
                   http: {
                     upstream: httpUpstream.trim(),
                     backend: httpBackend,
-                    ports: httpSelected,
                     ...(httpBackend === 'tls'
                       ? {
                           tls_verify: httpTlsVerify,
@@ -440,7 +345,6 @@ export function TunnelDrawer({ open, editing, clients, tunnels, settings, onClos
                   https: {
                     upstream: httpsUpstream.trim(),
                     backend: httpsBackend,
-                    ports: httpsSelected,
                     ...(editing?.kind === 'site' && editing.https?.paths?.length ? { paths: editing.https.paths } : {}),
                   },
                 }
@@ -479,31 +383,8 @@ export function TunnelDrawer({ open, editing, clients, tunnels, settings, onClos
     }
   };
 
-  const togglePort = (which: 'http' | 'https', port: number) => {
-    const setter = which === 'http' ? setHttpPorts : setHttpsPorts;
-    setter((list) => (list.includes(port) ? list.filter((x) => x !== port) : [...list, port]));
-    clearError(which === 'http' ? 'httpPorts' : 'httpsPorts');
-  };
-
-  const httpCandidates =
-    publicPorts.length > 0
-      ? [...new Set([...publicPorts, ...(editing?.kind === 'site' ? (editing.http?.ports ?? []) : [])])].sort(
-          (a, b) => a - b,
-        )
-      : [];
-  const httpsCandidates =
-    publicPorts.length > 0
-      ? [...new Set([...publicPorts, ...(editing?.kind === 'site' ? (editing.https?.ports ?? []) : [])])].sort(
-          (a, b) => a - b,
-        )
-      : [];
-
-  const httpDisplay =
-    publicPorts.length > 0 ? [...httpPorts].sort((a, b) => a - b) : parsePortsText(httpPortsManual).ports;
-  const httpsDisplay =
-    publicPorts.length > 0 ? [...httpsPorts].sort((a, b) => a - b) : parsePortsText(httpsPortsManual).ports;
-  const httpPortLabel = httpDisplay.length ? httpDisplay.map((p) => `:${p}`).join('、') : '全部入口';
-  const httpsPortLabel = httpsDisplay.length ? httpsDisplay.map((p) => `:${p}`).join('、') : '全部入口';
+  const httpPortLabel = '全部入口端口';
+  const httpsPortLabel = '全部入口端口';
 
   return (
     <Modal
@@ -645,37 +526,29 @@ export function TunnelDrawer({ open, editing, clients, tunnels, settings, onClos
                 )}
               </div>
 
+              <div className="entry-scope-note">入口范围：所有公网入口端口都生效</div>
+
               <div className="v3-block">
                 <div className="v3-block-head">
                   <span className="v3-block-title">明文侧</span>
                   <span className="v3-block-hint">留空 = 不使用明文侧</span>
                 </div>
-                <PortSelector
-                  label="明文侧"
-                  candidates={httpCandidates}
-                  selected={httpPorts}
-                  manual={httpPortsManual}
-                  onToggle={(p) => togglePort('http', p)}
-                  onManual={(v) => {
-                    setHttpPortsManual(v);
-                    clearError('httpPorts');
+                <AddressInput
+                  label="上游（内网目标）"
+                  value={httpUpstream}
+                  onChange={(v) => {
+                    setHttpUpstream(v);
+                    clearError('httpUpstream');
                   }}
-                  error={errors.httpPorts}
+                  hostPlaceholder="127.0.0.1"
+                  portPlaceholder="80"
+                  invalid={!!errors.httpUpstream}
                 />
-                <div className="field">
-                  <label htmlFor="td-http-upstream">上游（内网目标）</label>
-                  <input
-                    id="td-http-upstream"
-                    className={`input mono${errors.httpUpstream ? ' invalid' : ''}`}
-                    value={httpUpstream}
-                    onChange={(e) => {
-                      setHttpUpstream(e.target.value);
-                      clearError('httpUpstream');
-                    }}
-                    placeholder="127.0.0.1:80"
-                  />
-                  {errors.httpUpstream ? <div className="field-error">{errors.httpUpstream}</div> : <span className="hint">明文侧；有路径分流时按最长前缀命中</span>}
-                </div>
+                {errors.httpUpstream && !/^(格式应为|请填写|端口必须)/.test(errors.httpUpstream) ? (
+                  <div className="field-error">{errors.httpUpstream}</div>
+                ) : !errors.httpUpstream ? (
+                  <span className="hint">明文侧；有路径分流时按最长前缀命中</span>
+                ) : null}
                 <div className="field">
                   <span className="field-label">出站协议（边缘 → 内网）</span>
                   <div className="seg" role="radiogroup" aria-label="明文侧出站协议">
@@ -756,15 +629,15 @@ export function TunnelDrawer({ open, editing, clients, tunnels, settings, onClos
                       <span className="path-arrow" aria-hidden>
                         →
                       </span>
-                      <input
-                        className={`input mono${errors[`pathUpstream-${i}`] ? ' invalid' : ''}`}
+                      <AddressInput
                         value={p.upstream}
-                        placeholder="127.0.0.1:8080"
-                        aria-label={`路径 ${i + 1} 上游`}
-                        onChange={(e) => {
-                          setPath(i, { upstream: e.target.value });
+                        onChange={(v) => {
+                          setPath(i, { upstream: v });
                           clearError(`pathUpstream-${i}`);
                         }}
+                        hostPlaceholder="127.0.0.1"
+                        portPlaceholder="8080"
+                        invalid={!!errors[`pathUpstream-${i}`]}
                       />
                       <button type="button" className="btn btn-icon danger" title="移除路径" onClick={() => removePath(i)}>
                         <X size={14} />
@@ -789,32 +662,22 @@ export function TunnelDrawer({ open, editing, clients, tunnels, settings, onClos
                     TLS 侧留空：https 会用该域名的托管证书（没有则默认证书）终止后按明文侧处理。
                   </div>
                 )}
-                <PortSelector
-                  label="TLS 侧"
-                  candidates={httpsCandidates}
-                  selected={httpsPorts}
-                  manual={httpsPortsManual}
-                  onToggle={(p) => togglePort('https', p)}
-                  onManual={(v) => {
-                    setHttpsPortsManual(v);
-                    clearError('httpsPorts');
+                <AddressInput
+                  label="上游（内网目标）"
+                  value={httpsUpstream}
+                  onChange={(v) => {
+                    setHttpsUpstream(v);
+                    clearError('httpsUpstream');
                   }}
-                  error={errors.httpsPorts}
+                  hostPlaceholder="127.0.0.1"
+                  portPlaceholder="443"
+                  invalid={!!errors.httpsUpstream}
                 />
-                <div className="field">
-                  <label htmlFor="td-https-upstream">上游（内网目标）</label>
-                  <input
-                    id="td-https-upstream"
-                    className={`input mono${errors.httpsUpstream ? ' invalid' : ''}`}
-                    value={httpsUpstream}
-                    onChange={(e) => {
-                      setHttpsUpstream(e.target.value);
-                      clearError('httpsUpstream');
-                    }}
-                    placeholder="127.0.0.1:443"
-                  />
-                  {errors.httpsUpstream ? <div className="field-error">{errors.httpsUpstream}</div> : <span className="hint">TLS 侧会按下面的内网协议处理</span>}
-                </div>
+                {errors.httpsUpstream && !/^(格式应为|请填写|端口必须)/.test(errors.httpsUpstream) ? (
+                  <div className="field-error">{errors.httpsUpstream}</div>
+                ) : !errors.httpsUpstream ? (
+                  <span className="hint">TLS 侧会按下面的内网协议处理</span>
+                ) : null}
                 <div className="field">
                   <span className="field-label">出站协议（边缘 → 内网）</span>
                   <div className="seg" role="radiogroup" aria-label="TLS 侧出站协议">
@@ -889,24 +752,23 @@ export function TunnelDrawer({ open, editing, clients, tunnels, settings, onClos
                   ))}
                 </div>
               </div>
-              <div className="field">
-                <label htmlFor="td-upstream">上游 upstream</label>
-                <input
-                  id="td-upstream"
-                  className={`input mono${errors.upstream ? ' invalid' : ''}`}
-                  value={upstream}
-                  onChange={(e) => {
-                    setUpstream(e.target.value);
-                    clearError('upstream');
-                  }}
-                  placeholder={proto === 'udp' ? '127.0.0.1:53' : '127.0.0.1:22'}
-                />
-                {errors.upstream ? (
-                  <div className="field-error">{errors.upstream}</div>
-                ) : (
-                  <span className="hint">host:port，或 unix:/run/app.sock（相对路径按客户端配置目录解析）</span>
-                )}
-              </div>
+              <AddressInput
+                label="上游 upstream"
+                value={upstream}
+                onChange={(v) => {
+                  setUpstream(v);
+                  clearError('upstream');
+                }}
+                hostPlaceholder="127.0.0.1"
+                portPlaceholder={proto === 'udp' ? '53' : '22'}
+                allowUnix
+                invalid={!!errors.upstream}
+              />
+              {errors.upstream && !/^(格式应为|请填写|端口必须)/.test(errors.upstream) ? (
+                <div className="field-error">{errors.upstream}</div>
+              ) : !errors.upstream ? (
+                <span className="hint">地址:端口，或 unix:/run/app.sock（相对路径按客户端配置目录解析）</span>
+              ) : null}
             </>
           )}
 
