@@ -73,6 +73,10 @@ type Config struct {
 	UpdateStallTimeoutSec int      `toml:"update_stall_timeout_sec"`
 	UpdateKeepBackups     int      `toml:"update_keep_backups"`
 	UpdateCheckInsecure   bool     `toml:"update_check_insecure"`
+	// AllowPlainToken lets the data plane keep accepting the v1 HELLO shape
+	// with the token sent in clear (old clients). Default true; set false once
+	// every client supports the HMAC challenge handshake.
+	AllowPlainToken bool `toml:"allow_plain_token"`
 	// UpdateDir holds release archives served by pierced itself (self-hosted
 	// updates); empty disables self-hosting. Relative paths are anchored to the
 	// config file's directory.
@@ -187,6 +191,7 @@ func Default() *Config {
 		HTTPIdlePerTunnel:     32,
 		PortRange:             "",
 		HeartbeatSec:          15,
+		AllowPlainToken:       true,
 		WebDir:                "./web",
 		UpdateURL:             DefaultUpdateURL,
 		UpdateIntervalSec:     3600,
@@ -687,6 +692,9 @@ func applyEnv(cfg *Config) error {
 	}
 
 	if err := boolVal("PIERCE_UPDATE_CHECK_INSECURE", &cfg.UpdateCheckInsecure); err != nil {
+		return err
+	}
+	if err := boolVal("PIERCE_ALLOW_PLAIN_TOKEN", &cfg.AllowPlainToken); err != nil {
 		return err
 	}
 	if err := intVal("PIERCE_POOL_TARGET", &cfg.PoolTarget); err != nil {

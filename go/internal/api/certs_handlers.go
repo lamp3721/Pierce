@@ -190,7 +190,10 @@ func validateCertKey(certPEM, keyPEM string) (int64, error) {
 
 func writeCertFiles(dataDir, id, certPEM, keyPEM string) error {
 	dir := filepath.Join(dataDir, "certs")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
 		return err
 	}
 	certFile := filepath.Join(dir, id+".crt")
@@ -200,6 +203,12 @@ func writeCertFiles(dataDir, id, certPEM, keyPEM string) error {
 	}
 	if err := os.WriteFile(keyFile, []byte(keyPEM), 0o600); err != nil {
 		_ = os.Remove(certFile)
+		return err
+	}
+	// Do not let the umask decide the private key mode.
+	if err := os.Chmod(keyFile, 0o600); err != nil {
+		_ = os.Remove(certFile)
+		_ = os.Remove(keyFile)
 		return err
 	}
 	return nil

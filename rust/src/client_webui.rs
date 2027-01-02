@@ -109,8 +109,15 @@ pub struct Webui {
 struct ConfigInput {
     server: String,
     client_id: String,
+    /// Empty = keep the stored token (the page never receives it back).
     #[serde(default)]
     token: String,
+    /// Explicitly clear the stored token (the only way to remove it).
+    #[serde(default)]
+    clear_token: bool,
+    /// Optional auth mode (`hmac` / `token`); absent keeps the stored value.
+    #[serde(default)]
+    auth: Option<String>,
     #[serde(default)]
     tls: bool,
     #[serde(default)]
@@ -312,7 +319,8 @@ impl Webui {
         }
     }
 
-    /// Serve the WebUI on `listen` (e.g. `0.0.0.0:8081`).
+    /// Serve the WebUI on `listen` (default `127.0.0.1:8081`; remote setup uses an
+    /// explicit address or an SSH tunnel).
     pub async fn serve(self: Arc<Self>, listen: &str) -> Result<()> {
         let listener = TcpListener::bind(listen)
             .await
@@ -374,45 +382,8 @@ impl Webui {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let cfg = disk.or(mem);
-        match cfg {
-            Some(c) => json!({
-                "configured": true,
-                "bootstrap_ready": !c.server.trim().is_empty() && !c.client_id.trim().is_empty(),
-                "server": c.server,
-                "client_id": c.client_id,
-                "token": c.token,
-                "tls": c.tls,
-                "ca_file": c.ca_file,
-                "pool": c.pool,
-                "pool_max": c.pool_max,
-                "direct": c.direct,
-                "update_url": c.update_url,
-                "update_interval_sec": c.update_interval_sec,
-                "update_timeout_sec": c.update_timeout_sec,
-                "update_keep_backups": c.update_keep_backups,
-                "tunnels": c.tunnels.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
-                "config_path": self.config_path,
-            }),
-            None => json!({
-                "configured": false,
-                "bootstrap_ready": false,
-                "server": "",
-                "client_id": "",
-                "token": "",
-                "tls": false,
-                "ca_file": null,
-                "pool": null,
-                "pool_max": null,
-                "direct": null,
-                "update_url": "",
-                "update_interval_sec": 3600,
-                "update_timeout_sec": 300,
-                "update_keep_backups": 1,
-                "tunnels": [],
-                "config_path": self.config_path,
-            }),
-        }
+        let cfg = disk.as_ref().or(mem.as_ref());
+        config_json_for(cfg, &self.config_path)
     }
 
     fn status_json(&self) -> serde_json::Value {
@@ -477,27 +448,10 @@ impl Webui {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
         });
-        let cfg = ClientFileConfig {
-            server: input.server.trim().to_string(),
-            client_id: input.client_id.trim().to_string(),
-            token: input.token.trim().to_string(),
-            tls: input.tls,
-            ca_file: input
-                .ca_file
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            pool: old.as_ref().and_then(|c| c.pool),
-            pool_max: old.as_ref().and_then(|c| c.pool_max),
-            direct: old.as_ref().and_then(|c| c.direct),
-            update_url: input.update_url.trim().to_string(),
-            update_interval_sec: input.update_interval_sec.clamp(60, 86_400),
-            update_timeout_sec: input.update_timeout_sec.clamp(30, 3_600),
-            update_keep_backups: input.update_keep_backups.min(10),
-            tunnels: old.map(|c| c.tunnels).unwrap_or_default(),
+        let cfg = match merge_config(old.as_ref(), input) {
+            Ok(c) => c,
+            Err(e) => return err_json(400, &e),
         };
-        if !cfg.update_url.is_empty() && !cfg.update_url.starts_with("https://") {
-            return err_json(400, "update_url must start with https://");
-        }
         let text = client::render_client_toml(&cfg);
         if let Err(e) = client::parse_client_config(&text) {
             return err_json(400, &e.to_string());
@@ -514,6 +468,98 @@ impl Webui {
         tracing::info!(config = %self.config_path.display(), "client config saved, hot-applying");
         json_resp(200, &json!({"ok": true, "config_path": self.config_path}))
     }
+}
+
+/// Token display hint: first 4 / last 4 characters, fully masked when short.
+fn mask_token(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    if chars.len() <= 8 {
+        return "•".repeat(chars.len());
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// One JSON shape for both "configured" and "no file yet" (no plaintext token).
+fn config_json_for(cfg: Option<&ClientFileConfig>, config_path: &Path) -> serde_json::Value {
+    let server = cfg.map(|c| c.server.clone()).unwrap_or_default();
+    let client_id = cfg.map(|c| c.client_id.clone()).unwrap_or_default();
+    let token = cfg.map(|c| c.token.as_str()).unwrap_or("");
+    let tunnels: Vec<String> = cfg
+        .map(|c| c.tunnels.iter().map(|t| t.name.clone()).collect())
+        .unwrap_or_default();
+    json!({
+        "configured": cfg.is_some(),
+        "bootstrap_ready": !server.trim().is_empty() && !client_id.trim().is_empty(),
+        "server": server,
+        "client_id": client_id,
+        "token_set": !token.is_empty(),
+        "token_hint": mask_token(token),
+        "auth": cfg.map(|c| c.auth.clone()).unwrap_or_else(|| "hmac".to_string()),
+        "tls": cfg.map(|c| c.tls).unwrap_or(false),
+        "ca_file": cfg.and_then(|c| c.ca_file.clone()),
+        "pool": cfg.and_then(|c| c.pool),
+        "pool_max": cfg.and_then(|c| c.pool_max),
+        "direct": cfg.and_then(|c| c.direct),
+        "update_url": cfg.map(|c| c.update_url.clone()).unwrap_or_default(),
+        "update_interval_sec": cfg.map(|c| c.update_interval_sec).unwrap_or(3600),
+        "update_timeout_sec": cfg.map(|c| c.update_timeout_sec).unwrap_or(300),
+        "update_keep_backups": cfg.map(|c| c.update_keep_backups).unwrap_or(1),
+        "tunnels": tunnels,
+        "config_path": config_path,
+    })
+}
+
+/// Merge the editable bootstrap fields with the stored config. Empty `token`
+/// keeps the stored token; `clear_token` is the only way to erase it. Server
+/// managed fields (tunnels / pool / direct) always come from `old`.
+fn merge_config(
+    old: Option<&ClientFileConfig>,
+    input: ConfigInput,
+) -> Result<ClientFileConfig, String> {
+    let old_token = old.map(|c| c.token.clone()).unwrap_or_default();
+    let typed = input.token.trim();
+    let token = if input.clear_token {
+        String::new()
+    } else if typed.is_empty() {
+        old_token
+    } else {
+        typed.to_string()
+    };
+    let auth = match input.auth {
+        Some(a) if !a.trim().is_empty() => a.trim().to_ascii_lowercase(),
+        _ => old
+            .map(|c| c.auth.clone())
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or_else(|| "hmac".to_string()),
+    };
+    let cfg = ClientFileConfig {
+        server: input.server.trim().to_string(),
+        client_id: input.client_id.trim().to_string(),
+        token,
+        auth,
+        tls: input.tls,
+        ca_file: input
+            .ca_file
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        pool: old.and_then(|c| c.pool),
+        pool_max: old.and_then(|c| c.pool_max),
+        direct: old.and_then(|c| c.direct),
+        update_url: input.update_url.trim().to_string(),
+        update_interval_sec: input.update_interval_sec.clamp(60, 86_400),
+        update_timeout_sec: input.update_timeout_sec.clamp(30, 3_600),
+        update_keep_backups: input.update_keep_backups.min(10),
+        tunnels: old.map(|c| c.tunnels.clone()).unwrap_or_default(),
+    };
+    if !cfg.update_url.is_empty() && !cfg.update_url.starts_with("https://") {
+        return Err("update_url must start with https://".to_string());
+    }
+    Ok(cfg)
 }
 
 fn html(body: &'static str) -> Response<Full<Bytes>> {
@@ -624,5 +670,87 @@ mod path_tests {
         // And the public entry point always resolves under the exe dir.
         assert!(resolve_config_path("client.toml").starts_with(exe_dir()));
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    fn sample(token: &str) -> ClientFileConfig {
+        client::parse_client_file(&format!(
+            "server = \"1.2.3.4:5000\"\nclient_id = \"home\"\ntoken = \"{token}\"\nauth = \"hmac\"\npool = 16\n"
+        ))
+        .unwrap()
+    }
+
+    fn input(token: &str, clear_token: bool) -> ConfigInput {
+        ConfigInput {
+            server: " 1.2.3.4:5000 ".into(),
+            client_id: " home ".into(),
+            token: token.into(),
+            clear_token,
+            auth: None,
+            tls: false,
+            ca_file: None,
+            update_url: String::new(),
+            update_interval_sec: 3600,
+            update_timeout_sec: 300,
+            update_keep_backups: 1,
+        }
+    }
+
+    #[test]
+    fn token_mask_is_head4_tail4_and_short_tokens_are_fully_masked() {
+        assert_eq!(mask_token(""), "");
+        assert_eq!(mask_token("12345678"), "••••••••");
+        assert_eq!(mask_token("short"), "•••••");
+        assert_eq!(mask_token("abcdefghijkl"), "abcd…ijkl");
+        assert_eq!(mask_token("abcdefghijklmnop"), "abcd…mnop");
+    }
+
+    #[test]
+    fn api_config_never_returns_the_plaintext_token() {
+        let cfg = sample("abcdefghijkl");
+        let v = config_json_for(Some(&cfg), Path::new("/tmp/client.toml"));
+        assert!(v.get("token").is_none(), "{v}");
+        assert_eq!(v["token_set"], true);
+        assert_eq!(v["token_hint"], "abcd…ijkl");
+        assert!(
+            !v.to_string().contains("abcdefghijkl"),
+            "plaintext token leaked: {v}"
+        );
+
+        let empty = config_json_for(None, Path::new("/tmp/client.toml"));
+        assert_eq!(empty["token_set"], false);
+        assert_eq!(empty["token_hint"], "");
+    }
+
+    #[test]
+    fn saving_with_an_empty_token_keeps_the_stored_one() {
+        let old = sample("abcdefghijkl");
+        let cfg = merge_config(Some(&old), input("", false)).unwrap();
+        assert_eq!(cfg.token, "abcdefghijkl");
+        assert_eq!(cfg.server, "1.2.3.4:5000");
+        assert_eq!(cfg.client_id, "home");
+        assert_eq!(cfg.auth, "hmac");
+        // Server-managed fields survive.
+        assert_eq!(cfg.pool, Some(16));
+    }
+
+    #[test]
+    fn a_typed_token_replaces_and_clear_token_erases_it() {
+        let old = sample("abcdefghijkl");
+        let cfg = merge_config(Some(&old), input("new-token", false)).unwrap();
+        assert_eq!(cfg.token, "new-token");
+        let cfg = merge_config(Some(&old), input("", true)).unwrap();
+        assert_eq!(cfg.token, "");
+    }
+
+    #[test]
+    fn merge_rejects_a_non_https_update_url() {
+        let mut i = input("", false);
+        i.update_url = "http://example.com/manifest.json".into();
+        assert!(merge_config(None, i).is_err());
     }
 }

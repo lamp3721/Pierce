@@ -134,7 +134,11 @@
 
         <label class="field">
           <span class="lbl">Token</span>
-          <input id="token" type="password" class="mono" placeholder="控制台里生成的一次性 token">
+          <input id="token" type="password" class="mono" placeholder="留空表示不修改">
+          <span class="hint" id="tokenHint">—</span>
+          <span class="hint" style="display:flex;align-items:center;gap:6px">
+            <input id="clear_token" type="checkbox" style="width:auto;height:auto"> 清空已保存的 token
+          </span>
         </label>
 
         <div class="switch full">
@@ -214,7 +218,11 @@ async function loadConfig() {
     $('cfgPath').textContent = c.config_path || '—';
     $('server').value = c.server || '';
     $('client_id').value = c.client_id || '';
-    $('token').value = c.token || '';
+    $('token').value = '';
+    $('clear_token').checked = false;
+    $('tokenHint').textContent = c.token_set
+      ? `已设置（${c.token_hint || '****'}）；留空表示不修改`
+      : '未设置 token';
     $('tls').checked = !!c.tls;
     const pool = c.pool == null ? '默认 32' : c.pool;
     const poolMax = c.pool_max == null ? '默认 128' : c.pool_max;
@@ -268,6 +276,7 @@ form.addEventListener('submit', async (ev) => {
     server: $('server').value.trim(),
     client_id: $('client_id').value.trim(),
     token: $('token').value.trim(),
+    clear_token: $('clear_token').checked,
     tls: $('tls').checked,
     update_url: $('update_url').value.trim(),
     update_interval_sec: Number($('update_interval_sec').value) || 3600,
@@ -296,6 +305,7 @@ form.addEventListener('submit', async (ev) => {
       msg.textContent = '已保存并热生效 ✓';
       msg.className = 'msg ok';
       showBanner('');
+      await loadConfig();
       setTimeout(() => { if (!dirty) msg.textContent = ''; }, 3000);
       pollStatus();
     }

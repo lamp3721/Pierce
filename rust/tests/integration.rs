@@ -312,10 +312,25 @@ fn write_client_cfg(
     pool: u32,
     tunnels: &[(&str, &str, &str)],
 ) -> PathBuf {
+    write_client_cfg_auth(dir, tunnel_port, client_id, token, pool, tunnels, None)
+}
+
+fn write_client_cfg_auth(
+    dir: &Path,
+    tunnel_port: u16,
+    client_id: &str,
+    token: &str,
+    pool: u32,
+    tunnels: &[(&str, &str, &str)],
+    auth: Option<&str>,
+) -> PathBuf {
     let mut s = format!(
-        "server = \"127.0.0.1:{tunnel_port}\"\nclient_id = \"{client_id}\"\ntoken = \"{token}\"\npool = {pool}\npool_max = {}\n",
-        pool * 4
+        "server = \"127.0.0.1:{tunnel_port}\"\nclient_id = \"{client_id}\"\ntoken = \"{token}\"\n"
     );
+    if let Some(auth) = auth {
+        s.push_str(&format!("auth = \"{auth}\"\n"));
+    }
+    s.push_str(&format!("pool = {pool}\npool_max = {}\n", pool * 4));
     for (name, mode, local) in tunnels {
         s.push_str(&format!(
             "\n[[tunnels]]\nname = \"{name}\"\nmode = \"{mode}\"\nlocal = \"{local}\"\n"
@@ -1863,6 +1878,140 @@ async fn tunnel_entry_via_alpn_pierce1_on_the_tunnel_port() {
 }
 
 #[tokio::test]
+async fn client_hmac_auth_is_the_default_and_connects() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("authhmac");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let local = format!("127.0.0.1:{}", backend.port);
+
+    let (_gw, tun_port, _) = apply_with_ports(&server.control, |gw, tun| {
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [format!("127.0.0.1:{gw}")],
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "clients": [{"id":"home","token":"tok-hmac"}],
+            "tunnels": [{
+                "name":"web1","client_id":"home","mode":"http",
+                "domains":["hmac.test.example"],
+                "path_prefix":"/","local":local,"enabled":true
+            }]
+        })
+    })
+    .await;
+    // No `auth` line: client.toml defaults to hmac (v2).
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-hmac",
+        2,
+        &[("web1", "http", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+    let s = stats(&server.control).await;
+    assert_eq!(s["clients"]["home"]["online"], true, "{s}");
+}
+
+#[tokio::test]
+async fn client_token_auth_still_connects_when_allowed() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("authtoken");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let local = format!("127.0.0.1:{}", backend.port);
+
+    let (_gw, tun_port, _) = apply_with_ports(&server.control, |gw, tun| {
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [format!("127.0.0.1:{gw}")],
+            "allow_plain_token": true,
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "clients": [{"id":"home","token":"tok-v1"}],
+            "tunnels": [{
+                "name":"web1","client_id":"home","mode":"http",
+                "domains":["token.test.example"],
+                "path_prefix":"/","local":local,"enabled":true
+            }]
+        })
+    })
+    .await;
+    let client_cfg = write_client_cfg_auth(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-v1",
+        2,
+        &[("web1", "http", &local)],
+        Some("token"),
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+    let s = stats(&server.control).await;
+    assert_eq!(s["clients"]["home"]["online"], true, "{s}");
+}
+
+#[tokio::test]
+async fn plain_token_disabled_rejects_token_client_but_accepts_hmac() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("authoff");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let local = format!("127.0.0.1:{}", backend.port);
+
+    let (_gw, tun_port, _) = apply_with_ports(&server.control, |gw, tun| {
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [format!("127.0.0.1:{gw}")],
+            "allow_plain_token": false,
+            "pool_target": 2, "pool_low": 1, "pool_max": 8,
+            "clients": [
+                {"id":"home","token":"tok-hmac"},
+                {"id":"old","token":"tok-v1"}
+            ],
+            "tunnels": [
+                {"name":"web-home","client_id":"home","mode":"http",
+                 "domains":["home.test.example"],
+                 "path_prefix":"/","local":local,"enabled":true},
+                {"name":"web-old","client_id":"old","mode":"http",
+                 "domains":["old.test.example"],
+                 "path_prefix":"/","local":local,"enabled":true}
+            ]
+        })
+    })
+    .await;
+    let hmac_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-hmac",
+        2,
+        &[("web-home", "http", &local)],
+    );
+    let token_cfg = write_client_cfg_auth(
+        &dir.path,
+        tun_port,
+        "old",
+        "tok-v1",
+        2,
+        &[("web-old", "http", &local)],
+        Some("token"),
+    );
+    let _hmac = spawn_client(&hmac_cfg);
+    let _token = spawn_client(&token_cfg);
+    wait_online(&server.control, "home").await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let s = stats(&server.control).await;
+    assert_eq!(s["clients"]["home"]["online"], true, "{s}");
+    let old_online = s["clients"]
+        .get("old")
+        .and_then(|c| c["online"].as_bool())
+        .unwrap_or(false);
+    assert!(!old_online, "v1 token client must be rejected: {s}");
+}
+
+#[tokio::test]
 async fn port_mode_splice_moves_a_large_payload_intact() {
     pierce_core::server::tls::init_crypto_provider();
     let dir = TempDir::new("splice");
@@ -2021,6 +2170,7 @@ async fn direct_bound_work_conn_gets_zero_frames() {
         version: 1,
         client_id: "home".into(),
         token: "tok-fake".into(),
+        auth: String::new(),
         role: "work".into(),
         work_conns: 0,
         client_version: "test".into(),
@@ -2106,6 +2256,7 @@ async fn optimistic_attach_forwards_first_packet_without_waiting() {
         version: 1,
         client_id: "home".into(),
         token: "tok-fake".into(),
+        auth: String::new(),
         role: "work".into(),
         work_conns: 0,
         client_version: "test".into(),
@@ -2188,6 +2339,7 @@ async fn tunnel_hello_errors_and_heartbeat() {
         version: 1,
         client_id: "home".into(),
         token: "wrong".into(),
+        auth: String::new(),
         role: "control".into(),
         work_conns: 0,
         client_version: pierce_core::CLIENT_VERSION.to_string(),
@@ -2269,6 +2421,7 @@ async fn wrong_mode_frame_closes_pool_work_connection() {
         version: 1,
         client_id: "home".into(),
         token: "t".into(),
+        auth: String::new(),
         role: "work".into(),
         work_conns: 0,
         client_version: "x".into(),

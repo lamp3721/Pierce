@@ -12,10 +12,11 @@ use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
+use crate::auth;
 use crate::io::Stream;
 use crate::proto::{
-    write_frame, AttachPayload, Frame, FrameReader, FrameType, HelloErrPayload, HelloOkPayload,
-    HelloPayload, StatsPayload,
+    write_frame, AttachPayload, AuthPayload, ChallengePayload, Frame, FrameReader, FrameType,
+    HelloErrPayload, HelloOkPayload, HelloPayload, StatsPayload,
 };
 use crate::server::pool::{RawWorkConn, WorkCmd};
 use crate::server::{ActiveConfig, ServerState};
@@ -23,6 +24,8 @@ use crate::util::{now_ms, rand_u64, random_hex16};
 
 /// Handshake must complete within this long (§10 ruling 5).
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// The client must answer `CHALLENGE` within this long (auth v2).
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn reject<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, code: &str, message: &str) {
     let frame = Frame::json(
@@ -66,8 +69,8 @@ pub async fn serve_tunnel(io: Box<dyn Stream>, peer: SocketAddr, state: Arc<Serv
             return;
         }
     };
-    if hello.magic != HelloPayload::MAGIC || hello.version != HelloPayload::VERSION {
-        reject(&mut wr, "bad_request", "unsupported magic or version").await;
+    if hello.magic != HelloPayload::MAGIC {
+        reject(&mut wr, "bad_request", "unsupported magic").await;
         return;
     }
     let role = hello.role.as_str();
@@ -76,18 +79,102 @@ pub async fn serve_tunnel(io: Box<dyn Stream>, peer: SocketAddr, state: Arc<Serv
         return;
     }
     let active = state.active();
-    match active.tokens.get(&hello.client_id).cloned() {
-        None => {
-            tracing::warn!(client = %hello.client_id, %peer, "unknown client id");
-            reject(&mut wr, "auth_failed", "unknown client").await;
-            return;
-        }
-        Some(tok) => {
-            if tok != hello.token {
-                tracing::warn!(client = %hello.client_id, %peer, "token mismatch");
-                reject(&mut wr, "auth_failed", "invalid token").await;
+    match hello.version {
+        HelloPayload::VERSION_HMAC => {
+            if hello.auth != auth::AUTH_HMAC_SHA256 {
+                reject(&mut wr, "bad_request", "unsupported auth method").await;
                 return;
             }
+            let Some(token) = active.tokens.get(&hello.client_id).cloned() else {
+                tracing::warn!(client = %hello.client_id, %peer, "unknown client id");
+                reject(&mut wr, "auth_failed", "unknown client").await;
+                return;
+            };
+            let nonce = auth::new_nonce();
+            let challenge = match Frame::json(
+                FrameType::Challenge,
+                0,
+                &ChallengePayload {
+                    nonce: nonce.clone(),
+                },
+            ) {
+                Ok(f) => f,
+                Err(_) => return,
+            };
+            if write_frame(&mut wr, &challenge).await.is_err() {
+                return;
+            }
+            let auth_frame = match timeout(AUTH_TIMEOUT, reader.read_frame()).await {
+                Ok(Ok(f)) => f,
+                Ok(Err(e)) => {
+                    tracing::debug!(error = %e, %peer, "AUTH read failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!(%peer, "AUTH timeout");
+                    reject(&mut wr, "auth_failed", "authentication timeout").await;
+                    return;
+                }
+            };
+            if auth_frame.typ != FrameType::Auth {
+                reject(&mut wr, "auth_failed", "expected AUTH").await;
+                return;
+            }
+            let auth_payload: AuthPayload = match auth_frame.json_payload() {
+                Ok(p) => p,
+                Err(e) => {
+                    reject(&mut wr, "auth_failed", &format!("bad AUTH payload: {e}")).await;
+                    return;
+                }
+            };
+            let message = auth::hmac_message(&hello.client_id, role, &nonce);
+            if !auth::verify_hmac_hex(&token, &message, &auth_payload.mac) {
+                tracing::warn!(client = %hello.client_id, %peer, "HMAC authentication failed");
+                reject(&mut wr, "auth_failed", "invalid mac").await;
+                return;
+            }
+        }
+        HelloPayload::VERSION_TOKEN => {
+            let Some(tok) = active.tokens.get(&hello.client_id).cloned() else {
+                tracing::warn!(client = %hello.client_id, %peer, "unknown client id");
+                reject(&mut wr, "auth_failed", "unknown client").await;
+                return;
+            };
+            if !auth::verify_plain_token(active.allow_plain_token, &tok, &hello.token) {
+                if active.allow_plain_token {
+                    tracing::warn!(client = %hello.client_id, %peer, "token mismatch");
+                    reject(&mut wr, "auth_failed", "invalid token").await;
+                } else {
+                    tracing::warn!(
+                        client = %hello.client_id,
+                        %peer,
+                        "plaintext token HELLO rejected (allow_plain_token=false)"
+                    );
+                    reject(
+                        &mut wr,
+                        "auth_failed",
+                        "plaintext token authentication is disabled",
+                    )
+                    .await;
+                }
+                return;
+            }
+            static WARN_PLAIN_TOKEN: std::sync::Once = std::sync::Once::new();
+            WARN_PLAIN_TOKEN.call_once(|| {
+                tracing::warn!(
+                    client = %hello.client_id,
+                    "legacy plaintext-token HELLO accepted; upgrade the client to auth v2"
+                );
+            });
+        }
+        other => {
+            reject(
+                &mut wr,
+                "bad_request",
+                &format!("unsupported version {other}"),
+            )
+            .await;
+            return;
         }
     }
 
@@ -178,7 +265,9 @@ async fn run_control(
                             }
                         }
                         FrameType::GoAway => break,
-                        FrameType::Open
+                        FrameType::Challenge
+                        | FrameType::Auth
+                        | FrameType::Open
                         | FrameType::Data
                         | FrameType::Window
                         | FrameType::Close
@@ -395,7 +484,9 @@ async fn run_attach_work(
             }
             WorkEvent::Frame(Ok(frame)) => match frame.typ {
                 FrameType::GoAway => break,
-                FrameType::Open
+                FrameType::Challenge
+                | FrameType::Auth
+                | FrameType::Open
                 | FrameType::Data
                 | FrameType::Window
                 | FrameType::Close

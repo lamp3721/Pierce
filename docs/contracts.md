@@ -21,7 +21,7 @@ Pierce = 域名式内网穿透。
 | `pierce-server-init` | Go | 常驻启动器：拉起 `pierced`、收尸/转发信号；主体退出码 76 立即重启，其它退出码同码跟退（生命绑定） | 无 | 服务端 |
 | `pierced` | Go | 控制面：REST+JWT、SQLite、托管 React 产物、拉起并监督 `pierce-server` | 控制台/API `:8080` | 服务端 |
 | `pierce-server` | Rust | 数据面服务端：公网入口（SNI/Host 路由）、客户端入口、连接池 | `tunnel_listen` `:5000`、`public_listen` `:80`/`:443`、控制口 unix socket | 服务端 |
-| `pierce-client` | Rust | 数据面客户端：本地配置 WebUI（主配置入口）+ 出站连服务端，按隧道表拨本地目标；无配置文件也能启动 | 本地 WebUI `:8081`（`--webui-listen` 可改） | 客户端 |
+| `pierce-client` | Rust | 数据面客户端：本地配置 WebUI（主配置入口）+ 出站连服务端，按隧道表拨本地目标；无配置文件也能启动 | 本地 WebUI `127.0.0.1:8081`（`--webui-listen` 可改） | 客户端 |
 
 `pierced` 启动 `pierce-server`：
 ```
@@ -29,9 +29,11 @@ pierce-server --control unix:/<data_dir>/control.sock
 ```
 客户端：
 ```
-pierce-client --config client.toml [--webui-listen 0.0.0.0:8081]
+pierce-client --config client.toml [--webui-listen 127.0.0.1:8081]
 ```
 没有配置文件（或读不了）也能启动：先起本地 WebUI，在页面里填 `server` / `client_id` / `token` 等；保存时写回 `--config` 指向的 TOML（若该路径是目录则写 `<dir>/client.toml`）并热生效（取消旧运行、按新配置重连，不重启进程）。
+WebUI 默认只监听 **`127.0.0.1:8081`**（不暴露到局域网）。需要从别的机器配置时，用 SSH 隧道（`ssh -L 8081:127.0.0.1:8081 user@host`）或显式 `--webui-listen 0.0.0.0:8081` / 容器里由镜像的 CMD 指定（客户端镜像已带 `--webui-listen 0.0.0.0:8081`）。
+读取配置的 `GET /api/config` **不再返回明文 token**：只返回 `token_set`（是否已设置）和 `token_hint`（首 4 末 4，长度 ≤8 全打码）；`POST/PUT` 里 token 为空表示「保持原值」，填新值才替换。
 `pierced` 连上控制口后立即下发 `apply`（完整配置），之后配置变更再下发 `apply`。
 
 ---
@@ -48,6 +50,8 @@ pierce-client --config client.toml [--webui-listen 0.0.0.0:8081]
 
 `tunnel_listen` 上的连接**永远不按 Host/SNI 路由公网流量**；公网入口见 §2。
 
+`allow_plain_token`（服务端配置，默认 `true`，环境变量 `PIERCE_ALLOW_PLAIN_TOKEN`）决定数据面是否继续接受 **v1 HELLO**（`token` 以明文放在 HELLO JSON 里）。设为 `false` 后，这类 v1 客户端会收到 `HELLO_ERR{code:"auth_failed"}` 并断开；支持 HMAC 挑战应答的新客户端不受影响。全部客户端升级后再关闭即可。
+
 ### 1.1 帧格式（大端）
 ```
 +--------+--------+-----------+-----------+------------------+
@@ -58,9 +62,11 @@ pierce-client --config client.toml [--webui-listen 0.0.0.0:8081]
 
 | type | 名称 | 模式 | 方向 | payload |
 |---|---|---|---|---|
-| 0x01 | HELLO | 共用 | client→server | JSON `{"magic":"PIERCE","version":1,"client_id":"home","token":"...","role":"control"\|"work","client_version":"0.1.0","tunnel":"web1"}`（`tunnel` 可选：仅绑定直连模式带；`client_version` 可选：控制台「版本」列展示；`work_conns` 为已废弃兼容字段，客户端恒为 0（为 0 时序列化省略）、服务端忽略） |
+| 0x01 | HELLO | 共用 | client→server | JSON `{"magic":"PIERCE","version":2,"client_id":"home","auth":"hmac-sha256","role":"control"\|"work","client_version":"0.1.0","tunnel":"web1"}`；v2 不带 `token`（挑战应答见下两行）。v1 兼容：`{"version":1,...,"token":"..."}`，仅当服务端 `allow_plain_token=true`（默认）时接受。`tunnel` 可选：仅绑定直连模式带；`client_version` 可选：控制台「版本」列展示；`work_conns` 为已废弃兼容字段，客户端恒为 0（为 0 时序列化省略）、服务端忽略 |
 | 0x02 | HELLO_OK | 共用 | server→client | JSON `{"session":"<hex16>","heartbeat_sec":15,"pool_target":32}` |
-| 0x03 | HELLO_ERR | 共用 | server→client | JSON `{"code":"auth_failed"\|"bad_request"\|"too_many","message":"..."}`，随后断开 |
+| 0x03 | HELLO_ERR | 共用 | server→client | JSON `{"code":"auth_failed"\|"bad_request"\|"too_many","message":"..."}`，随后断开。v2 版本不支持时 message 含 `unsupported version`，客户端据此降级 v1 |
+| 0x04 | CHALLENGE | 共用 | server→client | JSON `{"nonce":"<32 hex>"}`；仅 v2 HELLO 后、HELLO_OK 前，nonce 连接级一次性 |
+| 0x05 | AUTH | 共用 | client→server | JSON `{"mac":"<64 hex>"}`；`mac = hex(HMAC-SHA256(key=token UTF-8, msg="pierce-auth-v2\n{client_id}\n{role}\n{nonce}"))`，10s 内回复 |
 | 0x14 | PING | 共用 | 双向 | 8 字节任意 |
 | 0x15 | PONG | 共用 | 双向 | 原样回填 |
 | 0x16 | GOAWAY | 共用 | 双向 | JSON `{"reason":"..."}`，优雅关闭整条连接 |
@@ -262,6 +268,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
   "pool_max": 128,
   "http_idle_per_tunnel": 32,
   "heartbeat_sec": 15,
+  "allow_plain_token": true,
   "default_cert": {"cert_file":"/abs/a.crt","key_file":"/abs/a.key"},
   "certs": [{"domain":"app.example.com","cert_file":"/abs/a.crt","key_file":"/abs/a.key"}],
   "clients": [{"id":"home","token":"<随机 32 字节 hex>",
@@ -283,7 +290,7 @@ frp 的 `transport.poolCount` 只在 `tcpMux=false` 时生效（`client/connecto
   "port_range": ""
 }
 ```
-`tunnel_listen` / `public_listen` 是两个地址数组（见 §2），Go 直接按 settings 下发，不再做 ingress 开关解析。`clients[]` 可选 `pool_target` / `pool_max`（`number|null`，`null` = 继承全局）与 `direct`（`bool|null`，`null` = 自动判定，`true/false` = 强制开/关绑定直连；控制台「客户端」页管理）。`clients[].update` 可选：仅当该客户端有一条尚未完成的服务端下发更新指令（`requested`/`updating`）时出现，字段固定为 `version`/`url`/`sha256`/`size`/`timeout_sec`；客户端完成（版本等于 `version`）、上报失败或超时后该字段不再下发。`default_cert` / `certs` / `port_range` 可为 `null` 或缺省。`apply` 必须**热生效**：新增/删除/改入口地址、端口、域名、证书都无需重启进程。
+`tunnel_listen` / `public_listen` 是两个地址数组（见 §2），Go 直接按 settings 下发，不再做 ingress 开关解析。`allow_plain_token` 来自 `pierced.toml`（`PIERCE_ALLOW_PLAIN_TOKEN`，不是控制台设置项），决定数据面是否继续接受 v1 明文 token HELLO。`clients[]` 可选 `pool_target` / `pool_max`（`number|null`，`null` = 继承全局）与 `direct`（`bool|null`，`null` = 自动判定，`true/false` = 强制开/关绑定直连；控制台「客户端」页管理）。`clients[].update` 可选：仅当该客户端有一条尚未完成的服务端下发更新指令（`requested`/`updating`）时出现，字段固定为 `version`/`url`/`sha256`/`size`/`timeout_sec`；客户端完成（版本等于 `version`）、上报失败或超时后该字段不再下发。`default_cert` / `certs` / `port_range` 可为 `null` 或缺省。`apply` 必须**热生效**：新增/删除/改入口地址、端口、域名、证书都无需重启进程。
 
 `tunnels[]` 是**线路由条目**（站点展开后的形态，见 spec §8.1）：一条 `site` 展开成 1–2 条——明文侧 `name=<站点名>`、`side=http`、`backend=plain|tls`，TLS 侧 `name=<站点名>#https`、`side=https`、`backend=tls|plain`；条目名同时以 `tunnel` 字段给出同一值（新旧读者兼容）。两边的 `ports` 与站点里的 `http.ports` / `https.ports` **原样一致**（空/缺省 = 该 side 的全部入口端口，数据面按 accept 到的本机端口过滤），`paths[]` 每项带自己的 `local`，为空时用条目自身的 `local`。`side=http` + `backend=tls` 表示边缘向内网重新发起 TLS（此时可选 `tls_verify` 默认 `true`、`tls_sni`）；`side=https` + `backend=tls` 仍是 SNI 直通。`kind=port` 保持单条，带 `bind_port`/`bind_addr`/`proto`/`local`。数据面按条目名回报统计（`<站点名>` 与 `<站点名>#https`）。客户端视图**不单独下发**：数据面从同一份线路由条目自行生成 `{name, local}`（spec §8.2），客户端不认 kind/side；L7 跨上游时由数据面在 `ATTACH` 里带可选 `upstream`（spec §8.3）。
 
@@ -492,6 +499,9 @@ web_dir         = "../web/dist"
 # 公网入口：同一端口 http/https 都接（按首字节判定）
 public_listen = ["0.0.0.0:80", "0.0.0.0:443"]
 
+# 是否继续接受 v1 明文 token HELLO（旧客户端兼容，默认 true）
+allow_plain_token = true
+
 # 更新配置（专用 [update] 表；键名去掉 update_ 前缀。旧的平铺 update_* 键仍向后兼容，
 # 同一项两处都写时本表优先并打 warn）
 [update]
@@ -518,12 +528,14 @@ insecure          = false        # true = 跳过更新下载/清单的 TLS 校�
 迁移后**旧键不再生效**；新风格数组若已存在则优先，旧键只被删除。
 
 ### `pierce-client` 的 TOML（接入信息 + 服务端下发的运行配置）
-- **接入信息（bootstrap，本地 WebUI 唯一编辑的部分）**：`server`、`client_id`、`token`、`tls`、`ca_file`；自检更新兜底 `update_url` / `update_interval_sec` / `update_timeout_sec` / `update_keep_backups`（`update_url` 留空 = 关闭自检，默认空）。
+- **接入信息（bootstrap，本地 WebUI 唯一编辑的部分）**：`server`、`client_id`、`token`、`auth`、`tls`、`ca_file`；自检更新兜底 `update_url` / `update_interval_sec` / `update_timeout_sec` / `update_keep_backups`（`update_url` 留空 = 关闭自检，默认空）。
+- **WebUI 的 token 展示**：`GET /api/config` 不再返回明文 token，只回 `token_set`（是否已设置）与 `token_hint`（首 4 末 4，长度 ≤8 全打码）；页面 token 为密码框，`PUT` 空串表示保留原值，显式清空用 `clear_token:true`。配置文件与 `update_state.json` 等写盘文件为 0600。WebUI 默认监听 `127.0.0.1:8081`，远程配置请用 SSH 隧道或显式 `--webui-listen`。
 - **运行配置（服务端所有、下发并写回）**：`[[tunnels]]`、`pool`、`pool_max`、`direct`——客户端收到 `CONFIG` 后热生效，并原子写回本文件；断线/重启时用文件里上次下发的值兜底。本地 WebUI 不再编辑这些字段（只读展示）。
 ```toml
 server    = "127.0.0.1:5000"   # 服务端 tunnel_listen 端口；tls = true 时走 TLS + ALPN pierce/1
 client_id = "home"
 token     = "..."
+auth      = "hmac"       # hmac（v2 挑战应答，默认）/ token（v1 明文 token）
 tls       = false        # true 时用 TLS 连接 server，ALPN 声明 pierce/1
 # ca_file = "/path/ca.pem"  # 可选：校验服务端证书（缺省不校验，适配自签）
 pool      = 32           # 空闲池目标
@@ -727,7 +739,7 @@ webhook URL 不写死，只来自仓库 Variables；非 2xx 响应使工作流�
 
 客户端进程链：`pierce-client-init`（常驻启动器，Rust）→ `pierce-client`。启动器与客户端**同生共死**：它只在“客户端要求重启”时主动重启，其余情况让整个单元一起下线，交给 systemd / docker 的外部监督者。
 
-- **参数**：`--config`（默认 `client.toml`，相对路径按启动器目录解析，与 `pierce-client` 一致）、`--webui-listen`（默认 `0.0.0.0:8081`，同时用于健康探测）、`--binary`（默认同目录 `pierce-client`，找不到回落 `PATH`）、`--log-level`。子进程继承 stdin/stdout/stderr，运行在独立进程组（`setpgid`），并带环境变量 `PIERCE_SUPERVISED=1`。
+- **参数**：`--config`（默认 `client.toml`，相对路径按启动器目录解析，与 `pierce-client` 一致）、`--webui-listen`（默认 `127.0.0.1:8081`，同时用于健康探测；容器镜像显式传 `0.0.0.0:8081`）、`--binary`（默认同目录 `pierce-client`，找不到回落 `PATH`）、`--log-level`。子进程继承 stdin/stdout/stderr，运行在独立进程组（`setpgid`），并带环境变量 `PIERCE_SUPERVISED=1`。
 - **退出码契约**：子进程退出 **76** = “二进制已换好，立即重启我” → 启动器立即重启客户端（不计数、不退避，这是启动器唯一主动做的事）；子进程退出**其它任何码**（0 或崩溃）→ 启动器**以相同码退出**（不重拉、不退避）；`SIGTERM`/`SIGINT` 转发给客户端，等 10s 仍未退则 `SIGKILL`，启动器以客户端的退出码退出。
 - **收尸**：`SIGCHLD` + `wait4(-1, WNOHANG)` 循环收尸（不混用 `Child::wait`），按 pid 判定主进程退出；容器 PID1 安全。
 - **健康闸门**（只在因 76 重启的那次）：每次启动后轮询 `http://<webui-listen 推导>/api/status`（250ms 间隔、上限 30s）。健康 → marker 写 `healthy`、清理多余 `.bakN`；不健康 → 还原 `<exe>.bak0` 覆盖客户端、重启旧客户端、marker 写 `rolled_back` + `error`。

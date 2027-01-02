@@ -24,6 +24,7 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 			HTTPIdlePerTunnel: 32,
 			PortRange:         "10000-20000",
 			HeartbeatSec:      15,
+			AllowPlainToken:   true,
 			Certs:             []CertConfig{},
 			Clients:           []ClientCred{{ID: "home", Token: "tok"}},
 			Tunnels: []TunnelCfg{
@@ -123,6 +124,9 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 	}
 	if cfg["port_range"] != "10000-20000" {
 		t.Fatalf("apply config port_range = %v", cfg["port_range"])
+	}
+	if cfg["allow_plain_token"] != true {
+		t.Fatalf("apply config allow_plain_token = %v, want true", cfg["allow_plain_token"])
 	}
 	tunnels, _ := cfg["tunnels"].([]any)
 	if len(tunnels) != 2 {

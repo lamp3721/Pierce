@@ -418,6 +418,10 @@ pub struct ServerConfig {
     pub http_idle_per_tunnel: u32,
     #[serde(default = "default_heartbeat_sec")]
     pub heartbeat_sec: u64,
+    /// Accept v1 `HELLO.token` (plaintext) in addition to v2 HMAC. Default
+    /// true for compatibility; a hardened console can turn it off.
+    #[serde(default = "default_true")]
+    pub allow_plain_token: bool,
     #[serde(default)]
     pub default_cert: Option<CertFiles>,
     #[serde(default)]
@@ -441,6 +445,7 @@ impl Default for ServerConfig {
             pool_max: default_pool_max(),
             http_idle_per_tunnel: default_http_idle_per_tunnel(),
             heartbeat_sec: default_heartbeat_sec(),
+            allow_plain_token: true,
             default_cert: None,
             certs: Vec::new(),
             clients: Vec::new(),
@@ -473,6 +478,8 @@ struct ServerConfigRaw {
     http_idle_per_tunnel: u32,
     #[serde(default = "default_heartbeat_sec")]
     heartbeat_sec: u64,
+    #[serde(default = "default_true")]
+    allow_plain_token: bool,
     #[serde(default)]
     default_cert: Option<CertFiles>,
     #[serde(default)]
@@ -534,6 +541,7 @@ impl<'de> Deserialize<'de> for ServerConfig {
             pool_max: raw.pool_max,
             http_idle_per_tunnel: raw.http_idle_per_tunnel,
             heartbeat_sec: raw.heartbeat_sec,
+            allow_plain_token: raw.allow_plain_token,
             default_cert: raw.default_cert,
             certs: raw.certs,
             clients: raw.clients,
@@ -889,6 +897,10 @@ mod tests {
         assert_eq!(cfg.pool_max, 128);
         assert_eq!(cfg.http_idle_per_tunnel, 32);
         assert_eq!(cfg.heartbeat_sec, 15);
+        assert!(
+            cfg.allow_plain_token,
+            "v1 plaintext token stays accepted by default"
+        );
         assert!(cfg.default_cert.is_none());
         assert!(cfg.certs.is_empty());
         assert!(cfg.clients.is_empty());

@@ -75,6 +75,7 @@ func renderDefaultConfig(c *Config) string {
 		{"rust_bin", str(c.RustBin), "数据面 pierce-server 路径；相对路径按 pierced 所在目录解析（默认 ./pierce-server，发布包与 pierced 同目录）"},
 		{"tunnel_listen", list(c.TunnelListen), "客户端接入口：只接受 pierce 客户端（明文帧，或 TLS + ALPN pierce/1），不接受任何浏览器流量；默认只开 5000"},
 		{"public_listen", list(c.PublicListen), "公网接入口：同一端口 http/https 都接（按首字节判定），按 Host/SNI 路由到隧道；不需要公网访问就留空 []"},
+		{"allow_plain_token", bool(c.AllowPlainToken), "是否继续接受 v1 明文 token HELLO（旧客户端兼容，默认 true）；关闭后旧客户端（auth=token）将无法上线"},
 		{"admin_user", str(c.AdminUser), "首次启动写入 SQLite 的管理员用户名，之后改密码走控制台"},
 		{"admin_password", str(c.AdminPassword), "首次启动以 bcrypt 写入 SQLite，之后改密码走 POST /api/auth/password"},
 		{"pool_target", intv(c.PoolTarget), "每个客户端预建 work 连接目标数"},

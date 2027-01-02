@@ -17,18 +17,19 @@ use std::time::Duration;
 use anyhow::Context as _;
 use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 
+use crate::auth;
 use crate::client_update::{is_newer, UpdateHandle, UpdateState};
 use crate::io::{PrefixedStream, Stream};
 use crate::proto::{
-    base64_decode, write_frame, AttachPayload, ConfigPayload, ConfigTunnel, Frame, FrameReader,
-    FrameType, HelloErrPayload, HelloOkPayload, HelloPayload, NeedWorkPayload, StatsPayload,
-    StatsTunnel, UdpInPayload, ALPN_TUNNEL,
+    base64_decode, write_frame, AttachPayload, AuthPayload, ChallengePayload, ConfigPayload,
+    ConfigTunnel, Frame, FrameReader, FrameType, HelloErrPayload, HelloOkPayload, HelloPayload,
+    NeedWorkPayload, StatsPayload, StatsTunnel, UdpInPayload, ALPN_TUNNEL,
 };
 use crate::proto::{ClientUpdateDirective, ClientUpdateReport};
 use crate::relay::relay;
@@ -41,6 +42,12 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const UDP_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Handshake timeout (§10 ruling 5).
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time allowed to answer a v2 `CHALLENGE` with `AUTH`.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+
+type BoxStream = Box<dyn Stream>;
+type TunnelReader = FrameReader<ReadHalf<BoxStream>>;
+type TunnelWriter = WriteHalf<BoxStream>;
 
 /// `pierce-client --config <toml>` (§5).
 #[derive(Debug, Clone, Deserialize)]
@@ -49,6 +56,10 @@ pub struct ClientFileConfig {
     pub client_id: String,
     #[serde(default)]
     pub token: String,
+    /// Handshake authentication: `hmac` (v2 challenge/response, default) or
+    /// `token` (v1 plaintext token; requires `allow_plain_token` on the server).
+    #[serde(default = "default_auth")]
+    pub auth: String,
     /// Connect to `server` over TLS with ALPN `pierce/1` (same-port entry).
     #[serde(default)]
     pub tls: bool,
@@ -79,6 +90,10 @@ pub struct ClientFileConfig {
     pub update_keep_backups: usize,
     #[serde(default)]
     pub tunnels: Vec<ClientTunnelCfg>,
+}
+
+fn default_auth() -> String {
+    "hmac".to_string()
 }
 
 fn default_update_interval_sec() -> u64 {
@@ -119,6 +134,9 @@ pub fn parse_client_config(toml_str: &str) -> Result<ClientFileConfig> {
     if cfg.client_id.is_empty() {
         bail!("config: `client_id` is required");
     }
+    if !cfg.auth.eq_ignore_ascii_case("hmac") && !cfg.auth.eq_ignore_ascii_case("token") {
+        bail!("config: `auth` must be \"hmac\" or \"token\"");
+    }
     Ok(cfg)
 }
 
@@ -155,6 +173,7 @@ pub const DEFAULT_CLIENT_TOML: &str = r#"# Pierce 客户端配置（首次启动
 server    = ""                  # 例如 "1.2.3.4:5000"
 client_id = ""                  # 控制台「客户端」页新建后得到的 id
 token     = ""                  # 控制台里生成的一次性 token
+auth      = "hmac"              # hmac（挑战应答，默认）/ token（v1 明文 token）
 tls       = false               # true 时用 TLS（ALPN pierce/1）连接 server
 # ca_file = "/path/ca.pem"      # 可选：校验服务端证书；留空则不校验（适配自签）
 pool      = 32                  # 预建的空闲连接数
@@ -228,7 +247,26 @@ pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "client.toml".to_string());
     let tmp = path.with_file_name(format!(".{name}.tmp"));
-    std::fs::write(&tmp, text)?;
+    // The file carries the token / update state: create it 0600 before any
+    // byte is written, so it is never group/world readable even briefly.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
     std::fs::rename(&tmp, path)
 }
 
@@ -242,6 +280,7 @@ pub fn render_client_toml(cfg: &ClientFileConfig) -> String {
     out.push_str(&format!("server    = {}\n", q(&cfg.server)));
     out.push_str(&format!("client_id = {}\n", q(&cfg.client_id)));
     out.push_str(&format!("token     = {}\n", q(&cfg.token)));
+    out.push_str(&format!("auth      = {}\n", q(&cfg.auth)));
     out.push_str(&format!("tls       = {}\n", cfg.tls));
     if let Some(ca) = &cfg.ca_file {
         out.push_str(&format!("ca_file   = {}\n", q(ca)));
@@ -331,6 +370,8 @@ struct State {
     /// Server-pushed update machinery (absent when the caller has none, e.g.
     /// a bare `client::run`).
     update: Option<UpdateHandle>,
+    /// Set once when an hmac client sees an old server and falls back to v1.
+    auth_downgraded: AtomicBool,
 }
 
 impl State {
@@ -370,6 +411,7 @@ impl State {
             direct_override: RwLock::new(direct_override),
             config_path,
             update,
+            auth_downgraded: AtomicBool::new(false),
         })
     }
 
@@ -592,6 +634,7 @@ impl State {
             server: self.cfg.server.clone(),
             client_id: self.cfg.client_id.clone(),
             token: self.cfg.token.clone(),
+            auth: self.cfg.auth.clone(),
             tls: self.cfg.tls,
             ca_file: self.cfg.ca_file.clone(),
             pool: Some(self.pool_target.load(Ordering::Relaxed)),
@@ -716,12 +759,58 @@ impl State {
         }
     }
 
+    fn auth_uses_hmac(&self) -> bool {
+        self.cfg.auth.eq_ignore_ascii_case("hmac") && !self.auth_downgraded.load(Ordering::Relaxed)
+    }
+
+    /// Fall back to v1 token auth once when the server says it does not know
+    /// the HMAC HELLO version. Returns true when the caller should reconnect.
+    fn downgrade_auth(&self, e: &HelloErrPayload) -> bool {
+        if !self.cfg.auth.eq_ignore_ascii_case("hmac") {
+            return false;
+        }
+        let msg = e.message.to_ascii_lowercase();
+        let unsupported = e.code == "unsupported_version"
+            || msg.contains("unsupported version")
+            || msg.contains("unsupported magic or version")
+            // Pre-v3.3 servers deserialize `HELLO.token` as a required field,
+            // so they reject a v2 HELLO before the version check.
+            || (msg.contains("bad hello payload") && msg.contains("token"));
+        if !unsupported {
+            return false;
+        }
+        // Every in-flight v2 connection must retry as v1; only the first one
+        // logs (the flag may already be set by a parallel work connection).
+        if !self.auth_downgraded.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                code = %e.code,
+                message = %e.message,
+                "server does not support auth v2; falling back to plaintext token (v1)"
+            );
+        }
+        true
+    }
+
     fn hello(&self, role: &str) -> HelloPayload {
+        let hmac = self.auth_uses_hmac();
         HelloPayload {
             magic: HelloPayload::MAGIC.to_string(),
-            version: HelloPayload::VERSION,
+            version: if hmac {
+                HelloPayload::VERSION_HMAC
+            } else {
+                HelloPayload::VERSION_TOKEN
+            },
             client_id: self.cfg.client_id.clone(),
-            token: self.cfg.token.clone(),
+            token: if hmac {
+                String::new()
+            } else {
+                self.cfg.token.clone()
+            },
+            auth: if hmac {
+                auth::AUTH_HMAC_SHA256.to_string()
+            } else {
+                String::new()
+            },
             role: role.to_string(),
             work_conns: 0,
             client_version: CLIENT_VERSION.to_string(),
@@ -872,42 +961,75 @@ pub async fn run_until(
     Ok(())
 }
 
-async fn control_once(state: Arc<State>, status: SharedStatus) -> Result<()> {
-    let io = connect_tunnel(&state).await?;
-    let (rd, mut wr) = tokio::io::split(io);
-    let mut reader = FrameReader::new(rd);
+/// Open a tunnel connection and complete the handshake (v2 HMAC, with a
+/// one-time automatic v1 fallback for old servers).
+///
+/// The challenge/response adds one RTT only when the connection is *created*;
+/// work connections are pre-dialed, so request paths never pay for it.
+async fn open_authed(
+    state: &Arc<State>,
+    role: &str,
+) -> Result<(TunnelReader, TunnelWriter, HelloOkPayload)> {
+    loop {
+        let io = connect_tunnel(state).await?;
+        let (rd, mut wr) = tokio::io::split(io);
+        let mut reader = FrameReader::new(rd);
 
-    let hello = state.hello("control");
-    write_frame(&mut wr, &Frame::json(FrameType::Hello, 0, &hello)?).await?;
+        let hello = state.hello(role);
+        let hmac = hello.version == HelloPayload::VERSION_HMAC;
+        write_frame(&mut wr, &Frame::json(FrameType::Hello, 0, &hello)?).await?;
 
-    let frame = tokio::time::timeout(HELLO_TIMEOUT, reader.read_frame())
-        .await
-        .map_err(|_| anyhow!("handshake timeout"))??;
-    match frame.typ {
-        FrameType::HelloOk => {
-            let ok: HelloOkPayload = frame.json_payload()?;
-            tracing::info!(
-                session = %ok.session,
-                pool_target = ok.pool_target,
-                heartbeat_sec = ok.heartbeat_sec,
-                "control connection established"
-            );
-            state.update_from_hello_ok(&ok);
-            state.mark_ready();
-            state.work_notify.notify_one();
-            if let Ok(mut st) = status.write() {
-                st.online = true;
-                st.last_error = None;
+        let mut frame = tokio::time::timeout(HELLO_TIMEOUT, reader.read_frame())
+            .await
+            .map_err(|_| anyhow!("handshake timeout"))??;
+        if frame.typ == FrameType::Challenge {
+            if !hmac {
+                bail!("unexpected CHALLENGE for token authentication");
             }
+            let challenge: ChallengePayload = frame.json_payload()?;
+            let message = auth::hmac_message(&state.cfg.client_id, role, &challenge.nonce);
+            let mac = auth::hmac_sha256_hex(&state.cfg.token, &message);
+            let reply = Frame::json(FrameType::Auth, 0, &AuthPayload { mac })?;
+            write_frame(&mut wr, &reply).await?;
+            frame = tokio::time::timeout(AUTH_TIMEOUT, reader.read_frame())
+                .await
+                .map_err(|_| anyhow!("authentication response timeout"))??;
         }
-        FrameType::HelloErr => {
-            let e: HelloErrPayload = frame.json_payload().unwrap_or_else(|_| HelloErrPayload {
-                code: "unknown".into(),
-                message: String::new(),
-            });
-            bail!("HELLO rejected: {} ({})", e.code, e.message);
+
+        match frame.typ {
+            FrameType::HelloOk => {
+                let ok: HelloOkPayload = frame.json_payload()?;
+                state.update_from_hello_ok(&ok);
+                return Ok((reader, wr, ok));
+            }
+            FrameType::HelloErr => {
+                let e: HelloErrPayload = frame.json_payload().unwrap_or_else(|_| HelloErrPayload {
+                    code: "unknown".into(),
+                    message: String::new(),
+                });
+                if hmac && state.downgrade_auth(&e) {
+                    continue;
+                }
+                bail!("{role} HELLO rejected: {} ({})", e.code, e.message);
+            }
+            other => bail!("unexpected handshake frame {other:?}"),
         }
-        other => bail!("unexpected handshake frame {other:?}"),
+    }
+}
+
+async fn control_once(state: Arc<State>, status: SharedStatus) -> Result<()> {
+    let (mut reader, mut wr, ok) = open_authed(&state, "control").await?;
+    tracing::info!(
+        session = %ok.session,
+        pool_target = ok.pool_target,
+        heartbeat_sec = ok.heartbeat_sec,
+        "control connection established"
+    );
+    state.mark_ready();
+    state.work_notify.notify_one();
+    if let Ok(mut st) = status.write() {
+        st.online = true;
+        st.last_error = None;
     }
 
     let heartbeat = Duration::from_secs(state.heartbeat_sec.load(Ordering::Relaxed).max(1));
@@ -1111,30 +1233,8 @@ async fn work_conn_loop(state: Arc<State>, slot: WorkerSlot) {
 }
 
 async fn work_conn_once(state: Arc<State>, slot: WorkerSlot) -> Result<()> {
-    let io = connect_tunnel(&state).await?;
-    let (rd, mut wr) = tokio::io::split(io);
-    let mut reader = FrameReader::new(rd);
-
-    let hello = state.hello("work");
-    let bound = hello.tunnel.clone();
-    write_frame(&mut wr, &Frame::json(FrameType::Hello, 0, &hello)?).await?;
-    let frame = tokio::time::timeout(HELLO_TIMEOUT, reader.read_frame())
-        .await
-        .map_err(|_| anyhow!("handshake timeout"))??;
-    match frame.typ {
-        FrameType::HelloOk => {
-            let ok: HelloOkPayload = frame.json_payload()?;
-            state.update_from_hello_ok(&ok);
-        }
-        FrameType::HelloErr => {
-            let e: HelloErrPayload = frame.json_payload().unwrap_or_else(|_| HelloErrPayload {
-                code: "unknown".into(),
-                message: String::new(),
-            });
-            bail!("work HELLO rejected: {} ({})", e.code, e.message);
-        }
-        other => bail!("unexpected handshake frame {other:?}"),
-    }
+    let (mut reader, wr, _ok) = open_authed(&state, "work").await?;
+    let bound = state.direct_tunnel();
     let gen_token = state.generation_token();
 
     if let Some(tunnel) = bound {
@@ -1690,6 +1790,41 @@ token = \"secret\"
         assert!(ensure_config_file(&path).expect("nested create"));
         assert!(path.exists());
         assert!(load_client_config(&path.to_string_lossy()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_v2_downgrades_once_for_old_servers_only() {
+        let cfg =
+            parse_client_file("server = \"127.0.0.1:5000\"\nclient_id = \"home\"\ntoken = \"t\"\n")
+                .unwrap();
+        let state = State::new(cfg);
+        let tunnel_err = HelloErrPayload {
+            code: "bad_request".into(),
+            message: "tunnel not found".into(),
+        };
+        assert!(!state.downgrade_auth(&tunnel_err));
+        let old_server = HelloErrPayload {
+            code: "bad_request".into(),
+            message: "bad HELLO payload: missing field `token`".into(),
+        };
+        assert!(state.downgrade_auth(&old_server));
+        // A parallel in-flight v2 connection still gets told to retry; the
+        // flag (and warning) is only recorded once.
+        assert!(state.downgrade_auth(&old_server));
+        assert!(!state.auth_uses_hmac(), "subsequent hellos use v1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_is_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("atomicmode");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("update_state.json");
+        write_atomic(&path, "{\"token\":\"secret\"}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config / data files carry secrets");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

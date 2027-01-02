@@ -65,6 +65,8 @@ pub struct ActiveConfig {
     pub pool_max: u32,
     pub http_idle_per_tunnel: u32,
     pub heartbeat_sec: u64,
+    /// v1 plaintext-token compatibility (`ServerConfig.allow_plain_token`).
+    pub allow_plain_token: bool,
 }
 
 impl ActiveConfig {
@@ -305,6 +307,7 @@ impl ServerState {
                 pool_max: crate::config::default_pool_max(),
                 http_idle_per_tunnel: crate::config::default_http_idle_per_tunnel(),
                 heartbeat_sec: crate::config::default_heartbeat_sec(),
+                allow_plain_token: true,
             })),
             pool: Arc::new(Pool::default()),
             stats: Arc::new(StatsStore::default()),
@@ -414,6 +417,7 @@ impl ServerState {
             pool_max: cfg.pool_max.max(1),
             http_idle_per_tunnel: cfg.http_idle_per_tunnel.max(1),
             heartbeat_sec: cfg.heartbeat_sec.max(1),
+            allow_plain_token: cfg.allow_plain_token,
             cfg: cfg.clone(),
             routes,
             certs,
@@ -1278,6 +1282,7 @@ mod tests {
             pool_max: max,
             http_idle_per_tunnel: cur.http_idle_per_tunnel,
             heartbeat_sec: cur.heartbeat_sec,
+            allow_plain_token: cur.allow_plain_token,
         });
     }
 

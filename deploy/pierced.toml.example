@@ -11,6 +11,10 @@ tunnel_listen   = ["0.0.0.0:5000"]
 # 不需要公网访问就留空：public_listen = []
 public_listen   = ["0.0.0.0:80", "0.0.0.0:443"]
 
+# 是否继续接受 v1 明文 token HELLO（旧客户端兼容）。默认 true；
+# 全部客户端升级到支持 HMAC 挑战应答后可设为 false，旧客户端（auth=token）将无法上线。
+allow_plain_token = true
+
 admin_user      = "admin"
 admin_password  = "admin123"        # 首次启动写入 SQLite，登录后请在控制台改密码
 web_dir         = "./web"           # 控制台静态产物（相对本配置所在目录）

@@ -34,6 +34,10 @@ pub const ALPN_TUNNEL: &str = "pierce/1";
 pub const TYPE_HELLO: u8 = 0x01;
 pub const TYPE_HELLO_OK: u8 = 0x02;
 pub const TYPE_HELLO_ERR: u8 = 0x03;
+/// v2 challenge: server -> client, `{"nonce":"<32 hex>"}`.
+pub const TYPE_CHALLENGE: u8 = 0x04;
+/// v2 response: client -> server, `{"mac":"<64 hex>"}`.
+pub const TYPE_AUTH: u8 = 0x05;
 pub const TYPE_OPEN: u8 = 0x10;
 pub const TYPE_DATA: u8 = 0x11;
 pub const TYPE_WINDOW: u8 = 0x12;
@@ -55,6 +59,10 @@ pub enum FrameType {
     Hello,
     HelloOk,
     HelloErr,
+    /// v2 authentication challenge (server -> client).
+    Challenge,
+    /// v2 HMAC response (client -> server).
+    Auth,
     Open,
     Data,
     Window,
@@ -78,6 +86,8 @@ impl FrameType {
             TYPE_HELLO => FrameType::Hello,
             TYPE_HELLO_OK => FrameType::HelloOk,
             TYPE_HELLO_ERR => FrameType::HelloErr,
+            TYPE_CHALLENGE => FrameType::Challenge,
+            TYPE_AUTH => FrameType::Auth,
             TYPE_OPEN => FrameType::Open,
             TYPE_DATA => FrameType::Data,
             TYPE_WINDOW => FrameType::Window,
@@ -101,6 +111,8 @@ impl FrameType {
             FrameType::Hello => TYPE_HELLO,
             FrameType::HelloOk => TYPE_HELLO_OK,
             FrameType::HelloErr => TYPE_HELLO_ERR,
+            FrameType::Challenge => TYPE_CHALLENGE,
+            FrameType::Auth => TYPE_AUTH,
             FrameType::Open => TYPE_OPEN,
             FrameType::Data => TYPE_DATA,
             FrameType::Window => TYPE_WINDOW,
@@ -123,6 +135,8 @@ impl FrameType {
             FrameType::Hello => "HELLO",
             FrameType::HelloOk => "HELLO_OK",
             FrameType::HelloErr => "HELLO_ERR",
+            FrameType::Challenge => "CHALLENGE",
+            FrameType::Auth => "AUTH",
             FrameType::Open => "OPEN",
             FrameType::Data => "DATA",
             FrameType::Window => "WINDOW",
@@ -146,6 +160,8 @@ impl FrameType {
             FrameType::Hello,
             FrameType::HelloOk,
             FrameType::HelloErr,
+            FrameType::Challenge,
+            FrameType::Auth,
             FrameType::Open,
             FrameType::Data,
             FrameType::Window,
@@ -343,7 +359,12 @@ pub struct HelloPayload {
     pub magic: String,
     pub version: u32,
     pub client_id: String,
+    /// v1 only: the plaintext token. Empty (and omitted on the wire) for v2.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token: String,
+    /// v2 only: `"hmac-sha256"`. Empty (and omitted) for v1.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth: String,
     pub role: String,
     /// Optional (mux mode only); omitted from the wire when zero.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -364,7 +385,12 @@ fn is_zero_u32(v: &u32) -> bool {
 
 impl HelloPayload {
     pub const MAGIC: &'static str = "PIERCE";
-    pub const VERSION: u32 = 1;
+    /// v1: plaintext token in `HELLO.token`.
+    pub const VERSION_TOKEN: u32 = 1;
+    /// v2: HMAC challenge/response (`CHALLENGE` / `AUTH`).
+    pub const VERSION_HMAC: u32 = 2;
+    /// Legacy alias for the token version.
+    pub const VERSION: u32 = Self::VERSION_TOKEN;
 }
 
 /// Payload of `HELLO_OK` (server → client).
@@ -383,6 +409,20 @@ pub struct HelloOkPayload {
 pub struct HelloErrPayload {
     pub code: String,
     pub message: String,
+}
+
+/// Payload of `CHALLENGE` (server -> client, v2): a 32-hex, connection-scoped
+/// nonce. Never reused for another handshake.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChallengePayload {
+    pub nonce: String,
+}
+
+/// Payload of `AUTH` (client -> server, v2): hex HMAC-SHA256 of
+/// `pierce-auth-v2\n{client_id}\n{role}\n{nonce}` keyed by the token.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthPayload {
+    pub mac: String,
 }
 
 /// Payload of `ATTACH` (pool): `{"tunnel":"web1","mode":"https"}`.
@@ -868,6 +908,7 @@ mod tests {
                         version: 1,
                         client_id: "home".into(),
                         token: "deadbeef".into(),
+                        auth: String::new(),
                         role: "control".into(),
                         work_conns: 4,
                         client_version: crate::CLIENT_VERSION.to_string(),
@@ -891,6 +932,22 @@ mod tests {
                     &HelloErrPayload {
                         code: "auth_failed".into(),
                         message: "bad token".into(),
+                    },
+                )
+                .unwrap(),
+                FrameType::Challenge => Frame::json(
+                    FrameType::Challenge,
+                    0,
+                    &ChallengePayload {
+                        nonce: "00112233445566778899aabbccddeeff".into(),
+                    },
+                )
+                .unwrap(),
+                FrameType::Auth => Frame::json(
+                    FrameType::Auth,
+                    0,
+                    &AuthPayload {
+                        mac: "ab".repeat(32),
                     },
                 )
                 .unwrap(),
@@ -940,6 +997,8 @@ mod tests {
         assert_eq!(FrameType::Hello.as_u8(), 0x01);
         assert_eq!(FrameType::HelloOk.as_u8(), 0x02);
         assert_eq!(FrameType::HelloErr.as_u8(), 0x03);
+        assert_eq!(FrameType::Challenge.as_u8(), 0x04);
+        assert_eq!(FrameType::Auth.as_u8(), 0x05);
         assert_eq!(FrameType::Open.as_u8(), 0x10);
         assert_eq!(FrameType::Data.as_u8(), 0x11);
         assert_eq!(FrameType::Window.as_u8(), 0x12);
@@ -1079,6 +1138,7 @@ mod tests {
             version: HelloPayload::VERSION,
             client_id: "home".into(),
             token: "t".into(),
+            auth: String::new(),
             role: "work".into(),
             work_conns: 4,
             client_version: crate::CLIENT_VERSION.to_string(),
@@ -1212,6 +1272,48 @@ mod tests {
         assert_eq!(u.version, "v2");
         assert_eq!(u.size, 0);
         assert_eq!(u.timeout_sec, 0);
+    }
+
+    #[test]
+    fn hello_v2_and_challenge_payloads_roundtrip() {
+        let hello = HelloPayload {
+            magic: HelloPayload::MAGIC.into(),
+            version: HelloPayload::VERSION_HMAC,
+            client_id: "home".into(),
+            token: String::new(),
+            auth: "hmac-sha256".into(),
+            role: "control".into(),
+            work_conns: 0,
+            client_version: "1.0.0".into(),
+            tunnel: None,
+        };
+        let f = Frame::json(FrameType::Hello, 0, &hello).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(v["version"], 2);
+        assert_eq!(v["auth"], "hmac-sha256");
+        assert!(v.get("token").is_none(), "v2 HELLO must omit the token");
+
+        let challenge = Frame::json(
+            FrameType::Challenge,
+            0,
+            &ChallengePayload {
+                nonce: "00112233445566778899aabbccddeeff".into(),
+            },
+        )
+        .unwrap();
+        let parsed: ChallengePayload = challenge.json_payload().unwrap();
+        assert_eq!(parsed.nonce.len(), 32);
+
+        let auth = Frame::json(
+            FrameType::Auth,
+            0,
+            &AuthPayload {
+                mac: "ab".repeat(32),
+            },
+        )
+        .unwrap();
+        let parsed: AuthPayload = auth.json_payload().unwrap();
+        assert_eq!(parsed.mac.len(), 64);
     }
 
     #[test]

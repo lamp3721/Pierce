@@ -91,11 +91,21 @@ func Open(dataDir string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve data_dir: %w", err)
 	}
-	if err := os.MkdirAll(abs, 0o755); err != nil {
+	// data_dir holds the database, JWT secret and the control socket: keep it
+	// owner-only. chmod after MkdirAll so a permissive umask can never widen it
+	// (and an existing directory is tightened too).
+	if err := os.MkdirAll(abs, 0o700); err != nil {
 		return nil, fmt.Errorf("create data_dir: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Join(abs, "certs"), 0o755); err != nil {
+	if err := os.Chmod(abs, 0o700); err != nil {
+		return nil, fmt.Errorf("secure data_dir: %w", err)
+	}
+	certDir := filepath.Join(abs, "certs")
+	if err := os.MkdirAll(certDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create certs dir: %w", err)
+	}
+	if err := os.Chmod(certDir, 0o700); err != nil {
+		return nil, fmt.Errorf("secure certs dir: %w", err)
 	}
 
 	dbPath := filepath.Join(abs, "pierced.db")
@@ -121,6 +131,16 @@ func Open(dataDir string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+	// SQLite creates the database and its WAL side files with the process
+	// umask. Tighten them explicitly: the main DB holds client tokens and the
+	// API credentials. The -wal/-shm files exist after the first WAL write and
+	// are recreated with the umask on the next start, where this runs again.
+	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if err := os.Chmod(path, 0o600); err != nil && !os.IsNotExist(err) {
+			_ = db.Close()
+			return nil, fmt.Errorf("secure sqlite file %s: %w", path, err)
+		}
 	}
 
 	s := &Store{db: db, dataDir: abs}

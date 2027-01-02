@@ -27,7 +27,7 @@ struct Args {
     #[arg(long, default_value = "client.toml")]
     config: String,
     /// Listen address of the local config WebUI.
-    #[arg(long, default_value = "0.0.0.0:8081")]
+    #[arg(long, default_value = "127.0.0.1:8081")]
     webui_listen: String,
     /// Log level: error|warn|info|debug|trace
     #[arg(long, default_value = "info")]

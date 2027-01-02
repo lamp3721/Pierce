@@ -121,6 +121,7 @@ cd go && ../bin/pierce-server-init --config pierced.toml # 控制台 http://127.
 
 # 3) 起客户端：没有配置文件也能启动，打开 http://127.0.0.1:8081 在 WebUI 里填服务器 / 客户端 ID / Token
 #    （ID 和 token 在控制台「客户端」页新建后得到）；保存即写入 client.toml 并热生效
+#    WebUI 默认只监听 127.0.0.1；要从别的机器配置用 SSH 隧道，或显式加 --webui-listen 0.0.0.0:8081
 #    默认 client.toml 放在 pierce-client 可执行文件同目录（与当前工作目录无关）
 cd rust && cargo build --release --bin pierce-client-init && cd ..   # 常驻启动器 + pierce-client
 ./rust/target/release/pierce-client-init
@@ -149,9 +150,11 @@ docker run -d --name pierce-server \
   ghcr.io/lamp3721/pierce-server:latest
 # 或：docker compose up -d   （见 docker-compose.yml）
 
-# 客户端：不需要预先准备配置文件，直接起，然后打开 http://<host>:8081 在 WebUI 里配置
+# 客户端：不需要预先准备配置文件，直接起，然后打开 http://127.0.0.1:8081 在 WebUI 里配置
+# （镜像内 CMD 监听 0.0.0.0:8081，但 compose/run 只把端口绑到宿主回环；远程配置用 SSH 隧道，
+#   确需局域网访问再自己改成 -p 0.0.0.0:8081:8081，风险自担）
 docker run -d --name pierce-client \
-  -p 8081:8081 \
+  -p 127.0.0.1:8081:8081 \
   -v /opt/pierce-client:/etc/pierce \
   ghcr.io/lamp3721/pierce-client:latest
 # 或：docker compose --profile client up -d pierce-client
@@ -164,26 +167,27 @@ docker build -f Dockerfile.client -t pierce-client:local .
 > Portainer 里没有 shell 的 `$PWD`，请把 `-v` 左边写成宿主机绝对路径（如 `/opt/pierce-server/data:/data`、`/opt/pierce-client:/etc/pierce`），或改用命名卷。
 
 服务端镜像里：`/usr/local/bin/pierce-server-init`（ENTRYPOINT，拉起并守护 `pierced`）、`/usr/local/bin/pierced`、`/usr/local/bin/pierce-server`、`/app/web`（控制台产物），配置 `/etc/pierce/pierced.toml`，数据卷 `/data`。
-端口：`80` + `443` 公网入口（`public_listen`）/ `5000` 客户端接入（tunnel_listen）/ `8080` 控制台 / 客户端 `8081` 本地配置 WebUI；端口映射的独占端口按需再映射（如 `-p 2222:2222`）。
+端口：`80` + `443` 公网入口（`public_listen`）/ `5000` 客户端接入（tunnel_listen）/ `8080` 控制台 / 客户端 `8081` 本地配置 WebUI（默认只监听 `127.0.0.1`，容器镜像显式 `0.0.0.0`）；端口映射的独占端口按需再映射（如 `-p 2222:2222`）。
 
 ### 二进制发布版（两个包）
 
-打 `v*` 标签自动出两个包 + `SHA256SUMS.txt`（**目前只发 amd64**）：
+打 `v*` 标签自动出两个包 + `SHA256SUMS.txt`（**linux amd64 + arm64**）：
 
 | 包 | 内含 | 给谁 |
 |---|---|---|
-| `pierce-server-<version>-x86_64-unknown-linux-gnu.tar.gz` | `pierce-server-init`、`pierced`、`pierce-server`、`web/`、`pierced.toml.example`、`README.md` | 公网服务器 |
-| `pierce-client-<version>-x86_64-unknown-linux-gnu.tar.gz` | `pierce-client-init`、`pierce-client`、`client.toml.example`、`README.md` | 内网机器 |
+| `pierce-server-<version>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` | `pierce-server-init`、`pierced`、`pierce-server`、`web/`、`pierced.toml.example`、`README.md` | 公网服务器 |
+| `pierce-client-<version>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` | `pierce-client-init`、`pierce-client`、`client.toml.example`、`README.md` | 内网机器 |
 
 ```bash
 # 服务端（常驻启动器 pierce-server-init 拉起 pierced；旧部署把 ./pierced 换成 ./pierce-server-init 迁移一次）
 tar xzf pierce-server-v1.1.0-x86_64-unknown-linux-gnu.tar.gz && cd pierce-server-v1.1.0-x86_64-unknown-linux-gnu
 ./pierce-server-init --config pierced.toml.example   # 控制台 http://127.0.0.1:8080
 
-# 客户端（内网机器）：无配置也能起，浏览器打开 http://<host>:8081 配置，保存即生成 client.toml 并热生效
+# 客户端（内网机器）：无配置也能起，浏览器打开 http://127.0.0.1:8081 配置（远程用 SSH 隧道），保存即生成 client.toml 并热生效
 # 默认 client.toml 生成在 pierce-client 同目录（解压目录内），与当前工作目录无关
 tar xzf pierce-client-v1.1.0-x86_64-unknown-linux-gnu.tar.gz && cd pierce-client-v1.1.0-x86_64-unknown-linux-gnu
-./pierce-client-init                          # 启动器 → pierce-client；默认 WebUI 监听 0.0.0.0:8081
+./pierce-client-init                          # 启动器 → pierce-client；默认 WebUI 监听 127.0.0.1:8081
+# 从别的机器配置：ssh -L 8081:127.0.0.1:8081 user@host，或显式 --webui-listen 0.0.0.0:8081
 # 一次性迁移：旧的 ./pierce-client 直接启动方式改成 ./pierce-client-init（同目录自动找 pierce-client）。
 # 启动链路 pierce-client-init → pierce-client：客户端自更新时替换二进制、写<config 目录>/client_update.json
 # 的 pending 标记并退出码 76；启动器立即重启新客户端并轮询 /api/status（250ms、30s），健康则记 healthy、
@@ -216,6 +220,10 @@ admin_password  = "admin123"
 
 # 公网入口：同一端口 http/https 都接（按首字节判定）
 public_listen = ["0.0.0.0:80", "0.0.0.0:443"]
+
+# 是否继续接受 v1 明文 token HELLO（旧客户端兼容，默认 true）；
+# 全部客户端升级到 HMAC 挑战应答后可设为 false，旧客户端（auth=token）将无法上线。
+allow_plain_token = true
 
 # 更新配置（专用 [update] 表；旧平铺 update_* 键仍向后兼容，[update] 优先）
 [update]
@@ -322,3 +330,7 @@ reference/ frp 上游源码（只读参考，不入库）
 - **P2P 打洞**（类 frp xtcp）不在 v1 范围；`ConnFactory` 抽象已留插槽。
 - 其他待办：`io_uring`（先量后改）、池大小自适应、站点 `http.paths` L7 的 gzip/brotli。
 - 内存/CPU 指标（P5/P6）与端口映射吞吐（P11）实测见 `docs/e2e.md`，未达项都在那里标了。
+
+## License
+
+[MIT](LICENSE) © 2027 lamp3721

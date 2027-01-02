@@ -28,6 +28,7 @@
 实现约定（§13 裁定 1）：
 - **保留帧**：`0x10`–`0x13`（mux 已删除）与 `0x31`/`0x32`（已删除的 `ATTACH_OK`/`ATTACH_ERR`）仍被解码为已知类型；收到一律按**错模式帧**处理：协议错误 `GOAWAY{"reason":"wrong_mode_frame"}` 后断连（契约 §1.1；实现见 `rust/src/server/tunnel.rs`）。
 - **未知 `type`**（契约 §1.1 帧表里未定义的字节）→ 记 warn 并按 `length` 跳过该帧，**不关连接**（实现见 `rust/src/proto.rs` 解码器）。
+- **认证 v2 新增帧**：`0x04 CHALLENGE`（server→client，`{"nonce":"<32 hex>"}`）与 `0x05 AUTH`（client→server，`{"mac":"<64 hex>"}`）。只在 `HELLO` 之后、`HELLO_OK` 之前出现；握手完成后收到按错模式帧处理。
 
 **字段名**：`CONFIG.tunnels[].mode` 与 `ATTACH.mode` 取 `http` | `https` | `tcp` | `port`，缺省 `https`（契约 §1.1）。旧 `proto` 键名已随 mux 一并废弃（实现可宽松接收，发送一律写 `mode`）。
 
@@ -35,13 +36,43 @@
 
 ## 2. 握手时序
 
+### 2.0 认证：HELLO v2（HMAC 挑战应答）
+
+客户端默认 `auth = "hmac"`（client.toml），首帧改为：
+
+```json
+{"magic":"PIERCE","version":2,"client_id":"home","auth":"hmac-sha256",
+ "role":"control","client_version":"0.1.0","tunnel":"web1"}
+```
+
+不再携带 `token`。服务端校验 magic / role / 客户端存在后，生成 **连接级一次性 nonce**（32 hex）并发：
+
+```
+0x04 CHALLENGE  {"nonce":"00112233445566778899aabbccddeeff"}
+```
+
+客户端在 **10s** 内回：
+
+```
+0x05 AUTH       {"mac":"<hex>"}
+mac = hex(HMAC-SHA256(key = token 的 UTF-8 字节,
+                      msg = "pierce-auth-v2\n{client_id}\n{role}\n{nonce}"))
+```
+
+服务端用常数时间比较（`subtle::ConstantTimeEq`）。失败回 `HELLO_ERR{code:"auth_failed"}` 并断开；成功才发 `HELLO_OK`。nonce 每条连接重新生成、只用于该次握手，重放的 MAC 在下一条连接的新 nonce 上验证失败。
+
+**v1 兼容**：`version:1` + `HELLO.token` 继续接受，但仅当 `ServerConfig.allow_plain_token`（默认 `true`）时；服务端打一次 warn。token 比较同样是常数时间。`allow_plain_token=false` 时 v1 回 `auth_failed`。
+
+**客户端降级**：`auth="hmac"` 时若服务端回 `HELLO_ERR` 表示不支持该版本（code `unsupported_version`，或 message 含 `unsupported version` / `unsupported magic or version`），客户端自动改用 v1 token 重连，并 warn 一次；之后本进程所有 control/work 连接都用 v1。`auth="token"` 则强制 v1，不尝试 v2。两种角色（control/work）走同一套握手；work 连接是预拨的，挑战应答只在建连时多一个 RTT，不在请求热路径上。
+
 ### 2.1 单隧道客户端 = 绑定直连（默认形态，零帧直通）
 
 ```
 client                                              server(:7000 或 :8443/ALPN pierce/1)
   │  ── TCP connect ─────────────────────────────────────>│
-  │  HELLO {magic,version:1,client_id:"home",token,       │ 校验 magic/version/token
-  │         role:"control", tunnel:"web1"} ──────────────>│ 校验 tunnel 归属该 client 且 enabled
+  │  HELLO {magic,version:2,client_id:"home",             │ 校验 magic/version/客户端
+  │         auth:"hmac-sha256",role:"control",             │ （v2 先 CHALLENGE/AUTH，见 2.0）
+  │         tunnel:"web1"} ───────────────────────────────>│ 校验 tunnel 归属该 client 且 enabled
   │  <── HELLO_OK {session:"a1b2…",heartbeat_sec:15,      │ 路由表 online=true
   │        pool_target:32} ───────────────────────────────│
   │                                                       │
@@ -64,7 +95,7 @@ client                                              server(:7000 或 :8443/ALPN 
 
 ```
 client                                              server(:7000)
-  │  HELLO {…, role:"control"}（不带 tunnel）────────────>│
+  │  HELLO {…, role:"control"}（不带 tunnel）────────────>│（v2 先 CHALLENGE/AUTH，见 2.0）
   │  <── HELLO_OK {session,heartbeat_sec:15,              │
   │        pool_target:32} ───────────────────────────────│
   │  ── 并行预建 pool_target 条 work 连接 ───────────────>│
@@ -174,6 +205,7 @@ v1.1 删掉了 mux（一条连接多路复用）实现：它带来跨连接队�
 | HTTP 复用池空闲回收 | **60s** | 契约 §1.2.C / §2 |
 | `mode=https` / `mode=tcp` / `mode=port` 空闲 | **不设超时**（由两端决定） | 契约 §2 |
 | 握手（accept → HELLO_OK） | **【约定】** 5s | §13 裁定 5 |
+| v2 `AUTH`（CHALLENGE → AUTH） | **10s** | 认证 v2 §2.0 |
 | 写超时（整帧写出） | **【约定】** 10s | §13 裁定 5 |
 | 上游响应头超时（仅 `mode=http`） | **【约定】** 60s | §13 裁定 5 |
 | 网关首字节嗅探 / ClientHello 读完 | **【约定】** 5s | §13 裁定 5 |
@@ -189,7 +221,7 @@ v1.1 删掉了 mux（一条连接多路复用）实现：它带来跨连接队�
 - ALPN 优先级：**`pierce/1` > `h2` > `http/1.1`**（§13 裁定 11）；`pierce/1` 命中时不再看 SNI。
 - 客户端**必须**校验协商结果 == `pierce/1`，否则断开并回退 `:7000`（避免把帧写进一个 HTTP 连接）。
 - 该入口只看 ALPN，不看 SNI（SNI 可能是 IP 或任意值）；证书选择顺序 `default_cert` → 自签。
-- 认证仍靠 `HELLO.token`（TLS 只提供机密性）；自签场景 **【约定】** 客户端默认不校验证书链，可选支持 SHA-256 指纹固定（控制台显示指纹）。
+- 认证仍靠 HELLO（默认 v2 HMAC 挑战应答，兼容 v1 token；TLS 只提供机密性）；自签场景 **【约定】** 客户端默认不校验证书链，可选支持 SHA-256 指纹固定（控制台显示指纹）。
 - 入口只承载 control / work 连接，帧与 §1 完全一致（含 `HELLO.tunnel` 绑定直连）；`too_many` 等错误码口径相同。
 - 客户端 `ca_file`（可选）用于校验服务端证书；缺省不校验证书链（适配自签），可配 SHA-256 指纹固定。
 - 与 `:7000` 的差别：**只多一层 TLS**（省一个端口暴露，代价是握手 1 RTT 与边缘 TLS CPU）；两种入口协议完全相同，e2e 覆盖「只用网关一个端口完成客户端接入 + 四档模式」。
@@ -223,8 +255,8 @@ v1.1 删掉了 mux（一条连接多路复用）实现：它带来跨连接队�
 
 | code | 触发 | 客户端行为 |
 |---|---|---|
-| `auth_failed` | `client_id` 不存在 / `token` 不匹配（常量时间比较） | 退避重试，日志限速 |
-| `bad_request` | `magic != "PIERCE"`、`version != 1`、JSON 解析失败、首帧非 `HELLO`、`role` 非法、**`tunnel` 不存在/不属于该 client/未 enabled** | 带 `tunnel` 时去掉它重连一次退回多隧道模式；否则长退避（30s） |
+| `auth_failed` | `client_id` 不存在 / `token` 或 MAC 不匹配（常数时间比较）/ `allow_plain_token=false` 时收到 v1 | 退避重试，日志限速；hmac 客户端按 §2.0 在版本不支持时降级 |
+| `bad_request` | `magic != "PIERCE"`、`version` 不是 1/2、JSON 解析失败、首帧非 `HELLO`、`role` 非法、**`tunnel` 不存在/不属于该 client/未 enabled** | 带 `tunnel` 时去掉它重连一次退回多隧道模式；v2 版本不支持时按 §2.0 降级 v1；否则长退避（30s） |
 | `too_many` | work 连接数超 `pool_max`；或超单 IP 连接配额 | 退避起点 5s |
 
 > v3 起**没有 `ATTACH_ERR`**（0x32 保留不用）。客户端 dial 失败/未知隧道的可观测结果是**关闭该 work 连接**，网关侧表现为 EOF。

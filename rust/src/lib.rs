@@ -6,6 +6,7 @@
 //! * [`server`] — public gateway (SNI/Host routing) + tunnel listener + unix control port.
 //! * [`client`] — outbound tunnel client.
 
+pub mod auth;
 pub mod config;
 pub mod error;
 pub mod io;

@@ -28,6 +28,8 @@ cleanup() {
   pkill -f "pierce-server --control unix:$WORK/data/control.sock" 2>/dev/null
   pkill -f "$ROOT/rust/target/release/pierce-client-init" 2>/dev/null
   pkill -f "pierce-client --config $WORK/client.toml" 2>/dev/null
+  pkill -f "pierce-client --config $WORK/plain-token/client.toml" 2>/dev/null
+  pkill -f "pierce-server --control unix:$WORK/plain-token/data/control.sock" 2>/dev/null
   pkill -f "$WORK/update/serve.py" 2>/dev/null
   pkill -f "http.server 1900" 2>/dev/null
   pgrep -x openssl | xargs -r kill 2>/dev/null
@@ -170,6 +172,9 @@ update_check_insecure = true
 
 # 公网入口：同一端口 http/https 都接（按首字节判定）
 public_listen = ["127.0.0.1:18091", "127.0.0.1:18444"]
+
+# 继续接受 v1 明文 token HELLO（兼容旧客户端；默认 true）
+allow_plain_token = true
 EOF
 "$BIN/pierce-server-init" --config "$WORK/pierced.toml" > "$WORK/pierced.log" 2>&1 &
 LAUNCHER_PID=$!
@@ -1402,6 +1407,125 @@ if [ "$MARK_CLEAN" = "1" ]; then ok "客户端更新 marker 已清理（client_u
 if kill -0 "$CLIENT_PID" 2>/dev/null; then ok "客户端启动器存活（PID $CLIENT_PID）"; else bad "客户端启动器已退出"; fi
 # --binary 指向 $BIN/pierce-client，备份由 updater 写在同目录的 pierce-client.bak0。
 if [ -f "$BIN/pierce-client.bak0" ]; then ok "旧客户端已备份为 $BIN/pierce-client.bak0"; else bad "缺少 $BIN/pierce-client.bak0 备份"; fi
+
+say "14b. allow_plain_token：v1 明文 token 兼容 / 关闭后 auth_failed"
+PT="$WORK/plain-token"; rm -rf "$PT"; mkdir -p "$PT"
+PT_API=18380; PT_TUN=15300; PT_WEBUI=8083
+pt_start_server() { # $1 = allow_plain_token (true|false)
+  cat > "$PT/pierced.toml" <<EOF
+listen = "127.0.0.1:$PT_API"
+data_dir = "$PT/data"
+rust_bin = "$BIN/pierce-server"
+tunnel_listen = ["127.0.0.1:$PT_TUN"]
+public_listen = []
+admin_user = "admin"
+admin_password = "admin123"
+web_dir = "$ROOT/web/dist"
+update_url = ""
+update_dir = ""
+allow_plain_token = $1
+EOF
+  "$BIN/pierced" --config "$PT/pierced.toml" > "$PT/pierced-$1.log" 2>&1 &
+  PT_PID=$!
+}
+pt_stop_client() {
+  kill "$PT_CLIENT_PID" 2>/dev/null || true
+  for i in $(seq 1 50); do
+    kill -0 "$PT_CLIENT_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  # The launcher forwards SIGTERM; make sure the child (and its WebUI port) is gone.
+  pkill -f "pierce-client --config $PT/client.toml" 2>/dev/null || true
+  for i in $(seq 1 50); do
+    if ! (exec 3<>/dev/tcp/127.0.0.1/$PT_WEBUI) 2>/dev/null; then break; fi
+    sleep 0.1
+  done
+}
+pt_start_client() { # $1 = log file
+  "$ROOT/rust/target/release/pierce-client-init" \
+    --config "$PT/client.toml" --webui-listen "127.0.0.1:$PT_WEBUI" --binary "$BIN/pierce-client" \
+    > "$1" 2>&1 &
+  PT_CLIENT_PID=$!
+}
+
+# --- allow_plain_token=true: auth=token 的旧客户端能上线 ---
+pt_start_server true
+for i in $(seq 1 80); do curl -sf "http://127.0.0.1:$PT_API/api/health" >/dev/null 2>&1 && break; sleep 0.1; done
+PT_TOKEN=$(curl -s -X POST "http://127.0.0.1:$PT_API/api/auth/login" -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"admin123"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+PT_JSON=$(curl -s -X POST "http://127.0.0.1:$PT_API/api/clients" -H "Authorization: Bearer $PT_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"name":"v1-compat"}')
+PT_CID=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["client"]["id"])' "$PT_JSON")
+PTOK=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["token"])' "$PT_JSON")
+cat > "$PT/client.toml" <<EOF
+server    = "127.0.0.1:$PT_TUN"
+client_id = "$PT_CID"
+token     = "$PTOK"
+auth      = "token"
+pool      = 2
+pool_max  = 4
+EOF
+pt_start_client "$PT/client-on.log"
+PT_ON=0
+for i in $(seq 1 60); do
+  sleep 0.2
+  if curl -s "http://127.0.0.1:$PT_API/api/clients" -H "Authorization: Bearer $PT_TOKEN" | python3 -c '
+import sys,json
+for c in json.load(sys.stdin)["clients"]:
+    if c.get("online"):
+        sys.exit(0)
+sys.exit(1)
+'; then PT_ON=1; break; fi
+done
+if [ "$PT_ON" = "1" ]; then
+  ok "allow_plain_token=true：auth=token 的 v1 客户端正常上线"
+else
+  bad "allow_plain_token=true 时 v1 客户端未上线: $(tail -c 300 "$PT/client-on.log" 2>/dev/null)"
+fi
+pt_stop_client
+kill "$PT_PID" 2>/dev/null || true
+for i in $(seq 1 50); do kill -0 "$PT_PID" 2>/dev/null || break; sleep 0.1; done
+wait "$PT_PID" 2>/dev/null || true
+pkill -f "pierce-server --control unix:$PT/data/control.sock" 2>/dev/null || true
+# Wait for the tunnel port to be released so the next instance really owns it
+# (otherwise the restarted server could still be the old data plane).
+for i in $(seq 1 50); do
+  if ! (exec 3<>/dev/tcp/127.0.0.1/$PT_TUN) 2>/dev/null; then break; fi
+  sleep 0.1
+done
+
+# --- allow_plain_token=false: 同一个 token 客户端被拒（auth_failed） ---
+pt_start_server false
+for i in $(seq 1 80); do curl -sf "http://127.0.0.1:$PT_API/api/health" >/dev/null 2>&1 && break; sleep 0.1; done
+pt_start_client "$PT/client-off.log"
+PT_DENY=0
+for i in $(seq 1 80); do
+  sleep 0.2
+  if grep -q 'auth_failed' "$PT/client-off.log" 2>/dev/null; then PT_DENY=1; break; fi
+done
+if [ "$PT_DENY" = "1" ]; then
+  ok "allow_plain_token=false：v1 明文 token 被拒（客户端记录 auth_failed）"
+else
+  bad "allow_plain_token=false 未拒绝 v1 客户端: $(tail -c 300 "$PT/client-off.log" 2>/dev/null)"
+fi
+PT_STILL_ON=$(curl -s "http://127.0.0.1:$PT_API/api/clients" -H "Authorization: Bearer $PT_TOKEN" \
+  | python3 -c 'import sys,json;print(sum(1 for c in json.load(sys.stdin)["clients"] if c.get("online")))')
+if [ "$PT_STILL_ON" = "0" ]; then
+  ok "allow_plain_token=false：控制台显示该客户端离线"
+else
+  bad "allow_plain_token=false 时客户端仍在线（$PT_STILL_ON）"
+fi
+pt_stop_client
+kill "$PT_PID" 2>/dev/null || true
+for i in $(seq 1 50); do kill -0 "$PT_PID" 2>/dev/null || break; sleep 0.1; done
+wait "$PT_PID" 2>/dev/null || true
+pkill -f "pierce-server --control unix:$PT/data/control.sock" 2>/dev/null || true
+# Wait for the tunnel port to be released so the next instance really owns it
+# (otherwise the restarted server could still be the old data plane).
+for i in $(seq 1 50); do
+  if ! (exec 3<>/dev/tcp/127.0.0.1/$PT_TUN) 2>/dev/null; then break; fi
+  sleep 0.1
+done
 
 say "结果"
 echo "  PASS=$PASS FAIL=$FAIL"

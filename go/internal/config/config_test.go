@@ -30,6 +30,7 @@ public_listen = ["127.0.0.1:18091"]
 	t.Setenv("PIERCE_POOL_MAX", "32")
 	t.Setenv("PIERCE_HTTP_IDLE_PER_TUNNEL", "16")
 	t.Setenv("PIERCE_PORT_RANGE", "10000-20000")
+	t.Setenv("PIERCE_ALLOW_PLAIN_TOKEN", "false")
 	t.Setenv("PIERCE_TUNNEL_LISTEN", "127.0.0.1:16000")
 	t.Setenv("PIERCE_PUBLIC_LISTEN", "127.0.0.1:18444,127.0.0.1:18445")
 	t.Setenv("PIERCE_UPDATE_URL", "https://example.com/manifest.json")
@@ -76,6 +77,9 @@ public_listen = ["127.0.0.1:18091"]
 	if cfg.PortRange != "10000-20000" {
 		t.Fatalf("env port_range override = %q", cfg.PortRange)
 	}
+	if cfg.AllowPlainToken {
+		t.Fatalf("env allow_plain_token override = true, want false")
+	}
 	if want := filepath.Join(dir, "releases"); cfg.UpdateDir != want {
 		t.Fatalf("update_dir = %q, want %q (anchored to the config dir)", cfg.UpdateDir, want)
 	}
@@ -114,6 +118,9 @@ func TestLoadMissingFileUsesDefaults(t *testing.T) {
 	}
 	if cfg.PortRange != "" {
 		t.Fatalf("default port_range = %q", cfg.PortRange)
+	}
+	if !cfg.AllowPlainToken {
+		t.Fatalf("default allow_plain_token = false, want true")
 	}
 	if cfg.UpdateURL != config.DefaultUpdateURL || cfg.UpdateIntervalSec != 3600 ||
 		cfg.UpdateTimeoutSec != 300 || cfg.UpdateStallTimeoutSec != 60 ||
@@ -330,7 +337,7 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 		t.Fatalf("read generated config: %v", err)
 	}
 	text := string(data)
-	for _, want := range []string{"# pierced", "listen = ", "tunnel_listen = ", "public_listen = ", "[update]", "url = ", "dir = ", "base_url = ", "interval_sec = ", "timeout_sec = ", "stall_timeout_sec = ", "keep_backups = ", "insecure = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
+	for _, want := range []string{"# pierced", "listen = ", "tunnel_listen = ", "public_listen = ", "allow_plain_token = ", "[update]", "url = ", "dir = ", "base_url = ", "interval_sec = ", "timeout_sec = ", "stall_timeout_sec = ", "keep_backups = ", "insecure = ", "rust_bin = ", "web_dir = ", "admin_user = ", "admin_password = "} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("generated config missing %q:\n%s", want, text)
 		}
@@ -358,7 +365,8 @@ func TestEnsureFileCreatesCommentedDefaultConfig(t *testing.T) {
 		cfg.AdminPassword != want.AdminPassword || cfg.PoolTarget != want.PoolTarget ||
 		cfg.PoolLow != want.PoolLow || cfg.PoolMax != want.PoolMax ||
 		cfg.HTTPIdlePerTunnel != want.HTTPIdlePerTunnel || cfg.PortRange != want.PortRange ||
-		cfg.HeartbeatSec != want.HeartbeatSec || cfg.WebDir != want.WebDir ||
+		cfg.HeartbeatSec != want.HeartbeatSec || cfg.AllowPlainToken != want.AllowPlainToken ||
+		cfg.WebDir != want.WebDir ||
 		cfg.UpdateURL != want.UpdateURL || cfg.UpdateIntervalSec != want.UpdateIntervalSec ||
 		cfg.UpdateTimeoutSec != want.UpdateTimeoutSec || cfg.UpdateStallTimeoutSec != want.UpdateStallTimeoutSec ||
 		cfg.UpdateKeepBackups != want.UpdateKeepBackups ||
@@ -710,5 +718,25 @@ func TestPublicTypedEnvMergesIntoPublicListen(t *testing.T) {
 	}
 	if want := []string{"127.0.0.1:19090"}; !reflect.DeepEqual(cfg.PublicListen, want) {
 		t.Fatalf("canonical public_listen = %v, want %v", cfg.PublicListen, want)
+	}
+}
+
+func TestLoadAllowPlainToken(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.Load(writeConfigFile(t, dir, "off.toml", "allow_plain_token = false\n"))
+	if err != nil {
+		t.Fatalf("load allow_plain_token=false: %v", err)
+	}
+	if cfg.AllowPlainToken {
+		t.Fatalf("allow_plain_token = true, want false")
+	}
+
+	// Absent from TOML keeps the compatible default (true).
+	cfg, err = config.Load(writeConfigFile(t, dir, "absent.toml", ""))
+	if err != nil {
+		t.Fatalf("load default allow_plain_token: %v", err)
+	}
+	if !cfg.AllowPlainToken {
+		t.Fatalf("default allow_plain_token = false, want true")
 	}
 }

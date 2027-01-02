@@ -46,11 +46,16 @@ func NewManager(secret []byte, users UserStore) *Manager {
 // LoadOrCreateSecret loads data_dir/jwt_secret, generating and persisting a
 // random 32-byte secret on first start.
 func LoadOrCreateSecret(dataDir string) ([]byte, error) {
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data_dir: %w", err)
+	}
+	if err := os.Chmod(dataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("secure data_dir: %w", err)
 	}
 	path := filepath.Join(dataDir, "jwt_secret")
 	if raw, err := os.ReadFile(path); err == nil {
+		// Tighten an existing secret too (old builds / permissive umask).
+		_ = os.Chmod(path, 0o600)
 		s := strings.TrimSpace(string(raw))
 		if dec, err := hex.DecodeString(s); err == nil && len(dec) >= 32 {
 			return dec, nil
@@ -69,6 +74,12 @@ func LoadOrCreateSecret(dataDir string) ([]byte, error) {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, []byte(hex.EncodeToString(secret)+"\n"), 0o600); err != nil {
 		return nil, fmt.Errorf("write jwt secret: %w", err)
+	}
+	// 0600 is already the narrowest mode, but chmod explicitly so the result
+	// does not depend on the process umask.
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return nil, fmt.Errorf("secure jwt secret: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)

@@ -46,6 +46,9 @@ func TestBuildConfigExpandsEmptyPortsToPublicListen(t *testing.T) {
 	if want := []string{"0.0.0.0:18080", "0.0.0.0:18081", "0.0.0.0:18443"}; !reflect.DeepEqual(sc.PublicListen, want) {
 		t.Fatalf("server config public_listen = %v, want %v", sc.PublicListen, want)
 	}
+	if !sc.AllowPlainToken {
+		t.Fatalf("server config allow_plain_token = false, want the compatible default true")
+	}
 }
 
 func TestBuildConfigSkipsSidesWhenPublicListenEmpty(t *testing.T) {

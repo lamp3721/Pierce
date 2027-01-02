@@ -15,8 +15,11 @@ import (
 func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	dataDir := st.DataDir()
 	certDir := filepath.Join(dataDir, "certs")
-	if err := os.MkdirAll(certDir, 0o755); err != nil {
+	if err := os.MkdirAll(certDir, 0o700); err != nil {
 		return ServerConfig{}, fmt.Errorf("create certs dir: %w", err)
+	}
+	if err := os.Chmod(certDir, 0o700); err != nil {
+		return ServerConfig{}, fmt.Errorf("secure certs dir: %w", err)
 	}
 
 	poolTarget := cfg.PoolTarget
@@ -74,6 +77,7 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 		HTTPIdlePerTunnel: rs.HTTPIdlePerTunnel,
 		PortRange:         rs.PortRange,
 		HeartbeatSec:      rs.HeartbeatSec,
+		AllowPlainToken:   cfg.AllowPlainToken,
 		DefaultCert:       nil,
 		Certs:             make([]CertConfig, 0),
 		Clients:           make([]ClientCred, 0),
@@ -234,7 +238,9 @@ func linePorts(explicit []int, group []int) []int {
 
 func ensureFile(path string, content []byte, perm os.FileMode) error {
 	if existing, err := os.ReadFile(path); err == nil && string(existing) == string(content) {
-		return nil
+		// Content already matches: still tighten the mode so files written by an
+		// older build (or a permissive umask) become owner-only.
+		return os.Chmod(path, perm)
 	}
 	if err := os.WriteFile(path, content, perm); err != nil {
 		return err

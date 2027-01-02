@@ -9,6 +9,9 @@ tunnel_listen   = ["0.0.0.0:5000"]
 # 公网接入口：只接受浏览器/公网流量，按 Host/SNI 路由到隧道；留空 [] = 纯隧道服务器。
 public_listen   = ["0.0.0.0:80", "0.0.0.0:443"]
 
+# 是否继续接受 v1 明文 token HELLO（旧客户端兼容，默认 true）。
+allow_plain_token = true
+
 admin_user      = "admin"
 admin_password  = "admin123"        # 首次启动写入 SQLite，登录后请在控制台改密码
 web_dir         = "/app/web"

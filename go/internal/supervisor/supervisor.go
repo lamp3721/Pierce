@@ -485,8 +485,11 @@ func (s *Supervisor) spawn() (*generation, error) {
 	if s.rustBin == "" {
 		return nil, errors.New("rust_bin is empty")
 	}
-	if err := os.MkdirAll(filepath.Dir(s.sockPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.sockPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create socket dir: %w", err)
+	}
+	if err := os.Chmod(filepath.Dir(s.sockPath), 0o700); err != nil {
+		return nil, fmt.Errorf("secure socket dir: %w", err)
 	}
 	// A stale socket from a previous crash must not block the new process.
 	_ = os.Remove(s.sockPath)

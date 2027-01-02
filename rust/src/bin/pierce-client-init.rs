@@ -60,7 +60,7 @@ struct Args {
     #[arg(long, default_value = "client.toml")]
     config: String,
     /// Listen address of the client's local config WebUI (also the health URL).
-    #[arg(long, default_value = "0.0.0.0:8081")]
+    #[arg(long, default_value = "127.0.0.1:8081")]
     webui_listen: String,
     /// Client binary to supervise (default: `pierce-client` next to this
     /// launcher, falling back to `PATH`).

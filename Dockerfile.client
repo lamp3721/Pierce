@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 # Pierce 客户端镜像：pierce-client + 常驻启动器 pierce-client-init（参考 frpc）
-# 用法：docker run -d -p 8081:8081 -v /opt/pierce-client:/etc/pierce ghcr.io/lamp3721/pierce-client:latest
-#       然后浏览器打开 http://<host>:8081 填配置（保存即写入 /etc/pierce/client.toml 并热生效）
+# 用法：docker run -d -p 127.0.0.1:8081:8081 -v /opt/pierce-client:/etc/pierce ghcr.io/lamp3721/pierce-client:latest
+#       然后浏览器打开 http://127.0.0.1:8081 填配置（保存即写入 /etc/pierce/client.toml 并热生效）
+#       只绑宿主回环；远程配置用 SSH 隧道，确需局域网访问再改成 -p 0.0.0.0:8081:8081（风险自担）。
 
 FROM rust:1.85-bookworm AS rust
 # 客户端版本（形如 v2.3.0）通过 PIERCE_CLIENT_VERSION 注入；PIERCE_VERSION 保留兼容。
