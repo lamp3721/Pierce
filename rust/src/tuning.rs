@@ -7,15 +7,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// rustls send-buffer limit per connection (ProxyDeck `TLS_BUF_LIMIT`).
-///
-/// rustls defaults to 64 KiB: a bulk TLS write becomes one syscall per 64 KiB
-/// and then waits for the socket to drain (throughput capped at 64 KiB / RTT).
-/// 512 KiB lets one pump batch several TLS records before the syscall.
-/// rustls 0.23 exposes the limit on `ConnectionCommon`, so the handshake
-/// helpers apply it via `accept_with` / `connect_with`, not on the config.
-pub const TLS_BUF_LIMIT: usize = 512 * 1024;
-
 /// Target pipe capacity for `splice(2)` relay pipes.
 ///
 /// The kernel default pipe is only 64 KiB (containers can be 8 KiB), and one

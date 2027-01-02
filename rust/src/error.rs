@@ -1,6 +1,13 @@
 //! The data plane's error type: everything on the hot path returns this, so a
 //! failure can be classified (and mapped to an HTTP status / GOAWAY reason)
 //! without string matching.
+//!
+//! # Error convention
+//!
+//! The data plane uses [`PierceError`]. Clients and updates are application
+//! layer code and use `anyhow`; at the boundary (STATS reports, logs, control
+//! responses) application errors are converted into reported messages/logs
+//! instead of leaking into the data plane's error type.
 
 #[derive(Debug, thiserror::Error)]
 pub enum PierceError {

@@ -1,8 +1,8 @@
-//! TLS for the tunnel transport entry (ALPN `pierce/1`) and shared crypto
-//! setup.
+//! TLS for the server's tunnel transport entry (ALPN `pierce/1`).
 //!
 //! Business traffic is never terminated here: public TLS is SNI passthrough
-//! and carries the intranet service's own certificate untouched.
+//! and carries the intranet service's own certificate untouched. Shared crypto
+//! helpers live in [`crate::tls`].
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,22 +12,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig as TlsServerConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-pub use crate::tuning::TLS_BUF_LIMIT;
+use crate::tls::{init_crypto_provider, TLS_BUF_LIMIT};
 
 /// Handshake timeout for the tunnel transport TLS entry (§10 ruling 5).
 const TLS_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Install the process-wide crypto provider exactly once.
-///
-/// `ring` is deprecated upstream in favour of `aws-lc-rs`, but ring keeps the
-/// dependency tree small (no C/asm build) and is the provider this crate ships.
-#[allow(deprecated)]
-pub fn init_crypto_provider() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
 
 /// Self-signed server config for the tunnel transport entry: only ALPN
 /// `pierce/1` is accepted, and clients verify it via `ca_file` or the
@@ -84,67 +72,5 @@ pub async fn accept_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
             tracing::debug!("tunnel tls handshake timed out");
             None
         }
-    }
-}
-
-/// Accepts any server certificate (used by tunnel clients without `ca_file`).
-#[derive(Debug)]
-pub(crate) struct NoVerifier {
-    provider: Arc<rustls::crypto::CryptoProvider>,
-}
-
-#[allow(deprecated)] // ring provider, see `init_crypto_provider`
-impl NoVerifier {
-    pub(crate) fn new() -> NoVerifier {
-        NoVerifier {
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
-        }
-    }
-}
-
-impl rustls::client::danger::ServerCertVerifier for NoVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
     }
 }

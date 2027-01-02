@@ -199,7 +199,7 @@ pub struct ServerState {
 
 impl ServerState {
     pub fn new() -> Arc<ServerState> {
-        tls::init_crypto_provider();
+        crate::tls::init_crypto_provider();
         crate::tuning::init_stats_enabled();
         // One line so operators can tell which relay path is active: splice is
         // only worth it when the kernel actually granted a >=64 KiB pipe after

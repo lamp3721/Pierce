@@ -447,7 +447,7 @@ async fn upload_oversize(port: u16) -> u16 {
 /// CA + leaf for the local HTTPS server (the client trusts it through
 /// `PIERCE_UPDATE_CA_FILE`, exactly like a private release mirror).
 fn tls_material() -> (String, TlsAcceptor) {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let mut ca_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);

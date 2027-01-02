@@ -631,7 +631,7 @@ async fn tls_connect(
     roots
         .add(rustls::pki_types::CertificateDer::from(der.to_vec()))
         .unwrap();
-    #[allow(deprecated)] // ring provider via the process default, see server::tls
+    #[allow(deprecated)] // ring provider via the process default, see crate::tls
     let mut cfg = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -652,7 +652,7 @@ async fn tls_connect(
 
 #[tokio::test]
 async fn plain_http_routing_and_unknown_host_404() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("plain");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -755,7 +755,7 @@ async fn plain_http_routing_and_unknown_host_404() {
 
 #[tokio::test]
 async fn small_pool_waits_for_new_work_instead_of_502() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("poolwait");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -809,7 +809,7 @@ async fn small_pool_waits_for_new_work_instead_of_502() {
 
 #[tokio::test]
 async fn plaintext_request_on_any_entry_port_routes_by_host() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("anyport");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -859,7 +859,7 @@ async fn plaintext_request_on_any_entry_port_routes_by_host() {
 
 #[tokio::test]
 async fn sni_passthrough_tcp() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("tcp");
     let server = start_server(&dir.path).await;
     let (echo_port, _echo_handle) = spawn_tcp_echo_backend().await;
@@ -951,7 +951,7 @@ fn build_tls_client_hello(sni: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn unknown_sni_and_domain_without_tls_upstream_drop_tls() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("snidrop");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -1019,7 +1019,7 @@ async fn unknown_sni_and_domain_without_tls_upstream_drop_tls() {
 
 #[tokio::test]
 async fn domain_routing_plaintext_paths_and_tls_passthrough() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("domain");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -1130,7 +1130,7 @@ async fn domain_routing_plaintext_paths_and_tls_passthrough() {
 
 #[tokio::test]
 async fn legacy_side_backend_wire_format_migrates() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("migrate");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -1218,7 +1218,7 @@ async fn legacy_side_backend_wire_format_migrates() {
 
 #[tokio::test]
 async fn domain_conflict_is_rejected_with_owner_names() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("conflict");
     let server = start_server(&dir.path).await;
 
@@ -1271,7 +1271,7 @@ async fn domain_conflict_is_rejected_with_owner_names() {
 
 #[tokio::test]
 async fn control_apply_hot_reload_and_stats_growth() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("control");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -1465,7 +1465,7 @@ async fn control_apply_hot_reload_and_stats_growth() {
 
 #[tokio::test]
 async fn concurrent_requests_replenish_idle_pool() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("pool");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -1528,7 +1528,7 @@ async fn concurrent_requests_replenish_idle_pool() {
 
 #[tokio::test]
 async fn port_mode_exclusive_listener_errors_and_hot_reload() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("portmode");
     let server = start_server(&dir.path).await;
     let (echo_port, _echo_handle) = spawn_tcp_echo_backend().await;
@@ -1698,7 +1698,7 @@ async fn port_mode_exclusive_listener_errors_and_hot_reload() {
 
 #[tokio::test]
 async fn tunnel_entry_via_alpn_pierce1_on_the_tunnel_port() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("alpn");
     let server = start_server(&dir.path).await;
     let (echo_port, _h) = spawn_tcp_echo_backend().await;
@@ -1748,7 +1748,7 @@ async fn tunnel_entry_via_alpn_pierce1_on_the_tunnel_port() {
 
 #[tokio::test]
 async fn client_hmac_auth_is_the_default_and_connects() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("authhmac");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -1785,7 +1785,7 @@ async fn client_hmac_auth_is_the_default_and_connects() {
 
 #[tokio::test]
 async fn client_token_auth_still_connects_when_allowed() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("authtoken");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -1823,7 +1823,7 @@ async fn client_token_auth_still_connects_when_allowed() {
 
 #[tokio::test]
 async fn plain_token_disabled_rejects_token_client_but_accepts_hmac() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("authoff");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -1882,7 +1882,7 @@ async fn plain_token_disabled_rejects_token_client_but_accepts_hmac() {
 
 #[tokio::test]
 async fn port_mode_splice_moves_a_large_payload_intact() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("splice");
     let server = start_server(&dir.path).await;
     let (echo_port, _h) = spawn_tcp_echo_backend().await;
@@ -1951,7 +1951,7 @@ async fn port_mode_splice_moves_a_large_payload_intact() {
 
 #[tokio::test]
 async fn p3_two_sequential_requests_dial_the_backend_once() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("p3");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -2011,7 +2011,7 @@ async fn p3_two_sequential_requests_dial_the_backend_once() {
 #[tokio::test]
 async fn direct_bound_work_conn_gets_zero_frames() {
     use pierce_core::proto::*;
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("direct");
     let server = start_server(&dir.path).await;
     let local = format!("127.0.0.1:{}", free_port());
@@ -2096,7 +2096,7 @@ async fn direct_bound_work_conn_gets_zero_frames() {
 #[tokio::test]
 async fn optimistic_attach_forwards_first_packet_without_waiting() {
     use pierce_core::proto::*;
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("optattach");
     let server = start_server(&dir.path).await;
     let local = format!("127.0.0.1:{}", free_port());
@@ -2323,7 +2323,7 @@ async fn wrong_mode_frame_closes_pool_work_connection() {
 
 #[tokio::test]
 async fn bad_apply_returns_error_and_keeps_running() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("badapply");
     let server = start_server(&dir.path).await;
 
@@ -2381,7 +2381,7 @@ async fn bad_apply_returns_error_and_keeps_running() {
 
 #[tokio::test]
 async fn port_bind_failure_keeps_the_previous_listener_serving() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("portkeep");
     let server = start_server(&dir.path).await;
     let (echo_port, _h) = spawn_tcp_echo_backend().await;
@@ -2562,7 +2562,7 @@ async fn send_and_read_eof(port: u16, bytes: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn tunnel_port_only_accepts_tunnel_clients() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("tunonly");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -2637,7 +2637,7 @@ async fn tunnel_port_only_accepts_tunnel_clients() {
 
 #[tokio::test]
 async fn public_port_only_accepts_browsers() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("pubonly");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -2721,7 +2721,7 @@ async fn public_port_only_accepts_browsers() {
 
 #[tokio::test]
 async fn multiple_addresses_same_role_are_equivalent() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("rolesmulti");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -2818,7 +2818,7 @@ async fn multiple_addresses_same_role_are_equivalent() {
 
 #[tokio::test]
 async fn tunnel_and_public_addresses_hot_apply_add_and_remove() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("rolehot");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -2914,7 +2914,7 @@ async fn tunnel_and_public_addresses_hot_apply_add_and_remove() {
 
 #[tokio::test]
 async fn entry_bind_failure_is_best_effort_and_reported_in_snapshot() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("rolefail");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -3050,7 +3050,7 @@ async fn entry_bind_failure_is_best_effort_and_reported_in_snapshot() {
 
 #[tokio::test]
 async fn port_tunnels_cannot_claim_tunnel_or_public_entry_ports() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("roleports");
     let server = start_server(&dir.path).await;
     let tun = stable_port();
@@ -3090,7 +3090,7 @@ async fn port_tunnels_cannot_claim_tunnel_or_public_entry_ports() {
 
 #[tokio::test]
 async fn empty_public_listen_is_tunnel_only_and_apply_still_ok() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("nopub");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -3139,7 +3139,7 @@ async fn empty_public_listen_is_tunnel_only_and_apply_still_ok() {
 
 #[tokio::test]
 async fn duplicate_address_in_both_lists_uses_tunnel_role() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("dupaddr");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
@@ -3200,7 +3200,7 @@ async fn spawn_udp_echo_backend() -> (u16, tokio::task::JoinHandle<()>) {
 
 #[tokio::test]
 async fn udp_port_tunnel_relays_datagrams_bidirectionally() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("udp");
     let server = start_server(&dir.path).await;
     let (echo_port, _echo) = spawn_udp_echo_backend().await;
@@ -3259,7 +3259,7 @@ async fn udp_port_tunnel_relays_datagrams_bidirectionally() {
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_socket_local_tunnel_relays_streams() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("unix");
     let server = start_server(&dir.path).await;
     let sock_path = dir.path.join("echo.sock");
@@ -3335,7 +3335,7 @@ async fn unix_socket_local_tunnel_relays_streams() {
 
 #[tokio::test]
 async fn ready_pool_replaces_a_local_connection_closed_while_idle() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("localclose");
     let server = start_server(&dir.path).await;
     // First (pre-dialed) connection dies after 1s; later ones answer normally.
@@ -3410,7 +3410,7 @@ async fn spawn_banner_echo_backend() -> (u16, tokio::task::JoinHandle<()>) {
 
 #[tokio::test]
 async fn bound_direct_passes_banner_first_bytes_and_the_request() {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let dir = TempDir::new("banner");
     let server = start_server(&dir.path).await;
     let (backend_port, _backend) = spawn_banner_echo_backend().await;
@@ -3492,7 +3492,7 @@ struct TlsHttpBackend {
 /// HTTPS backend with a self-signed certificate; records the SNI each client
 /// sends and serves minimal keep-alive HTTP/1.1 responses.
 async fn spawn_tls_http_backend(cert: &TestCert) -> TlsHttpBackend {
-    pierce_core::server::tls::init_crypto_provider();
+    pierce_core::tls::init_crypto_provider();
     let mut crd = cert.cert_pem.as_bytes();
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> = rustls_pemfile::certs(&mut crd)
         .collect::<Result<_, _>>()

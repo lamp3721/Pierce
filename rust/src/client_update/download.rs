@@ -106,7 +106,7 @@ pub fn parse_download_url(url: &str) -> Result<ParsedUrl> {
 }
 
 fn root_store() -> Result<RootCertStore> {
-    crate::server::tls::init_crypto_provider();
+    crate::tls::init_crypto_provider();
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     // A private mirror (and the local drill) may be signed by a CA that is not
@@ -170,7 +170,7 @@ async fn fetch_url(u: ParsedUrl, timeout: Duration) -> Result<Vec<u8>> {
         match u.scheme {
             UrlScheme::Https => {
                 #[allow(deprecated)]
-                // ring provider + builder, see server::tls::init_crypto_provider
+                // ring provider + builder, see crate::tls::init_crypto_provider
                 let tls_config = ClientConfig::builder()
                     .with_root_certificates(root_store()?)
                     .with_no_client_auth();

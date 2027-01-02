@@ -49,7 +49,7 @@ async fn connect_tunnel(state: &Arc<State>) -> Result<Box<dyn Stream>> {
     // Same send-buffer limit as the server side (rustls exposes it on the
     // connection, so configure it through `connect_with`).
     let connect = connector.connect_with(name, tcp, |conn| {
-        conn.set_buffer_limit(Some(crate::server::tls::TLS_BUF_LIMIT))
+        conn.set_buffer_limit(Some(crate::tls::TLS_BUF_LIMIT))
     });
     let stream = tokio::time::timeout(Duration::from_secs(10), connect)
         .await
@@ -58,9 +58,9 @@ async fn connect_tunnel(state: &Arc<State>) -> Result<Box<dyn Stream>> {
     Ok(Box::new(stream))
 }
 
-#[allow(deprecated)] // ring provider + builder, see server::tls::init_crypto_provider
+#[allow(deprecated)] // ring provider + builder, see crate::tls::init_crypto_provider
 fn tls_client_config(state: &Arc<State>) -> Result<Arc<rustls::ClientConfig>> {
-    crate::server::tls::init_crypto_provider();
+    crate::tls::init_crypto_provider();
     let mut cfg = match &state.cfg.ca_file {
         Some(path) => {
             let pem = std::fs::read(path).map_err(|e| anyhow!("read ca_file {path}: {e}"))?;
@@ -78,7 +78,7 @@ fn tls_client_config(state: &Arc<State>) -> Result<Arc<rustls::ClientConfig>> {
         // whatever it presents (contract §2 / spec ruling 12).
         None => rustls::ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(crate::server::tls::NoVerifier::new()))
+            .with_custom_certificate_verifier(Arc::new(crate::tls::NoVerifier::new()))
             .with_no_client_auth(),
     };
     cfg.alpn_protocols = vec![ALPN_TUNNEL.as_bytes().to_vec()];

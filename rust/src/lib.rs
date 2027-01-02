@@ -13,6 +13,7 @@ pub mod io;
 pub mod proto;
 pub mod relay;
 pub mod splice;
+pub mod tls;
 pub mod tuning;
 pub mod util;
 
