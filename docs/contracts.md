@@ -143,7 +143,7 @@ domain 字段：
 | `domains` | 必填；忽略大小写、去端口、支持 `*.example.com`（最长后缀优先，通配按字面比较） |
 | `upstream` | 必填；明文 HTTP 的上游，`host:port` 或 `unix:/path` |
 | `tls_upstream` | 可选；TLS 直通的上游，`host:port` 或 `unix:/path`；不写 = 该域名不支持 TLS（收到 TLS 直接断开） |
-| `upstream_max` | 可选；本隧道的 L7 上游并发配额，1–1024；不写 = 使用数据面默认 64（`PIERCE_UPSTREAM_MAX_PER_TUNNEL`） |
+| `upstream_max` | 可选；本隧道的 L7 上游并发配额，1–1024；不写 = 使用数据面默认 128（`PIERCE_UPSTREAM_MAX_PER_TUNNEL`） |
 
 > **端口选择与证书已移除**：`ports`、`http`/`https` 块、`backend`/`tls_verify`/`tls_sni`、`certs`/`default_cert` 全部不存在。请求体带非空 `ports` 返回 `400 ports_removed`；带旧 site 形状返回 `400 invalid_request`。v3.2 遗留的 `ports` 在启动迁移时清空。
 
@@ -356,7 +356,7 @@ Tunnel = { id:string, name:string, client_id:string, kind:"domain"|"port",
            domains:string[],                                  // kind=domain；kind=port 为 []
            upstream?:string,                                  // domain 明文上游 / port 拨号目标
            tls_upstream?:string,                              // domain 的 TLS 直通上游（无则不支持 TLS）
-           upstream_max?:number,                              // domain 的 L7 上游并发配额覆盖（缺省 64）
+           upstream_max?:number,                              // domain 的 L7 上游并发配额覆盖（缺省 128）
            bind_port?:number, bind_addr?:string, proto?:"tcp"|"udp",   // kind=port
            stats?:{rx_bytes:number,tx_bytes:number,requests:number,errors:number,busy:number,active_streams:number,online:boolean,
                    error:string,reuse_hits:number,reuse_misses:number,splice_conns:number,copy_conns:number,
@@ -643,3 +643,4 @@ client 包额外带 `pushed`（真正下发的数量）与 `skipped:[{id,reason,
 ### 7.7 发布资产
 
 `release.yml` 仍为每个平台生成服务端/客户端 tar.gz，并在包内写 `manifest.json`（kind/version/target/files）与控制台 `web/`；同时生成 GitHub `manifest.json` 便于人工下载。产品不再读取 GitHub 清单，更新只走 §7.3 的上传入口。
+
