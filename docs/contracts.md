@@ -143,6 +143,7 @@ domain 字段：
 | `domains` | 必填；忽略大小写、去端口、支持 `*.example.com`（最长后缀优先，通配按字面比较） |
 | `upstream` | 必填；明文 HTTP 的上游，`host:port` 或 `unix:/path` |
 | `tls_upstream` | 可选；TLS 直通的上游，`host:port` 或 `unix:/path`；不写 = 该域名不支持 TLS（收到 TLS 直接断开） |
+| `upstream_max` | 可选；本隧道的 L7 上游并发配额，1–1024；不写 = 使用数据面默认 64（`PIERCE_UPSTREAM_MAX_PER_TUNNEL`） |
 
 > **端口选择与证书已移除**：`ports`、`http`/`https` 块、`backend`/`tls_verify`/`tls_sni`、`certs`/`default_cert` 全部不存在。请求体带非空 `ports` 返回 `400 ports_removed`；带旧 site 形状返回 `400 invalid_request`。v3.2 遗留的 `ports` 在启动迁移时清空。
 
@@ -234,7 +235,7 @@ domain 字段：
   "public_listen": ["0.0.0.0:80", "0.0.0.0:443"],
   "pool_target": 64,
   "pool_max": 512,
-  "reuse_max": 32,
+  "reuse_max": 64,
   "heartbeat_sec": 15,
   "allow_plain_token": true,
   "clients": [{"id":"home","token":"<随机 32 字节 hex>",
@@ -352,6 +353,7 @@ Tunnel = { id:string, name:string, client_id:string, kind:"domain"|"port",
            domains:string[],                                  // kind=domain；kind=port 为 []
            upstream?:string,                                  // domain 明文上游 / port 拨号目标
            tls_upstream?:string,                              // domain 的 TLS 直通上游（无则不支持 TLS）
+           upstream_max?:number,                              // domain 的 L7 上游并发配额覆盖（缺省 64）
            bind_port?:number, bind_addr?:string, proto?:"tcp"|"udp",   // kind=port
            stats?:{rx_bytes:number,tx_bytes:number,requests:number,errors:number,busy:number,active_streams:number,online:boolean,
                    error:string,reuse_hits:number,reuse_misses:number,splice_conns:number,copy_conns:number,
@@ -453,9 +455,9 @@ rust_bin        = "./pierce-server"
 tunnel_listen   = ["0.0.0.0:5000"]              # 客户端接入（只收 pierce 客户端）
 admin_user      = "admin"
 admin_password  = "admin123"        # 首次启动写入 SQLite（bcrypt），之后改密码走 API
-pool_target     = 32
-pool_max        = 128
-reuse_max       = 32            # 每隧道复用连接上限（旧名 http_idle_per_tunnel 仍可读，warn 后按新名生效）
+pool_target     = 64
+pool_max        = 512
+reuse_max       = 64            # 每隧道复用连接上限（旧名 http_idle_per_tunnel 仍可读，warn 后按新名生效）
 port_range      = ""            # kind=port 允许的端口范围（如 "10000-20000"，留空 = 不限制）
 heartbeat_sec   = 15
 web_dir         = "../web/dist"
@@ -474,7 +476,7 @@ base_url          = ""           # 对外基础 URL；留空按请求 scheme+Hos
 keep_backups      = 1            # 保留多少版 .bak，0-10
 ```
 
-> **池设置收口**：`pool_low` 已删除（只作为早期水位提示，实际补池按 `pool_target` 对账，旧值一律忽略，不报错）。`http_idle_per_tunnel` 改名为 `reuse_max`（每隧道复用连接上限，默认 32）：TOML / `PIERCE_*` / SQLite settings / JSON 全部用新名，下发给数据面的 `ServerConfig` 也用 `reuse_max`；旧键读取时接受并打一条 `warn`、写回一律新名（两者同时存在时新名优先），不存在任何迁移报错。
+> **池设置收口**：`pool_low` 已删除（只作为早期水位提示，实际补池按 `pool_target` 对账，旧值一律忽略，不报错）。`http_idle_per_tunnel` 改名为 `reuse_max`（每隧道复用连接上限，默认 64）：TOML / `PIERCE_*` / SQLite settings / JSON 全部用新名，下发给数据面的 `ServerConfig` 也用 `reuse_max`；旧键读取时接受并打一条 `warn`、写回一律新名（两者同时存在时新名优先），不存在任何迁移报错。
 
 ### 从 v2.0 旧入口配置迁移（v2.1 破坏性变更）
 
@@ -499,8 +501,8 @@ token     = "..."
 auth      = "hmac"       # hmac（v2 挑战应答，默认）/ token（v1 明文 token）
 tls       = false        # true 时用 TLS 连接 server，ALPN 声明 pierce/1
 # ca_file = "/path/ca.pem"  # 可选：校验服务端证书（缺省不校验，适配自签）
-pool      = 32           # 空闲池目标
-pool_max  = 128
+pool      = 64           # 空闲池目标
+pool_max  = 512
 # direct  = false         # 可选：强制/关闭绑定直连（缺省自动判定）
 # 客户端更新由服务端控制台下发；本地只保留替换后的备份数
 update_keep_backups = 1

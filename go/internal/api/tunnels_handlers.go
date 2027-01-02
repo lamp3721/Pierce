@@ -30,9 +30,12 @@ type tunnelInput struct {
 	Enabled  *bool  `json:"enabled"`
 
 	// kind=domain
-	Domains     []string          `json:"domains"`
-	Upstream    string            `json:"upstream"`
-	TLSUpstream string            `json:"tls_upstream"`
+	Domains     []string `json:"domains"`
+	Upstream    string   `json:"upstream"`
+	TLSUpstream string   `json:"tls_upstream"`
+	// UpstreamMax optionally overrides this domain's L7 upstream concurrency
+	// quota; nil/absent = use the data-plane global default.
+	UpstreamMax *int              `json:"upstream_max,omitempty"`
 	Paths       []tunnelPathInput `json:"paths"`
 
 	// kind=port
@@ -117,10 +120,16 @@ func normalizeDomainInput(t *store.Tunnel, in *tunnelInput) error {
 			return err
 		}
 	}
+	if in.UpstreamMax != nil {
+		if *in.UpstreamMax < 1 || *in.UpstreamMax > 1024 {
+			return errors.New("upstream_max must be between 1 and 1024")
+		}
+	}
 	t.Domain = &store.Domain{
 		Domains:     domains,
 		Upstream:    upstream,
 		TLSUpstream: tlsUpstream,
+		UpstreamMax: in.UpstreamMax,
 	}
 	t.BindPort = nil
 	t.BindAddr = ""
@@ -132,6 +141,9 @@ func normalizeDomainInput(t *store.Tunnel, in *tunnelInput) error {
 func normalizePortInput(t *store.Tunnel, in *tunnelInput) error {
 	if len(in.Domains) > 0 || strings.TrimSpace(in.TLSUpstream) != "" {
 		return errors.New("kind=port 不接受 domains / tls_upstream")
+	}
+	if in.UpstreamMax != nil {
+		return errors.New("upstream_max 只用于 kind=domain 的 L7 上游配额")
 	}
 	if in.BindPort == nil {
 		return errors.New("bind_port is required for kind=port")

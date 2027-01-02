@@ -37,13 +37,16 @@ type TunnelStatsDTO struct {
 // domain route (domains + upstream + optional tls_upstream) or a port
 // mapping. There is no side/backend/cert concept.
 type TunnelDTO struct {
-	ID          string          `json:"id"`
-	Name        string          `json:"name"`
-	ClientID    string          `json:"client_id"`
-	Kind        string          `json:"kind"`
-	Domains     []string        `json:"domains"`
-	Upstream    string          `json:"upstream,omitempty"`
-	TLSUpstream string          `json:"tls_upstream,omitempty"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	ClientID    string   `json:"client_id"`
+	Kind        string   `json:"kind"`
+	Domains     []string `json:"domains"`
+	Upstream    string   `json:"upstream,omitempty"`
+	TLSUpstream string   `json:"tls_upstream,omitempty"`
+	// UpstreamMax is the optional per-tunnel L7 upstream concurrency quota;
+	// omitted means the data plane global default.
+	UpstreamMax *int            `json:"upstream_max,omitempty"`
 	BindPort    *int            `json:"bind_port,omitempty"`
 	BindAddr    string          `json:"bind_addr,omitempty"`
 	Proto       string          `json:"proto,omitempty"`
@@ -195,6 +198,7 @@ func (s *Server) tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelSta
 	if t.Domain != nil {
 		dto.Upstream = t.Domain.Upstream
 		dto.TLSUpstream = t.Domain.TLSUpstream
+		dto.UpstreamMax = t.Domain.UpstreamMax
 	}
 	return dto
 }

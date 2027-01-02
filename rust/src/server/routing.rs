@@ -22,6 +22,8 @@ pub struct RouteEntry {
     pub upstream: String,
     /// Precomputed reuse-pool key for `upstream`: `tunnel\0upstream`.
     pub reuse_key: Arc<str>,
+    /// Optional per-tunnel upstream quota; absent = use the global default.
+    pub upstream_max: Option<u32>,
 }
 
 /// A TLS passthrough route (SNI -> `tls_upstream`), never decrypted.
@@ -94,6 +96,7 @@ impl RouteTable {
                 client_id: t.client_id.clone(),
                 upstream: t.upstream.clone(),
                 reuse_key: Arc::from(format!("{}\u{0}{}", t.name, t.upstream)),
+                upstream_max: t.upstream_max.filter(|&n| n > 0),
             };
             let tls_route = t.tls_upstream_target().map(|upstream| TlsRoute {
                 tunnel: t.name.clone(),
@@ -179,6 +182,7 @@ mod tests {
             bind_port: None,
             bind_addr: None,
             proto: None,
+            upstream_max: None,
         }
     }
 

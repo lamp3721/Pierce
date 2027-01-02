@@ -66,6 +66,8 @@ pub(super) struct TunnelCfgRaw {
     bind_addr: Option<String>,
     #[serde(default, deserialize_with = "deserialize_port_proto")]
     proto: Option<PortProto>,
+    #[serde(default)]
+    upstream_max: Option<u32>,
     // --- legacy v2 mode fields ---
     #[serde(default)]
     mode: String,
@@ -152,6 +154,7 @@ fn finalize_legacy_group(g: &LegacyGroup) -> TunnelCfg {
                 bind_port: None,
                 bind_addr: None,
                 proto: None,
+                upstream_max: None,
             };
             match s.backend.unwrap_or(LegacyBackend::Plain) {
                 LegacyBackend::Tls => {
@@ -194,6 +197,7 @@ fn finalize_legacy_group(g: &LegacyGroup) -> TunnelCfg {
                 bind_port: None,
                 bind_addr: None,
                 proto: None,
+                upstream_max: None,
             }
         }
         (None, Some(s)) => match s.backend.unwrap_or(LegacyBackend::Plain) {
@@ -215,6 +219,7 @@ fn finalize_legacy_group(g: &LegacyGroup) -> TunnelCfg {
                     bind_port: None,
                     bind_addr: None,
                     proto: None,
+                    upstream_max: None,
                 }
             }
             LegacyBackend::Plain => {
@@ -233,6 +238,7 @@ fn finalize_legacy_group(g: &LegacyGroup) -> TunnelCfg {
                     bind_port: None,
                     bind_addr: None,
                     proto: None,
+                    upstream_max: None,
                 }
             }
         },
@@ -274,6 +280,7 @@ pub(super) fn migrate_tunnels(raws: Vec<TunnelCfgRaw>) -> Vec<TunnelCfg> {
                 bind_port: raw.bind_port,
                 bind_addr: raw.bind_addr.clone(),
                 proto: raw.proto,
+                upstream_max: None,
             }));
             continue;
         }
@@ -311,6 +318,7 @@ pub(super) fn migrate_tunnels(raws: Vec<TunnelCfgRaw>) -> Vec<TunnelCfg> {
                 bind_port: raw.bind_port,
                 bind_addr: raw.bind_addr.clone(),
                 proto: raw.proto,
+                upstream_max: raw.upstream_max,
             }));
             continue;
         }
@@ -356,6 +364,7 @@ pub(super) fn migrate_tunnels(raws: Vec<TunnelCfgRaw>) -> Vec<TunnelCfg> {
                 bind_port: None,
                 bind_addr: None,
                 proto: None,
+                upstream_max: None,
             }));
             continue;
         };

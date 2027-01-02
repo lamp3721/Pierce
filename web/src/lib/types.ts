@@ -59,6 +59,8 @@ export interface DomainTunnel extends TunnelBase {
   upstream: string;
   /** TLS 直通的去处；不填 = 不支持 TLS */
   tls_upstream?: string;
+  /** 每隧道 L7 上游并发配额；不填 = 使用服务端默认 64 */
+  upstream_max?: number;
 }
 
 /** 端口直连：独占一个公网端口，原样搬运字节 */
@@ -79,6 +81,8 @@ export interface DomainTunnelInput {
   domains: string[];
   upstream: string;
   tls_upstream?: string;
+  /** 每隧道 L7 上游并发配额；不填 = 使用服务端默认 64 */
+  upstream_max?: number;
 }
 
 export interface PortTunnelInput {

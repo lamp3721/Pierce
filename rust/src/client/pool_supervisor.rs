@@ -1,18 +1,19 @@
 //! Work-connection pool supervisor and dial/relay loops.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::mpsc;
 
 use crate::io::{PrefixedStream, Stream};
-use crate::proto::{
-    base64_decode, write_frame, AttachPayload, Frame, FrameReader, FrameType, UdpInPayload,
-};
+use crate::proto::{write_frame, AttachPayload, Frame, FrameReader, FrameType};
 use crate::relay::relay;
 use crate::util::now_ms;
 
@@ -21,8 +22,9 @@ use super::state::State;
 
 /// Local dial timeout after `ATTACH` (§1.2.B).
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a UDP relay waits for the local target to answer one datagram.
-const UDP_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cap on per-peer connected UDP sockets inside one UDP session. Past this a
+/// new public peer is dropped (and counted) instead of exhausting fds.
+const UDP_MAX_PEERS: usize = 4096;
 
 pub(super) async fn pool_supervisor(state: Arc<State>) {
     state.wait_ready().await;
@@ -269,16 +271,19 @@ async fn dial_local(local: &str) -> Option<Box<dyn Stream>> {
     Some(Box::new(conn))
 }
 
-/// `proto=udp`: relay datagrams between the tunnel and one local UDP target.
+/// `proto=udp`: relay datagrams between the tunnel and the local UDP target.
 ///
-/// The server sends `UDP_DATAGRAM{src,data}` frames; each is sent to `local`
-/// and the first reply within [`UDP_REPLY_TIMEOUT`] goes back as
-/// `UDP_DATAGRAM{dst:src,data}` so the server can answer the original peer.
+/// The server sends `UDP_DATAGRAM(_BIN)` frames addressed by the public peer;
+/// each peer owns one connected UDP socket to the local target plus a reader
+/// task that pipes replies straight back over the tunnel. Receiving and
+/// sending are fully decoupled (no stop-and-wait), replies go out as binary
+/// `UDP_DATAGRAM_BIN` frames, and the socket map is capped at
+/// [`UDP_MAX_PEERS`] peers (the server idles peer sessions out after 60 s).
 async fn udp_relay(
     state: Arc<State>,
     tunnel: String,
     mut reader: FrameReader<tokio::io::ReadHalf<Box<dyn Stream>>>,
-    mut wr: tokio::io::WriteHalf<Box<dyn Stream>>,
+    wr: tokio::io::WriteHalf<Box<dyn Stream>>,
     gen_token: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     let Some(local) = state.tunnel_local(&tunnel) else {
@@ -292,29 +297,116 @@ async fn udp_relay(
         tracing::warn!(tunnel = %tunnel, local = %local, "UDP target must be host:port");
         return Ok(());
     }
-    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
-    if let Err(e) = sock.connect(&local).await {
+    // One probe socket proves the local target is reachable before claiming
+    // the session; per-peer sockets are created on demand below.
+    let probe = UdpSocket::bind("0.0.0.0:0").await?;
+    if let Err(e) = probe.connect(&local).await {
         stats.dial_errors.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(tunnel = %tunnel, local = %local, error = %e, "UDP connect local failed");
         return Ok(());
     }
+    drop(probe);
     tracing::debug!(tunnel = %tunnel, local = %local, "UDP session attached");
-    let mut buf = vec![0u8; 65_535];
+
+    // The tunnel write half is shared by this loop (pongs) and every peer
+    // reader task (datagram replies) through one outbound queue.
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Frame>();
+    let writer = tokio::spawn(async move {
+        let mut wr = wr;
+        while let Some(frame) = out_rx.recv().await {
+            if write_frame(&mut wr, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    struct CancelOnDrop(tokio_util::sync::CancellationToken);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let session = CancelOnDrop(gen_token.child_token());
+
+    let mut peers: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+    let dropped_peers = Arc::new(AtomicU64::new(0));
+    let drop_warned = Arc::new(AtomicBool::new(false));
     loop {
         let frame = tokio::select! {
-            _ = gen_token.cancelled() => return Ok(()),
+            _ = session.0.cancelled() => break,
             r = reader.read_frame() => match r {
                 Ok(f) => f,
-                Err(_) => return Ok(()),
+                Err(_) => break,
             },
         };
         match frame.typ {
-            FrameType::UdpDatagram => {
-                let Ok(p) = frame.json_payload::<UdpInPayload>() else {
+            FrameType::UdpDatagram | FrameType::UdpDatagramBin => {
+                let Ok((src, data)) = frame.udp_datagram() else {
                     continue;
                 };
-                let Some(data) = base64_decode(&p.data) else {
+                let Ok(src_addr) = src.parse::<SocketAddr>() else {
+                    tracing::debug!(tunnel = %tunnel, src = %src, "UDP datagram has an unparsable peer");
                     continue;
+                };
+                let sock = if let Some(sock) = peers.get(&src_addr) {
+                    sock.clone()
+                } else if peers.len() >= UDP_MAX_PEERS {
+                    let n = dropped_peers.fetch_add(1, Ordering::Relaxed) + 1;
+                    if !drop_warned.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            tunnel = %tunnel,
+                            cap = UDP_MAX_PEERS,
+                            dropped = n,
+                            "UDP peer socket cap reached; dropping new peers"
+                        );
+                    } else {
+                        tracing::debug!(tunnel = %tunnel, dropped = n, "UDP peer dropped at cap");
+                    }
+                    continue;
+                } else {
+                    let sock = match UdpSocket::bind("0.0.0.0:0").await {
+                        Ok(s) => Arc::new(s),
+                        Err(e) => {
+                            tracing::debug!(tunnel = %tunnel, error = %e, "UDP bind failed");
+                            continue;
+                        }
+                    };
+                    if let Err(e) = sock.connect(&local).await {
+                        stats.dial_errors.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(tunnel = %tunnel, local = %local, error = %e, "UDP connect local failed");
+                        continue;
+                    }
+                    let reader_sock = sock.clone();
+                    let reader_out = out_tx.clone();
+                    let reader_stats = stats.clone();
+                    let reader_src = src_addr.to_string();
+                    let reader_token = session.0.clone();
+                    tokio::spawn(async move {
+                        let mut rbuf = vec![0u8; 65_535];
+                        loop {
+                            tokio::select! {
+                                _ = reader_token.cancelled() => break,
+                                r = reader_sock.recv(&mut rbuf) => match r {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        reader_stats
+                                            .tx_bytes
+                                            .fetch_add(n as u64, Ordering::Relaxed);
+                                        let frame = match Frame::udp_bin(&reader_src, &rbuf[..n]) {
+                                            Ok(f) => f,
+                                            Err(_) => break,
+                                        };
+                                        if reader_out.send(frame).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    });
+                    peers.insert(src_addr, sock.clone());
+                    sock.clone()
                 };
                 if let Err(e) = sock.send(&data).await {
                     tracing::debug!(tunnel = %tunnel, error = %e, "UDP send to local failed");
@@ -323,25 +415,20 @@ async fn udp_relay(
                 stats
                     .rx_bytes
                     .fetch_add(data.len() as u64, Ordering::Relaxed);
-                match tokio::time::timeout(UDP_REPLY_TIMEOUT, sock.recv(&mut buf)).await {
-                    Ok(Ok(n)) => {
-                        stats.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        let f = Frame::udp_out(&p.src, &buf[..n])?;
-                        write_frame(&mut wr, &f).await?;
-                    }
-                    _ => {
-                        tracing::debug!(tunnel = %tunnel, src = %p.src,
-                            "no UDP reply from local within timeout");
-                    }
-                }
             }
-            FrameType::Ping => write_frame(&mut wr, &Frame::pong(&frame.payload)).await?,
+            FrameType::Ping => {
+                let _ = out_tx.send(Frame::pong(&frame.payload));
+            }
             FrameType::Pong => {}
-            FrameType::GoAway => return Ok(()),
+            FrameType::GoAway => break,
             other => tracing::debug!(tunnel = %tunnel, typ = other.name(),
                 "ignoring frame on UDP session"),
         }
     }
+    drop(peers);
+    drop(out_tx);
+    let _ = writer.await;
+    Ok(())
 }
 
 /// Bound direct mode: the local target is dialed before the server ever asks

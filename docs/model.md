@@ -9,7 +9,7 @@
 
 | kind | 字段 | 语义 |
 |---|---|---|
-| `domain`（域名路由） | `domains`（必填）、`upstream`（明文上游）、`tls_upstream`（可选，TLS 直通上游） | 按 `Host` 转发明文 HTTP；按 SNI 把 TLS **原样直通**给内网，不解密 |
+| `domain`（域名路由） | `domains`（必填）、`upstream`（明文上游）、`tls_upstream`（可选，TLS 直通上游）、`upstream_max`（可选，L7 上游并发配额） | 按 `Host` 转发明文 HTTP；按 SNI 把 TLS **原样直通**给内网，不解密 |
 | `port`（端口直连） | `bind_port`（必填，1–65535，独占）、`bind_addr`、`proto`（`tcp`\|`udp`，默认 `tcp`）、`upstream` | 独占一个公网端口，accept 即搬字节；不嗅探、不路由 |
 
 ### 1.1 domain：域名路由
@@ -21,6 +21,7 @@ client_id    = "home"
 domains      = ["nas.example.com", "*.nas.example.com"]   # 必填
 upstream     = "127.0.0.1:8080"                            # 明文 HTTP 的去处
 tls_upstream = "127.0.0.1:8443"                            # 可选：TLS 直通的去处；不写 = 不支持 TLS
+upstream_max = 128                                         # 可选：本域名 L7 上游并发配额；不写 = 默认 64
 ```
 
 | 公网流量 | 边缘做什么 | 需要什么 |

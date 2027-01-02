@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::io::PrefixedStream;
-use crate::proto::{base64_decode, write_frame, Frame, FrameReader, FrameType, UdpOutPayload};
+use crate::proto::{write_frame, Frame, FrameReader, FrameType};
 use crate::server::ServerState;
 
 pub struct PortListener {
@@ -168,7 +168,8 @@ async fn send_udp_in<W: tokio::io::AsyncWrite + Unpin>(
     peer: SocketAddr,
     data: &[u8],
 ) -> Result<(), crate::proto::ProtoError> {
-    let frame = Frame::udp_in(&peer.to_string(), data)?;
+    // Binary frame only: no base64/JSON envelope on the wire any more.
+    let frame = Frame::udp_bin(&peer.to_string(), data)?;
     write_frame(wr, &frame).await
 }
 
@@ -311,10 +312,14 @@ async fn udp_session_inner(
                 None => break,
             },
             r = reader.read_frame() => match r {
-                Ok(frame) if frame.typ == FrameType::UdpDatagram => {
-                    let Ok(p) = frame.json_payload::<UdpOutPayload>() else { continue };
-                    let Some(data) = base64_decode(&p.data) else { continue };
-                    match p.dst.parse::<SocketAddr>() {
+                Ok(frame)
+                    if frame.typ == FrameType::UdpDatagram
+                        || frame.typ == FrameType::UdpDatagramBin =>
+                {
+                    // Read both flavours (old clients still send JSON); the
+                    // reply itself is a plain `send_to` back to the peer.
+                    let Ok((dst, data)) = frame.udp_datagram() else { continue };
+                    match dst.parse::<SocketAddr>() {
                         Ok(dst) => {
                             if let Err(e) = socket.send_to(&data, dst).await {
                                 tracing::debug!(tunnel = %tunnel, dst = %dst, error = %e,
@@ -324,7 +329,7 @@ async fn udp_session_inner(
                                     std::sync::atomic::Ordering::Relaxed);
                             }
                         }
-                        Err(_) => tracing::debug!(tunnel = %tunnel, dst = %p.dst,
+                        Err(_) => tracing::debug!(tunnel = %tunnel, dst = %dst,
                             "UDP reply has an unparsable destination"),
                     }
                     idle.as_mut().reset(reset());

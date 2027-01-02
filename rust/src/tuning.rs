@@ -129,13 +129,16 @@ pub const PUBLIC_MAX_CONNS: usize = 4096;
 /// `PIERCE_PUBLIC_IDLE_SEC` (0 disables the idle reaper).
 pub const PUBLIC_IDLE_SEC: u64 = 120;
 
-/// Maximum concurrent upstream connections per `(client, tunnel)`, default 64.
+/// Maximum concurrent upstream connections per `(client, tunnel)`, default 128.
 ///
 /// The work pool bounds connections per client, but a single busy tunnel could
 /// otherwise take every work connection and starve the client's other tunnels
-/// (the frp client-level shared-pool mistake). Override with
-/// `PIERCE_UPSTREAM_MAX_PER_TUNNEL`.
-pub const UPSTREAM_MAX_PER_TUNNEL: usize = 64;
+/// (the frp client-level shared-pool mistake). 128 stays below the h2 stream
+/// budget at the largest supported pool (`pool_max 512 → 512/2 = 256` h2
+/// streams), so the per-tunnel quota is the binding limit before h2 queueing.
+/// A tunnel may tighten this with its own `upstream_max`; override the global
+/// default with `PIERCE_UPSTREAM_MAX_PER_TUNNEL`.
+pub const UPSTREAM_MAX_PER_TUNNEL: usize = 128;
 
 /// How long a request waits for a per-tunnel upstream permit before returning
 /// an explicit 503 "upstream busy" (and counting it).

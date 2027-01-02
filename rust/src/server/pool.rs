@@ -551,7 +551,7 @@ impl Pool {
         self.upstream_semaphore_with_limit(
             client_id,
             tunnel,
-            crate::tuning::upstream_max_per_tunnel(),
+            u32::try_from(crate::tuning::upstream_max_per_tunnel()).unwrap_or(u32::MAX),
         )
     }
 
@@ -559,7 +559,7 @@ impl Pool {
         &self,
         client_id: &str,
         tunnel: &str,
-        limit: usize,
+        limit: u32,
     ) -> Arc<Semaphore> {
         let key = (client_id.to_string(), tunnel.to_string());
         let mut map = self
@@ -567,7 +567,7 @@ impl Pool {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         map.entry(key)
-            .or_insert_with(|| Arc::new(Semaphore::new(limit.max(1))))
+            .or_insert_with(|| Arc::new(Semaphore::new(limit.max(1) as usize)))
             .clone()
     }
 

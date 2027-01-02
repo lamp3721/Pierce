@@ -121,6 +121,10 @@ pub struct TunnelCfg {
     /// `kind=port` transport: `tcp` (default) or `udp`.
     #[serde(default, deserialize_with = "deserialize_port_proto")]
     pub proto: Option<PortProto>,
+    /// Optional per-tunnel upstream connection quota. When absent, the data
+    /// plane uses the global tuning default. Only L7 domain routes consume it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_max: Option<u32>,
 }
 
 /// `domain` = domain route, `port` = exclusive port mapping.
@@ -179,7 +183,7 @@ pub fn default_pool_max() -> u32 {
 }
 
 pub fn default_reuse_max() -> u32 {
-    32
+    64
 }
 
 /// The full `ServerConfig` sent by the control plane.
@@ -768,7 +772,7 @@ mod tests {
         );
         assert_eq!(cfg.pool_target, 64);
         assert_eq!(cfg.pool_max, 512);
-        assert_eq!(cfg.reuse_max, 32);
+        assert_eq!(cfg.reuse_max, 64);
         assert_eq!(cfg.heartbeat_sec, 15);
         assert!(
             cfg.allow_plain_token,

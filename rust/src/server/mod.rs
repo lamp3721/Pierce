@@ -1038,6 +1038,7 @@ mod tests {
             bind_port: None,
             bind_addr: None,
             proto: None,
+            upstream_max: None,
         };
         let state = ServerState::new();
         let cfg = ServerConfig {

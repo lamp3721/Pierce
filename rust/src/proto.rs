@@ -53,6 +53,8 @@ pub const TYPE_ATTACH_ERR: u8 = 0x32;
 pub const TYPE_NEED_WORK: u8 = 0x33;
 /// `proto=udp` port-mode datagram frame (`UDP_DATAGRAM`, `docs/contracts.md`).
 pub const TYPE_UDP_DATAGRAM: u8 = 0x40;
+/// Binary UDP datagram frame (`UDP_DATAGRAM_BIN`): no base64/JSON envelope.
+pub const TYPE_UDP_DATAGRAM_BIN: u8 = 0x41;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FrameType {
@@ -78,6 +80,8 @@ pub enum FrameType {
     NeedWork,
     /// One UDP datagram relayed over a `proto=udp` port-mode work connection.
     UdpDatagram,
+    /// Binary `UDP_DATAGRAM_BIN` datagram (no base64/JSON envelope).
+    UdpDatagramBin,
 }
 
 impl FrameType {
@@ -102,6 +106,7 @@ impl FrameType {
             TYPE_ATTACH_ERR => FrameType::AttachErr,
             TYPE_NEED_WORK => FrameType::NeedWork,
             TYPE_UDP_DATAGRAM => FrameType::UdpDatagram,
+            TYPE_UDP_DATAGRAM_BIN => FrameType::UdpDatagramBin,
             _ => return None,
         })
     }
@@ -127,6 +132,7 @@ impl FrameType {
             FrameType::AttachErr => TYPE_ATTACH_ERR,
             FrameType::NeedWork => TYPE_NEED_WORK,
             FrameType::UdpDatagram => TYPE_UDP_DATAGRAM,
+            FrameType::UdpDatagramBin => TYPE_UDP_DATAGRAM_BIN,
         }
     }
 
@@ -151,6 +157,7 @@ impl FrameType {
             FrameType::AttachErr => "ATTACH_ERR",
             FrameType::NeedWork => "NEED_WORK",
             FrameType::UdpDatagram => "UDP_DATAGRAM",
+            FrameType::UdpDatagramBin => "UDP_DATAGRAM_BIN",
         }
     }
 
@@ -176,6 +183,7 @@ impl FrameType {
             FrameType::AttachErr,
             FrameType::NeedWork,
             FrameType::UdpDatagram,
+            FrameType::UdpDatagramBin,
         ]
     }
 }
@@ -268,6 +276,71 @@ impl Frame {
         )
     }
 
+    /// Binary datagram frame: `[u16 addr_len BE][addr][data]`. The address is
+    /// the public peer (server → client) or the reply destination
+    /// (client → server); the direction is implied by the connection role.
+    pub fn udp_bin(addr: &str, data: &[u8]) -> Result<Frame, ProtoError> {
+        let addr = addr.as_bytes();
+        if addr.len() > u16::MAX as usize {
+            return Err(ProtoError::malformed(
+                FrameType::UdpDatagramBin,
+                "address too long",
+            ));
+        }
+        let mut payload = BytesMut::with_capacity(2 + addr.len() + data.len());
+        payload.put_u16(addr.len() as u16);
+        payload.put_slice(addr);
+        payload.put_slice(data);
+        Ok(Frame::new(FrameType::UdpDatagramBin, 0, payload.freeze()))
+    }
+
+    /// Decode either UDP datagram flavour into `(address, data)`. Reads both
+    /// the legacy JSON frame and the binary frame; writes use the binary one.
+    pub fn udp_datagram(&self) -> Result<(String, Bytes), ProtoError> {
+        match self.typ {
+            FrameType::UdpDatagramBin => {
+                if self.payload.len() < 2 {
+                    return Err(ProtoError::malformed(
+                        self.typ,
+                        "payload shorter than the address header",
+                    ));
+                }
+                let addr_len = u16::from_be_bytes([self.payload[0], self.payload[1]]) as usize;
+                let end = 2usize
+                    .checked_add(addr_len)
+                    .ok_or_else(|| ProtoError::malformed(self.typ, "address length overflow"))?;
+                if end > self.payload.len() {
+                    return Err(ProtoError::malformed(
+                        self.typ,
+                        "address length exceeds payload",
+                    ));
+                }
+                let addr = std::str::from_utf8(&self.payload[2..end])
+                    .map_err(|_| ProtoError::malformed(self.typ, "address is not UTF-8"))?
+                    .to_string();
+                Ok((addr, self.payload.slice(end..)))
+            }
+            FrameType::UdpDatagram => {
+                let v: serde_json::Value = serde_json::from_slice(&self.payload)?;
+                let addr = v
+                    .get("src")
+                    .or_else(|| v.get("dst"))
+                    .and_then(|a| a.as_str())
+                    .ok_or_else(|| ProtoError::malformed(self.typ, "JSON datagram has no src/dst"))?
+                    .to_string();
+                let data = v
+                    .get("data")
+                    .and_then(|d| d.as_str())
+                    .and_then(base64_decode)
+                    .ok_or_else(|| {
+                        ProtoError::malformed(self.typ, "JSON datagram has invalid data")
+                    })?;
+                Ok((addr, Bytes::from(data)))
+            }
+            _ => Err(ProtoError::malformed(self.typ, "not a UDP datagram frame")),
+        }
+    }
+
     /// One datagram from the local target back to the public peer (client →
     /// server).
     pub fn udp_out(dst: &str, data: &[u8]) -> Result<Frame, ProtoError> {
@@ -301,7 +374,7 @@ impl Frame {
                     });
                 }
             }
-            FrameType::UdpDatagram => {
+            FrameType::UdpDatagram | FrameType::UdpDatagramBin => {
                 if self.stream != 0 {
                     return Err(ProtoError::malformed(
                         self.typ,
@@ -912,6 +985,7 @@ mod tests {
                 FrameType::Ping => Frame::ping(&[1, 2, 3, 4, 5, 6, 7, 8]),
                 FrameType::Pong => Frame::pong(&[1, 2, 3, 4, 5, 6, 7, 8]),
                 FrameType::UdpDatagram => Frame::udp_in("127.0.0.1:5353", b"dgram").unwrap(),
+                FrameType::UdpDatagramBin => Frame::udp_bin("127.0.0.1:5353", b"dgram").unwrap(),
                 FrameType::GoAway => Frame::goaway("shutdown").unwrap(),
                 FrameType::Hello => Frame::json(
                     FrameType::Hello,
@@ -1212,6 +1286,19 @@ mod tests {
         let p: UdpOutPayload = f.json_payload().unwrap();
         assert_eq!(p.dst, "1.2.3.4:5");
         assert_eq!(base64_decode(&p.data).unwrap(), vec![0u8, 1, 2]);
+        // Binary frame round-trips without base64 and parses both flavours.
+        let bin = Frame::udp_bin("1.2.3.4:5", b"raw").unwrap();
+        assert_eq!(bin.typ, FrameType::UdpDatagramBin);
+        assert_eq!(
+            bin.udp_datagram().unwrap(),
+            ("1.2.3.4:5".into(), Bytes::from_static(b"raw"))
+        );
+        let legacy = Frame::udp_in("5.6.7.8:9", b"old").unwrap();
+        assert_eq!(legacy.typ, FrameType::UdpDatagram);
+        assert_eq!(
+            legacy.udp_datagram().unwrap(),
+            ("5.6.7.8:9".into(), Bytes::from_static(b"old"))
+        );
         // Omitted `proto` keeps the AttachPayload JSON shape unchanged.
         let f = Frame::json(
             FrameType::Attach,

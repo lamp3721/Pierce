@@ -136,6 +136,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
   const [domainInput, setDomainInput] = useState('');
   const [domainUpstream, setDomainUpstream] = useState('127.0.0.1:8080');
   const [tlsUpstream, setTlsUpstream] = useState('');
+  const [upstreamMax, setUpstreamMax] = useState('');
 
   // 端口直连
   const [bindPort, setBindPort] = useState('');
@@ -161,6 +162,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
       setDomains([...(editing.domains ?? [])]);
       setDomainUpstream(editing.upstream ?? '');
       setTlsUpstream(editing.tls_upstream ?? '');
+      setUpstreamMax(editing.upstream_max == null ? '' : String(editing.upstream_max));
     } else {
       setKind('domain');
       setName(editing?.name ?? '');
@@ -169,6 +171,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
       setDomains([]);
       setDomainUpstream('127.0.0.1:8080');
       setTlsUpstream('');
+      setUpstreamMax('');
     }
 
     if (editing && editing.kind === 'port') {
@@ -274,6 +277,13 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
         if (e) nextErrors.tlsUpstream = e;
       }
 
+      if (upstreamMax.trim()) {
+        const n = Number(upstreamMax);
+        if (!Number.isInteger(n) || n < 1 || n > 1024) {
+          nextErrors.upstreamMax = 'upstream_max 必须是 1–1024 的整数，留空使用默认 64';
+        }
+      }
+
     } else {
       const portErr = (() => {
         if (!bindPort.trim()) return '必须填写独占端口';
@@ -302,6 +312,7 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
             domains: allDomains,
             upstream: domainUpstream.trim(),
             ...(tlsUpstream.trim() ? { tls_upstream: tlsUpstream.trim() } : {}),
+            ...(upstreamMax.trim() ? { upstream_max: Number(upstreamMax) } : {}),
           }
         : {
             kind: 'port',
@@ -504,6 +515,26 @@ export function TunnelDrawer({ open, editing, clients, tunnels, onClose, onSaved
               ) : !errors.tlsUpstream ? (
                 <span className="hint">填了则按 SNI 原样直通、不解密（证书在内网服务上）；不填 = 不支持 TLS，收到 TLS 会断开</span>
               ) : null}
+
+              <div className="field">
+                <label htmlFor="td-upstream-max">upstream_max（可选）</label>
+                <input
+                  id="td-upstream-max"
+                  className={`input mono${errors.upstreamMax ? ' invalid' : ''}`}
+                  inputMode="numeric"
+                  value={upstreamMax}
+                  onChange={(e) => {
+                    setUpstreamMax(e.target.value.replace(/[^\d]/g, '').slice(0, 4));
+                    clearError('upstreamMax');
+                  }}
+                  placeholder="64"
+                />
+                {errors.upstreamMax ? (
+                  <div className="field-error">{errors.upstreamMax}</div>
+                ) : (
+                  <span className="hint">每隧道 L7 上游并发配额；留空使用默认 64</span>
+                )}
+              </div>
 
             </>
           ) : (

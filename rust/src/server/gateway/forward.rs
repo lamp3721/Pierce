@@ -364,6 +364,7 @@ async fn checkout(
     client_id: &str,
     tunnel: &str,
     reuse_key: &str,
+    upstream_max: Option<u32>,
 ) -> Result<
     (
         HttpSender,
@@ -379,7 +380,12 @@ async fn checkout(
     // response body, so a finished response releases it as its connection is
     // parked for reuse. (If the permit were held by an idle parked connection,
     // waiters could never reach `take_reuse` and the tunnel would deadlock.)
-    let sem = state.pool.upstream_semaphore(client_id, tunnel);
+    let limit = upstream_max
+        .unwrap_or_else(|| crate::tuning::upstream_max_per_tunnel() as u32)
+        .max(1);
+    let sem = state
+        .pool
+        .upstream_semaphore_with_limit(client_id, tunnel, limit);
     let permit = match tokio::time::timeout(
         crate::tuning::upstream_permit_wait(),
         sem.acquire_owned(),
@@ -674,20 +680,27 @@ async fn handle_http(
     };
     let mut attempt = 0u32;
     let (sender, resp, permit, counters) = loop {
-        let (mut s, permit, counters) =
-            match checkout(&state, &entry.client_id, &entry.tunnel, &reuse_key).await {
-                Ok(v) => v,
-                Err(CheckoutError::Offline) => {
-                    stats.errors.fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!(tunnel = %entry.tunnel, "no upstream connection");
-                    return plain_response(StatusCode::BAD_GATEWAY, "tunnel offline");
-                }
-                Err(CheckoutError::Busy) => {
-                    stats.busy.fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!(tunnel = %entry.tunnel, "upstream quota busy");
-                    return plain_response(StatusCode::SERVICE_UNAVAILABLE, "upstream busy");
-                }
-            };
+        let (mut s, permit, counters) = match checkout(
+            &state,
+            &entry.client_id,
+            &entry.tunnel,
+            &reuse_key,
+            entry.upstream_max,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(CheckoutError::Offline) => {
+                stats.errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(tunnel = %entry.tunnel, "no upstream connection");
+                return plain_response(StatusCode::BAD_GATEWAY, "tunnel offline");
+            }
+            Err(CheckoutError::Busy) => {
+                stats.busy.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(tunnel = %entry.tunnel, "upstream quota busy");
+                return plain_response(StatusCode::SERVICE_UNAVAILABLE, "upstream busy");
+            }
+        };
         let body: HttpBody = match body_opt.take() {
             Some(incoming) => incoming.map_err(|e| -> BoxError { Box::new(e) }).boxed(),
             None => match &buffered_body {

@@ -78,6 +78,9 @@ type TunnelCfg struct {
 	// TLSUpstream, when set on a domain, is where matching SNI traffic is passed
 	// through without decryption.
 	TLSUpstream string `json:"tls_upstream,omitempty"`
+	// UpstreamMax optionally overrides the per-tunnel L7 upstream concurrency
+	// quota. Zero/absent means the data plane uses its global default.
+	UpstreamMax *int `json:"upstream_max,omitempty"`
 
 	BindPort *int   `json:"bind_port,omitempty"`
 	BindAddr string `json:"bind_addr,omitempty"`

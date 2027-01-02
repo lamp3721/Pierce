@@ -13,15 +13,15 @@ import (
 func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 	poolTarget := cfg.PoolTarget
 	if poolTarget <= 0 {
-		poolTarget = 32
+		poolTarget = 64
 	}
 	poolMax := cfg.PoolMax
 	if poolMax <= 0 {
-		poolMax = 128
+		poolMax = 512
 	}
 	reuseMax := cfg.ReuseMax
 	if reuseMax <= 0 {
-		reuseMax = 32
+		reuseMax = 64
 	}
 	heartbeat := cfg.HeartbeatSec
 	if heartbeat <= 0 {
@@ -123,6 +123,7 @@ func BuildConfig(st *store.Store, cfg *config.Config) (ServerConfig, error) {
 			Domains:     domains,
 			Local:       t.Domain.Upstream,
 			TLSUpstream: t.Domain.TLSUpstream,
+			UpstreamMax: t.Domain.UpstreamMax,
 		})
 	}
 	return sc, nil

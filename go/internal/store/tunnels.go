@@ -23,6 +23,9 @@ type Domain struct {
 	Domains     []string `json:"domains,omitempty"`
 	Upstream    string   `json:"upstream"`
 	TLSUpstream string   `json:"tls_upstream,omitempty"`
+	// UpstreamMax optionally overrides the per-tunnel L7 upstream concurrency
+	// quota. Zero/absent means the data plane uses its global default.
+	UpstreamMax *int `json:"upstream_max,omitempty"`
 }
 
 // legacySiteHTTP is the v3 site `http` block, read only by the one-off
