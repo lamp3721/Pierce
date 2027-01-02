@@ -113,14 +113,28 @@ pub async fn relay(
     {
         if crate::splice::usable() {
             if let (Some(fa), Some(fb)) = (a.raw_fd(), b.raw_fd()) {
-                counter.add_path(true);
                 let rx_counter = counter.clone();
                 let tx_counter = counter.clone();
                 let on_rx: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |n| rx_counter.add_rx(n));
                 let on_tx: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |n| tx_counter.add_tx(n));
-                let (x, y) =
-                    crate::splice::splice_bidirectional(fa, fb, cancel, on_rx, on_tx).await?;
-                return Ok((x + forwarded, y));
+                match crate::splice::splice_bidirectional(fa, fb, cancel.clone(), on_rx, on_tx)
+                    .await
+                {
+                    Ok((x, y)) => {
+                        counter.add_path(true);
+                        return Ok((x + forwarded, y));
+                    }
+                    // The kernel refused to enlarge the relay pipe although the
+                    // startup probe succeeded: the per-user pipe page budget
+                    // (shared across processes of the same uid) is exhausted
+                    // by live relays holding big pipes. Nothing has moved yet,
+                    // and splicing through the default-size pipe crawls —
+                    // fall back to the userspace copy instead.
+                    Err(crate::splice::RelaySpliceError::Alloc(e)) => {
+                        tracing::debug!(error = %e, "relay pipe resize denied; falling back to copy");
+                    }
+                    Err(crate::splice::RelaySpliceError::Io(e)) => return Err(e),
+                }
             }
         }
     }

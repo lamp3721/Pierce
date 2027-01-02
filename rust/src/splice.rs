@@ -24,6 +24,21 @@ mod imp {
 
     const FLAGS: u32 = libc::SPLICE_F_NONBLOCK | libc::SPLICE_F_MOVE;
 
+    /// Errors from `splice_bidirectional`. `Alloc` means the relay pipes could
+    /// not be set up *before* any byte moved; the caller may safely fall back
+    /// to the userspace copy. `Io` is a failure inside the transfer and ends
+    /// the relay.
+    pub enum RelaySpliceError {
+        Alloc(io::Error),
+        Io(io::Error),
+    }
+
+    impl From<io::Error> for RelaySpliceError {
+        fn from(e: io::Error) -> Self {
+            Self::Io(e)
+        }
+    }
+
     struct OwnedFd(RawFd);
 
     impl AsRawFd for OwnedFd {
@@ -63,15 +78,27 @@ mod imp {
         }
         // Ask for the real target (1 MiB), not the current default: the old
         // code passed the default size back to F_SETPIPE_SZ, so it never
-        // enlarged anything. Failure (EPERM / pipe-max-size) is harmless.
+        // enlarged anything. EPERM / pipe-max-size at startup is harmless:
+        // the auto mode decides whether the smaller pipe still wins. But if
+        // the startup probe *could* enlarge and this resize is denied, the
+        // per-user pipe page budget (fs.pipe-user-pages-soft, shared across
+        // processes of the same uid) has been exhausted mid-life — a relay
+        // splicing through the default-size pipe then crawls (page-sized
+        // moves), so signal the caller to fall back to the copy loop.
         // Safety: fds[1] is a valid pipe end we own.
-        let _ = unsafe {
+        let resize = unsafe {
             libc::fcntl(
                 fds[1],
                 libc::F_SETPIPE_SZ,
                 super::TARGET_PIPE_CAPACITY as libc::c_int,
             )
         };
+        if resize < 0 && super::resize_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "relay pipe resize denied: pipe page budget exhausted",
+            ));
+        }
         // The kernel may cap or refuse the request; use the actual capacity
         // for this pipe's splice calls, widened by the mode policy.
         // Safety: fds[1] is still a valid pipe end.
@@ -278,10 +305,12 @@ mod imp {
     async fn splice_one_way(
         src: &AsyncFd<OwnedFd>,
         dst: &AsyncFd<OwnedFd>,
+        pipe_r: OwnedFd,
+        pipe_w: OwnedFd,
+        chunk: usize,
         cancel: &CancellationToken,
         on_bytes: Arc<dyn Fn(u64) + Send + Sync>,
     ) -> io::Result<u64> {
-        let (pipe_r, pipe_w, chunk) = new_pipe()?;
         let mut total = 0u64;
         loop {
             // 1. socket → pipe. One splice per iteration, never more than the
@@ -375,24 +404,33 @@ mod imp {
         cancel: CancellationToken,
         on_a_to_b: Arc<dyn Fn(u64) + Send + Sync>,
         on_b_to_a: Arc<dyn Fn(u64) + Send + Sync>,
-    ) -> io::Result<(u64, u64)> {
+    ) -> Result<(u64, u64), RelaySpliceError> {
         let a = Arc::new(dup_async(a_fd)?);
         let b = Arc::new(dup_async(b_fd)?);
         // Both sides of the reactor registration only need to be alive while
         // the tasks run; keep the Arc clones in the tasks.
         let (a1, b1, c1) = (a.clone(), b.clone(), cancel.clone());
         let (a2, b2, c2) = (a.clone(), b.clone(), cancel.clone());
+        // Allocate both relay pipes *before* spawning any task: if the budget
+        // is exhausted (see `new_pipe`) nothing has moved yet and the caller
+        // can fall back to the copy loop safely.
+        let (p1r, p1w, chunk1) = new_pipe().map_err(RelaySpliceError::Alloc)?;
+        let (p2r, p2w, chunk2) = new_pipe().map_err(RelaySpliceError::Alloc)?;
         // A direction reaching EOF half-closes the opposite write end inside
         // `splice_one_way`; keep relaying the other direction until EOF.
         // Only `cancel` aborts both directions.
         let (done1_tx, mut done1_rx) = oneshot::channel();
         let (done2_tx, mut done2_rx) = oneshot::channel();
         let t1 = tokio::spawn(async move {
-            let n = splice_one_way(&a1, &b1, &c1, on_a_to_b).await;
+            let n = splice_one_way(&a1, &b1, p1r, p1w, chunk1, &c1, on_a_to_b)
+                .await
+                .map_err(RelaySpliceError::Io);
             let _ = done1_tx.send(n);
         });
         let t2 = tokio::spawn(async move {
-            let n = splice_one_way(&b2, &a2, &c2, on_b_to_a).await;
+            let n = splice_one_way(&b2, &a2, p2r, p2w, chunk2, &c2, on_b_to_a)
+                .await
+                .map_err(RelaySpliceError::Io);
             let _ = done2_tx.send(n);
         });
 
@@ -403,14 +441,16 @@ mod imp {
         let mut cancelled = false;
         loop {
             tokio::select! {
-                r = &mut done1_rx, if !done1 => {
-                    a_to_b = r.unwrap_or(Ok(0)).unwrap_or(0);
-                    done1 = true;
-                }
-                r = &mut done2_rx, if !done2 => {
-                    b_to_a = r.unwrap_or(Ok(0)).unwrap_or(0);
-                    done2 = true;
-                }
+                r = &mut done1_rx, if !done1 => match r {
+                    Ok(Ok(n)) => { a_to_b = n; done1 = true; }
+                    Ok(Err(RelaySpliceError::Io(e))) => return Err(RelaySpliceError::Io(e)),
+                    _ => { done1 = true; }
+                },
+                r = &mut done2_rx, if !done2 => match r {
+                    Ok(Ok(n)) => { b_to_a = n; done2 = true; }
+                    Ok(Err(RelaySpliceError::Io(e))) => return Err(RelaySpliceError::Io(e)),
+                    _ => { done2 = true; }
+                },
                 _ = cancel.cancelled() => { cancelled = true; break; }
             }
             if cancelled || (done1 && done2) {
@@ -426,7 +466,7 @@ mod imp {
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::splice_bidirectional;
+pub use imp::{splice_bidirectional, RelaySpliceError};
 
 /// Splice is Linux-only; everywhere else the caller keeps the userspace copy.
 pub const AVAILABLE: bool = cfg!(target_os = "linux");

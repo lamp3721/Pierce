@@ -150,7 +150,16 @@ UDP 映射延迟约为直连的 **4.3×**，窗口吞吐约为直连的 **19%**�
 
 **机理假设**：客户端 L7 work 中继（work socket ↔ 内网）也是 splice relay，每条 parked 连接持有 1 MiB pipe（256 页）；几百条 parked 连接把 per-user `fs.pipe-user-pages-soft`（16384 页）吃满，之后新 relay pipe 的 `F_SETPIPE_SZ` 全部静默失败（代码视为无害）。66 KiB 以上的 pipe 仍可用，但实测劣化到 ~3.8 KiB/syscall，次级效应（为何落到逐页搬运）尚未完全定位，修复不依赖它：见下方修复方向。
 
-**影响**：生产上只要 L7 复用池里 parked 连接够多（≥64 条），所有新起的中继（端口映射、TLS 直通）都会掉到 ~25% 吞吐。**修复方向**（任一即可）：
-1. relay pipe 的 `F_SETPIPE_SZ` 失败时**直接回退 copy**（而不是带着小 pipe 跑 splice）；
-2. parked/idle 的中继**释放 pipe**（读回数据或迁移到 copy），只在活跃中继持有大 pipe；
-3. 全局限制同时持有的大 pipe 数量（如 32 条），超出用 copy。
+**影响**：生产上只要 L7 复用池里 parked 连接够多（≥64 条），所有新起的中继（端口映射、TLS 直通）都会掉到 ~25% 吞吐。
+
+**已修复（v5.5.1，方案 1）**：启动探针曾确认「能扩容」、运行期 `F_SETPIPE_SZ` 却被拒（=per-user pipe 页预算被 live relay 耗尽）时，`new_pipe` 返回可识别的分配错误；`splice_bidirectional` 在派发任务前建好两条 pipe，保证零字节已搬；`relay.rs` 收到分配错误即回退到 copy。启动就不支持扩容的宿主机不受影响（auto 基准选的 64 KiB splice 保持）。
+
+验收（h1 前置污染的复现场景）：
+
+| 场景 | 修复前 | 修复后 |
+|---|---:|---:|
+| 污染后端口映射 TCP | 1.06–1.09 GB/s（273–291 sys/MiB，逐页搬运） | **3.11 GB/s（45 sys/MiB，copy 保底）** |
+| 无污染端口映射 TCP | 4.24–4.37 GB/s | 4.28 GB/s（不变） |
+| 客户端 pipe fd | 512（256 条） | 270（135 条，新中继不再持有残缺 pipe） |
+
+剩余优化（后续，不是正确性问题）：parked/idle 中继仍持有各自的 1 MiB pipe（135 条 ≈ 34 条大 pipe），预算吃满时新中继只能走 copy（2.9 保底而非 4.3）。要拿回 splice 全速需让 idle 中继释放 pipe（方案 2）。
