@@ -1,11 +1,25 @@
-//! Per-tunnel counters and the global stats store.
+//! Per-tunnel counters, the global stats store and the history file writer.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
 
 use crate::config::TunnelSnapshot;
+
+/// History samples append to `<data_dir>/stats-history/` every 60 s.
+const HISTORY_INTERVAL: Duration = Duration::from_secs(60);
+/// Daily files older than this many days are deleted on rotation/startup.
+const HISTORY_KEEP_DAYS: u64 = 30;
+/// File prefix: `stats-YYYYMMDD.jsonl` (UTC day).
+const HISTORY_PREFIX: &str = "stats-";
+const HISTORY_SUFFIX: &str = ".jsonl";
 
 #[derive(Debug, Default)]
 pub struct TunnelStats {
@@ -155,6 +169,145 @@ impl StatsStore {
         }
         out
     }
+}
+
+// ---------------------------------------------------------------------------
+// stats history (60 s cumulative append, UTC daily files, 30 day retention)
+// ---------------------------------------------------------------------------
+
+/// Unix seconds → `(year, month, day)` in UTC (civil_from_days algorithm).
+fn utc_ymd(ts: u64) -> (i64, u32, u32) {
+    let days = (ts / 86_400) as i64;
+    // Shift so day 0 is 1970-01-01 (Howard Hinnant's civil_from_days).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+fn history_file_name(ts: u64) -> String {
+    let (y, m, d) = utc_ymd(ts);
+    format!("{HISTORY_PREFIX}{y:04}{m:02}{d:02}{HISTORY_SUFFIX}")
+}
+
+fn history_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("stats-history")
+}
+
+fn ensure_history_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let meta = std::fs::metadata(dir)?;
+    let mut perm = meta.permissions();
+    perm.set_mode(0o700);
+    std::fs::set_permissions(dir, perm)
+}
+
+/// Delete `stats-YYYYMMDD.jsonl` files older than [`HISTORY_KEEP_DAYS`].
+fn purge_history(dir: &Path, now_ts: u64) -> usize {
+    let cutoff = history_file_name(now_ts.saturating_sub(HISTORY_KEEP_DAYS * 86_400));
+    let mut removed = 0;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(HISTORY_PREFIX)
+                && name.ends_with(HISTORY_SUFFIX)
+                && name.as_ref() < cutoff.as_str()
+                && std::fs::remove_file(entry.path()).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn append_history_line(dir: &Path, file_name: &str, line: &str) -> std::io::Result<()> {
+    let path = dir.join(file_name);
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)?;
+    let meta = std::fs::metadata(&path)?;
+    let mut perm = meta.permissions();
+    if perm.mode() & 0o777 != 0o600 {
+        perm.set_mode(0o600);
+        std::fs::set_permissions(&path, perm)?;
+    }
+    f.write_all(line.as_bytes())?;
+    f.write_all(b"\n")
+}
+
+/// Spawn the 60 s history writer. `data_dir` is the control socket's parent
+/// directory; when `PIERCE_STATS=0` the task exits without writing anything.
+pub fn spawn_stats_history(
+    state: Arc<crate::server::ServerState>,
+    data_dir: PathBuf,
+    cancel: CancellationToken,
+) {
+    if !crate::tuning::stats_enabled() {
+        tracing::info!("stats history disabled (PIERCE_STATS=0)");
+        return;
+    }
+    tokio::spawn(async move {
+        let dir = history_dir(&data_dir);
+        if let Err(e) = ensure_history_dir(&dir) {
+            tracing::warn!(dir = %dir.display(), error = %e, "stats history dir unavailable");
+            return;
+        }
+        purge_history(&dir, crate::util::now_unix());
+        let mut ticker = tokio::time::interval(HISTORY_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = ticker.tick() => {}
+            }
+            let snap = state.snapshot();
+            let day = history_file_name(snap.ts);
+            let purge_day = history_file_name(snap.ts.saturating_sub(HISTORY_KEEP_DAYS * 86_400));
+            if purge_day < day {
+                let removed = purge_history(&dir, snap.ts);
+                if removed > 0 {
+                    tracing::debug!(removed, "stats history retention purge");
+                }
+            }
+            let mut tunnels = serde_json::Map::new();
+            for (name, t) in &snap.tunnels {
+                tunnels.insert(
+                    name.clone(),
+                    serde_json::json!({
+                        "rx": t.rx_bytes,
+                        "tx": t.tx_bytes,
+                        "req": t.requests,
+                        "err": t.errors,
+                        "busy": t.busy,
+                    }),
+                );
+            }
+            let borrow_timeouts: u64 = snap.clients.values().map(|c| c.borrow_timeouts).sum();
+            let line = serde_json::json!({
+                "ts": snap.ts,
+                "tunnels": tunnels,
+                "srv": {
+                    "rejected": snap.rejected,
+                    "borrow_timeouts": borrow_timeouts,
+                    "conns": snap.active_streams,
+                },
+            });
+            let line = line.to_string();
+            if let Err(e) = append_history_line(&dir, &day, &line) {
+                tracing::warn!(file = %day, error = %e, "stats history append failed");
+            }
+        }
+    });
 }
 
 #[cfg(test)]

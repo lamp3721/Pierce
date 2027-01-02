@@ -251,6 +251,23 @@ export interface Overview {
   tunnels: Tunnel[];
 }
 
+/** 每小时历史统计桶（GET /api/stats/history） */
+export interface StatsHistoryBucket {
+  /** ISO UTC 小时，例如 2027-01-03T00:00:00Z */
+  hour: string;
+  /** 该小时增量字节 */
+  rx: number;
+  tx: number;
+  requests: number;
+  errors: number;
+  busy: number;
+}
+
+export interface StatsHistoryResponse {
+  buckets: StatsHistoryBucket[];
+  tunnels: Record<string, StatsHistoryBucket[]>;
+}
+
 /** 版本 / 更新状态（GET /api/version 与 SSE version 事件同形状）；更新只来自控制台上传 */
 export type VersionState = 'idle' | 'installing' | 'updated' | 'failed' | 'rolled_back';
 /** 更新进行中的阶段；终态时为空串 */

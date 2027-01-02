@@ -7,6 +7,8 @@ import type {
   Overview,
   SeriesPoint,
   Settings,
+  StatsHistoryBucket,
+  StatsHistoryResponse,
   Tunnel,
   TunnelInput,
   UpdateStage,
@@ -15,6 +17,15 @@ import type {
 } from './types';
 
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
+const hashSeed = (text: string) => {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+  return h >>> 0;
+};
+const histNoise = (seed: number) => {
+  const x = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
+  return x - Math.floor(x);
+};
 const uid = (len = 8) =>
   Array.from({ length: len }, () => '0123456789abcdef'[Math.floor(Math.random() * 16)]).join('');
 
@@ -891,6 +902,57 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
       state.tunnels = state.tunnels.filter((t) => t.client_id !== id);
       return undefined as T;
     }
+  }
+
+  if (m === 'GET' && path === '/api/stats/history') {
+    const qs = rawPath.includes('?') ? rawPath.slice(rawPath.indexOf('?') + 1) : '';
+    const params = new URLSearchParams(qs);
+    const rawHours = Number(params.get('hours') ?? '24');
+    const hours = rawHours === 168 || rawHours === 720 ? rawHours : 24;
+    const filter = (params.get('tunnel') ?? '').trim();
+    const nowHour = Math.floor(Date.now() / 3600000) * 3600;
+    const names = state.tunnels.map((t) => t.name);
+    const hourLabel = (ts: number) => `${new Date(ts * 1000).toISOString().slice(0, 19)}Z`;
+    const zeroBuckets = () =>
+      Array.from({ length: hours }, (_, j): StatsHistoryBucket => {
+        const ts = nowHour - (hours - 1 - j) * 3600;
+        return { hour: hourLabel(ts), rx: 0, tx: 0, requests: 0, errors: 0, busy: 0 };
+      });
+    const makeBuckets = (name: string): StatsHistoryBucket[] => {
+      const seed = hashSeed(name);
+      const scale = 0.55 + 0.45 * histNoise(seed % 97);
+      return Array.from({ length: hours }, (_, j): StatsHistoryBucket => {
+        const ts = nowHour - (hours - 1 - j) * 3600;
+        const idx = ts / 3600;
+        const daily = 0.55 + 0.45 * Math.sin(((idx % 24) / 24) * Math.PI * 2 - 1.2);
+        const rx = Math.round((0.25 + 0.75 * histNoise(idx * 0.37 + seed)) * daily * scale * 150 * 1024 * 1024 + 2 * 1024 * 1024);
+        const tx = Math.round((0.2 + 0.8 * histNoise(idx * 0.53 + seed + 11)) * daily * scale * 70 * 1024 * 1024 + 1024 * 1024);
+        const requests = Math.round(rx / (18 * 1024) + histNoise(idx + seed + 3) * 80);
+        const errors = Math.round(requests * 0.002 * histNoise(idx + seed + 5));
+        const busy = Math.round(requests * 0.01 * histNoise(idx + seed + 7));
+        return { hour: hourLabel(ts), rx, tx, requests, errors, busy };
+      });
+    };
+    const tunnels: Record<string, StatsHistoryBucket[]> = {};
+    for (const name of names) {
+      if (filter && name !== filter) continue;
+      tunnels[name] = makeBuckets(name);
+    }
+    if (filter) {
+      const buckets = tunnels[filter];
+      return { buckets: buckets ?? [], tunnels } as StatsHistoryResponse as T;
+    }
+    const buckets = zeroBuckets();
+    for (const arr of Object.values(tunnels)) {
+      arr.forEach((b, i) => {
+        buckets[i].rx += b.rx;
+        buckets[i].tx += b.tx;
+        buckets[i].requests += b.requests;
+        buckets[i].errors += b.errors;
+        buckets[i].busy += b.busy;
+      });
+    }
+    return { buckets, tunnels } as StatsHistoryResponse as T;
   }
 
   throw new ApiError(404, 'not_found', `mock 未实现: ${m} ${path}`);

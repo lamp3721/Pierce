@@ -19,6 +19,7 @@ import (
 	"pierce/pierced/internal/auth"
 	"pierce/pierced/internal/config"
 	"pierce/pierced/internal/logstore"
+	"pierce/pierced/internal/statshistory"
 	"pierce/pierced/internal/store"
 	"pierce/pierced/internal/supervisor"
 	"pierce/pierced/internal/updater"
@@ -158,6 +159,10 @@ func run() error {
 		WebDir:         cfg.WebDir,
 	})
 	up.WatchUpdateMarker(rootCtx)
+
+	// Stats history is written by the data plane; clean up files older than
+	// 30 days at startup and then once a day.
+	go statshistory.StartCleaner(rootCtx, cfg.DataDir, logger)
 
 	apiSrv := api.New(cfg, st, authMgr, sup, logger)
 	apiSrv.SetUpdater(up)

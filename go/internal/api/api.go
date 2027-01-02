@@ -86,6 +86,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("GET /api/auth/me", s.handleMe)
 	protected.HandleFunc("POST /api/auth/password", s.handleChangePassword)
 	protected.HandleFunc("GET /api/overview", s.handleOverview)
+	protected.HandleFunc("GET /api/stats/history", s.handleStatsHistory)
 	protected.HandleFunc("GET /api/tunnels", s.handleListTunnels)
 	protected.HandleFunc("POST /api/tunnels", s.handleCreateTunnel)
 	protected.HandleFunc("PUT /api/tunnels/{id}", s.handleUpdateTunnel)

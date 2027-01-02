@@ -192,6 +192,21 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 
 `PIERCE_SPLICE` 取值：`auto`（默认，启动微基准选更快的路径）、`force`（pipe2 可用即启用，日志 `reason=forced`）、`off`（永不启用）。三种模式都不改协议与快照形状，只影响本进程的数据面选择。
 
+### 3.9 历史流量怎么查
+
+数据面每 60 s 把**累计计数**追加到 `<data_dir>/stats-history/stats-YYYYMMDD.jsonl`（UTC 日轮转，保留 30 天；`PIERCE_STATS=0` 时不写）。控制面读取这些文件，按小时桶算增量：
+
+```bash
+# 最近 24 小时（默认）；hours 只能是 24 / 168 / 720
+curl -s "http://127.0.0.1:8080/api/stats/history?hours=24" -H "Authorization: Bearer $TOKEN"
+# 只看某条隧道
+curl -s "http://127.0.0.1:8080/api/stats/history?hours=168&tunnel=web1" -H "Authorization: Bearer $TOKEN"
+```
+
+- 返回 `buckets`（窗口内所有隧道合计）与 `tunnels`（每条隧道一份，长度对齐）；`rx`/`tx`/`requests`/`errors`/`busy` 都是**增量**。
+- 计数回落（隧道删除/重建）按重置处理，差值 clamp ≥0；损坏/缺失的文件与行跳过，不报错。
+- 文件缺失通常表示数据面未写（`PIERCE_STATS=0`、旧版本）或窗口内无数据；此时桶全为 0。
+
 ## 4. 相关文档
 
 - 接口与配置字段：[`contracts.md`](contracts.md)

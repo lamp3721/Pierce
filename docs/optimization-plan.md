@@ -73,3 +73,29 @@
 - 知识库 `06-tls与加密/01-SNI直通与隧道传输TLS.md`：`default_cert` 已从 v4 删除，隧道传输 TLS 用启动自签证书；ALPN `h2/http1.1` 只与隧道传输无关的业务侧已去。
 - 知识库 `01-传输与零拷贝/01-splice与pipe探测.md`：基线「splice_enabled=false」是 v4 容器结论；v5.3 起 auto 会实测（本机 1 MiB pipe → enabled=true）。
 - 项目 `docs/model.md` / `docs/ops.md`：确认池默认值与 `reuse_max` 说明同步到 64/512。
+
+---
+
+## 2027-01-03 复盘（逐篇重读 rust-network-docs 后的剩余清单）
+
+> 上一轮 P0/P1 已落地并发版：UDP 全双工二进制帧（v5.4.0）、relay 半关闭、上游配额 128、reuse_max 64、池 FIFO 防饥饿。
+> 本轮重读 17 篇知识 + 6 篇研究后的**剩余清单**（按收益排序）：
+
+### 已完成（对照文档确认，不再列为待办）
+- L1 事件驱动借连接、L2 分配收口、L5 acquire_live、L6 ready 带隧道名（A 批）
+- L3 h2 参数、L4 Timer/header 超时、defer_accept、listener NODELAY、accept 分片 8（B 批）
+- L7 每请求分配 39→29（D 批，剩余为 hyper 管线本身）
+- 统计零干扰（D1）、rustls 缓冲 512 KiB + vectored 透传（D1/P1）、水位预取（A4）
+- splice 实测选路（v5.3）、池 FIFO 防饥饿与饥饿观测（v5.3）
+- 客户端 deploy/target 上报与下发预校验、zip 上传、musl 静态发布（v5.2–v5.4）
+
+### 剩余可做
+| # | 项 | 依据（知识库） | 收益 | 成本 | 状态 |
+|---|---|---|---|---|---|
+| 1 | frp 同机 A/B（端口映射大响应 / 小请求 TTFB / UDP） | 07-基准与环境/01；90-研究/01 | 证据：坐实「超过/没超过 frp」 | 小–中 | 待做 |
+| 2 | 补池记账精确化（frp `activeWorkConnRequests` 式逐请求记账，替换 pending 超时丢弃） | 90-研究/01 §5.2 | 多余 NEED_WORK 减少；客户端慢拨号时不会多要 | 中 | 待做 |
+| 3 | stats 历史留存（ProxyDeck 式：10s 增量落盘、按小时桶、30 天） | 05-统计与观测/02 | 运维：可回看历史流量，不止 120 s | 中 | 待定（功能，非性能） |
+| 4 | UDP 协议级吞吐（并发在途/无序语义） | 03-udp/02 | 只有高吞吐 UDP 需求时才值得；协议级改动 | 大 | 待定 |
+
+### 不做（维持结论）
+- thread-per-core 重写、追 L7 54 µs→12 µs、上游 h2 复用、io_uring/XDP、调大 copy 缓冲（已 64 KiB + vectored）。

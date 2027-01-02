@@ -1,0 +1,32 @@
+# Managed by pierce-client: bootstrap edited in the local WebUI,
+# tunnels / pool pushed by the server console. Hot-reloaded on change.
+server    = "127.0.0.1:19100"
+client_id = "5aef75b9dda052c7"
+token     = "7a39e737331ed9a31a9c5ff1ef0d141bd52db4bfcbab36f40307a9739be057f6"
+auth      = "hmac"
+tls       = false
+pool      = 64
+pool_max  = 512
+direct    = false
+update_keep_backups = 1
+
+[[tunnels]]
+name  = "h1"
+mode  = "site"
+local = "127.0.0.1:19301"
+
+[[tunnels]]
+name  = "pass"
+mode  = "site"
+local = "127.0.0.1:19301"
+
+[[tunnels]]
+name  = "portmap"
+mode  = "port"
+local = "127.0.0.1:19301"
+
+[[tunnels]]
+name  = "udpmap"
+mode  = "port"
+local = "127.0.0.1:19303"
+proto = "udp"

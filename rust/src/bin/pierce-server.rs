@@ -75,6 +75,11 @@ fn main() -> Result<()> {
             .with_context(|| format!("bind control socket {}", path.display()))?;
         tracing::info!(control = %path.display(), "pierce-server starting");
 
+        let data_dir: PathBuf = Path::new(&path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
         let state = ServerState::new();
         // Best-effort default listeners (tunnel 5000, public 80/443); `apply`
         // rebinds as needed.
@@ -88,6 +93,7 @@ fn main() -> Result<()> {
         ));
         pierce_core::server::spawn_stats_pusher(state.clone(), cancel.clone());
         pierce_core::server::spawn_pool_maintenance(state.clone(), cancel.clone());
+        pierce_core::server::stats::spawn_stats_history(state.clone(), data_dir, cancel.clone());
 
         tokio::select! {
             _ = state.shutdown.cancelled() => { tracing::info!("shutdown requested"); }

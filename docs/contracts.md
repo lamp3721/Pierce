@@ -317,6 +317,7 @@ domain 字段：
 | POST | `/api/auth/login` | `{username,password}` | `{token, user:{username}}` |
 | GET | `/api/auth/me` | | `{user:{username}}` |
 | GET | `/api/overview` | | 见下 |
+| GET | `/api/stats/history` | `?hours=24\|168\|720&tunnel=<name>` | 历史流量小时桶（见 §7.8） |
 | GET | `/api/tunnels` | | `{tunnels:[Tunnel]}` |
 | POST | `/api/tunnels` | Tunnel 输入（`kind=domain` 或 `kind=port`，见 `docs/model.md` §1；旧 site 形状 → 400；非空 `ports` → 400 `ports_removed`） | `Tunnel` 201（可选 `port_errors`，见下） |
 | PUT | `/api/tunnels/{id}` | Tunnel 输入 | `Tunnel`（可选 `port_errors`） |
@@ -644,3 +645,28 @@ client 包额外带 `pushed`（真正下发的数量）与 `skipped:[{id,reason,
 
 `release.yml` 仍为每个平台生成服务端/客户端 tar.gz，并在包内写 `manifest.json`（kind/version/target/files）与控制台 `web/`；同时生成 GitHub `manifest.json` 便于人工下载。产品不再读取 GitHub 清单，更新只走 §7.3 的上传入口。
 
+### 7.8 历史流量（`/api/stats/history` 与 stats 文件）
+
+数据面把**累计计数**每 60 s 追加到 `<data_dir>/stats-history/stats-YYYYMMDD.jsonl`（UTC 日轮转，一天一个文件）：
+
+```json
+{"ts":1767225600,"tunnels":{"web1":{"rx":1024,"tx":2048,"req":12,"err":0,"busy":0}},
+ "srv":{"rejected":0,"borrow_timeouts":0,"conns":33}}
+```
+
+- `rx` / `tx` / `req` / `err` / `busy` 为**累计值**，消费端按行间差值算增量；隧道删除/重建导致计数回落时按重置处理（差值 clamp ≥0）。
+- 保留 30 天：每日轮转时删除过期文件；`PIERCE_STATS=0` 时数据面不写（无计数可写）。
+
+`GET /api/stats/history`（登录必需）：
+
+- `hours` ∈ `24` / `168` / `720`，默认 `24`；其它值 → `400 invalid_request`。
+- `tunnel` 可选，按隧道名过滤。
+- 仅读取覆盖窗口的日文件（含前一日以取得首个差值的基线）；缺失或损坏的行/文件跳过，不报错。
+
+```json
+{"buckets":[{"hour":"2027-01-03T00:00:00Z","rx":123,"tx":456,"requests":7,"errors":0,"busy":0}],
+ "tunnels":{"web1":[{"hour":"2027-01-03T00:00:00Z","rx":123,"tx":456,"requests":7,"errors":0,"busy":0}]}}
+```
+
+- `buckets` 是窗口内所有隧道的合计，按 UTC 整点桶；`tunnels` 是每条隧道的同构小时序列，长度与 `buckets` 对齐（无样本的桶补 0）。
+- 顶层桶的 `rx`/`tx`/`requests`/`errors`/`busy` 都是**增量**；`tunnel=<name>` 时 `buckets` 只合计该隧道。

@@ -9,6 +9,7 @@ import { Onboarding } from '../components/Onboarding';
 import { LoadingState } from '../components/State';
 import { StatusDot } from '../components/StatusDot';
 import { VersionStrip } from '../components/VersionStrip';
+import { StatsHistoryCard } from '../components/StatsHistoryCard';
 import { useEvents } from '../lib/events';
 import type { Tunnel } from '../lib/types';
 import { formatBps, formatBytes, formatClock, formatDate, formatDuration, formatNumber } from '../lib/format';
@@ -307,6 +308,8 @@ export function Overview() {
           </span>
         </div>
       </Card>
+
+      <StatsHistoryCard tunnels={tunnels} />
 
       <Card
         title="隧道流量"

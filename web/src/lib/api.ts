@@ -7,6 +7,7 @@ import type {
   LogsResponse,
   Overview,
   Settings,
+  StatsHistoryResponse,
   Tunnel,
   TunnelInput,
   UpdateUploadKind,
@@ -166,6 +167,14 @@ export const api = {
     request<void>('POST', '/api/auth/password', { old_password, new_password }),
 
   version: () => request<{ version: VersionInfo }>('GET', '/api/version'),
+
+  statsHistory: (params?: { hours?: number; tunnel?: string }) => {
+    const q = new URLSearchParams();
+    if (params?.hours) q.set('hours', String(params.hours));
+    if (params?.tunnel) q.set('tunnel', params.tunnel);
+    const qs = q.toString();
+    return request<StatsHistoryResponse>('GET', `/api/stats/history${qs ? `?${qs}` : ''}`);
+  },
 
   uploadUpdate: async (kind: UpdateUploadKind, file: File): Promise<UpdateUploadResponse> => {
     if (await mockEnabled()) {
