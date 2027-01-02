@@ -397,6 +397,20 @@ impl Webui {
         let filename = query_param(req.uri().query(), "name")
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| "upload.tar.gz".to_string());
+        let force = query_param(req.uri().query(), "force")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let container = client_update::in_container();
+        if container && !force {
+            return upload_err(
+                400,
+                "container_upload_disabled",
+                &format!(
+                    "{}（如确需临时替换本容器，请勾选“仍要临时替换本容器”后重试）",
+                    client_update::CONTAINER_UPDATE_NOTE
+                ),
+            );
+        }
         let body = match req.into_body().collect().await {
             Ok(b) => b.to_bytes(),
             Err(e) => return upload_err(400, "bad_request", &format!("读取上传内容失败: {e}")),
@@ -409,9 +423,14 @@ impl Webui {
             Ok(g) => g,
             Err(_) => return upload_err(409, "update_in_progress", "已有更新正在执行"),
         };
-        let result =
-            client_update::install_local_archive(&runner, &body, &filename, &self.update_kick)
-                .await;
+        let result = client_update::install_local_archive(
+            &runner,
+            &body,
+            &filename,
+            &self.update_kick,
+            force,
+        )
+        .await;
         drop(guard);
         match result {
             Ok(outcome) => {
@@ -427,6 +446,8 @@ impl Webui {
                         "size": outcome.size,
                         "filename": filename,
                         "restarting": outcome.restarting,
+                        "force": force && container,
+                        "note": if force && container { client_update::CONTAINER_FORCE_NOTE } else { "" },
                     }}),
                 )
             }
@@ -475,12 +496,16 @@ impl Webui {
             })
             .map(|c| !c.server.trim().is_empty() && !c.client_id.trim().is_empty())
             .unwrap_or(false);
+        let deploy = client_update::deploy_mode();
         json!({
             "online": st.online,
             "last_error": st.last_error,
             "configured": configured,
             "bootstrap_ready": bootstrap_ready,
             "config_path": self.config_path,
+            "container": deploy == "container",
+            "deploy": deploy,
+            "target": client_update::local_target_id().unwrap_or_default(),
             "update": self.update_json(),
         })
     }
@@ -498,6 +523,7 @@ impl Webui {
             "latest_version": st.latest_version,
             "last_error": st.last_error,
             "last_updated_at": st.last_updated_at,
+            "note": st.note,
         })
     }
 
@@ -914,6 +940,23 @@ mod config_tests {
             "missing last-update line"
         );
         assert!(html.contains("上次更新：成功"), "missing success wording");
+        assert!(html.contains(".zip"), "zip uploads must be accepted");
+        assert!(
+            html.contains("id=\"force_container\""),
+            "missing container force checkbox"
+        );
+        assert!(
+            html.contains("id=\"container_note\""),
+            "missing container notice"
+        );
+        assert!(
+            html.contains("仍要临时替换本容器"),
+            "missing explicit container force wording"
+        );
+        assert!(
+            html.contains("安装完成，正在重启并自检…（结果会在重启后显示）"),
+            "missing post-install wording"
+        );
     }
 
     #[test]

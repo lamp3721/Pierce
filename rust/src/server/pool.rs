@@ -937,6 +937,8 @@ fn snapshot_of(slot: Option<&ClientSlot>) -> ClientSnapshot {
                 wait_ms_max: slot.wait_us_max as f64 / 1000.0,
                 version: slot.version.clone(),
                 // Filled in by the server from the client's `STATS` report.
+                deploy: String::new(),
+                target: String::new(),
                 update: None,
             }
         }
@@ -954,6 +956,8 @@ fn snapshot_of(slot: Option<&ClientSlot>) -> ClientSnapshot {
             wait_ms_avg: 0.0,
             wait_ms_max: 0.0,
             version: String::new(),
+            deploy: String::new(),
+            target: String::new(),
             update: None,
         },
     }

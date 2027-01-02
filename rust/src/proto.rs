@@ -489,6 +489,10 @@ fn default_https_mode() -> String {
     "https".to_string()
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// An update order pushed to one client over `CONFIG`.
 ///
 /// The console already knows the release it wants this client to run, so the
@@ -506,6 +510,9 @@ pub struct ClientUpdateDirective {
     /// Download timeout; the client clamps it into a sane range.
     #[serde(default)]
     pub timeout_sec: u64,
+    /// Console explicitly allows a temporary replacement in a container.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force: bool,
 }
 
 /// What the client reports back about an update over `STATS`.
@@ -572,6 +579,12 @@ pub struct StatsPayload {
     /// Last update outcome, when there is one to report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<ClientUpdateReport>,
+    /// `container` | `bare` (defaults to empty for old clients).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub deploy: String,
+    /// Manifest target id, e.g. `linux-x86_64`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
 }
 
 /// Encoder/decoder for the framed protocol.
@@ -1248,6 +1261,7 @@ mod tests {
                 sha256: "ab".repeat(32),
                 size: 3208702,
                 timeout_sec: 300,
+                force: false,
             }),
             ..plain
         };
@@ -1329,6 +1343,7 @@ mod tests {
         let p = StatsPayload {
             tunnels: std::collections::BTreeMap::new(),
             update: Some(ClientUpdateReport::new("updating", Some("v1.5.0".into()))),
+            ..StatsPayload::default()
         };
         let f = Frame::json(FrameType::Stats, 0, &p).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
@@ -1347,6 +1362,7 @@ mod tests {
             &StatsPayload {
                 tunnels: std::collections::BTreeMap::new(),
                 update: Some(failed),
+                ..StatsPayload::default()
             },
         )
         .unwrap();

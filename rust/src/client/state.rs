@@ -119,6 +119,16 @@ pub(super) struct State {
     pub(super) auth_downgraded: AtomicBool,
 }
 
+/// Reject updates that cannot take effect: container deployments must be
+/// replaced by rebuilding the image unless the console explicitly forces it.
+fn container_rejection(deploy: &str, force: bool) -> Option<&'static str> {
+    if deploy == "container" && !force {
+        Some("容器部署：请更新镜像并重建容器")
+    } else {
+        None
+    }
+}
+
 impl State {
     #[cfg(test)]
     pub(super) fn new(cfg: ClientFileConfig) -> Arc<State> {
@@ -341,6 +351,16 @@ impl State {
             tracing::warn!(version = %d.version, "update directive received but no updater in this run");
             return;
         };
+        if let Some(reason) = container_rejection(crate::client_update::deploy_mode(), d.force) {
+            tracing::warn!(version = %d.version, reason, "update directive rejected");
+            if let Ok(mut st) = h.status.write() {
+                st.latest_version = Some(d.version.clone());
+                st.last_error = Some(reason.to_string());
+                st.set_state(UpdateState::Failed);
+            }
+            h.kick.notify_one();
+            return;
+        }
         if !is_newer(&d.version, CLIENT_VERSION) {
             tracing::info!(
                 version = %d.version,
@@ -463,6 +483,8 @@ impl State {
         StatsPayload {
             tunnels,
             update: self.update_report(),
+            deploy: crate::client_update::deploy_mode().to_string(),
+            target: crate::client_update::local_target_id().unwrap_or_default(),
         }
     }
 
@@ -806,7 +828,41 @@ mod tests {
             sha256: "ab".repeat(32),
             size: 0,
             timeout_sec: 0,
+            force: true,
         }
+    }
+
+    #[test]
+    fn container_directive_without_force_is_reported_as_failed() {
+        let old = std::env::var("PIERCE_DEPLOY").ok();
+        std::env::set_var("PIERCE_DEPLOY", "container");
+        let (h, mut rx) = update_handle();
+        let st = state_with_update(h.clone());
+        let mut d = directive("v99.0.0");
+        d.force = false;
+        st.apply_update_directive(d);
+        assert!(rx.try_recv().is_err(), "no install may be queued");
+        let report = st.stats_payload().update.expect("failure report");
+        assert_eq!(report.state, "failed");
+        assert!(
+            report.error.contains("容器部署") && report.error.contains("重建容器"),
+            "{}",
+            report.error
+        );
+        match old {
+            Some(v) => std::env::set_var("PIERCE_DEPLOY", v),
+            None => std::env::remove_var("PIERCE_DEPLOY"),
+        }
+    }
+
+    #[test]
+    fn container_directive_requires_force() {
+        assert_eq!(
+            container_rejection("container", false),
+            Some("容器部署：请更新镜像并重建容器")
+        );
+        assert_eq!(container_rejection("container", true), None);
+        assert_eq!(container_rejection("bare", false), None);
     }
 
     #[test]
@@ -815,7 +871,18 @@ mod tests {
         let plain = State::new(
             parse_client_config("server = \"127.0.0.1:7000\"\nclient_id = \"home\"\n").unwrap(),
         );
-        assert!(plain.stats_payload().update.is_none());
+        let payload = plain.stats_payload();
+        assert!(payload.update.is_none());
+        assert!(!payload.deploy.is_empty());
+        assert!(
+            payload.deploy == "container" || payload.deploy == "bare",
+            "{}",
+            payload.deploy
+        );
+        assert_eq!(
+            payload.target,
+            crate::client_update::local_target_id().unwrap_or_default()
+        );
 
         let (h, _rx) = update_handle();
         let st = state_with_update(h.clone());

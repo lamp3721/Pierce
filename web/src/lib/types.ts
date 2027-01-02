@@ -96,7 +96,12 @@ export interface ClientUpdate {
 
 export interface ClientUpdateSkipped {
   id: string;
+  /** 客户端名（后端可能带；缺省时前端用 id） */
+  name?: string;
+  /** 机器可读原因：offline | container | target_mismatch */
   reason: string;
+  /** 可读细节，例如平台不匹配时的 "linux-aarch64 vs linux-x86_64" */
+  detail?: string;
 }
 
 /** POST /api/clients/{id}/update 与 POST /api/clients/update 的返回 */
@@ -110,6 +115,10 @@ export interface Client {
   id: string;
   name: string;
   online: boolean;
+  /** 客户端部署形态：container = 容器内运行；bare = 裸机 */
+  deploy?: 'container' | 'bare';
+  /** 客户端所在的平台 target id，例如 linux-x86_64 */
+  target?: string;
   remote_addr: string;
   connected_at: number | null;
   work_conns: number;
@@ -187,6 +196,8 @@ export interface ServerApply {
 
 export interface OverviewServer {
   uptime_sec: number;
+  /** Server 端是否运行在容器里（后端可选字段） */
+  container?: boolean;
   entry: EntryStatus[];
   apply?: ServerApply;
   relay: RelayStats;
@@ -230,6 +241,8 @@ export type UpdateStage = '' | 'validating' | 'installing' | 'restarting' | 'pus
 export interface VersionInfo {
   state: VersionState;
   stage: UpdateStage;
+  /** Server 端是否运行在容器里（后端可选字段） */
+  container?: boolean;
   current_version: string;
   /** 本地可用的更新包版本（上传后写入）；空串表示暂无 */
   latest_version: string;
@@ -279,8 +292,8 @@ export interface UpdateUpload {
   note?: string;
   /** 客户端下发：已推给的在线客户端数量 */
   pushed?: number;
-  /** 客户端下发：离线被跳过的数量 */
-  skipped?: number;
+  /** 客户端下发：按客户端列出的跳过原因（离线 / 容器 / 平台不匹配） */
+  skipped?: ClientUpdateSkipped[];
   /** 未触发或非致命问题时的原样告警 */
   warning?: string;
 }

@@ -34,12 +34,12 @@ type uploadResult struct {
 	Triggered bool   `json:"triggered"`
 	// State/Stage are the updater's values at response time so the console can
 	// show "triggered, installing/restarting/pushing" immediately.
-	State   string `json:"state"`
-	Stage   string `json:"stage,omitempty"`
-	Note    string `json:"note,omitempty"`
-	Warning string `json:"warning,omitempty"`
-	Pushed  *int   `json:"pushed,omitempty"`
-	Skipped *int   `json:"skipped,omitempty"`
+	State   string                 `json:"state"`
+	Stage   string                 `json:"stage,omitempty"`
+	Note    string                 `json:"note,omitempty"`
+	Warning string                 `json:"warning,omitempty"`
+	Pushed  *int                   `json:"pushed,omitempty"`
+	Skipped *[]clientUpdateSkipped `json:"skipped,omitempty"`
 }
 
 // setUpdateStage records the updater's in-flight phase; a no-op without one.
@@ -167,7 +167,8 @@ func (s *Server) handleUpdateUpload(w http.ResponseWriter, r *http.Request) {
 		s.setUpdateStage(updater.StagePushing)
 		pushed, skipped, warning := s.pushUploadedClient(r)
 		s.setUpdateStage("")
-		res.Pushed, res.Skipped = &pushed, &skipped
+		res.Pushed = &pushed
+		res.Skipped = &skipped
 		if warning != "" {
 			res.Warning = warning
 		} else {
@@ -187,28 +188,25 @@ func (s *Server) handleUpdateUpload(w http.ResponseWriter, r *http.Request) {
 // The uploaded package is already in update_dir, so ClientAsset resolves the
 // local package first (never the GitHub manifest). An unreachable
 // update_base_url is reported as a warning, not a failed upload.
-func (s *Server) pushUploadedClient(r *http.Request) (pushed, skipped int, warning string) {
+func (s *Server) pushUploadedClient(r *http.Request) (pushed int, skipped []clientUpdateSkipped, warning string) {
 	if s.updater == nil {
-		return 0, 0, "auto-update is not configured on this server"
+		return 0, []clientUpdateSkipped{}, "auto-update is not configured on this server"
 	}
-	directive, err := s.uploadedClientDirective(r)
+	directive, targetID, err := s.uploadedClientDirective(r)
 	if err != nil {
-		// Nothing could be pushed; still report how many clients are offline so
-		// the console can show "0 pushed, N offline" alongside the warning.
-		_, offline := s.clientCounts()
 		if errors.Is(err, updater.ErrUpdateBaseUnreachable) {
-			return 0, offline, fmt.Sprintf("%v；包已保存。客户端要能访问 update_base_url，请把它设置为 http://<局域网或公网地址>:<端口> 后重新点击下发", err)
+			return 0, s.skippedOnly(targetID), fmt.Sprintf("%v；包已保存。客户端要能访问 update_base_url，请把它设置为 http://<局域网或公网地址>:<端口> 后重新点击下发", err)
 		}
-		return 0, offline, "package stored, but triggering the client update failed: " + err.Error()
+		return 0, s.skippedOnly(targetID), "package stored, but triggering the client update failed: " + err.Error()
 	}
-	requested, skip, err := s.queueClientUpdatesOnline(directive)
+	requested, skip, err := s.queueClientUpdatesOnline(directive, targetID)
 	if err != nil {
-		return 0, 0, "package stored, but listing clients failed: " + err.Error()
+		return 0, []clientUpdateSkipped{}, "package stored, but listing clients failed: " + err.Error()
 	}
 	if applyErr := s.applyConfig(); applyErr != nil {
-		return requested, len(skip), "package stored and directives queued, but the data plane did not acknowledge: " + applyErr.Error()
+		return requested, skip, "package stored and directives queued, but the data plane did not acknowledge: " + applyErr.Error()
 	}
-	return requested, len(skip), ""
+	return requested, skip, ""
 }
 
 // uploadedClientDirective builds the update directive strictly from the
@@ -216,22 +214,22 @@ func (s *Server) pushUploadedClient(r *http.Request) (pushed, skipped int, warni
 // GitHub manifest: an uploaded client package means this server is the download
 // source. An unreachable update_base_url is returned as-is so the caller can
 // turn it into a warning.
-func (s *Server) uploadedClientDirective(r *http.Request) (supervisor.ClientUpdateDirective, error) {
+func (s *Server) uploadedClientDirective(r *http.Request) (supervisor.ClientUpdateDirective, string, error) {
 	if s.updater == nil {
-		return supervisor.ClientUpdateDirective{}, updater.ErrUpdateDisabled
+		return supervisor.ClientUpdateDirective{}, "", updater.ErrUpdateDisabled
 	}
 	targetID := s.updater.TargetID()
 	base := s.updateBaseURL(r)
 	index, err := s.updater.LocalIndex()
 	if err != nil {
-		return supervisor.ClientUpdateDirective{}, err
+		return supervisor.ClientUpdateDirective{}, "", err
 	}
 	version, _, asset, ok := index.LocalClientAsset(targetID, base)
 	if !ok {
-		return supervisor.ClientUpdateDirective{}, fmt.Errorf("uploaded client package for target %s was not found in update_dir", targetID)
+		return supervisor.ClientUpdateDirective{}, "", fmt.Errorf("uploaded client package for target %s was not found in update_dir", targetID)
 	}
 	if err := updater.CheckUpdateBaseReachable(base); err != nil {
-		return supervisor.ClientUpdateDirective{}, err
+		return supervisor.ClientUpdateDirective{}, targetID, err
 	}
 	return supervisor.ClientUpdateDirective{
 		Version:    version,
@@ -239,25 +237,7 @@ func (s *Server) uploadedClientDirective(r *http.Request) (supervisor.ClientUpda
 		SHA256:     asset.SHA256,
 		Size:       asset.Size,
 		TimeoutSec: updater.ClientDirectiveTimeout(asset.Size),
-	}, nil
-}
-
-// clientCounts reports how many clients are online/offline in the latest
-// data-plane snapshot.
-func (s *Server) clientCounts() (online, offline int) {
-	clients, err := s.store.ListClients()
-	if err != nil {
-		return 0, 0
-	}
-	state := s.supervisorState()
-	for _, c := range clients {
-		if cs, ok := state.Stats.Clients[c.ID]; ok && cs.Online {
-			online++
-		} else {
-			offline++
-		}
-	}
-	return online, offline
+	}, targetID, nil
 }
 
 // readUpload streams the multipart kind/file fields into a 0600 temp file.

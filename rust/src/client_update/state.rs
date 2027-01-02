@@ -14,6 +14,32 @@ use crate::CLIENT_VERSION;
 // Update status
 // ---------------------------------------------------------------------------
 
+/// Deployment shape reported to the console.
+pub fn deploy_mode() -> &'static str {
+    if let Ok(v) = std::env::var("PIERCE_DEPLOY") {
+        if v.trim().eq_ignore_ascii_case("container") {
+            return "container";
+        }
+        if v.trim().eq_ignore_ascii_case("bare") {
+            return "bare";
+        }
+    }
+    if Path::new("/.dockerenv").exists() {
+        "container"
+    } else {
+        "bare"
+    }
+}
+
+pub fn in_container() -> bool {
+    deploy_mode() == "container"
+}
+
+pub const CONTAINER_UPDATE_NOTE: &str =
+    "当前运行在容器里：包更新只影响本容器，重建后会回到镜像版本；长期更新请拉新镜像并重建容器";
+pub const CONTAINER_FORCE_NOTE: &str =
+    "临时替换容器可写层；重建容器后会回到镜像版本。长期更新请拉新镜像并重建容器";
+
 /// Lifecycle state of a server-pushed client update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +77,9 @@ pub struct UpdateStatus {
     pub last_error: Option<String>,
     #[serde(default)]
     pub last_updated_at: Option<u64>,
+    /// Deployment warning shown by the local page (only when relevant).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl UpdateStatus {
@@ -62,6 +91,7 @@ impl UpdateStatus {
             latest_version: None,
             last_error: None,
             last_updated_at: None,
+            note: None,
         }
     }
 
@@ -94,6 +124,9 @@ pub fn record_update_success(runner: &UpdateRunner) {
             .clone()
             .or_else(|| Some(CLIENT_VERSION.to_string()));
         s.last_error = None;
+        if s.note.is_none() && in_container() {
+            s.note = Some(CONTAINER_UPDATE_NOTE.to_string());
+        }
         s.set_state(UpdateState::Updated);
     });
     let st = runner

@@ -16,6 +16,7 @@ import { formatDate, formatDuration, formatNumber } from '../lib/format';
 import { useLoader } from '../lib/useLoader';
 import { useEvents } from '../lib/events';
 import { isVersionUpToDate, normVersion } from '../lib/version';
+import { clientDeployLabel, describeSkipReason, skipClientLabel } from '../lib/clientDeploy';
 
 export function Clients() {
   const toast = useToast();
@@ -85,11 +86,21 @@ export function Clients() {
 
   const runClientUpdate = async (c: Client) => {
     if (rowBusy) return;
+    if (c.deploy === 'container') {
+      toast.push('容器部署：请更新镜像并重建容器', 'info');
+      return;
+    }
     setRowBusy(c.id);
     try {
       const res = await api.updateClient(c.id);
-      applyRequested([c.id], res.version);
-      toast.success(`已向 ${c.name} 请求更新${res.version ? ` → ${res.version}` : ''}`);
+      if (res.requested > 0) {
+        applyRequested([c.id], res.version);
+        toast.success(`已向 ${c.name} 请求更新${res.version ? ` → ${res.version}` : ''}`);
+      } else if (res.skipped.length > 0) {
+        toast.push(res.skipped.map((s) => `${skipClientLabel(s)}：${describeSkipReason(s)}`).join('；'), 'info');
+      } else {
+        toast.push('没有可执行的更新', 'info');
+      }
       void reload(true);
     } catch (e) {
       toast.error(e instanceof ApiError ? e.message : '请求更新失败，请稍后再试');
@@ -103,9 +114,12 @@ export function Clients() {
     setAllUpdating(true);
     try {
       const res = await api.updateAllClients();
-      const skipped = res.skipped.length;
-      const reasons = Array.from(new Set(res.skipped.map((s) => s.reason))).filter(Boolean).join('、');
-      const msg = `已请求更新 ${res.requested} 个客户端${skipped ? `，跳过 ${skipped} 个${reasons ? `（${reasons}）` : ''}` : ''}${res.version ? ` · ${res.version}` : ''}`;
+      const skippedText = res.skipped
+        .map((s) => `${skipClientLabel(s)}（${describeSkipReason(s)}）`)
+        .join('、');
+      const msg = `已请求更新 ${res.requested} 个客户端${
+        res.skipped.length ? `；跳过 ${res.skipped.length} 个：${skippedText}` : ''
+      }${res.version ? ` · ${res.version}` : ''}`;
       if (res.requested > 0) toast.success(msg);
       else toast.push(msg, 'info');
       const skippedIds = new Set(res.skipped.map((s) => s.id));
@@ -211,12 +225,18 @@ export function Clients() {
     {
       key: 'name',
       title: '客户端',
-      render: (c) => (
-        <div className="cell-stack">
-          <span style={{ color: 'var(--text)', fontWeight: 550 }}>{c.name}</span>
-          <span className="cell-sub mono">{c.id}</span>
-        </div>
-      ),
+      render: (c) => {
+        const deploy = clientDeployLabel(c);
+        return (
+          <div className="cell-stack">
+            <span style={{ color: 'var(--text)', fontWeight: 550 }}>{c.name}</span>
+            <span className="cell-sub client-sub-line">
+              <span className="mono">{c.id}</span>
+              {deploy && <span className={`pill client-deploy${c.deploy ? ` ${c.deploy}` : ''}`}>{deploy}</span>}
+            </span>
+          </div>
+        );
+      },
     },
     {
       key: 'online',
@@ -342,16 +362,23 @@ export function Clients() {
         const u = c.update;
         const active = u?.state === 'requested' || u?.state === 'updating';
         const failed = u?.state === 'failed';
+        const container = c.deploy === 'container';
         const busy = active || rowBusy === c.id;
-        const showUpdate = !active && !isVersionUpToDate(c.version, latest);
+        const showUpdate = container || (!active && !isVersionUpToDate(c.version, latest));
         return (
           <div className="row-actions client-row-actions">
             {showUpdate && (
               <button
                 type="button"
                 className="btn btn-ghost btn-sm client-update-btn"
-                disabled={busy}
-                title={failed ? u?.error || '上次更新失败，点击重试' : '向该客户端下发更新'}
+                disabled={busy || container}
+                title={
+                  container
+                    ? '容器部署：请更新镜像并重建容器'
+                    : failed
+                      ? u?.error || '上次更新失败，点击重试'
+                      : '向该客户端下发更新'
+                }
                 onClick={() => void runClientUpdate(c)}
               >
                 <RefreshCw size={12} className={busy ? 'ver-spin' : undefined} />

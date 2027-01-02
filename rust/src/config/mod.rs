@@ -395,6 +395,12 @@ pub struct ClientSnapshot {
     #[serde(default)]
     pub wait_ms_max: f64,
     pub version: String,
+    /// `container` | `bare` reported by the client (empty for old clients).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub deploy: String,
+    /// Manifest target id reported by the client (empty when unknown).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
     /// Last self-update report the client pushed over `STATS` (absent when the
     /// client never mentioned one, so the JSON shape is unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -969,6 +975,8 @@ mod tests {
                     wait_ms_avg: 0.8,
                     wait_ms_max: 4.2,
                     version: crate::CLIENT_VERSION.into(),
+                    deploy: "bare".into(),
+                    target: "linux-x86_64".into(),
                     update: None,
                 },
             )]),
@@ -1032,6 +1040,8 @@ mod tests {
         assert_eq!(c["work_conns"], 4);
         assert_eq!(c["idle_conns"], 3);
         assert_eq!(c["version"], crate::CLIENT_VERSION);
+        assert_eq!(c["deploy"], "bare");
+        assert_eq!(c["target"], "linux-x86_64");
         assert_eq!(c["ready_conns"], 2);
         assert_eq!(c["reuse_conns"], 1);
         assert_eq!(c["borrow_hits"], 1280);
@@ -1039,7 +1049,7 @@ mod tests {
         assert_eq!(c["borrow_timeouts"], 0);
         assert_eq!(c["wait_ms_avg"], 0.8);
         assert_eq!(c["wait_ms_max"], 4.2);
-        assert_eq!(c.as_object().unwrap().len(), 13);
+        assert_eq!(c.as_object().unwrap().len(), 15);
         assert_eq!(v["rejected"], 7);
         let r = &v["relay"];
         assert_eq!(r["splice_enabled"], false);

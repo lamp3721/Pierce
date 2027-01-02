@@ -59,6 +59,10 @@ cp "$ROOT/rust/target/release/pierce-server" "$BIN/pierce-server"
 # 客户端跑在包内副本上：自更新会替换这个文件，不能动 target/release 里的构建产物。
 cp "$ROOT/rust/target/release/pierce-client" "$BIN/pierce-client"
 chmod +x "$BIN/pierce-server" "$BIN/pierce-client"
+# The test client runs as a bare binary even though this harness itself lives in
+# a container; without this the client reports deploy=container and the server
+# correctly refuses to push binary updates.
+export PIERCE_DEPLOY=bare
 echo "  pierced / pierce-server-init / pierce-server / pierce-client / web dist 就绪"
 
 say "1. 生成内网 TLS 证书（openssl s_server 透传目标用；Pierce 不管理业务证书）"
@@ -1337,7 +1341,7 @@ import json,sys
 u=json.load(open(sys.argv[1]))["upload"]
 sys.exit(0 if u.get("kind")=="client" and u.get("triggered") is False
          and "update_base_url" in (u.get("warning") or "")
-         and u.get("pushed")==0 and u.get("skipped") is not None else 1)
+         and u.get("pushed")==0 and isinstance(u.get("skipped"), list) else 1)
 PY
 then
   ok "zip 上传 client 包 → 202（loopback base：triggered=false + warning + pushed/skipped）"

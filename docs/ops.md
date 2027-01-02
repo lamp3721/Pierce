@@ -80,11 +80,15 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 
 ### 2.3 客户端更新（上传 client 包并下发）
 
-1. 上传 `kind=client` 的包（校验同上）；落盘后**自动对当前在线客户端批量下发一次**，下发期间 `stage=pushing`，完成后清空；响应带 `pushed` / `skipped`（离线）与可选 `warning`。
+1. 上传 `kind=client` 的包（校验同上）；落盘后**自动对当前在线客户端批量下发一次**，下发期间 `stage=pushing`，完成后清空；响应带 `pushed`（真正下发数）与 `skipped:[{id,reason,message}]`（容器 / target 不一致 / 离线，每项都说明原因）与可选 `warning`。
+   - **容器部署的客户端不下发**：容器里替换二进制不会持久，更新方式是拉新镜像并重建容器（`reason=container`）。
+   - **target 不一致的客户端不下发**：例如 arm 客户端不能换 x86_64 包（`reason=target_mismatch`，message 点名两侧 target）。
+   - 客户端本地 WebUI 的「上传安装包」在容器部署下**默认禁用**并显示原因；只有勾选「仍要临时替换本容器」（force）才允许临时替换，推荐仍走镜像重建。
 2. 也可手动：`POST /api/clients/{id}/update`、`POST /api/clients/update`（默认只发在线；显式 `ids` 可离线保存）、`DELETE /api/clients/{id}/update`（取消未开始，已开始 409 `update_in_progress`）。
 3. 指令经 `apply` 的 `clients[].update` 下发（`url = <base>/update/<包名>`，sha/size 本地算，`timeout_sec` 基值 600 s、每 MiB +1 s、上限 3600 s）；客户端下载 → sha256 → 备份轮转 → 原子替换 → 重启 → 5 s 存活判定 → 失败回滚，经 `STATS.update` 回报 `updating/updated/failed`，超 15 分钟记 `timeout`。
 4. 自托管下载源：`GET /update/manifest.json`（实时生成，无包 404）、`GET /update/<name>`（公开免 JWT，仅 `.tar.gz`/`.json`/`.txt`，拒绝 `..`）。
 5. `update_dir` 为空或没有本 target 的客户端包 → `409 update_disabled`；`base_url` 是回环/未指定 → `409 update_base_unreachable`（message 提示设置 `update_base_url`）。
+6. 单客户端接口对在线容器 → `409 container_deploy`，target 不匹配 → `400 target_mismatch`（都带可读 message）。
 
 完整字段、响应与失败语义见 `contracts.md` §7。
 
@@ -158,6 +162,8 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 |---|---|
 | `409 update_disabled` | `update_dir` 为空/被留空，或目录里没有本 target 的客户端包；先上传包并确认 `[update] dir` |
 | `409 update_base_unreachable` | `update_base_url` 为空被推导成回环，或本身是回环地址；设置客户端可达的 `base_url` |
+| `409 container_deploy` | 目标客户端是容器部署；不能上传包替换容器内二进制 | 拉新镜像并重建容器；批量接口会在 `skipped` 里给出 `container` + message |
+| `400 target_mismatch` | 客户端 target 与上传包 target 不一致 | 上传对应架构的客户端包；批量接口会给出 `target_mismatch` + 两侧 target |
 | `400 version_not_newer` | 服务端包不比当前服务端版本新（相等也拒绝）；客户端包比当前客户端版本更旧（相等允许，用于重装/推给旧客户端） |
 | `400 wrong_target` / `wrong_package_kind` | 包目标架构/类型不对；用对应平台与 `kind` 的包 |
 | `state=rolled_back` | 新控制面/数据面健康检查失败已回滚；看 `last_error` 与 `/api/logs`（含子进程 `source=rust.stderr`） |

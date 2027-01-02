@@ -182,6 +182,9 @@ pub struct ServerState {
     /// Last self-update report each client pushed over `STATS`, merged into
     /// that client's snapshot so the console can show it.
     client_updates: Mutex<HashMap<String, crate::proto::ClientUpdateReport>>,
+    /// `(deploy, target)` reported over `STATS`, merged into the snapshot so
+    /// the console can refuse an incompatible client package before sending it.
+    client_meta: Mutex<HashMap<String, (String, String)>>,
     control_conns: Mutex<Vec<mpsc::UnboundedSender<String>>>,
     pub shutdown: CancellationToken,
     log_seq: AtomicU64,
@@ -246,6 +249,7 @@ impl ServerState {
             port_errors: Mutex::new(HashMap::new()),
             entry_state: Mutex::new(Vec::new()),
             client_updates: Mutex::new(HashMap::new()),
+            client_meta: Mutex::new(HashMap::new()),
             control_conns: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
             log_seq: AtomicU64::new(0),
@@ -794,6 +798,15 @@ impl ServerState {
                 }
             }
         }
+        {
+            let meta = self.client_meta.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, c) in clients.iter_mut() {
+                if let Some((deploy, target)) = meta.get(id) {
+                    c.deploy = deploy.clone();
+                    c.target = target.clone();
+                }
+            }
+        }
         // The pool keys the reuse state by tunnel; the per-client number is the
         // sum over the tunnels that client owns (C5).
         for t in &active.tunnels {
@@ -881,6 +894,19 @@ impl ServerState {
 
     /// Record the self-update report a client just pushed over `STATS`.
     /// An empty report clears the entry again (the shape stays optional).
+    /// Record deploy shape and manifest target pushed over `STATS`.
+    pub fn note_client_meta(&self, client_id: &str, deploy: &str, target: &str) {
+        let mut map = self.client_meta.lock().unwrap_or_else(|e| e.into_inner());
+        if deploy.is_empty() && target.is_empty() {
+            map.remove(client_id);
+        } else {
+            map.insert(
+                client_id.to_string(),
+                (deploy.to_string(), target.to_string()),
+            );
+        }
+    }
+
     pub fn note_client_update(&self, client_id: &str, report: &crate::proto::ClientUpdateReport) {
         let mut map = self
             .client_updates

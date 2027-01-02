@@ -163,21 +163,27 @@ func uploadPackage(t *testing.T, e *testEnv, token, kind, filename string, data 
 	return resp, out.Bytes()
 }
 
+type uploadSkipped struct {
+	ID      string `json:"id"`
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
+}
+
 type uploadEnvelope struct {
 	Upload struct {
-		Kind      string `json:"kind"`
-		Version   string `json:"version"`
-		Target    string `json:"target"`
-		SHA256    string `json:"sha256"`
-		Size      int64  `json:"size"`
-		Filename  string `json:"filename"`
-		Triggered bool   `json:"triggered"`
-		State     string `json:"state"`
-		Stage     string `json:"stage"`
-		Note      string `json:"note"`
-		Warning   string `json:"warning"`
-		Pushed    *int   `json:"pushed"`
-		Skipped   *int   `json:"skipped"`
+		Kind      string           `json:"kind"`
+		Version   string           `json:"version"`
+		Target    string           `json:"target"`
+		SHA256    string           `json:"sha256"`
+		Size      int64            `json:"size"`
+		Filename  string           `json:"filename"`
+		Triggered bool             `json:"triggered"`
+		State     string           `json:"state"`
+		Stage     string           `json:"stage"`
+		Note      string           `json:"note"`
+		Warning   string           `json:"warning"`
+		Pushed    *int             `json:"pushed"`
+		Skipped   *[]uploadSkipped `json:"skipped"`
 	} `json:"upload"`
 }
 
@@ -351,7 +357,7 @@ func TestUpdateUploadClientZipPushesWithLocalSource(t *testing.T) {
 		t.Fatalf("client upload status %d body %s", resp.StatusCode, body)
 	}
 	env := decodeUpload(t, body).Upload
-	if !env.Triggered || env.Pushed == nil || *env.Pushed != 1 || env.Skipped == nil || *env.Skipped != 0 {
+	if !env.Triggered || env.Pushed == nil || *env.Pushed != 1 || env.Skipped == nil || len(*env.Skipped) != 0 {
 		t.Fatalf("client upload push result = %+v", env)
 	}
 	if env.Filename != "pierce-client-v3.5.0-linux-x86_64.tar.gz" {
@@ -391,7 +397,7 @@ func TestUpdateUploadClientUnreachableBaseIsWarning(t *testing.T) {
 	if !strings.Contains(env.Warning, "update_base_url") {
 		t.Fatalf("warning = %q, want update_base_url hint", env.Warning)
 	}
-	if env.Pushed == nil || *env.Pushed != 0 || env.Skipped == nil || *env.Skipped != 1 {
+	if env.Pushed == nil || *env.Pushed != 0 || env.Skipped == nil || len(*env.Skipped) != 1 {
 		t.Fatalf("pushed/skipped = %+v", env)
 	}
 	// The package is still stored for a later retry.
@@ -629,4 +635,86 @@ func TestUpdateUploadClientVersionRules(t *testing.T) {
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("newer client package: status %d body %s", resp.StatusCode, body)
 	}
+}
+
+func TestClientUpdateDeployAndTargetChecks(t *testing.T) {
+	sup := &fakeSupervisor{state: supervisor.State{Stats: supervisor.StatsSnapshot{
+		Clients: map[string]supervisor.ClientStats{
+			"c-container": {Online: true, Deploy: "container", Target: "linux-x86_64"},
+			"c-arm":       {Online: true, Deploy: "bare", Target: "linux-aarch64"},
+			"c-ok":        {Online: true, Deploy: "bare", Target: "linux-x86_64"},
+		},
+	}}}
+	e, token := newUploadEnv(t, func(c *config.Config) {
+		c.UpdateBaseURL = "http://203.0.113.10:8080"
+	}, withSupervisor(sup))
+	for i, id := range []string{"c-container", "c-arm", "c-ok"} {
+		if err := e.st.CreateClient(store.Client{ID: id, Name: id, Token: "tok", CreatedAt: int64(i + 1)}); err != nil {
+			t.Fatalf("create client %s: %v", id, err)
+		}
+	}
+
+	data := buildTarGzPackage(t, pkgarchive.Manifest{
+		Package: "pierce", Kind: pkgarchive.KindClient, Version: "v3.5.0",
+		Target: "linux-x86_64", Files: []string{"pierce-client"},
+	}, clientPkgFiles())
+	resp, body := uploadPackage(t, e, token, "client", "client.tar.gz", data)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("upload status %d body %s", resp.StatusCode, body)
+	}
+	env := decodeUpload(t, body).Upload
+	if !env.Triggered || env.Pushed == nil || *env.Pushed != 1 || env.Skipped == nil {
+		t.Fatalf("upload push result = %+v", env)
+	}
+	byID := make(map[string]uploadSkipped)
+	for _, sk := range *env.Skipped {
+		byID[sk.ID] = sk
+	}
+	if sk := byID["c-container"]; sk.Reason != "container" || sk.Message == "" {
+		t.Fatalf("container skip = %+v", sk)
+	}
+	if sk := byID["c-arm"]; sk.Reason != "target_mismatch" ||
+		!strings.Contains(sk.Message, "linux-aarch64") || !strings.Contains(sk.Message, "linux-x86_64") {
+		t.Fatalf("target skip = %+v", sk)
+	}
+
+	// Single client: container -> 409 container_deploy with an explanation.
+	resp, body = e.do(http.MethodPost, "/api/clients/c-container/update", nil, token)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "container_deploy") ||
+		!strings.Contains(string(body), "镜像") {
+		t.Fatalf("single container update: status %d body %s", resp.StatusCode, body)
+	}
+	// Single client: target mismatch -> 400 target_mismatch naming both.
+	resp, body = e.do(http.MethodPost, "/api/clients/c-arm/update", nil, token)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "target_mismatch") ||
+		!strings.Contains(string(body), "linux-aarch64") {
+		t.Fatalf("single target update: status %d body %s", resp.StatusCode, body)
+	}
+	// Normal client still receives the directive.
+	resp, body = e.do(http.MethodPost, "/api/clients/c-ok/update", nil, token)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("single normal update: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Batch default: one pushed, two skipped with reasons.
+	resp, body = e.do(http.MethodPost, "/api/clients/update", nil, token)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("batch update: status %d body %s", resp.StatusCode, body)
+	}
+	var batch struct {
+		Requested int                `json:"requested"`
+		Skipped   []clientUpdateSkip `json:"skipped"`
+	}
+	if err := json.Unmarshal(body, &batch); err != nil {
+		t.Fatalf("decode batch: %v body %s", err, body)
+	}
+	if batch.Requested != 1 || len(batch.Skipped) != 2 {
+		t.Fatalf("batch result = %+v body %s", batch, body)
+	}
+}
+
+type clientUpdateSkip struct {
+	ID      string `json:"id"`
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
 }

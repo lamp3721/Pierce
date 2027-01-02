@@ -1013,6 +1013,7 @@ mod tests {
             sha256: "ab".repeat(32),
             size: 1024,
             timeout_sec: 0,
+            force: false,
         }
     }
 

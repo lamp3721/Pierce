@@ -67,7 +67,11 @@ type ClientDTO struct {
 	WaitMsAvg      float64 `json:"wait_ms_avg"`
 	WaitMsMax      float64 `json:"wait_ms_max"`
 	Version        string  `json:"version"`
-	CreatedAt      int64   `json:"created_at"`
+	// Deploy/Target are what the client reported about itself; empty for older
+	// clients or before the first stats snapshot.
+	Deploy    string `json:"deploy"`
+	Target    string `json:"target"`
+	CreatedAt int64  `json:"created_at"`
 	// Server-managed overrides pushed to the client (null = inherit / auto).
 	PoolTarget *int  `json:"pool_target"`
 	PoolMax    *int  `json:"pool_max"`
@@ -237,6 +241,8 @@ func clientDTO(c store.Client, stats map[string]supervisor.ClientStats, update *
 		dto.WaitMsAvg = st.WaitMsAvg
 		dto.WaitMsMax = st.WaitMsMax
 		dto.Version = st.Version
+		dto.Deploy = st.Deploy
+		dto.Target = st.Target
 		if st.ConnectedAt > 0 {
 			v := st.ConnectedAt
 			dto.ConnectedAt = &v

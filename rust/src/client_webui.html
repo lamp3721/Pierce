@@ -110,6 +110,10 @@
   .banner.show { display: block; }
   .banner.ok { border-color: rgba(52,211,153,.3); background: var(--ok-soft); color: #a7f3d0; }
   .banner.info { border-color: rgba(77,159,255,.3); background: var(--accent-soft); color: #bfdbfe; }
+  .container-note { margin: 0 0 14px; }
+  .force-wrap { display: none; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
+  .force-wrap.show { display: inline-flex; }
+  .force-wrap input { width: 14px; height: 14px; accent-color: var(--accent); }
 
   .foot { margin-top: 14px; padding: 0 4px; color: var(--text-faint); font-size: 12px; display: flex; flex-wrap: wrap;
     justify-content: space-between; gap: 6px 16px; }
@@ -134,6 +138,8 @@
     </div>
     <div id="pill" class="pill"><span class="dot"></span><span id="pillText">加载中…</span></div>
   </header>
+
+  <div id="container_note" class="banner info container-note"></div>
 
   <div class="card">
     <div class="card-head">
@@ -193,10 +199,14 @@
         <div class="field full">
           <span class="lbl">上传更新包</span>
           <span class="upload-row">
-            <input id="update_file" type="file" accept=".tar.gz,.tgz,application/gzip">
+            <input id="update_file" type="file" accept=".tar.gz,.tgz,.zip,application/gzip,application/zip">
             <button id="upload" type="button" class="primary">上传并更新</button>
           </span>
-          <span class="hint">只接受 tar.gz / tgz，≤ 256 MiB；包内清单必须是 client 包且平台匹配</span>
+          <label id="force_wrap" class="force-wrap">
+            <input id="force_container" type="checkbox">
+            <span>仍要临时替换本容器</span>
+          </label>
+          <span class="hint">接受 tar.gz / tgz / zip，≤ 256 MiB；包内清单必须是 client 包且平台匹配</span>
           <div id="upload_result" class="upload-result"></div>
           <div id="last_update" class="last-update"></div>
         </div>
@@ -399,18 +409,49 @@ function uploadErrorMessage(code, message) {
   }
 }
 
+let containerMode = false;
+let uploadBusy = false;
+
+function syncUploadButton() {
+  const btn = $('upload');
+  const forced = $('force_container').checked;
+  btn.disabled = uploadBusy || (containerMode && !forced);
+}
+
+function renderContainerNotice(s) {
+  containerMode = !!s.container;
+  const box = $('container_note');
+  const force = $('force_wrap');
+  if (containerMode) {
+    box.className = 'banner info show container-note';
+    box.textContent = '当前运行在容器里：包更新只影响本容器，重建后会回到镜像版本；长期更新请拉新镜像并重建容器';
+    force.classList.add('show');
+  } else {
+    box.className = 'banner info container-note';
+    box.textContent = '';
+    force.classList.remove('show');
+  }
+  syncUploadButton();
+}
+
 async function uploadUpdate() {
   const file = $('update_file').files[0];
   const btn = $('upload');
   if (!file) {
-    showUploadResult([['请选择 .tar.gz 或 .tgz 更新包', 'main err']]);
+    showUploadResult([['请选择 tar.gz / tgz / zip 更新包', 'main err']]);
     return;
   }
-  btn.disabled = true;
+  if (containerMode && !$('force_container').checked) {
+    showUploadResult([['当前运行在容器里：请勾选“仍要临时替换本容器”后再上传', 'main err']]);
+    return;
+  }
+  uploadBusy = true;
+  syncUploadButton();
   beginUploadStages();
   let restarting = false;
   try {
-    const r = await fetch('/api/update/upload?name=' + encodeURIComponent(file.name), {
+    const force = containerMode && $('force_container').checked ? '&force=1' : '';
+    const r = await fetch('/api/update/upload?name=' + encodeURIComponent(file.name) + force, {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
       body: file,
@@ -436,6 +477,7 @@ async function uploadUpdate() {
       [restarting ? '安装完成，正在重启并自检…（结果会在重启后显示）' : '更新已安装，但替换进程未确认启动', restarting ? 'main' : 'main err'],
       [`版本 ${u.version || '—'} · 平台 ${u.target || '—'} · ${kb} KiB`, 'meta'],
       [`SHA-256 ${sha}${sha ? '…' : ''}`, 'meta'],
+      ...(u.note ? [[u.note, 'meta']] : []),
     ]);
   } catch (e) {
     stopUploadStages();
@@ -444,14 +486,16 @@ async function uploadUpdate() {
       [String(e), 'raw'],
     ]);
   } finally {
+    uploadBusy = false;
     if (!restarting) {
-      btn.disabled = false;
       btn.textContent = '上传并更新';
+      syncUploadButton();
     }
   }
 }
 
 $('upload').addEventListener('click', uploadUpdate);
+$('force_container').addEventListener('change', syncUploadButton);
 $('update_file').addEventListener('change', () => {
   const box = $('upload_result');
   box.classList.remove('show');
@@ -462,6 +506,7 @@ async function pollStatus() {
   try {
     const r = await fetch('/api/status');
     const s = await r.json();
+    renderContainerNotice(s);
     const u = s.update || {};
     $('curVer').textContent = u.current_version || '—';
     $('updState').textContent = updateStateLabel(u);

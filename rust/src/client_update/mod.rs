@@ -27,10 +27,11 @@ pub use manifest::{
     is_newer, local_target_id, target_id, ManifestArtifact, ManifestDocker, PackageManifest,
 };
 pub use state::{
-    load_status, marker_path, read_marker, record_update_failure, record_update_success,
-    remove_marker, resolve_update_marker, save_status, spawn_marker_watcher, state_file,
-    write_marker, SharedUpdateStatus, UpdateMarker, UpdateRunner, UpdateState, UpdateStatus,
-    MARKER_HEALTHY, MARKER_PENDING, MARKER_ROLLED_BACK, UPDATE_MARKER_FILE,
+    deploy_mode, in_container, load_status, marker_path, read_marker, record_update_failure,
+    record_update_success, remove_marker, resolve_update_marker, save_status, spawn_marker_watcher,
+    state_file, write_marker, SharedUpdateStatus, UpdateMarker, UpdateRunner, UpdateState,
+    UpdateStatus, CONTAINER_FORCE_NOTE, CONTAINER_UPDATE_NOTE, MARKER_HEALTHY, MARKER_PENDING,
+    MARKER_ROLLED_BACK, UPDATE_MARKER_FILE,
 };
 pub use webui::{
     install_local_archive, validate_upload_package, LocalInstallOutcome, UploadError, MAX_UPLOAD,

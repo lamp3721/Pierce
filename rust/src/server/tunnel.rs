@@ -301,6 +301,7 @@ fn apply_client_stats(state: &ServerState, client_id: &str, payload: &StatsPaylo
                 .store(st.dial_errors, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    state.note_client_meta(client_id, &payload.deploy, &payload.target);
     if let Some(report) = &payload.update {
         state.note_client_update(client_id, report);
     }

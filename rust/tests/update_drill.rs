@@ -8,7 +8,7 @@
 #![cfg(unix)]
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
@@ -21,6 +21,7 @@ use tokio::net::{TcpListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
+use zip::write::SimpleFileOptions;
 
 use pierce_core::client_update::{
     apply_archive, replace_binary, restart_self, rollback, sha256_hex, target_id, ManifestArtifact,
@@ -82,6 +83,23 @@ fn tgz_kind(name: &str, body: &[u8], kind: &str) -> Vec<u8> {
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     enc.write_all(&t).unwrap();
     enc.finish().unwrap()
+}
+
+fn zip_kind(kind: &str, body: &[u8]) -> Vec<u8> {
+    let manifest = format!(
+        r#"{{"package":"pierce","kind":"{kind}","version":"v9.9.9","target":"{}","files":["pierce-client"]}}"#,
+        target_id()
+    );
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, entry) in [
+        ("pkg/manifest.json", manifest.as_bytes()),
+        ("pkg/pierce-client", body),
+    ] {
+        w.start_file(name, SimpleFileOptions::default().unix_permissions(0o755))
+            .unwrap();
+        w.write_all(entry).unwrap();
+    }
+    w.finish().unwrap().into_inner()
 }
 
 fn artifact(archive: &[u8]) -> ManifestArtifact {
@@ -423,9 +441,15 @@ async fn wait_webui(port: u16) {
 }
 
 async fn upload_body(port: u16, filename: &str, body: &[u8]) -> (u16, Value) {
+    upload_body_force(port, filename, body, false).await
+}
+
+async fn upload_body_force(port: u16, filename: &str, body: &[u8], force: bool) -> (u16, Value) {
+    let force_q = if force { "&force=1" } else { "" };
     let head = format!(
-        "POST /api/update/upload?name={} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /api/update/upload?name={}{} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         filename,
+        force_q,
         body.len()
     );
     let mut req = head.into_bytes();
@@ -556,7 +580,8 @@ async fn config_directive_rejects_a_server_package_for_the_client() {
                     "url": format!("https://127.0.0.1:{port}/pierce-client-v9.9.9.tar.gz"),
                     "sha256": sha256_hex(&archive),
                     "size": archive.len(),
-                    "timeout_sec": 60
+                    "timeout_sec": 60,
+                    "force": true
                 }
             }],
             "tunnels": []
@@ -622,6 +647,7 @@ async fn webui_upload_installs_a_client_package_and_restarts() {
             &format!("127.0.0.1:{webui_port}"),
         ])
         .env("PIERCE_SUPERVISED", "1")
+        .env("PIERCE_DEPLOY", "bare")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
@@ -701,6 +727,95 @@ async fn webui_upload_installs_a_client_package_and_restarts() {
 }
 
 #[tokio::test]
+async fn container_zip_upload_requires_force_and_reports_status() {
+    let dir = tmp_dir("upload-zip");
+    let exe = dir.join("pierce-client");
+    std::fs::copy(env!("CARGO_BIN_EXE_pierce-client"), &exe).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let webui_port = free_port();
+    let cfg = client_toml(&dir, free_port());
+    let mut client = Command::new(&exe)
+        .args([
+            "--config",
+            &cfg.to_string_lossy(),
+            "--webui-listen",
+            &format!("127.0.0.1:{webui_port}"),
+        ])
+        .env("PIERCE_SUPERVISED", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn client");
+    wait_webui(webui_port).await;
+
+    let req = b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    let (status, raw) = web_call(webui_port, req).await;
+    assert_eq!(status, 200);
+    let value: Value = serde_json::from_slice(&raw).expect("status json");
+    assert_eq!(value["container"], true, "{value}");
+    assert_eq!(value["deploy"], "container", "{value}");
+    assert_eq!(value["target"], target_id(), "{value}");
+
+    let body = b"#!/bin/sh\nexit 0\n";
+    let archive = zip_kind("client", body);
+    let (status, resp) = upload_body(webui_port, "pierce-client-v9.9.9.zip", &archive).await;
+    assert_eq!(status, 400, "{resp}");
+    assert_eq!(resp["error"]["code"], "container_upload_disabled", "{resp}");
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("容器"),
+        "{resp}"
+    );
+
+    let server_zip = zip_kind("server", body);
+    let (status, resp) =
+        upload_body_force(webui_port, "server-v9.9.9.zip", &server_zip, true).await;
+    assert_eq!(status, 400, "{resp}");
+    assert_eq!(resp["error"]["code"], "wrong_package_kind", "{resp}");
+
+    let (status, resp) =
+        upload_body_force(webui_port, "pierce-client-v9.9.9.zip", &archive, true).await;
+    assert_eq!(status, 202, "{resp}");
+    assert_eq!(resp["upload"]["force"], true, "{resp}");
+    assert!(
+        resp["upload"]["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("临时"),
+        "{resp}"
+    );
+    assert_eq!(std::fs::read(&exe).unwrap(), body);
+
+    let deadline = tokio::time::Instant::now() + T;
+    while !dir.join("client_update.json").exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "zip upload never wrote the restart marker"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    while client.try_wait().expect("poll client").is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "client did not exit 76 after the zip upload"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("update_state.json")).unwrap())
+            .expect("update_state.json");
+    assert_eq!(recorded["state"], "updated", "{recorded}");
+    assert!(
+        recorded["note"].as_str().unwrap_or("").contains("临时"),
+        "container note missing: {recorded}"
+    );
+    drop(client);
+}
+
+#[tokio::test]
 async fn config_directive_is_acknowledged_over_stats_without_restarting() {
     let dir = tmp_dir("push-equal");
     let stack = Stack::start(&dir).await;
@@ -733,7 +848,8 @@ async fn config_directive_is_acknowledged_over_stats_without_restarting() {
                     "url": "https://127.0.0.1:1/never-fetched.tar.gz",
                     "sha256": "00".repeat(32),
                     "size": 0,
-                    "timeout_sec": 30
+                    "timeout_sec": 30,
+                    "force": true
                 }
             }],
             "tunnels": []
@@ -823,7 +939,8 @@ async fn config_directive_replaces_the_binary_and_restarts_the_process() {
                     "url": format!("https://127.0.0.1:{port}/pierce-client-v9.9.9.tar.gz"),
                     "sha256": sha256_hex(&archive),
                     "size": archive.len(),
-                    "timeout_sec": 60
+                    "timeout_sec": 60,
+                    "force": true
                 }
             }],
             "tunnels": []

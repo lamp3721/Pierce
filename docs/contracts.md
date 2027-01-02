@@ -71,7 +71,7 @@ WebUI 默认只监听 **`127.0.0.1:8081`**（不暴露到局域网）。需要�
 | 0x15 | PONG | 共用 | 双向 | 原样回填 |
 | 0x16 | GOAWAY | 共用 | 双向 | JSON `{"reason":"..."}`，优雅关闭整条连接 |
 | 0x20 | CONFIG | 共用 | server→client（仅 control） | JSON `{"tunnels":[{"name":"web1","mode":"https","local":"127.0.0.1:8080"}],"pool_target":32,"pool_max":128,"direct":null,"update":{"version":"v1.5.0","url":"https://github.com/lamp3721/Pierce/releases/download/v1.5.0/pierce-client-v1.5.0-x86_64-unknown-linux-gnu.tar.gz","sha256":"<hex>","size":3208702,"timeout_sec":300}}`（`mode` 缺省 `https`；`pool_target`/`pool_max` 为该客户端生效值，`direct` 为 `true/false` 强制或 `null` 自动——全部由服务端控制台管理；`update` 可选，仅当服务端有未完成的下发更新指令时出现，客户端优先按它执行更新，见 §7.6） |
-| 0x21 | STATS | 共用 | client→server（仅 control） | JSON `{"tunnels":{"web1":{"rx_bytes":1,"tx_bytes":1,"dial_errors":0}},"update":{"state":"idle\|requested\|updating\|updated\|failed","target_version":"v1.5.0","error":""}}`（`update` 可选：客户端上报自身更新阶段，失败时带 `error`） |
+| 0x21 | STATS | 共用 | client→server（仅 control） | JSON `{"tunnels":{"web1":{"rx_bytes":1,"tx_bytes":1,"dial_errors":0}},"deploy":"bare\|container","target":"linux-x86_64","update":{"state":"idle\|requested\|updating\|updated\|failed","target_version":"v1.5.0","error":""}}`（`deploy`/`target` 是客户端自报的部署形态与平台，旧客户端缺省为空串；`update` 可选：客户端上报自身更新阶段，失败时带 `error`） |
 | 0x30 | ATTACH | pool | server→client（work 连接上，**单向**，不等确认） | JSON `{"tunnel":"web1","mode":"https"}` |
 | 0x31/0x32 | （保留，已删除 ATTACH_OK/ATTACH_ERR） | — | — | 不再使用；收到即按错模式帧处理（`GOAWAY` 断连） |
 | 0x33 | NEED_WORK | pool | server→client（仅 control） | JSON `{"count":4}`，客户端立刻补建 work 连接 |
@@ -277,6 +277,7 @@ domain 字段：
              "work_conns":4, "idle_conns":3, "ready_conns":0, "reuse_conns":2,
              "borrow_hits":1280, "borrow_waits":3, "borrow_timeouts":0,
              "wait_ms_avg":0.8, "wait_ms_max":4.2, "version":"0.1.0",
+             "deploy":"bare", "target":"linux-x86_64",
              "update":{"state":"updating","target_version":"v1.5.0","error":""}}
   },
   "tunnels": {
@@ -313,8 +314,8 @@ domain 字段：
 | GET | `/api/clients` | | `{clients:[Client]}` |
 | POST | `/api/clients` | `{name}` | `{client:Client, token:"..."}` 201（token 只此一次返回） |
 | PUT | `/api/clients/{id}` | `{pool_target?:number\|null, pool_max?:number\|null, direct?:boolean\|null}` | `{client:Client}` 200；null/缺省 = 继承全局 / 自动；保存即 `apply` 下发 CONFIG |
-| POST | `/api/clients/{id}/update` | | 下发客户端更新：202 `{version, requested, skipped}`；`update_dir` 为空/无本 target 包 409 `update_disabled`；base 为回环/未指定 409 `update_base_unreachable`；其它本地包错误 502 `client_package_failed`（message 带原因） |
-| POST | `/api/clients/update` | 可选 `{ids?:string[]}`（缺省 = 全部在线客户端） | 202 `{version, requested, skipped:[{id,reason}]}`（离线缺省跳过 `offline`；显式 id 不存在 `not_found`）；错误码同 `/api/clients/{id}/update` |
+| POST | `/api/clients/{id}/update` | | 下发客户端更新：202 `{version, requested, skipped}`；在线客户端是容器部署 → 409 `container_deploy`（message 说明更新镜像重建容器）；target 不匹配 → 400 `target_mismatch`（message 点名两侧 target）；`update_dir` 为空/无本 target 包 409 `update_disabled`；base 为回环/未指定 409 `update_base_unreachable`；其它本地包错误 502 `client_package_failed` |
+| POST | `/api/clients/update` | 可选 `{ids?:string[]}`（缺省 = 全部在线客户端） | 202 `{version, requested, skipped:[{id,reason,message}]}`：在线容器 `container`、target 不一致 `target_mismatch`、离线 `offline`、显式 id 不存在 `not_found`，每条都带说明；错误码同 `/api/clients/{id}/update` |
 | DELETE | `/api/clients/{id}/update` | | 取消未开始的指令 204；客户端已开始更换 409 `update_in_progress` |
 | DELETE | `/api/clients/{id}` | | 204 |
 | GET | `/api/settings` | | `{settings:Settings}` |
@@ -354,6 +355,7 @@ Client = { id:string, name:string, online:boolean, remote_addr:string, connected
            work_conns:number, idle_conns:number, ready_conns:number, reuse_conns:number,
            borrow_hits:number, borrow_waits:number, borrow_timeouts:number,
            wait_ms_avg:number, wait_ms_max:number, version:string, created_at:number,
+           deploy:string, target:string,   // 客户端上报的部署形态（container|bare）与 target；旧客户端为空串
            pool_target:number|null, pool_max:number|null, direct:boolean|null,   // 每客户端下发覆盖（null = 继承全局 / 自动）
            update?:{state:"idle"|"requested"|"updating"|"updated"|"failed",
                     target_version:string, error:string,
@@ -581,7 +583,7 @@ local = "127.0.0.1:8080"
 
 `state` / `stage` 是**响应返回时刻**更新器的当前值，让控制台立刻显示「已触发，正在安装/重启/下发」，随后再用 `/api/version` 或 SSE `event: version` 刷新。
 
-client 包额外带 `pushed`（成功下发数）与 `skipped`（离线数）；`warning` 在 base 不可达等「包已保存但未下发」时出现。
+client 包额外带 `pushed`（真正下发的数量）与 `skipped:[{id,reason,message}]`（每一项说明未下发原因：`container` / `target_mismatch` / `offline`）；`warning` 在 base 不可达等「包已保存但未下发」时出现。
 
 ### 7.4 状态（`/api/version` 与 SSE）
 
@@ -611,7 +613,8 @@ client 包额外带 `pushed`（成功下发数）与 `skipped`（离线数）；
 
 `pierced` 只从 `update_dir` 里本 target 的 `pierce-client-<version>-<target>.tar.gz` 构造指令，**没有远程回落**：
 
-- `POST /api/clients/{id}/update`（离线客户端也保存指令）/ `POST /api/clients/update`（默认只发在线客户端，显式 ids 可离线保存）→ 202 `{version, requested, skipped}`。
+- 下发前逐客户端校验：容器部署（`deploy=container`）**不下发**，reason `container`，message 提示更新镜像并重建容器；客户端 `target` 与包 target 不一致 → reason `target_mismatch`，message 点名两侧；离线 → `offline`。旧客户端未上报 `deploy`/`target` 时视为未知、不因此拒绝。
+- `POST /api/clients/{id}/update`（离线客户端也保存指令）/ `POST /api/clients/update`（默认只发在线客户端，显式 ids 可离线保存）→ 202 `{version, requested, skipped:[{id,reason,message}]}`；单客户端在线且容器 → 409 `container_deploy`，target 不匹配 → 400 `target_mismatch`。
 - 指令 `clients[].update = {version,url,sha256,size,timeout_sec}`：`url` = `<update_base_url>/update/<包名>`，sha/size 本地算；`timeout_sec` 不再来自配置，基值 **600s**，按包大小约每 MiB 加 1s，上限 **3600s**（`ClientDirectiveTimeout`）。
 - `update_dir` 为空/无本 target 客户端包 → 409 `update_disabled`；base 为回环/未指定 → 409 `update_base_unreachable`（message 点名 host 并提示设置 `update_base_url`）。
 - 上传 client 包后自动对当前在线客户端批量下发一次；离线客户端可用上面的接口再补发。

@@ -117,20 +117,26 @@ type RelayStats struct {
 
 // ClientStats is per-client runtime information.
 type ClientStats struct {
-	Online         bool                `json:"online"`
-	RemoteAddr     string              `json:"remote_addr"`
-	ConnectedAt    int64               `json:"connected_at"`
-	WorkConns      int                 `json:"work_conns"`
-	IdleConns      int                 `json:"idle_conns"`
-	ReadyConns     int                 `json:"ready_conns"`
-	ReuseConns     int                 `json:"reuse_conns"`
-	BorrowHits     int64               `json:"borrow_hits"`
-	BorrowWaits    int64               `json:"borrow_waits"`
-	BorrowTimeouts int64               `json:"borrow_timeouts"`
-	WaitMsAvg      float64             `json:"wait_ms_avg"`
-	WaitMsMax      float64             `json:"wait_ms_max"`
-	Version        string              `json:"version"`
-	Update         *ClientUpdateReport `json:"update,omitempty"`
+	Online         bool    `json:"online"`
+	RemoteAddr     string  `json:"remote_addr"`
+	ConnectedAt    int64   `json:"connected_at"`
+	WorkConns      int     `json:"work_conns"`
+	IdleConns      int     `json:"idle_conns"`
+	ReadyConns     int     `json:"ready_conns"`
+	ReuseConns     int     `json:"reuse_conns"`
+	BorrowHits     int64   `json:"borrow_hits"`
+	BorrowWaits    int64   `json:"borrow_waits"`
+	BorrowTimeouts int64   `json:"borrow_timeouts"`
+	WaitMsAvg      float64 `json:"wait_ms_avg"`
+	WaitMsMax      float64 `json:"wait_ms_max"`
+	Version        string  `json:"version"`
+	// Deploy is the client's deployment shape: "container" or "bare" (empty
+	// when an older client does not report it).
+	Deploy string `json:"deploy"`
+	// Target is the client's own release target id (e.g. linux-x86_64); empty
+	// when an older client does not report it.
+	Target string              `json:"target"`
+	Update *ClientUpdateReport `json:"update,omitempty"`
 }
 
 // TunnelStats is per-tunnel runtime information.

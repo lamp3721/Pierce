@@ -4,6 +4,8 @@ import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
 import { formatBytes } from '../lib/format';
 import type { UpdateStage, UpdateUpload, UpdateUploadKind, VersionInfo, VersionState } from '../lib/types';
+import { describeSkipReason, skipClientLabel } from '../lib/clientDeploy';
+import { useEvents } from '../lib/events';
 
 const MAX_BYTES = 256 * 1024 * 1024;
 const ACCEPT = '.zip,.tar.gz,.tgz,.tar';
@@ -80,6 +82,8 @@ function describeUploadError(err: UploadError): { title: string; detail?: string
 
 /** 设置页「从文件更新」：选择服务端/客户端目标并上传 zip / tar.gz 包，随后跟踪更新阶段 */
 export function UpdateUploadPanel() {
+  const { overview, version } = useEvents();
+  const inContainer = version?.container === true || overview?.server.container === true;
   const [kind, setKind] = useState<UpdateUploadKind>('server');
   const [file, setFile] = useState<File | null>(null);
   const [phase, setPhase] = useState<Phase>('idle');
@@ -236,10 +240,13 @@ export function UpdateUploadPanel() {
 
   const busy = phase === 'uploading' || phase === 'tracking';
   const errorCopy = error ? describeUploadError(error) : null;
-  const hasPush = result !== null && (result.pushed !== undefined || result.skipped !== undefined);
+  const skippedList = result?.skipped ?? [];
+  const hasPush = result !== null && (result.pushed !== undefined || skippedList.length > 0);
   const isWarningResult = result !== null && result.triggered === false && !!result.warning;
   const noOnlineClient =
-    result !== null && result.kind === 'client' && (result.pushed ?? 0) === 0 && (result.skipped ?? 0) > 0;
+    result !== null && result.kind === 'client' && (result.pushed ?? 0) === 0 && skippedList.length > 0;
+  const offlineSkipCount = skippedList.filter((s) => s.reason === 'offline').length;
+  const allSkippedOffline = skippedList.length > 0 && offlineSkipCount === skippedList.length;
   const toneClass =
     outcome?.kind === 'failed'
       ? ' is-error'
@@ -275,6 +282,11 @@ export function UpdateUploadPanel() {
 
   return (
     <div className="upload-panel">
+      {inContainer && (
+        <div className="upload-container-note" role="note">
+          Server 端运行在容器里：自更新只影响当前容器，重建后会回到镜像版本；长期更新请拉新镜像并重建容器
+        </div>
+      )}
       <div className="upload-grid">
         <div className="upload-controls">
           <div className="seg upload-target" role="radiogroup" aria-label="更新目标">
@@ -422,15 +434,24 @@ export function UpdateUploadPanel() {
                 </div>
               </dl>
               {result.kind === 'client' && hasPush && (
-                noOnlineClient ? (
-                  <p className="upload-push">
-                    包已保存，{result.skipped ?? 0} 台离线，上线后再点一次下发
+                <div className="upload-push">
+                  <p>
+                    {noOnlineClient
+                      ? allSkippedOffline
+                        ? `包已保存，${offlineSkipCount} 台离线，上线后再点一次下发`
+                        : '包已保存，没有可下发的客户端'
+                      : `已推给 ${result.pushed ?? 0} 台在线客户端`}
                   </p>
-                ) : (
-                  <p className="upload-push">
-                    已推给 {result.pushed ?? 0} 台在线客户端，{result.skipped ?? 0} 台离线
-                  </p>
-                )
+                  {skippedList.length > 0 && (
+                    <ul className="upload-skip-list">
+                      {skippedList.map((s) => (
+                        <li key={s.id}>
+                          {skipClientLabel(s)}：{describeSkipReason(s)}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
               )}
               {outcome?.kind === 'rolled_back' && (
                 <p className="upload-result-reason">原因：{outcome.reason}</p>

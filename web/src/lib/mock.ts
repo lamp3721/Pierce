@@ -2,6 +2,7 @@
 import { ApiError } from './errors';
 import type {
   Client,
+  ClientUpdateSkipped,
   LogLine,
   Overview,
   SeriesPoint,
@@ -64,6 +65,8 @@ function createState(): MockState {
       id: 'home',
       name: 'home',
       online: true,
+      deploy: 'bare',
+      target: 'linux-x86_64',
       remote_addr: '203.0.113.24:51422',
       connected_at: t - 5400,
       work_conns: 4,
@@ -85,6 +88,8 @@ function createState(): MockState {
       id: 'office-nas',
       name: 'office-nas',
       online: false,
+      deploy: 'container',
+      target: 'linux-aarch64',
       remote_addr: '',
       connected_at: null,
       work_conns: 0,
@@ -113,6 +118,8 @@ function createState(): MockState {
       id: 'studio-mac',
       name: 'studio-mac',
       online: true,
+      deploy: 'bare',
+      target: 'linux-aarch64',
       remote_addr: '198.51.100.18:49312',
       connected_at: t - 1800,
       work_conns: 2,
@@ -134,6 +141,8 @@ function createState(): MockState {
       id: 'laptop-old',
       name: 'laptop-old',
       online: true,
+      deploy: 'container',
+      target: 'linux-x86_64',
       remote_addr: '203.0.113.77:52011',
       connected_at: t - 900,
       work_conns: 1,
@@ -239,6 +248,7 @@ function createState(): MockState {
     version: {
       state: 'idle',
       stage: '',
+      container: true,
       current_version: 'v1.0.0',
       latest_version: '',
       latest_client_version: '',
@@ -337,6 +347,7 @@ export function mockOverview(): Overview {
   const last = state.series[state.series.length - 1];
   return {
     server: {
+      container: true,
       uptime_sec: now() - state.startedAt,
       // 演示：443 固定模拟「端口被占用 → 绑定失败」，其余地址正常监听
       entry: [
@@ -467,6 +478,17 @@ function body<T>(input: unknown): T {
 }
 
 const CLIENT_LATEST_VERSION = 'v2.3.1';
+const CLIENT_LATEST_TARGET = 'linux-x86_64';
+
+/** 下发前校验：离线 / 容器部署 / 平台不匹配都返回明确原因 */
+function clientUpdateSkip(c: Client): ClientUpdateSkipped | null {
+  if (!c.online) return { id: c.id, name: c.name, reason: 'offline' };
+  if (c.deploy === 'container') return { id: c.id, name: c.name, reason: 'container' };
+  if (c.target && c.target !== CLIENT_LATEST_TARGET) {
+    return { id: c.id, name: c.name, reason: 'target_mismatch', detail: `${c.target} vs ${CLIENT_LATEST_TARGET}` };
+  }
+  return null;
+}
 
 /** 演示客户端更新流转：requested → updating → updated（约 0.9s / 2.2s） */
 function startMockClientUpdate(client: Client) {
@@ -695,13 +717,26 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
           ? {}
           : clientWarn
             ? {
-                pushed: 3,
-                skipped: 2,
+                pushed: 0,
+                skipped: [{ id: 'studio-mac', name: 'studio-mac', reason: 'offline' }],
                 warning: 'failed to deliver update: update_base_url is unreachable',
               }
             : clientOffline
-              ? { pushed: 0, skipped: 3 }
-              : { pushed: 3, skipped: 2 }),
+              ? {
+                  pushed: 0,
+                  skipped: [
+                    { id: 'office-nas', name: 'office-nas', reason: 'offline' },
+                    { id: 'laptop-old', name: 'laptop-old', reason: 'offline' },
+                  ],
+                }
+              : {
+                  pushed: 1,
+                  skipped: [
+                    { id: 'office-nas', name: 'office-nas', reason: 'offline' },
+                    { id: 'studio-mac', name: 'studio-mac', reason: 'target_mismatch', detail: 'linux-aarch64 vs linux-x86_64' },
+                    { id: 'laptop-old', name: 'laptop-old', reason: 'container' },
+                  ],
+                }),
       },
     } as T;
   }
@@ -776,12 +811,13 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
   if (m === 'POST' && path === '/api/clients/update') {
     const b = input && typeof input === 'object' ? (input as { ids?: unknown }) : {};
     const ids = Array.isArray(b.ids) ? b.ids.map((x) => String(x)) : null;
-    const skipped: { id: string; reason: string }[] = [];
+    const skipped: ClientUpdateSkipped[] = [];
     let requested = 0;
     for (const c of state.clients) {
       if (ids && !ids.includes(c.id)) continue;
-      if (!c.online) {
-        skipped.push({ id: c.id, reason: 'offline' });
+      const skip = clientUpdateSkip(c);
+      if (skip) {
+        skipped.push(skip);
         continue;
       }
       startMockClientUpdate(c);
@@ -830,6 +866,8 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
     if (seg[3] === 'update') {
       const c = state.clients[idx];
       if (m === 'POST') {
+        const skip = clientUpdateSkip(c);
+        if (skip) return { version: CLIENT_LATEST_VERSION, requested: 0, skipped: [skip] } as T;
         startMockClientUpdate(c);
         return { version: CLIENT_LATEST_VERSION, requested: 1, skipped: [] } as T;
       }

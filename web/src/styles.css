@@ -899,6 +899,25 @@ table.data-table tbody tr:hover td:first-child {
   font-size: 11px;
 }
 
+.client-sub-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.client-deploy {
+  padding: 1px 6px;
+  font-size: 10.5px;
+  line-height: 1.6;
+}
+
+.client-deploy.container {
+  color: #fcd34d;
+  border-color: rgba(251, 191, 36, 0.35);
+  background: var(--warn-soft);
+}
+
 .chips-inline {
   display: flex;
   flex-wrap: wrap;
@@ -4743,6 +4762,18 @@ table.data-table tbody tr:hover td:first-child {
   min-width: 0;
 }
 
+.upload-container-note {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-control);
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .upload-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
@@ -5053,11 +5084,32 @@ table.data-table tbody tr:hover td:first-child {
 }
 
 .upload-push {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   margin: 0;
   color: var(--text-dim);
   font-size: 12px;
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
+}
+
+.upload-push p {
+  margin: 0;
+}
+
+.upload-skip-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding-left: 16px;
+  color: #fca5a5;
+}
+
+.upload-skip-list li {
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 820px) {
