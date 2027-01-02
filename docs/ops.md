@@ -69,7 +69,7 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 ### 2.2 服务端更新（上传 server 包）
 
 1. 上传 `kind=server` 的包（`.zip`/`.tar.gz`/`.tgz`/`.tar`，≤256 MiB，包内必须有 `manifest.json`）。
-2. 校验顺序：包完整性/版本格式/必需文件 → `kind` 一致 → `target` 等于本机 → 版本比当前新；任一失败 400（`bad_package` / `wrong_package_kind` / `wrong_target` / `version_not_newer`）；正在安装或已有上传 → 409 `update_in_progress`；超限 → 413 `payload_too_large`。
+2. 校验顺序：包完整性/版本格式/必需文件 → `kind` 一致 → `target` 等于本机 → 版本门槛（服务端包必须比当前服务端版本**新**；客户端包允许**相等或更新**，只有更旧才拒绝）；任一失败 400（`bad_package` / `wrong_package_kind` / `wrong_target` / `version_not_newer`）；正在安装或已有上传 → 409 `update_in_progress`；超限 → 413 `payload_too_large`。
 3. 包转存到 `update_dir`（`pierce-server-<version>-<target>.tar.gz`），随后 `InstallLocal`：
    - 校验 sha256/size → 替换 `pierce-server`（旧文件留 `.bak`）→ 包内有 `web/` 时原子切换控制台静态产物 → 重启数据面；
    - 包内带 `pierced` 时备份旧控制面、原子替换、写 `<data_dir>/update_pending.json` 并以**退出码 76** 退出 → `pierce-server-init` 重启 `pierced` 并做健康检查；
@@ -158,7 +158,7 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 |---|---|
 | `409 update_disabled` | `update_dir` 为空/被留空，或目录里没有本 target 的客户端包；先上传包并确认 `[update] dir` |
 | `409 update_base_unreachable` | `update_base_url` 为空被推导成回环，或本身是回环地址；设置客户端可达的 `base_url` |
-| `400 version_not_newer` | 包版本不比当前新 |
+| `400 version_not_newer` | 服务端包不比当前服务端版本新（相等也拒绝）；客户端包比当前客户端版本更旧（相等允许，用于重装/推给旧客户端） |
 | `400 wrong_target` / `wrong_package_kind` | 包目标架构/类型不对；用对应平台与 `kind` 的包 |
 | `state=rolled_back` | 新控制面/数据面健康检查失败已回滚；看 `last_error` 与 `/api/logs`（含子进程 `source=rust.stderr`） |
 | 客户端 `update.state=failed` | 看客户端 `error` 字段（下载/校验/重启存活判定）；15 分钟未完成记 `timeout`，可重新下发 |

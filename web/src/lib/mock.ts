@@ -619,6 +619,7 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
     const seq = ++updateSeq;
     restartUntil = 0;
     const clientWarn = kind === 'client' && /unreachable|warn/i.test(fileName);
+    const clientOffline = kind === 'client' && /offline/i.test(fileName);
     const willRollback = kind === 'server' && /rollback/i.test(fileName);
     const willFail = kind === 'server' && /crash/i.test(fileName);
     let uploadState: VersionState = 'idle';
@@ -698,7 +699,9 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
                 skipped: 2,
                 warning: 'failed to deliver update: update_base_url is unreachable',
               }
-            : { pushed: 3, skipped: 2 }),
+            : clientOffline
+              ? { pushed: 0, skipped: 3 }
+              : { pushed: 3, skipped: 2 }),
       },
     } as T;
   }

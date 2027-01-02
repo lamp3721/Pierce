@@ -4200,15 +4200,32 @@ table.data-table tbody tr:hover td:first-child {
   }
 }
 
-/* 客户端更新失败原因：单行截断，完整文本在 title 里 */
+/* 客户端更新阶段与失败原因：完整换行展示，不截断 */
+.client-update-stage {
+  display: block;
+  max-width: 240px;
+  color: var(--text-dim);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .client-update-error {
   display: block;
-  width: 150px;
-  max-width: 150px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: 240px;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  line-height: 1.5;
   color: #fca5a5;
+  overflow-wrap: anywhere;
+}
+
+.client-update-reason {
+  display: block;
+  margin-top: 2px;
+  color: #fecaca;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* v3：站点 / 端口映射形态选择与站点分块 */

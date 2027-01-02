@@ -391,7 +391,7 @@ function uploadErrorMessage(code, message) {
   switch (code) {
     case 'wrong_package_kind': return '这是服务端包，不能用于更新客户端';
     case 'wrong_target': return '更新包平台与本机不匹配';
-    case 'version_not_newer': return '更新包版本不比当前版本新';
+    case 'version_not_newer': return '更新包版本低于当前版本';
     case 'bad_package': return '更新包无法使用';
     case 'update_in_progress': return '已有更新正在执行，请稍后再试';
     case 'payload_too_large': return '更新包超过 256 MiB';
@@ -431,9 +431,9 @@ async function uploadUpdate() {
     restarting = !!u.restarting;
     const kb = Math.max(1, Math.round((u.size || 0) / 1024));
     const sha = (u.sha256 || '').slice(0, 12);
-    if (restarting) btn.textContent = '正在重启…';
+    if (restarting) btn.textContent = '正在重启并自检…';
     showUploadResult([
-      [restarting ? '更新已安装，正在重启客户端…' : '更新已安装，但替换进程未确认启动', restarting ? 'main' : 'main err'],
+      [restarting ? '安装完成，正在重启并自检…（结果会在重启后显示）' : '更新已安装，但替换进程未确认启动', restarting ? 'main' : 'main err'],
       [`版本 ${u.version || '—'} · 平台 ${u.target || '—'} · ${kb} KiB`, 'meta'],
       [`SHA-256 ${sha}${sha ? '…' : ''}`, 'meta'],
     ]);

@@ -23,14 +23,15 @@
 //! the exit code always belongs to the pid being supervised; each child runs
 //! in its own process group (`setpgid`) so cleanup cannot leave stragglers.
 
-use std::io::Read;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -294,6 +295,8 @@ struct Launcher {
     gen: u64,
     child_pid: i32,
     health_cancel: Option<Arc<AtomicBool>>,
+    /// Last non-empty stderr lines from the current child (tee'd to the log).
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
 fn main() {
@@ -345,6 +348,7 @@ fn run() -> Result<i32> {
         gen: 0,
         child_pid: 0,
         health_cancel: None,
+        stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
     };
 
     loop {
@@ -433,6 +437,40 @@ fn which(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+fn tee_child_stderr<R: Read + Send + 'static>(stderr: R, tail: Arc<Mutex<VecDeque<String>>>) {
+    let mut reader = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let out = std::io::stderr();
+                let mut out = out.lock();
+                let _ = out.write_all(&buf);
+                let _ = out.flush();
+                drop(out);
+                let text = String::from_utf8_lossy(&buf).trim().to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                let text = if text.chars().count() > 512 {
+                    let start = text.chars().count() - 512;
+                    text.chars().skip(start).collect()
+                } else {
+                    text
+                };
+                if let Ok(mut lines) = tail.lock() {
+                    lines.push_back(text);
+                    while lines.len() > 3 {
+                        let _ = lines.pop_front();
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Launcher {
     fn load_pending_marker(&self) -> (Option<UpdateMarker>, bool) {
         match read_marker(&self.marker_path) {
@@ -456,7 +494,7 @@ impl Launcher {
             .env(SUPERVISED_ENV, "1")
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         // Own process group: a crash/rollback cleanup must not leave anything
         // behind, and systemd can signal the whole group.
         unsafe {
@@ -465,10 +503,30 @@ impl Launcher {
                 Ok(())
             });
         }
-        let child = cmd
+        {
+            let mut tail = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+            tail.clear();
+        }
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("spawn {}", self.bin_path.display()))?;
+        if let Some(stderr) = child.stderr.take() {
+            let tail = self.stderr_tail.clone();
+            std::thread::spawn(move || tee_child_stderr(stderr, tail));
+        }
         Ok(child.id() as i32)
+    }
+
+    /// Last non-empty stderr line from the child (loader errors, panic text).
+    fn stderr_detail(&self) -> Option<String> {
+        // The pipe reaches EOF when the child exits; give the tee thread a
+        // short beat to publish the final line.
+        std::thread::sleep(Duration::from_millis(30));
+        self.stderr_tail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .back()
+            .cloned()
     }
 
     fn supervise(
@@ -515,8 +573,12 @@ impl Launcher {
                         return Outcome::Restart;
                     }
                     if let (true, Some(m)) = (is_update, marker.as_ref()) {
+                        let suffix = self
+                            .stderr_detail()
+                            .map(|d| format!(": {d}"))
+                            .unwrap_or_default();
                         let reason = format!(
-                            "new pierce-client exited with code {code} before becoming healthy"
+                            "new pierce-client exited with code {code} before becoming healthy{suffix}"
                         );
                         tracing::warn!(
                             exit_code = code,
@@ -556,10 +618,15 @@ impl Launcher {
                     tracing::warn!("updated pierce-client failed its health check; rolling back");
                     self.stop_child(pid);
                     self.child_pid = 0;
+                    let detail = self.stderr_detail();
+                    let reason = match detail {
+                        Some(d) => format!("health check failed: {d}"),
+                        None => "health check failed".to_string(),
+                    };
                     let Some(m) = marker.take() else {
                         continue;
                     };
-                    if let Err(e) = self.rollback(&m, "health check failed") {
+                    if let Err(e) = self.rollback(&m, &reason) {
                         tracing::error!(error = %format!("{e:#}"), "rollback failed");
                         return Outcome::Exit(1);
                     }

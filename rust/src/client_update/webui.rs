@@ -88,9 +88,10 @@ pub fn validate_upload_package(
         }
     }
     let version = manifest.version.trim();
-    if version.is_empty() || !is_newer(version, CLIENT_VERSION) {
+    let same = version.trim_start_matches('v') == CLIENT_VERSION.trim_start_matches('v');
+    if version.is_empty() || (!same && !is_newer(version, CLIENT_VERSION)) {
         return Err(UploadError::VersionNotNewer(format!(
-            "更新包版本 {version:?} 不是合法的 vX.Y.Z 或不比当前版本 {CLIENT_VERSION} 新"
+            "更新包版本 {version:?} 不是合法的 vX.Y.Z 或比当前版本 {CLIENT_VERSION} 旧（同版本可用于重装）"
         )));
     }
     Ok((manifest, binary))
@@ -242,14 +243,22 @@ mod tests {
     }
 
     #[test]
-    fn local_upload_rejects_a_non_newer_version() {
-        let manifest =
+    fn local_upload_allows_same_version_and_rejects_older() {
+        let same =
             package_manifest_version("client", &target_id(), CLIENT_VERSION, &["pierce-client"]);
         let archive = tar_package(&[
-            ("manifest.json", manifest.as_slice()),
+            ("manifest.json", same.as_slice()),
             ("pierce-client", b"#!/bin/sh\n"),
         ]);
-        let err = validate_upload_package(&archive, "x.tar.gz").expect_err("old version");
+        validate_upload_package(&archive, "x.tar.gz").expect("same version is a reinstall");
+
+        let old = package_manifest_version("client", &target_id(), "v0.0.1", &["pierce-client"]);
+        let archive = tar_package(&[
+            ("manifest.json", old.as_slice()),
+            ("pierce-client", b"#!/bin/sh\n"),
+        ]);
+        let err = validate_upload_package(&archive, "x.tar.gz").expect_err("older version");
         assert_eq!(err.code(), "version_not_newer");
+        assert!(err.message().contains("旧"), "{err:?}");
     }
 }

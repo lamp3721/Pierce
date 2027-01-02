@@ -589,3 +589,44 @@ func TestUpdateUploadClientReportsPushingStage(t *testing.T) {
 		t.Fatalf("stage after push = %q, want cleared", after.Version.Stage)
 	}
 }
+
+func TestUpdateUploadClientVersionRules(t *testing.T) {
+	e, token := newUploadEnv(t, func(c *config.Config) {
+		c.UpdateBaseURL = "http://203.0.113.10:8080"
+	}, withSupervisor(&fakeSupervisor{}))
+
+	// Older client package is rejected with a clear message.
+	old := buildTarGzPackage(t, pkgarchive.Manifest{
+		Package: "pierce", Kind: pkgarchive.KindClient, Version: "v3.3.0",
+		Target: "linux-x86_64", Files: []string{"pierce-client"},
+	}, clientPkgFiles())
+	resp, body := uploadPackage(t, e, token, "client", "old-client.tar.gz", old)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "version_not_newer") ||
+		!strings.Contains(string(body), "is older than the current client version v3.4.0; upload a newer package") {
+		t.Fatalf("older client package: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Same-version client package is accepted (push current client to older clients).
+	equal := buildTarGzPackage(t, pkgarchive.Manifest{
+		Package: "pierce", Kind: pkgarchive.KindClient, Version: "v3.4.0",
+		Target: "linux-x86_64", Files: []string{"pierce-client"},
+	}, clientPkgFiles())
+	resp, body = uploadPackage(t, e, token, "client", "equal-client.tar.gz", equal)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("equal client package: status %d body %s", resp.StatusCode, body)
+	}
+	env := decodeUpload(t, body).Upload
+	if env.Version != "v3.4.0" || env.Filename != "pierce-client-v3.4.0-linux-x86_64.tar.gz" {
+		t.Fatalf("equal client upload response = %+v", env)
+	}
+
+	// Newer client package is accepted too.
+	newer := buildTarGzPackage(t, pkgarchive.Manifest{
+		Package: "pierce", Kind: pkgarchive.KindClient, Version: "v3.5.0",
+		Target: "linux-x86_64", Files: []string{"pierce-client"},
+	}, clientPkgFiles())
+	resp, body = uploadPackage(t, e, token, "client", "newer-client.tar.gz", newer)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("newer client package: status %d body %s", resp.StatusCode, body)
+	}
+}

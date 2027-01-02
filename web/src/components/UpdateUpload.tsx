@@ -238,8 +238,14 @@ export function UpdateUploadPanel() {
   const errorCopy = error ? describeUploadError(error) : null;
   const hasPush = result !== null && (result.pushed !== undefined || result.skipped !== undefined);
   const isWarningResult = result !== null && result.triggered === false && !!result.warning;
+  const noOnlineClient =
+    result !== null && result.kind === 'client' && (result.pushed ?? 0) === 0 && (result.skipped ?? 0) > 0;
   const toneClass =
-    outcome?.kind === 'failed' ? ' is-error' : outcome?.kind === 'rolled_back' || isWarningResult ? ' is-warning' : '';
+    outcome?.kind === 'failed'
+      ? ' is-error'
+      : outcome?.kind === 'rolled_back' || isWarningResult || noOnlineClient
+        ? ' is-warning'
+        : '';
   const resultVersion = outcome?.kind === 'updated' && outcome.version ? outcome.version : result?.version;
 
   const steps = stepsFor(track?.kind ?? kind);
@@ -248,12 +254,7 @@ export function UpdateUploadPanel() {
 
   let headIcon = <CheckCircle2 size={15} />;
   let headText = '已触发更新';
-  if (outcome?.kind === 'updated') {
-    headText =
-      result?.kind === 'client'
-        ? '已下发更新'
-        : `已更新${outcome.version ? `到 ${outcome.version}` : ''}`;
-  } else if (outcome?.kind === 'rolled_back') {
+  if (outcome?.kind === 'rolled_back') {
     headIcon = <AlertTriangle size={15} />;
     headText = '已回滚';
   } else if (outcome?.kind === 'failed') {
@@ -262,6 +263,14 @@ export function UpdateUploadPanel() {
   } else if (isWarningResult) {
     headIcon = <AlertTriangle size={15} />;
     headText = '包已保存，暂未触发更新';
+  } else if (noOnlineClient) {
+    headIcon = <AlertTriangle size={15} />;
+    headText = '包已保存';
+  } else if (outcome?.kind === 'updated') {
+    headText =
+      result?.kind === 'client'
+        ? '已下发更新'
+        : `已更新${outcome.version ? `到 ${outcome.version}` : ''}`;
   }
 
   return (
@@ -413,9 +422,15 @@ export function UpdateUploadPanel() {
                 </div>
               </dl>
               {result.kind === 'client' && hasPush && (
-                <p className="upload-push">
-                  已推给 {result.pushed ?? 0} 台在线客户端，{result.skipped ?? 0} 台离线
-                </p>
+                noOnlineClient ? (
+                  <p className="upload-push">
+                    包已保存，{result.skipped ?? 0} 台离线，上线后再点一次下发
+                  </p>
+                ) : (
+                  <p className="upload-push">
+                    已推给 {result.pushed ?? 0} 台在线客户端，{result.skipped ?? 0} 台离线
+                  </p>
+                )
               )}
               {outcome?.kind === 'rolled_back' && (
                 <p className="upload-result-reason">原因：{outcome.reason}</p>
@@ -435,7 +450,7 @@ export function UpdateUploadPanel() {
               {outcome?.kind === 'updated' && result.kind === 'server' && (
                 <p className="upload-result-note">新版本已生效，控制台已恢复连接。</p>
               )}
-              {outcome?.kind === 'updated' && result.kind === 'client' && (
+              {outcome?.kind === 'updated' && result.kind === 'client' && !noOnlineClient && (
                 <p className="upload-result-note">已向在线客户端下发更新指令。</p>
               )}
               {!outcome && !isWarningResult && result.kind === 'server' && (

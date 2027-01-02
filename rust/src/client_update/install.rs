@@ -1,10 +1,11 @@
 //! Archive validation, atomic binary replacement, supervision hand-off and
 //! server-pushed update directives.
 
-use std::io::{Cursor, Read};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -318,29 +319,79 @@ pub fn apply_archive(
     replace_binary(exe, &bin, keep_backups)
 }
 
+/// Last non-empty stderr lines from a spawned replacement, capped at 3 lines.
+type StderrTail = Arc<Mutex<VecDeque<String>>>;
+
+fn tee_stderr<R: Read + Send + 'static>(stderr: R, tail: StderrTail) {
+    let mut reader = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let out = std::io::stderr();
+                let mut out = out.lock();
+                let _ = out.write_all(&buf);
+                let _ = out.flush();
+                drop(out);
+                let text = String::from_utf8_lossy(&buf).trim().to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                let text = if text.chars().count() > 512 {
+                    let start = text.chars().count() - 512;
+                    text.chars().skip(start).collect()
+                } else {
+                    text
+                };
+                if let Ok(mut lines) = tail.lock() {
+                    lines.push_back(text);
+                    while lines.len() > 3 {
+                        let _ = lines.pop_front();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn stderr_summary(tail: &StderrTail) -> Option<String> {
+    let line = tail.lock().ok()?.back().cloned()?;
+    Some(line)
+}
+
 /// Spawn the replacement process and wait for it to prove it started.
-/// Returns `Ok(true)` when the child is alive after the grace period (the
-/// caller should exit), `Ok(false)` when the child already died.
-///
-/// No status is recorded here: this is also the retry used after a rollback,
-/// where the state must stay `rolled_back`.
-pub async fn spawn_replacement(runner: &UpdateRunner) -> Result<bool> {
+/// Returns `(alive, last_non_empty_stderr_line)`.
+async fn spawn_replacement_detailed(runner: &UpdateRunner) -> Result<(bool, Option<String>)> {
     runner.shutdown.cancel();
     // Give the WebUI and the client run a moment to release their sockets.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let mut child = Command::new(&runner.exe)
-        .args(&runner.args)
+    let tail: StderrTail = Arc::new(Mutex::new(VecDeque::new()));
+    let mut cmd = Command::new(&runner.exe);
+    cmd.args(&runner.args)
         .stdout(Stdio::inherit())
+        .stderr(Stdio::piped());
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn replacement {}", runner.exe.display()))?;
+    if let Some(stderr) = child.stderr.take() {
+        let tail = tail.clone();
+        std::thread::spawn(move || tee_stderr(stderr, tail));
+    }
     // Poll until the grace period elapses or the child exits.
     let deadline = std::time::Instant::now() + RESTART_GRACE;
     loop {
         match child.try_wait() {
-            Ok(Some(_status)) => return Ok(false),
+            Ok(Some(_status)) => {
+                // The stderr pipe reaches EOF when the child exits; give the
+                // tee thread a beat to publish its last line.
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                return Ok((false, stderr_summary(&tail)));
+            }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    return Ok(true);
+                    return Ok((true, None));
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -349,10 +400,20 @@ pub async fn spawn_replacement(runner: &UpdateRunner) -> Result<bool> {
     }
 }
 
+/// Spawn the replacement process and wait for it to prove it started.
+/// Returns `Ok(true)` when the child is alive after the grace period (the
+/// caller should exit), `Ok(false)` when the child already died.
+///
+/// No status is recorded here: this is also the retry used after a rollback,
+/// where the state must stay `rolled_back`.
+pub async fn spawn_replacement(runner: &UpdateRunner) -> Result<bool> {
+    Ok(spawn_replacement_detailed(runner).await?.0)
+}
+
 /// Restart into a freshly installed binary and record the outcome: the update
 /// only counts as `updated` once the new process survived the grace period.
 pub async fn restart_self(runner: &UpdateRunner) -> Result<bool> {
-    let alive = spawn_replacement(runner).await?;
+    let (alive, _) = spawn_replacement_detailed(runner).await?;
     if alive {
         record_update_success(runner);
     }
@@ -441,8 +502,13 @@ pub async fn finish_update_with(runner: &UpdateRunner, supervised: bool) -> Resu
         let marker = write_pending_handoff(runner)?;
         return Ok(UpdateHandoff::ExitForLauncher(marker));
     }
-    let alive = restart_self(runner).await?;
-    Ok(UpdateHandoff::Restarted(alive))
+    let (alive, detail) = spawn_replacement_detailed(runner).await?;
+    if !alive {
+        let suffix = detail.map(|d| format!(": {d}")).unwrap_or_default();
+        bail!("replacement exited before becoming healthy{suffix}");
+    }
+    record_update_success(runner);
+    Ok(UpdateHandoff::Restarted(true))
 }
 
 /// Decide what happens after `replace_binary`: hand off to the launcher (marker
@@ -1029,6 +1095,33 @@ mod tests {
         assert!(!supervised_from(Some("")));
         assert!(!supervised_from(None));
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsupervised_finish_reports_child_stderr_in_the_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, cfg) = temp_cfg("stderr");
+        let exe = dir.join("pierce-client");
+        std::fs::write(
+            &exe,
+            "#!/bin/sh\necho '/lib/x86_64-linux-gnu/libc.so.6: version GLIBC_2.39 not found' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = UpdateRunner::new(
+            Arc::new(RwLock::new(UpdateStatus::default())),
+            cfg.clone(),
+            exe,
+            Vec::new(),
+            CancellationToken::new(),
+        );
+        let err = finish_update_with(&r, false)
+            .await
+            .expect_err("dead replacement must fail");
+        let text = format!("{err:#}");
+        assert!(text.contains("GLIBC_2.39"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn supervised_finish_writes_the_marker_and_reports_exit_76() {
         let (dir, cfg) = temp_cfg("supervised");

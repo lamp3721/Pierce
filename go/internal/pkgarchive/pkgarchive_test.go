@@ -241,19 +241,46 @@ func TestTargetMismatch(t *testing.T) {
 	requireCode(t, err, "wrong_target")
 }
 
-func TestVersionNotNewer(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "client.tar.gz")
-	writeTarGz(t, path, []testEntry{
-		{"manifest.json", manifestBytes(t, clientManifest("v3.4.0", "linux-x86_64", "pierce-client")), 0o644},
-		{"pierce-client", []byte("x"), 0o755},
-	})
-	pkg, err := Open(path)
-	if err != nil {
-		t.Fatalf("open: %v", err)
+func TestVersionRules(t *testing.T) {
+	pkgFor := func(kind, version string) *Package {
+		files := []string{"pierce-client"}
+		entries := []Entry{{Name: "pierce-client", Base: "pierce-client"}}
+		if kind == KindServer {
+			files = []string{"pierce-server", "pierced"}
+			entries = []Entry{
+				{Name: "pierce-server", Base: "pierce-server"},
+				{Name: "pierced", Base: "pierced"},
+			}
+		}
+		return &Package{
+			Manifest: Manifest{Kind: kind, Version: version, Target: "linux-x86_64", Files: files},
+			Entries:  entries,
+		}
 	}
-	err = pkg.Validate(KindClient, "linux-x86_64", "v3.4.0")
-	requireCode(t, err, "version_not_newer")
 
+	// Client: equal and newer are allowed (same-version push to older clients).
+	for _, v := range []string{"v3.4.0", "v3.5.0"} {
+		if err := pkgFor(KindClient, v).Validate(KindClient, "linux-x86_64", "v3.4.0"); err != nil {
+			t.Fatalf("client %s should be accepted against v3.4.0: %v", v, err)
+		}
+	}
+	// Client: older is rejected with a clear message.
+	err := pkgFor(KindClient, "v3.3.0").Validate(KindClient, "linux-x86_64", "v3.4.0")
+	requireCode(t, err, "version_not_newer")
+	if !strings.Contains(err.Error(), "is older than the current client version v3.4.0; upload a newer package") {
+		t.Fatalf("client older message = %q", err.Error())
+	}
+
+	// Server: must be strictly newer; equal and older are rejected.
+	if err := pkgFor(KindServer, "v3.5.0").Validate(KindServer, "linux-x86_64", "v3.4.0"); err != nil {
+		t.Fatalf("newer server should be accepted: %v", err)
+	}
+	for _, v := range []string{"v3.4.0", "v3.3.0"} {
+		err := pkgFor(KindServer, v).Validate(KindServer, "linux-x86_64", "v3.4.0")
+		requireCode(t, err, "version_not_newer")
+	}
+
+	// Invalid version format is still a bad_package.
 	invalid := &Package{Manifest: Manifest{Kind: KindClient, Version: "3.5", Target: "linux-x86_64", Files: []string{"pierce-client"}},
 		Entries: []Entry{{Name: "pierce-client", Base: "pierce-client"}}}
 	err = invalid.Validate(KindClient, "linux-x86_64", "v3.4.0")

@@ -291,10 +291,11 @@ export function Clients() {
             : u.state === 'requested'
               ? { tone: 'pill--accent', label: `已请求${u.target_version ? ` → ${u.target_version}` : ''}`, title: undefined }
               : u.state === 'updating'
-                ? { tone: 'pill--warn', label: `更新中${u.target_version ? ` → ${u.target_version}` : ''}`, title: undefined }
+                ? { tone: 'pill--warn', label: '重启自检中', title: u.target_version ? `目标版本 ${u.target_version}` : undefined }
                 : u.state === 'updated'
                   ? { tone: 'pill--ok', label: `已更新${u.target_version ? ` ${u.target_version}` : ''}`, title: undefined }
                   : { tone: 'pill--err', label: '更新失败', title: u.error || undefined };
+        const updating = u?.state === 'updating';
         const failed = u?.state === 'failed';
         const failReason = failed ? (u?.error?.trim() || '客户端未上报失败原因') : '';
         return (
@@ -306,9 +307,13 @@ export function Clients() {
                 {pill.label}
               </span>
             )}
+            {updating && (
+              <span className="cell-sub client-update-stage">安装完成，正在重启并自检…（结果会在重启后显示）</span>
+            )}
             {failed && (
               <span className="cell-sub client-update-error" title={failReason}>
-                {failReason}
+                上次更新失败：
+                <span className="client-update-reason">{failReason}</span>
               </span>
             )}
           </div>

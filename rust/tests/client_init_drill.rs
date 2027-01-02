@@ -142,7 +142,10 @@ fn launcher_rolls_back_when_the_updated_binary_panics() {
     script(&bak, &old_body);
     script(
         &bin,
-        &format!("#!/bin/sh\necho new >> '{}'\nexit 1\n", new_runs.display()),
+        &format!(
+            "#!/bin/sh\necho new >> '{}'\necho '/lib/x86_64-linux-gnu/libc.so.6: version GLIBC_2.39 not found' >&2\nexit 1\n",
+            new_runs.display()
+        ),
     );
 
     let cfg = dir.join("client.toml");
@@ -180,6 +183,11 @@ fn launcher_rolls_back_when_the_updated_binary_panics() {
     assert!(
         m.error.contains("exited with code 1"),
         "rollback reason recorded: {}",
+        m.error
+    );
+    assert!(
+        m.error.contains("GLIBC_2.39"),
+        "child stderr must be part of the rollback reason: {}",
         m.error
     );
     let _ = std::fs::remove_dir_all(&dir);

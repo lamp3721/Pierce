@@ -533,7 +533,7 @@ local = "127.0.0.1:8080"
 
 - `kind`：`server` 只能更新服务端；`client` 只能更新客户端。
 - `target`：发布清单 target id（`linux-x86_64`、`linux-aarch64`…），必须等于本机 target。
-- `version`：`vX.Y.Z`，必须比当前新。
+- `version`：`vX.Y.Z`。服务端包必须比当前服务端版本**新**；客户端包必须**不旧于**当前客户端版本（**相等允许**，用于重装或把同版本推给更旧的客户端，只有更旧才拒绝）。
 - 必需文件：server `pierce-server` + `pierced`（`pierce-server-init` 可选）；client `pierce-client`（`pierce-client-init` 可选）。
 
 ### 7.2 配置项（`pierced.toml` / `PIERCE_*`）
@@ -557,7 +557,7 @@ local = "127.0.0.1:8080"
 1. 能解压、找到 `manifest.json`、版本格式合法、必需文件齐全 → `bad_package`；
 2. `kind` 与请求一致 → `wrong_package_kind`；
 3. `target` 合法且等于本机 target → `wrong_target`；
-4. 版本比当前新 → `version_not_newer`。
+4. 版本门槛 → `version_not_newer`：服务端包必须比当前服务端版本新（相等也拒绝）；客户端包允许 `version >= current`（相等允许，只有更旧才拒绝，message 为 `package version X is older than the current client version Y; upload a newer package`）。
 - 正在安装或已有上传在处理 → **409 `update_in_progress`**；超过 256 MiB → **413 `payload_too_large`**。
 
 通过后统一转成 `.tar.gz`（保留可执行位），按 `pierce-server-<version>-<target>.tar.gz` / `pierce-client-…` 存进 `update_dir`（临时文件 0600 + rename、同名覆盖）。`update_dir` 为空时自动使用 `<data_dir>/update` 并写回设置（响应 `note` 说明）。

@@ -111,10 +111,25 @@ func (p *Package) Validate(kind, localTarget, currentVersion string) error {
 	if !ValidVersion(version) {
 		return badf("invalid package version %q (want vX.Y.Z)", m.Version)
 	}
-	if CompareVersions(version, currentVersion) <= 0 {
+	if kind == KindClient {
+		// Client packages may be equal to the current client version: pushing
+		// the same version to older clients (reinstall / roll forward) is the
+		// main use case. Only an older package is rejected.
+		if CompareVersions(version, currentVersion) < 0 {
+			return &Error{
+				Code: "version_not_newer",
+				Message: fmt.Sprintf(
+					"package version %s is older than the current client version %s; upload a newer package",
+					version, currentVersion),
+			}
+		}
+	} else if CompareVersions(version, currentVersion) <= 0 {
+		// Server packages must be strictly newer than the running server.
 		return &Error{
-			Code:    "version_not_newer",
-			Message: fmt.Sprintf("package version %s is not newer than current %s", version, currentVersion),
+			Code: "version_not_newer",
+			Message: fmt.Sprintf(
+				"package version %s is not newer than the current server version %s",
+				version, currentVersion),
 		}
 	}
 	return p.verifyFiles(kind)
