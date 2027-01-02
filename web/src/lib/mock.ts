@@ -36,8 +36,8 @@ function seedSeries(): SeriesPoint[] {
 const DEFAULT_SETTINGS: Settings = {
   tunnel_listen: ['0.0.0.0:5000'],
   public_listen: ['0.0.0.0:80', '0.0.0.0:443'],
-  pool_target: 32,
-  pool_max: 128,
+  pool_target: 64,
+  pool_max: 512,
   reuse_max: 32,
   port_range: '',
   heartbeat_sec: 15,
@@ -172,7 +172,7 @@ function createState(): MockState {
       tls_upstream: '127.0.0.1:8443',
       created_at: t - 86400 * 6,
       updated_at: t - 3600,
-      stats: { rx_bytes: 1_284_320, tx_bytes: 8_402_112, requests: 1284, errors: 3, active_streams: 2, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 2, busy: 3 },
+      stats: { rx_bytes: 1_284_320, tx_bytes: 8_402_112, requests: 1284, errors: 3, active_streams: 2, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 2, busy: 3, waiters: 2, wait_ms_max: 900, wait_timeouts: 0, starve_events: 0, starved: false },
     },
     {
       id: 't-nas',
@@ -184,7 +184,7 @@ function createState(): MockState {
       tls_upstream: '127.0.0.1:443',
       created_at: t - 86400 * 5,
       updated_at: t - 7200,
-      stats: { rx_bytes: 88_120, tx_bytes: 402_998, requests: 210, errors: 0, active_streams: 1, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 1, busy: 12 },
+      stats: { rx_bytes: 88_120, tx_bytes: 402_998, requests: 210, errors: 0, active_streams: 1, online: true, error: '', reuse_hits: 0, reuse_misses: 0, splice_conns: 0, copy_conns: 1, busy: 12, waiters: 7, wait_ms_max: 12300, wait_timeouts: 2, starve_events: 3, starved: true },
     },
     {
       id: 't-api',
@@ -375,6 +375,7 @@ export function mockOverview(): Overview {
       relay: {
         // 本机内核/环境不满足 splice，统一走用户态 copy；pipe 容量 8 KiB
         splice_enabled: false,
+        splice_mode: 'force',
         pipe_capacity: 8192,
         splice_conns: 0,
         copy_conns: state.tunnels.reduce((acc, t) => acc + (t.stats?.copy_conns ?? 0), 0) + 158,

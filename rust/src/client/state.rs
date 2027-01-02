@@ -147,8 +147,8 @@ impl State {
         }
         let direct_override = cfg.direct;
         Arc::new(State {
-            pool_target: AtomicU32::new(cfg.pool.unwrap_or(32).max(1)),
-            pool_max: AtomicU32::new(cfg.pool_max.unwrap_or(128).max(1)),
+            pool_target: AtomicU32::new(cfg.pool.unwrap_or(64).max(1)),
+            pool_max: AtomicU32::new(cfg.pool_max.unwrap_or(512).max(1)),
             attached: AtomicU32::new(0),
             heartbeat_sec: AtomicU64::new(crate::config::default_heartbeat_sec()),
             cfg,
@@ -678,8 +678,8 @@ mod tests {
         let cfg =
             parse_client_config("server = \"127.0.0.1:7000\"\nclient_id = \"home\"\n").unwrap();
         let st = State::new(cfg);
-        assert_eq!(st.pool_target.load(Ordering::Relaxed), 32);
-        assert_eq!(st.pool_max.load(Ordering::Relaxed), 128);
+        assert_eq!(st.pool_target.load(Ordering::Relaxed), 64);
+        assert_eq!(st.pool_max.load(Ordering::Relaxed), 512);
     }
     #[test]
     fn tunnel_table_follows_config_frames() {

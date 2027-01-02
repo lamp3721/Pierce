@@ -171,11 +171,11 @@ impl TunnelCfg {
 }
 
 pub fn default_pool_target() -> u32 {
-    32
+    64
 }
 
 pub fn default_pool_max() -> u32 {
-    128
+    512
 }
 
 pub fn default_reuse_max() -> u32 {
@@ -408,7 +408,7 @@ pub struct ClientSnapshot {
 }
 
 /// Per-tunnel entry of `StatsSnapshot.tunnels`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TunnelSnapshot {
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -438,11 +438,33 @@ pub struct TunnelSnapshot {
     /// tunnels omit the field so the snapshot shape is unchanged.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub proto: String,
+    /// Borrow waiters currently queued for this tunnel.
+    #[serde(default)]
+    pub waiters: u32,
+    /// Longest borrow wait observed on this tunnel (ms).
+    #[serde(default)]
+    pub wait_ms_max: f64,
+    /// Borrow waits that timed out (cumulative).
+    #[serde(default)]
+    pub wait_timeouts: u64,
+    /// Starvation events: a borrow timeout, or a waiter that crossed
+    /// 2× `BORROW_WAIT_TIMEOUT` without a connection (cumulative).
+    #[serde(default)]
+    pub starve_events: u64,
+    /// True while a waiter has starved or the latest borrow timed out.
+    #[serde(default)]
+    pub starved: bool,
+    /// Duration (ms) of the oldest starving waiter.
+    #[serde(default)]
+    pub starve_since_ms: u64,
 }
 
 /// `StatsSnapshot.relay`: which byte-moving primitive the process uses.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RelaySnapshot {
+    /// `PIERCE_SPLICE` mode: `auto` | `force` | `off`.
+    #[serde(default)]
+    pub splice_mode: String,
     /// True when the kernel gave us a pipe large enough for zero copy.
     pub splice_enabled: bool,
     /// Effective pipe capacity this process could obtain: the startup probe
@@ -744,8 +766,8 @@ mod tests {
             vec!["0.0.0.0:80", "0.0.0.0:443"],
             "missing public_listen falls back to the default public entries"
         );
-        assert_eq!(cfg.pool_target, 32);
-        assert_eq!(cfg.pool_max, 128);
+        assert_eq!(cfg.pool_target, 64);
+        assert_eq!(cfg.pool_max, 512);
         assert_eq!(cfg.reuse_max, 32);
         assert_eq!(cfg.heartbeat_sec, 15);
         assert!(
@@ -996,9 +1018,16 @@ mod tests {
                     splice_conns: 0,
                     copy_conns: 12,
                     proto: String::new(),
+                    waiters: 3,
+                    wait_ms_max: 120.5,
+                    wait_timeouts: 2,
+                    starve_events: 1,
+                    starved: true,
+                    starve_since_ms: 10_000,
                 },
             )]),
             relay: RelaySnapshot {
+                splice_mode: "auto".into(),
                 splice_enabled: false,
                 pipe_capacity: 8192,
                 splice_conns: 0,
@@ -1052,11 +1081,12 @@ mod tests {
         assert_eq!(c.as_object().unwrap().len(), 15);
         assert_eq!(v["rejected"], 7);
         let r = &v["relay"];
+        assert_eq!(r["splice_mode"], "auto");
         assert_eq!(r["splice_enabled"], false);
         assert_eq!(r["pipe_capacity"], 8192);
         assert_eq!(r["splice_conns"], 0);
         assert_eq!(r["copy_conns"], 1234);
-        assert_eq!(r.as_object().unwrap().len(), 4);
+        assert_eq!(r.as_object().unwrap().len(), 5);
         let t = &v["tunnels"]["web1"];
         assert_eq!(t["rx_bytes"], 1024);
         assert_eq!(t["tx_bytes"], 2048);
@@ -1070,6 +1100,12 @@ mod tests {
         assert_eq!(t["reuse_misses"], 1);
         assert_eq!(t["splice_conns"], 0);
         assert_eq!(t["copy_conns"], 12);
-        assert_eq!(t.as_object().unwrap().len(), 12);
+        assert_eq!(t["waiters"], 3);
+        assert_eq!(t["wait_ms_max"], 120.5);
+        assert_eq!(t["wait_timeouts"], 2);
+        assert_eq!(t["starve_events"], 1);
+        assert_eq!(t["starved"], true);
+        assert_eq!(t["starve_since_ms"], 10000u64);
+        assert_eq!(t.as_object().unwrap().len(), 18);
     }
 }

@@ -148,6 +148,15 @@ export function Overview() {
     if (apply.at) applyTitle += `\n最近应用：${formatDate(apply.at, true)}`;
   }
 
+  const relay = server.relay;
+  const totalWaiters = tunnels.reduce((acc, t) => acc + (t.stats?.waiters ?? 0), 0);
+  const pipeKiB = Math.max(1, Math.round((relay.pipe_capacity ?? 0) / 1024));
+  const spliceSentence = '端口映射 / TLS 直通在大 pipe 下走 splice；域名 L7 走用户态转发';
+  const relayHint = relay.splice_enabled
+    ? spliceSentence
+    : `内核 pipe 只有 ${pipeKiB} KiB（需要 ≥64 KiB 才会启用 splice；容器常拒绝调大 pipe）→ 当前走用户态 copy\n${spliceSentence}`;
+  const spliceMode = relay.splice_mode;
+
   const showOnboarding = server.clients_total === 0 || server.tunnels_total === 0;
 
   return (
@@ -275,12 +284,25 @@ export function Overview() {
           </span>
           <span className="kv">
             转发路径{' '}
-            <b style={{ color: server.relay.splice_enabled ? 'var(--ok)' : 'var(--text-dim)' }}>
-              {server.relay.splice_enabled ? 'splice 零拷贝' : '用户态 copy'}
+            <b style={{ color: relay.splice_enabled ? 'var(--ok)' : 'var(--text-dim)' }}>
+              {relay.splice_enabled ? 'splice 零拷贝' : '用户态 copy'}
             </b>
             <span className="kv-sub">
-              copy {formatNumber(server.relay.copy_conns)} · splice {formatNumber(server.relay.splice_conns)} · pipe{' '}
-              {Math.round(server.relay.pipe_capacity / 1024)} KiB
+              copy {formatNumber(relay.copy_conns)} · splice {formatNumber(relay.splice_conns)} · pipe {pipeKiB} KiB
+              {spliceMode && (
+                <span className={`relay-mode${spliceMode === 'force' ? ' is-forced' : ''}`}>
+                  {' '}· {spliceMode}
+                  {spliceMode === 'force' ? '（已强制）' : ''}
+                </span>
+              )}
+              {totalWaiters > 0 && (
+                <span className="relay-waiters" title={`${formatNumber(totalWaiters)} 个请求在等连接`}>
+                  {' '}· 等待 {formatNumber(totalWaiters)}
+                </span>
+              )}
+              <span className="relay-hint" title={relayHint} tabIndex={0} aria-label={relayHint}>
+                ?
+              </span>
             </span>
           </span>
         </div>

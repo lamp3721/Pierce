@@ -47,6 +47,12 @@ impl TunnelStats {
             splice_conns: self.splice_conns.load(Ordering::Relaxed),
             copy_conns: self.copy_conns.load(Ordering::Relaxed),
             proto: self.proto.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            waiters: 0,
+            wait_ms_max: 0.0,
+            wait_timeouts: 0,
+            starve_events: 0,
+            starved: false,
+            starve_since_ms: 0,
         }
     }
 

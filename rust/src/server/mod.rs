@@ -13,7 +13,7 @@ pub mod tunnel;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::json;
 use tokio::sync::{mpsc, Semaphore};
@@ -25,7 +25,7 @@ use crate::config::{
 };
 use crate::error::PierceError;
 use crate::proto::{ConfigPayload, ConfigTunnel, Frame, FrameType};
-use crate::server::pool::{Borrowed, Pool};
+use crate::server::pool::{Borrowed, Pool, WorkGrant};
 use crate::server::ports::PortListener;
 use crate::server::routing::{normalize_host, RouteTable};
 use crate::server::stats::StatsStore;
@@ -157,16 +157,20 @@ impl ActiveConfig {
     }
 }
 
-/// Decrements the per-client borrow waiter count on every exit path,
-/// including cancellation/drop of the acquire future.
+/// Cancels the queued FIFO waiter on every exit path, including
+/// cancellation/drop of the acquire future. A waiter that was already handed
+/// off is no longer in the queue, so the cancel is a no-op there.
 struct WaitGuard<'a> {
     state: &'a ServerState,
     client_id: &'a str,
+    waiter_id: u64,
 }
 
 impl Drop for WaitGuard<'_> {
     fn drop(&mut self) {
-        self.state.pool.end_borrow_wait(self.client_id);
+        self.state
+            .pool
+            .cancel_borrow_wait(self.client_id, self.waiter_id);
     }
 }
 
@@ -206,9 +210,11 @@ impl ServerState {
         // the startup F_SETPIPE_SZ attempt (containers usually deny it).
         let splice = crate::splice::diagnostics();
         tracing::info!(
+            mode = splice.mode.as_str(),
             requested = splice.requested,
             effective = splice.effective,
             enabled = splice.enabled,
+            reason = splice.reason,
             "data plane relay path"
         );
         let public_max = crate::tuning::public_max_conns();
@@ -599,14 +605,14 @@ impl ServerState {
         ports::spawn_port_listener(addr, bind, self.clone(), name, client_id, cancel)
     }
 
-    /// Borrow one work connection, waiting for the client to supply a fresh
-    /// one when the pool is momentarily empty (frp-style pool wait).
+    /// Borrow one work connection, waiting in the client's FIFO queue when
+    /// the pool is momentarily empty (frp-style pool wait).
     ///
-    /// The first miss registers a waiter, immediately sends `NEED_WORK`
-    /// (forced past the 100 ms debounce), and waits on the pool's refill
-    /// notification for at most [`crate::tuning::BORROW_WAIT_TIMEOUT`]. Every
-    /// new waiter increases the requested count so a burst asks for one fresh
-    /// work connection per concurrent request, capped by `pool_max`.
+    /// A miss enqueues one waiter, sends `NEED_WORK` for it (forced past the
+    /// debounce) and waits on its own oneshot handoff: a newly registered
+    /// work connection is assigned to the head of the queue, not broadcast to
+    /// racing waiters, so one busy tunnel cannot starve another. The wait is
+    /// bounded by [`crate::tuning::BORROW_WAIT_TIMEOUT`].
     pub async fn acquire(
         &self,
         client_id: &str,
@@ -616,43 +622,61 @@ impl ServerState {
         upstream: Option<&str>,
     ) -> Result<Borrowed, PierceError> {
         let pool_max = self.active().pool_max_for(client_id);
-        let notify = self.pool.refill_waiter(client_id);
         let session_cancel = self.pool.session_token(client_id);
         let mut wait_started: Option<Instant> = None;
         let mut wait_guard: Option<WaitGuard<'_>> = None;
+        let mut wait_rx: Option<tokio::sync::oneshot::Receiver<WorkGrant>> = None;
 
         loop {
-            // Arm the wakeup *before* checking the pool. `notify_waiters()`
-            // leaves no permit, so a work connection registered between a
-            // failed borrow and the wait must still wake this waiter.
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            let _ = notified.as_mut().enable();
-
-            match self
-                .pool
-                .borrow(client_id, tunnel, mode, proto, upstream)
-                .await
-            {
-                Ok(b) => {
-                    drop(wait_guard.take());
-                    if let Some(t0) = wait_started {
-                        let us = t0.elapsed().as_micros() as u64;
-                        self.pool.note_borrow_wait(client_id, us);
-                    } else {
-                        self.pool.note_borrow_hit(client_id);
+            if wait_rx.is_none() {
+                match self
+                    .pool
+                    .borrow(client_id, tunnel, mode, proto, upstream)
+                    .await
+                {
+                    Ok(b) => {
+                        drop(wait_guard.take());
+                        if let Some(t0) = wait_started {
+                            let us = t0.elapsed().as_micros() as u64;
+                            self.pool.note_borrow_wait(client_id, us);
+                        } else {
+                            self.pool.note_borrow_hit(client_id);
+                        }
+                        return Ok(b);
                     }
-                    return Ok(b);
-                }
-                Err(e) => {
-                    if wait_started.is_none() {
-                        match self.pool.begin_borrow_wait(client_id, pool_max) {
-                            Ok(()) => {
+                    Err(_e) => {
+                        if wait_started.is_none() {
+                            wait_started = Some(Instant::now());
+                        }
+                        match self
+                            .pool
+                            .enqueue_borrow_wait(client_id, tunnel, proto, pool_max)
+                        {
+                            Ok(reg) => {
                                 wait_guard = Some(WaitGuard {
                                     state: self,
                                     client_id,
+                                    waiter_id: reg.waiter_id,
                                 });
-                                wait_started = Some(Instant::now());
+                                wait_rx = Some(reg.rx);
+                                // Reconcile right away: the queue length is
+                                // the NEED_WORK demand.
+                                self.maybe_replenish(client_id, true);
+                                // A connection may have registered between the
+                                // failed borrow and the enqueue: take it now
+                                // instead of waiting for a handoff it will
+                                // never get.
+                                if let Ok(b) = self
+                                    .pool
+                                    .borrow(client_id, tunnel, mode, proto, upstream)
+                                    .await
+                                {
+                                    drop(wait_guard.take());
+                                    let us = wait_started.expect("set above").elapsed().as_micros()
+                                        as u64;
+                                    self.pool.note_borrow_wait(client_id, us);
+                                    return Ok(b);
+                                }
                             }
                             Err(crate::server::pool::WaitReject::TooManyWaiters) => {
                                 tracing::warn!(
@@ -671,74 +695,101 @@ impl ServerState {
                             }
                         }
                     }
-                    // Reconcile on every failed pass: new waiters and
-                    // consumed pending counts both change the shortfall.
-                    self.maybe_replenish(client_id, true);
+                }
+            }
 
-                    let start = wait_started.expect("wait started above");
-                    let deadline = start + crate::tuning::BORROW_WAIT_TIMEOUT;
-                    let now = Instant::now();
-                    if now >= deadline {
-                        let us = start.elapsed().as_micros() as u64;
-                        drop(wait_guard.take());
-                        self.pool.note_borrow_wait(client_id, us);
-                        self.pool.note_borrow_timeout(client_id);
-                        tracing::debug!(
-                            client_id,
-                            waited_ms = us / 1000,
-                            "borrow wait timed out; pool still empty"
-                        );
-                        return Err(e);
-                    }
+            let rx = wait_rx
+                .as_mut()
+                .expect("a queued waiter owns a grant receiver");
+            let start = wait_started.expect("wait started above");
+            let deadline = start + crate::tuning::BORROW_WAIT_TIMEOUT;
+            let now = Instant::now();
+            if now >= deadline {
+                let us = start.elapsed().as_micros() as u64;
+                if let Some(g) = wait_guard.take() {
+                    self.pool
+                        .timeout_borrow_wait(client_id, g.waiter_id, tunnel, us);
+                }
+                self.pool.note_borrow_wait(client_id, us);
+                self.pool.note_borrow_timeout(client_id);
+                tracing::debug!(
+                    client_id,
+                    waited_ms = us / 1000,
+                    "borrow wait timed out; pool still empty"
+                );
+                return Err(PierceError::NoIdle);
+            }
 
-                    let remaining = deadline.saturating_duration_since(now);
-                    let woke = match &session_cancel {
-                        Some(tok) => {
-                            tokio::select! {
-                                _ = &mut notified => true,
-                                _ = tokio::time::sleep(remaining) => false,
-                                _ = tok.cancelled() => {
-                                    let us = start.elapsed().as_micros() as u64;
-                                    drop(wait_guard.take());
-                                    self.pool.note_borrow_wait(client_id, us);
-                                    tracing::debug!(
-                                        client_id,
-                                        "borrow wait cancelled: client session ended"
-                                    );
-                                    return Err(PierceError::NoIdle);
-                                }
-                            }
+            let remaining = deadline.saturating_duration_since(now);
+            enum Outcome {
+                Grant(Result<WorkGrant, tokio::sync::oneshot::error::RecvError>),
+                Timeout,
+                Cancelled,
+            }
+            let outcome = {
+                match &session_cancel {
+                    Some(tok) => tokio::select! {
+                        r = &mut *rx => Outcome::Grant(r),
+                        _ = tokio::time::sleep(remaining) => Outcome::Timeout,
+                        _ = tok.cancelled() => Outcome::Cancelled,
+                    },
+                    None => tokio::select! {
+                        r = &mut *rx => Outcome::Grant(r),
+                        _ = tokio::time::sleep(remaining) => Outcome::Timeout,
+                    },
+                }
+            };
+            match outcome {
+                Outcome::Grant(Ok(grant)) => {
+                    wait_rx = None;
+                    // The queue entry is gone; the guard cancel becomes a
+                    // no-op, but keep the bookkeeping in one place.
+                    drop(wait_guard.take());
+                    match self
+                        .pool
+                        .borrow_grant(client_id, tunnel, mode, proto, upstream, grant)
+                        .await
+                    {
+                        Ok(b) => {
+                            let us = start.elapsed().as_micros() as u64;
+                            self.pool.note_borrow_wait(client_id, us);
+                            return Ok(b);
                         }
-                        None => {
-                            tokio::select! {
-                                _ = &mut notified => true,
-                                _ = tokio::time::sleep(remaining) => false,
-                            }
-                        }
-                    };
-                    if !woke {
-                        let us = start.elapsed().as_micros() as u64;
-                        drop(wait_guard.take());
-                        self.pool.note_borrow_wait(client_id, us);
-                        self.pool.note_borrow_timeout(client_id);
-                        tracing::debug!(
-                            client_id,
-                            waited_ms = us / 1000,
-                            "borrow wait timed out; pool still empty"
-                        );
-                        return Err(e);
-                    }
-                    // 1 ms floor: notifications arrive one per registered work
-                    // connection; avoid a tight retry storm while still waking
-                    // well before any polling interval.
-                    let floor = Duration::from_millis(1);
-                    let since = now.elapsed();
-                    if since < floor {
-                        let left = deadline.saturating_duration_since(Instant::now());
-                        if !left.is_zero() {
-                            tokio::time::sleep((floor - since).min(left)).await;
+                        Err(_) => {
+                            // Dead handover: retry from the top, still inside
+                            // the original wait budget.
+                            continue;
                         }
                     }
+                }
+                Outcome::Grant(Err(_)) => {
+                    // The queue was cleared (client disappeared/reconnected).
+                    drop(wait_guard.take());
+                    let us = start.elapsed().as_micros() as u64;
+                    self.pool.note_borrow_wait(client_id, us);
+                    return Err(PierceError::NoIdle);
+                }
+                Outcome::Timeout => {
+                    let us = start.elapsed().as_micros() as u64;
+                    if let Some(g) = wait_guard.take() {
+                        self.pool
+                            .timeout_borrow_wait(client_id, g.waiter_id, tunnel, us);
+                    }
+                    self.pool.note_borrow_wait(client_id, us);
+                    self.pool.note_borrow_timeout(client_id);
+                    tracing::debug!(
+                        client_id,
+                        waited_ms = us / 1000,
+                        "borrow wait timed out; pool still empty"
+                    );
+                    return Err(PierceError::NoIdle);
+                }
+                Outcome::Cancelled => {
+                    let us = start.elapsed().as_micros() as u64;
+                    drop(wait_guard.take());
+                    self.pool.note_borrow_wait(client_id, us);
+                    tracing::debug!(client_id, "borrow wait cancelled: client session ended");
+                    return Err(PierceError::NoIdle);
                 }
             }
         }
@@ -831,7 +882,7 @@ impl ServerState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let tunnels = self.stats.snapshot(&|name| {
+        let mut tunnels = self.stats.snapshot(&|name| {
             let err = port_errors.get(name).cloned().unwrap_or_default();
             let online = match active2.tunnel(name) {
                 Some(t) if t.is_port() => err.is_empty() && pool.is_online(&t.client_id),
@@ -840,8 +891,20 @@ impl ServerState {
             };
             (online, err)
         });
+        // Per-tunnel waiting/starvation state from the FIFO wait queues.
+        for (name, w) in pool.tunnel_wait_snapshot() {
+            if let Some(t) = tunnels.get_mut(&name) {
+                t.waiters = w.waiters;
+                t.wait_ms_max = w.wait_ms_max;
+                t.wait_timeouts = w.wait_timeouts;
+                t.starve_events = w.starve_events;
+                t.starved = w.starved;
+                t.starve_since_ms = w.starve_since_ms;
+            }
+        }
         let (splice_conns, copy_conns) = self.stats.path_totals();
         let relay = RelaySnapshot {
+            splice_mode: crate::splice::mode().as_str().to_string(),
             splice_enabled: crate::relay::splice_usable(),
             pipe_capacity: crate::splice::pipe_capacity() as u64,
             splice_conns,
@@ -932,6 +995,7 @@ mod tests {
     use crate::proto::NeedWorkPayload;
     use crate::server::pool::{RawWorkConn, WorkCmd};
     use bytes::Bytes;
+    use std::time::Duration;
 
     fn online_client(state: &Arc<ServerState>, client_id: &str) {
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -1062,6 +1126,18 @@ mod tests {
         assert_eq!(snap["home"].borrow_waits, 1, "{:?}", snap["home"]);
         assert_eq!(snap["home"].borrow_timeouts, 1, "{:?}", snap["home"]);
         assert!(snap["home"].wait_ms_max > 0.0, "{:?}", snap["home"]);
+
+        // The timed-out wait books starvation for the tunnel snapshot.
+        let st = state
+            .pool
+            .tunnel_wait_snapshot()
+            .remove("web1")
+            .expect("tunnel wait state exists");
+        assert_eq!(st.waiters, 0);
+        assert_eq!(st.wait_timeouts, 1);
+        assert_eq!(st.starve_events, 1);
+        assert!(st.starved, "{:?}", st);
+        assert!(st.starve_since_ms > 0, "{:?}", st);
     }
 
     fn set_pool_limits(state: &Arc<ServerState>, target: u32, max: u32) {

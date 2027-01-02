@@ -11,9 +11,12 @@
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use std::io;
-    use std::os::fd::{AsRawFd, RawFd};
+    use std::fs::File;
+    use std::io::{self, Read, Seek, SeekFrom, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
     use std::sync::Arc;
+    use std::thread;
+    use std::time::Instant;
 
     use tokio::io::unix::AsyncFd;
     use tokio_util::sync::CancellationToken;
@@ -69,15 +72,206 @@ mod imp {
             )
         };
         // The kernel may cap or refuse the request; use the actual capacity
-        // for this pipe's splice calls.
+        // for this pipe's splice calls, widened by the mode policy.
         // Safety: fds[1] is still a valid pipe end.
         let effective = unsafe { libc::fcntl(fds[1], libc::F_GETPIPE_SZ) };
-        let chunk = if effective > 0 {
-            (effective as usize).min(super::TARGET_PIPE_CAPACITY)
+        // If F_GETPIPE_SZ is unavailable (some sandboxes), a larger splice
+        // length is harmless: the kernel simply moves what the pipe can hold.
+        let capacity = if effective > 0 {
+            effective as usize
         } else {
-            super::chunk()
+            super::TARGET_PIPE_CAPACITY
         };
-        Ok((OwnedFd(fds[0]), OwnedFd(fds[1]), chunk.max(1)))
+        Ok((
+            OwnedFd(fds[0]),
+            OwnedFd(fds[1]),
+            super::chunk_for(capacity).max(1),
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Auto-mode micro-benchmark (one process-wide probe, never per connection)
+    //
+    // Parameters are fixed on purpose: 256 KiB total in 128 KiB blocks, 2 runs
+    // each, minimum time wins. This only runs when the pipe-capacity probe is
+    // untrustworthy (effective < 64 KiB), so it stays off the normal startup
+    // path; on the fallback path it is still only a few milliseconds. Both
+    // paths read the same memfd source and drain into the same AF_UNIX
+    // socketpair, so the only difference is splice(2) vs the 64 KiB userspace
+    // copy buffer used by `util::copy_dir`.
+    // -----------------------------------------------------------------------
+
+    const BENCH_TOTAL: usize = 256 * 1024;
+    const BENCH_CHUNK: usize = 128 * 1024;
+    const BENCH_RUNS: usize = 2;
+    const BENCH_COPY_BUF: usize = 64 * 1024;
+
+    fn make_source() -> io::Result<File> {
+        let name = b"pierce-splice-bench\0";
+        // Safety: the name is a valid NUL-terminated C string.
+        let fd =
+            unsafe { libc::memfd_create(name.as_ptr() as *const libc::c_char, libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Safety: fd is a fresh memfd owned by this File from here on.
+        let mut f = unsafe { File::from_raw_fd(fd) };
+        let block = [0u8; 64 * 1024];
+        let mut left = BENCH_TOTAL;
+        while left > 0 {
+            let n = left.min(block.len());
+            f.write_all(&block[..n])?;
+            left -= n;
+        }
+        f.seek(SeekFrom::Start(0))?;
+        Ok(f)
+    }
+
+    fn socketpair() -> io::Result<(File, File)> {
+        let mut sv = [0i32; 2];
+        // Safety: sv is a valid two-element array for socketpair.
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                sv.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Safety: both fds are fresh and owned by the returned Files.
+        Ok(unsafe { (File::from_raw_fd(sv[0]), File::from_raw_fd(sv[1])) })
+    }
+
+    fn bench_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [0i32; 2];
+        // Safety: pipe2 hands us two fresh fds.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Same resize request as the relay's `new_pipe`; failure is harmless.
+        // Safety: fds[1] is a valid pipe end.
+        let _ = unsafe {
+            libc::fcntl(
+                fds[1],
+                libc::F_SETPIPE_SZ,
+                super::TARGET_PIPE_CAPACITY as libc::c_int,
+            )
+        };
+        Ok((OwnedFd(fds[0]), OwnedFd(fds[1])))
+    }
+
+    fn drain_to_eof(mut f: File) {
+        let mut buf = [0u8; BENCH_COPY_BUF];
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn bench_splice_once() -> io::Result<u64> {
+        let src = make_source()?;
+        let (pipe_r, pipe_w) = bench_pipe()?;
+        let (sink_w, sink_r) = socketpair()?;
+        let drain = thread::spawn(move || drain_to_eof(sink_r));
+        let start = Instant::now();
+        loop {
+            // One fill per iteration, bounded by BENCH_CHUNK. The pipe may be
+            // smaller (8 KiB in a sandbox), so never loop here: filling it
+            // without draining would block forever on a blocking pipe.
+            // Safety: all fds are valid and owned for this call.
+            let rc = unsafe {
+                libc::splice(
+                    src.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    pipe_w.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    BENCH_CHUNK,
+                    libc::SPLICE_F_MOVE,
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                drop(sink_w);
+                let _ = drain.join();
+                return Err(err);
+            }
+            if rc == 0 {
+                break;
+            }
+            let mut left = rc as usize;
+            while left > 0 {
+                // Safety: same as above.
+                let rc = unsafe {
+                    libc::splice(
+                        pipe_r.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        sink_w.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        left,
+                        libc::SPLICE_F_MOVE,
+                    )
+                };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    drop(sink_w);
+                    let _ = drain.join();
+                    return Err(err);
+                }
+                if rc == 0 {
+                    break;
+                }
+                left -= rc as usize;
+            }
+        }
+        let elapsed = start.elapsed();
+        drop(sink_w);
+        let _ = drain.join();
+        Ok(elapsed.as_micros().max(1) as u64)
+    }
+
+    fn bench_copy_once() -> io::Result<u64> {
+        let mut src = make_source()?;
+        let (mut sink_w, sink_r) = socketpair()?;
+        let drain = thread::spawn(move || drain_to_eof(sink_r));
+        let mut buf = vec![0u8; BENCH_COPY_BUF];
+        let start = Instant::now();
+        let mut remaining = BENCH_TOTAL;
+        while remaining > 0 {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            sink_w.write_all(&buf[..n])?;
+            remaining -= n.min(remaining);
+        }
+        let elapsed = start.elapsed();
+        drop(sink_w);
+        let _ = drain.join();
+        Ok(elapsed.as_micros().max(1) as u64)
+    }
+
+    fn min_of(mut run: impl FnMut() -> io::Result<u64>) -> io::Result<u64> {
+        let mut best = u64::MAX;
+        for _ in 0..BENCH_RUNS {
+            best = best.min(run()?);
+        }
+        Ok(best)
+    }
+
+    /// Minimum splice / copy time over [`BENCH_RUNS`] runs. `None` copy time
+    /// means the copy benchmark itself failed (result uncertain → keep copy).
+    pub(super) fn bench() -> Result<(u64, Option<u64>), String> {
+        let splice = min_of(bench_splice_once).map_err(|e| e.to_string())?;
+        let copy = min_of(bench_copy_once).ok();
+        Ok((splice, copy))
     }
 
     async fn splice_one_way(
@@ -89,7 +283,10 @@ mod imp {
         let (pipe_r, pipe_w, chunk) = new_pipe()?;
         let mut total = 0u64;
         loop {
-            // 1. socket → pipe
+            // 1. socket → pipe. One splice per iteration, never more than the
+            // pipe can hold: looping to fill a larger `want` would spin on
+            // `readable()` (the socket stays readable while the pipe is full)
+            // and starve the runtime.
             let moved = {
                 let mut guard = tokio::select! {
                     _ = cancel.cancelled() => return Ok(total),
@@ -116,7 +313,12 @@ mod imp {
                     Ok(Ok(0)) => break, // EOF on src
                     Ok(Ok(n)) => n as u64,
                     Ok(Err(e)) => return Err(e),
-                    Err(_would_block) => continue,
+                    Err(_would_block) => {
+                        // Let other tasks run even if readiness is re-armed
+                        // immediately by the level-triggered reactor.
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                 }
             };
             total += moved;
@@ -150,7 +352,10 @@ mod imp {
                     Ok(Ok(0)) => return Ok(total), // dst closed
                     Ok(Ok(n)) => left -= n as u64,
                     Ok(Err(e)) => return Err(e),
-                    Err(_would_block) => continue,
+                    Err(_would_block) => {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                 }
             }
         }
@@ -200,35 +405,205 @@ pub const AVAILABLE: bool = cfg!(target_os = "linux");
 
 pub use crate::tuning::{MIN_PIPE_CAPACITY, TARGET_PIPE_CAPACITY};
 
-/// Effective pipe capacity for this process (cached).
+/// How the relay chooses between zero-copy `splice(2)` and the userspace
+/// copy loop.
+///
+/// `auto` keeps the historical behaviour (only splice when the kernel gave us
+/// a pipe of at least `MIN_PIPE_CAPACITY`). `force` is the diagnostic switch
+/// for hosts (containers, mostly) where `F_SETPIPE_SZ` is denied and the
+/// effective pipe is only 8 KiB, so `auto` refuses to splice even though the
+/// operator wants to measure the forced path. `off` always uses copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpliceMode {
+    Auto,
+    Force,
+    Off,
+}
+
+impl SpliceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpliceMode::Auto => "auto",
+            SpliceMode::Force => "force",
+            SpliceMode::Off => "off",
+        }
+    }
+
+    /// Parse the `PIERCE_SPLICE` value. An unknown or empty value falls back
+    /// to `auto` so a typo never silently changes the data plane.
+    pub fn parse(value: &str) -> SpliceMode {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "force" => SpliceMode::Force,
+            "off" => SpliceMode::Off,
+            _ => SpliceMode::Auto,
+        }
+    }
+}
+
+/// The mode this process runs with, read from `PIERCE_SPLICE` once.
+pub fn mode() -> SpliceMode {
+    static MODE: std::sync::OnceLock<SpliceMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| SpliceMode::parse(&std::env::var("PIERCE_SPLICE").unwrap_or_default()))
+}
+
+/// Pure decision rule with an injected pipe capacity for the static modes.
+/// `auto` in the live process uses [`auto_decision`] on measured times; the
+/// `Auto` branch here is only the conservative capacity fallback.
+pub fn usable_for(mode: SpliceMode, available: bool, capacity: usize) -> bool {
+    match mode {
+        SpliceMode::Off => false,
+        // `force` only needs the pipe2 probe to work at all; the chunk is then
+        // widened to at least 4 KiB so the syscall count stays sane.
+        SpliceMode::Force => available && capacity > 0,
+        SpliceMode::Auto => available && capacity >= MIN_PIPE_CAPACITY,
+    }
+}
+
+/// Human-readable reason for the current decision, for logs and the overview.
+pub fn reason(mode: SpliceMode, available: bool, capacity: usize, resize_ok: bool) -> &'static str {
+    match mode {
+        SpliceMode::Off => "off",
+        SpliceMode::Force if !available => "splice unavailable on this platform",
+        SpliceMode::Force => "forced",
+        SpliceMode::Auto if !available => "splice unavailable on this platform",
+        SpliceMode::Auto if !resize_ok => "F_SETPIPE_SZ denied",
+        SpliceMode::Auto if capacity < MIN_PIPE_CAPACITY => "pipe too small (<64 KiB)",
+        SpliceMode::Auto => "ok",
+    }
+}
+
+/// Chunk size for one `splice` call at a given effective pipe capacity.
+///
+/// `force` floors the chunk at 4 KiB; the other modes keep the historical
+/// "never above the 1 MiB target" behaviour.
+pub fn chunk_for_mode(mode: SpliceMode, capacity: usize) -> usize {
+    match mode {
+        SpliceMode::Force => capacity.max(4096),
+        _ => capacity.min(TARGET_PIPE_CAPACITY),
+    }
+}
+
+/// [`chunk_for_mode`] under the process mode.
+pub fn chunk_for(capacity: usize) -> usize {
+    chunk_for_mode(mode(), capacity)
+}
+
+/// Pure "benchmark result → decision" rule, so the policy is testable without
+/// running a timing loop. Times are microseconds (minimum of the runs).
+///
+/// Splice must both succeed and not be slower than copy. A missing copy time
+/// means the comparison is inconclusive, so the safe choice (copy) wins.
+pub fn auto_decision(splice: Result<u64, String>, copy: Option<u64>) -> (bool, String) {
+    match splice {
+        Err(e) => (false, format!("splice syscall failed: {e}")),
+        Ok(_) if copy.is_none() => (
+            false,
+            "copy benchmark produced no data; keeping copy".to_string(),
+        ),
+        Ok(s) => {
+            let c = copy.unwrap_or(u64::MAX);
+            if s <= c {
+                (
+                    true,
+                    format!("splice measured faster ({s} µs vs copy {c} µs)"),
+                )
+            } else {
+                (
+                    false,
+                    format!("copy measured faster (splice {s} µs vs copy {c} µs)"),
+                )
+            }
+        }
+    }
+}
+
+struct AutoOutcome {
+    enabled: bool,
+    reason: String,
+}
+
+/// One process-wide decision for `auto`. The benchmark runs on first use (the
+/// startup diagnostics call) and is never repeated per connection.
+fn auto_outcome() -> &'static AutoOutcome {
+    static OUTCOME: std::sync::OnceLock<AutoOutcome> = std::sync::OnceLock::new();
+    OUTCOME.get_or_init(|| {
+        if !AVAILABLE {
+            return AutoOutcome {
+                enabled: false,
+                reason: "splice unavailable on this platform".to_string(),
+            };
+        }
+        // A trustworthy, large-enough pipe is the normal fast path: do not
+        // spend startup time measuring. Only probe-denied / undersized pipes
+        // (containers) fall through to the micro-benchmark.
+        let capacity = pipe_capacity();
+        if capacity >= MIN_PIPE_CAPACITY {
+            return AutoOutcome {
+                enabled: true,
+                reason: "ok".to_string(),
+            };
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (enabled, mut reason) = match imp::bench() {
+                Ok((splice_us, copy_us)) => auto_decision(Ok(splice_us), copy_us),
+                Err(e) => auto_decision(Err(e), None),
+            };
+            if enabled && !resize_ok() {
+                reason.push_str("; pipe probe denied; benchmark still picked splice");
+            }
+            AutoOutcome { enabled, reason }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            AutoOutcome {
+                enabled: false,
+                reason: "splice unavailable on this platform".to_string(),
+            }
+        }
+    })
+}
+
+/// Cached startup probe: `(effective capacity, whether F_SETPIPE_SZ worked)`.
 ///
 /// This is **not** the system default: the probe first asks for
 /// [`TARGET_PIPE_CAPACITY`] (1 MiB) and then reads back what the kernel
 /// actually granted. A container that denies `F_SETPIPE_SZ` therefore reports
 /// the default (8 KiB here), which keeps [`usable`] honest instead of assuming
 /// the default is already large enough.
+fn probe_cached() -> (usize, bool) {
+    static PROBE: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
+    *PROBE.get_or_init(probe_pipe_capacity)
+}
+
+/// Effective pipe capacity for this process (cached).
 pub fn pipe_capacity() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(probe_pipe_capacity)
+    probe_cached().0
+}
+
+/// Whether the startup `F_SETPIPE_SZ` request to `TARGET_PIPE_CAPACITY`
+/// actually succeeded (and not merely "left the default in place").
+pub fn resize_ok() -> bool {
+    probe_cached().1
 }
 
 #[cfg(target_os = "linux")]
-fn probe_pipe_capacity() -> usize {
+fn probe_pipe_capacity() -> (usize, bool) {
     let mut fds = [0i32; 2];
     // Safety: pipe2 hands us two fresh fds that we close right away.
     let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
     if rc != 0 {
-        return 0;
+        return (0, false);
     }
     // Safety: fds[1] is a valid pipe end; a refused resize just leaves the
     // default capacity in place.
-    let _ = unsafe {
+    let resize_ok = unsafe {
         libc::fcntl(
             fds[1],
             libc::F_SETPIPE_SZ,
             TARGET_PIPE_CAPACITY as libc::c_int,
         )
-    };
+    } >= 0;
     // Safety: fds[0] is the read end of the same pipe.
     let cap = unsafe { libc::fcntl(fds[0], libc::F_GETPIPE_SZ) };
     unsafe {
@@ -236,44 +611,61 @@ fn probe_pipe_capacity() -> usize {
         libc::close(fds[1]);
     }
     if cap > 0 {
-        cap as usize
+        (cap as usize, resize_ok)
     } else {
-        0
+        (0, false)
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn probe_pipe_capacity() -> usize {
-    0
+fn probe_pipe_capacity() -> (usize, bool) {
+    (0, false)
 }
 
-/// Chunk size per splice call: the effective pipe capacity, never above the
-/// 1 MiB target.
-fn chunk() -> usize {
-    pipe_capacity().min(TARGET_PIPE_CAPACITY)
-}
-
-/// Whether the zero-copy relay is worth using on this host.
+/// Whether the zero-copy relay is worth using on this host under the current
+/// `PIERCE_SPLICE` mode. `auto` uses the one-time in-process benchmark.
 pub fn usable() -> bool {
-    AVAILABLE && pipe_capacity() >= MIN_PIPE_CAPACITY
+    match mode() {
+        SpliceMode::Auto => auto_outcome().enabled,
+        other => usable_for(other, AVAILABLE, pipe_capacity()),
+    }
 }
 
 /// Splice state for logs / the bench: what we asked for, what we got, and
 /// whether the relay will use it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpliceDiagnostics {
+    /// `PIERCE_SPLICE` mode: `auto` | `force` | `off`.
+    pub mode: SpliceMode,
     pub requested: usize,
     pub effective: usize,
     pub enabled: bool,
+    /// Why the decision went the way it did. `auto` carries the measured µs
+    /// numbers (or the splice syscall error); the other modes use [`reason`].
+    pub reason: String,
 }
 
 /// Probe result in one call. `effective` is the value cached by
 /// [`pipe_capacity`] after the startup `F_SETPIPE_SZ` attempt.
 pub fn diagnostics() -> SpliceDiagnostics {
+    let capacity = pipe_capacity();
+    let mode = mode();
+    let (enabled, reason) = match mode {
+        SpliceMode::Auto => {
+            let a = auto_outcome();
+            (a.enabled, a.reason.clone())
+        }
+        other => (
+            usable_for(other, AVAILABLE, capacity),
+            self::reason(other, AVAILABLE, capacity, resize_ok()).to_string(),
+        ),
+    };
     SpliceDiagnostics {
+        mode,
         requested: TARGET_PIPE_CAPACITY,
-        effective: pipe_capacity(),
-        enabled: usable(),
+        effective: capacity,
+        enabled,
+        reason,
     }
 }
 
@@ -292,17 +684,128 @@ mod tests {
         // On a host that refuses F_SETPIPE_SZ this is the default (8 KiB
         // here); either way the probe must return a usable positive value.
         assert!(cap > 0, "probe must fall back to the default pipe size");
-        assert_eq!(usable(), cap >= MIN_PIPE_CAPACITY);
-        assert!(chunk() <= TARGET_PIPE_CAPACITY);
-        assert!(chunk() <= cap);
+        let expected = match mode() {
+            SpliceMode::Auto => auto_outcome().enabled,
+            other => usable_for(other, AVAILABLE, cap),
+        };
+        assert_eq!(usable(), expected);
+        let chunk = chunk_for(cap);
+        assert!(chunk <= TARGET_PIPE_CAPACITY.max(4096));
+        assert!(chunk <= cap.max(4096));
+    }
+
+    #[test]
+    fn mode_policy_is_decidable_from_injected_capacity() {
+        let big = MIN_PIPE_CAPACITY;
+        let small = 8 * 1024;
+
+        // off: never splice, whatever the capacity.
+        assert!(!usable_for(SpliceMode::Off, true, big));
+        assert!(!usable_for(SpliceMode::Off, true, small));
+
+        // auto: needs the >=64 KiB pipe.
+        assert!(usable_for(SpliceMode::Auto, true, big));
+        assert!(usable_for(SpliceMode::Auto, true, big + 1));
+        assert!(!usable_for(SpliceMode::Auto, true, small));
+        assert!(!usable_for(SpliceMode::Auto, false, big));
+
+        // force: only needs the probe to work, even a tiny pipe.
+        assert!(usable_for(SpliceMode::Force, true, small));
+        assert!(usable_for(SpliceMode::Force, true, big));
+        assert!(!usable_for(SpliceMode::Force, false, big));
+        assert!(!usable_for(SpliceMode::Force, true, 0));
+
+        // force floors the chunk at 4 KiB; auto/off stay bounded by target.
+        assert_eq!(chunk_for_mode(SpliceMode::Force, small), small);
+        assert_eq!(chunk_for_mode(SpliceMode::Force, 0), 4096);
+        assert_eq!(
+            chunk_for_mode(SpliceMode::Force, TARGET_PIPE_CAPACITY),
+            TARGET_PIPE_CAPACITY
+        );
+        assert_eq!(chunk_for_mode(SpliceMode::Auto, small), small);
+        assert_eq!(
+            chunk_for_mode(SpliceMode::Auto, TARGET_PIPE_CAPACITY * 2),
+            TARGET_PIPE_CAPACITY
+        );
+    }
+
+    #[test]
+    fn auto_benchmark_decision_picks_the_measured_winner() {
+        // Splice faster: enable and say so with both numbers.
+        let (on, why) = auto_decision(Ok(120), Some(200));
+        assert!(on, "{why}");
+        assert!(why.contains("splice measured faster"), "{why}");
+        assert!(why.contains("120 µs") && why.contains("200 µs"), "{why}");
+
+        // Equal times still prefer splice (it is the zero-copy path).
+        assert!(auto_decision(Ok(200), Some(200)).0);
+
+        // Copy faster: disable.
+        let (on, why) = auto_decision(Ok(300), Some(200));
+        assert!(!on, "{why}");
+        assert!(why.contains("copy measured faster"), "{why}");
+
+        // Splice syscall error: disable with the OS error in the reason.
+        let (on, why) = auto_decision(Err("EPERM".into()), Some(200));
+        assert!(!on, "{why}");
+        assert!(why.contains("splice syscall failed: EPERM"), "{why}");
+
+        // No copy data: inconclusive, keep the safe copy path.
+        let (on, why) = auto_decision(Ok(100), None);
+        assert!(!on, "{why}");
+        assert!(why.contains("no data"), "{why}");
+    }
+
+    #[test]
+    fn auto_diagnostics_explain_the_measured_choice() {
+        let d = diagnostics();
+        eprintln!("splice diagnostics: {d:?}");
+        assert!(!d.reason.is_empty());
+        if d.mode == SpliceMode::Auto {
+            assert_eq!(d.enabled, auto_outcome().enabled);
+            assert_eq!(d.reason, auto_outcome().reason);
+        }
+    }
+
+    #[test]
+    fn mode_parse_accepts_the_documented_values() {
+        assert_eq!(SpliceMode::parse(""), SpliceMode::Auto);
+        assert_eq!(SpliceMode::parse("auto"), SpliceMode::Auto);
+        assert_eq!(SpliceMode::parse("FORCE"), SpliceMode::Force);
+        assert_eq!(SpliceMode::parse("off"), SpliceMode::Off);
+        assert_eq!(SpliceMode::parse("nonsense"), SpliceMode::Auto);
+    }
+
+    #[test]
+    fn reason_explains_the_decision() {
+        assert_eq!(reason(SpliceMode::Off, true, 1 << 20, true), "off");
+        assert_eq!(reason(SpliceMode::Force, true, 8192, false), "forced");
+        assert_eq!(
+            reason(SpliceMode::Auto, true, 8192, false),
+            "F_SETPIPE_SZ denied"
+        );
+        assert_eq!(
+            reason(SpliceMode::Auto, true, 8192, true),
+            "pipe too small (<64 KiB)"
+        );
+        assert_eq!(reason(SpliceMode::Auto, true, 1 << 20, true), "ok");
     }
 
     #[test]
     fn diagnostics_report_the_cached_probe() {
         let d = diagnostics();
+        assert_eq!(d.mode, mode());
         assert_eq!(d.requested, TARGET_PIPE_CAPACITY);
         assert_eq!(d.effective, pipe_capacity());
         assert_eq!(d.enabled, usable());
+        if d.mode == SpliceMode::Auto {
+            assert_eq!(d.reason, auto_outcome().reason);
+        } else {
+            assert_eq!(
+                d.reason,
+                reason(d.mode, AVAILABLE, d.effective, resize_ok()).to_string()
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

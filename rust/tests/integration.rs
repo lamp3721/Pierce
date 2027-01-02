@@ -2261,7 +2261,7 @@ async fn tunnel_hello_errors_and_heartbeat() {
     assert_eq!(f1.typ, FrameType::HelloOk);
     let ok: HelloOkPayload = f1.json_payload().unwrap();
     assert_eq!(ok.session.len(), 16);
-    assert_eq!(ok.pool_target, 32);
+    assert_eq!(ok.pool_target, 64);
     assert_eq!(ok.heartbeat_sec, 1);
     let f2 = timeout(T, reader.read_frame()).await.unwrap().unwrap();
     assert_eq!(f2.typ, FrameType::Config);

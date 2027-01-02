@@ -155,6 +155,12 @@ type TunnelStats struct {
 	ReuseMisses   int64  `json:"reuse_misses"`
 	SpliceConns   int64  `json:"splice_conns"`
 	CopyConns     int64  `json:"copy_conns"`
+	// Connection-pool starvation detection (older data planes omit them).
+	Waiters      int64   `json:"waiters"`
+	WaitMsMax    float64 `json:"wait_ms_max"`
+	WaitTimeouts int64   `json:"wait_timeouts"`
+	StarveEvents int64   `json:"starve_events"`
+	Starved      bool    `json:"starved"`
 }
 
 // SeriesPoint is one 2-second sample for the overview chart.

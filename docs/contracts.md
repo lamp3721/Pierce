@@ -63,14 +63,14 @@ WebUI 默认只监听 **`127.0.0.1:8081`**（不暴露到局域网）。需要�
 | type | 名称 | 模式 | 方向 | payload |
 |---|---|---|---|---|
 | 0x01 | HELLO | 共用 | client→server | JSON `{"magic":"PIERCE","version":2,"client_id":"home","auth":"hmac-sha256","role":"control"\|"work","client_version":"0.1.0","tunnel":"web1"}`；v2 不带 `token`（挑战应答见下两行）。v1 兼容：`{"version":1,...,"token":"..."}`，仅当服务端 `allow_plain_token=true`（默认）时接受。`tunnel` 可选：仅绑定直连模式带；`client_version` 可选：控制台「版本」列展示；`work_conns` 为已废弃兼容字段，客户端恒为 0（为 0 时序列化省略）、服务端忽略 |
-| 0x02 | HELLO_OK | 共用 | server→client | JSON `{"session":"<hex16>","heartbeat_sec":15,"pool_target":32}` |
+| 0x02 | HELLO_OK | 共用 | server→client | JSON `{"session":"<hex16>","heartbeat_sec":15,"pool_target":64}` |
 | 0x03 | HELLO_ERR | 共用 | server→client | JSON `{"code":"auth_failed"\|"bad_request"\|"too_many","message":"..."}`，随后断开。v2 版本不支持时 message 含 `unsupported version`，客户端据此降级 v1 |
 | 0x04 | CHALLENGE | 共用 | server→client | JSON `{"nonce":"<32 hex>"}`；仅 v2 HELLO 后、HELLO_OK 前，nonce 连接级一次性 |
 | 0x05 | AUTH | 共用 | client→server | JSON `{"mac":"<64 hex>"}`；`mac = hex(HMAC-SHA256(key=token UTF-8, msg="pierce-auth-v2\n{client_id}\n{role}\n{nonce}"))`，10s 内回复 |
 | 0x14 | PING | 共用 | 双向 | 8 字节任意 |
 | 0x15 | PONG | 共用 | 双向 | 原样回填 |
 | 0x16 | GOAWAY | 共用 | 双向 | JSON `{"reason":"..."}`，优雅关闭整条连接 |
-| 0x20 | CONFIG | 共用 | server→client（仅 control） | JSON `{"tunnels":[{"name":"web1","mode":"https","local":"127.0.0.1:8080"}],"pool_target":32,"pool_max":128,"direct":null,"update":{"version":"v1.5.0","url":"https://github.com/lamp3721/Pierce/releases/download/v1.5.0/pierce-client-v1.5.0-x86_64-unknown-linux-gnu.tar.gz","sha256":"<hex>","size":3208702,"timeout_sec":300}}`（`mode` 缺省 `https`；`pool_target`/`pool_max` 为该客户端生效值，`direct` 为 `true/false` 强制或 `null` 自动——全部由服务端控制台管理；`update` 可选，仅当服务端有未完成的下发更新指令时出现，客户端优先按它执行更新，见 §7.6） |
+| 0x20 | CONFIG | 共用 | server→client（仅 control） | JSON `{"tunnels":[{"name":"web1","mode":"https","local":"127.0.0.1:8080"}],"pool_target":64,"pool_max":512,"direct":null,"update":{"version":"v1.5.0","url":"https://github.com/lamp3721/Pierce/releases/download/v1.5.0/pierce-client-v1.5.0-x86_64-unknown-linux-gnu.tar.gz","sha256":"<hex>","size":3208702,"timeout_sec":300}}`（`mode` 缺省 `https`；`pool_target`/`pool_max` 为该客户端生效值，`direct` 为 `true/false` 强制或 `null` 自动——全部由服务端控制台管理；`update` 可选，仅当服务端有未完成的下发更新指令时出现，客户端优先按它执行更新，见 §7.6） |
 | 0x21 | STATS | 共用 | client→server（仅 control） | JSON `{"tunnels":{"web1":{"rx_bytes":1,"tx_bytes":1,"dial_errors":0}},"deploy":"bare\|container","target":"linux-x86_64","update":{"state":"idle\|requested\|updating\|updated\|failed","target_version":"v1.5.0","error":""}}`（`deploy`/`target` 是客户端自报的部署形态与平台，旧客户端缺省为空串；`update` 可选：客户端上报自身更新阶段，失败时带 `error`） |
 | 0x30 | ATTACH | pool | server→client（work 连接上，**单向**，不等确认） | JSON `{"tunnel":"web1","mode":"https"}` |
 | 0x31/0x32 | （保留，已删除 ATTACH_OK/ATTACH_ERR） | — | — | 不再使用；收到即按错模式帧处理（`GOAWAY` 断连） |
@@ -232,13 +232,13 @@ domain 字段：
 {
   "tunnel_listen": ["0.0.0.0:5000"],
   "public_listen": ["0.0.0.0:80", "0.0.0.0:443"],
-  "pool_target": 32,
-  "pool_max": 128,
+  "pool_target": 64,
+  "pool_max": 512,
   "reuse_max": 32,
   "heartbeat_sec": 15,
   "allow_plain_token": true,
   "clients": [{"id":"home","token":"<随机 32 字节 hex>",
-               "pool_target":64,"pool_max":128,"direct":null,
+               "pool_target":64,"pool_max":512,"direct":null,
                "update":{"version":"v1.5.0","url":"https://github.com/lamp3721/Pierce/releases/download/v1.5.0/pierce-client-v1.5.0-x86_64-unknown-linux-gnu.tar.gz","sha256":"<hex>","size":3208702,"timeout_sec":300}}],
   "tunnels": [
     {"kind":"domain","name":"nas","client_id":"home",
@@ -265,6 +265,7 @@ domain 字段：
     {"addr": "0.0.0.0:443",  "role": "public", "listening": false, "error": "bind_failed: address in use"}
   ],
   "relay": {
+    "splice_mode": "auto",
     "splice_enabled": false,
     "pipe_capacity": 8192,
     "splice_conns": 0,
@@ -282,9 +283,11 @@ domain 字段：
   },
   "tunnels": {
     "web1": {"rx_bytes":1024,"tx_bytes":2048,"requests":12,"errors":0,"busy":0,"active_streams":1,"online":true,"error":"",
-             "reuse_hits":199,"reuse_misses":1,"splice_conns":0,"copy_conns":12},
+             "reuse_hits":199,"reuse_misses":1,"splice_conns":0,"copy_conns":12,
+             "waiters":0,"wait_ms_max":0,"wait_timeouts":0,"starve_events":0,"starved":false,"starve_since_ms":0},
     "nas-ssh": {"rx_bytes":0,"tx_bytes":0,"requests":0,"errors":0,"busy":0,"active_streams":0,"online":false,"error":"bind_failed: address in use",
-                "reuse_hits":0,"reuse_misses":0,"splice_conns":0,"copy_conns":0}
+                "reuse_hits":0,"reuse_misses":0,"splice_conns":0,"copy_conns":0,
+                "waiters":0,"wait_ms_max":0,"wait_timeouts":0,"starve_events":0,"starved":false,"starve_since_ms":0}
   }
 }
 ```
@@ -292,7 +295,10 @@ domain 字段：
 
 - `rejected`（快照顶层）= 累计因下游连接上限（`max_public_conns`）被拒的公网连接数（不摊进 relay/隧道计数）。
 - `busy`（每隧道）= 该隧道因每隧道上游配额耗尽而返回 **503** 的次数（与 `errors` 分开计，`502` 仍只记 `errors`）。
-- 两个字段都允许缺省（旧数据面不发时按 `0` 处理）。
+- `waiters` = 该隧道当前等 work 连接的请求数；`wait_ms_max` = 已观察到的最大等待毫秒。
+- `wait_timeouts` = 该隧道累计 borrow 超时次数；`starve_events` = 累计连接池饥饿事件数。
+- `starved` = 该隧道最近处于饥饿状态：有请求等待超过 **2×borrow 超时（默认 10s）**，或发生过 borrow 超时；`starve_since_ms` = 最久等待者已经等了多少毫秒（没有等待者时 = 最近一次超时的等待时长，成功借到连接后清零）。
+- 以上五个字段（连同 `busy`/`rejected`）都允许缺省：旧数据面不发时按 `0`/`false` 处理，控制台照常渲染。
 
 `stats.tunnels` 的键是**路由条目名**（与隧道名一致）；没有 `#https` 后缀，也不需要归并。
 
@@ -348,7 +354,9 @@ Tunnel = { id:string, name:string, client_id:string, kind:"domain"|"port",
            tls_upstream?:string,                              // domain 的 TLS 直通上游（无则不支持 TLS）
            bind_port?:number, bind_addr?:string, proto?:"tcp"|"udp",   // kind=port
            stats?:{rx_bytes:number,tx_bytes:number,requests:number,errors:number,busy:number,active_streams:number,online:boolean,
-                   error:string,reuse_hits:number,reuse_misses:number,splice_conns:number,copy_conns:number} }
+                   error:string,reuse_hits:number,reuse_misses:number,splice_conns:number,copy_conns:number,
+                   waiters:number,wait_ms_max:number,wait_timeouts:number,starve_events:number,starved:boolean,
+                   starve_since_ms:number} }
 ```
 一条路由一行，`stats` 与写接口响应的 `port_errors` 直接用隧道名。
 Client = { id:string, name:string, online:boolean, remote_addr:string, connected_at:number|null,
@@ -375,7 +383,7 @@ VersionStatus = { state:"idle"|"installing"|"updated"|"failed"|"rolled_back",
                   last_updated_at:number, last_error:string, note:string }
 Overview = { server:{uptime_sec:number,
                      entry:[{addr:string, role:"tunnel"|"public", listening:boolean, error:string}],
-                     relay:{splice_enabled:boolean,pipe_capacity:number,splice_conns:number,copy_conns:number},
+                     relay:{splice_mode:"auto"|"force"|"off",splice_enabled:boolean,pipe_capacity:number,splice_conns:number,copy_conns:number},
                      apply:{ok:boolean, pending:boolean, error:string,
                             port_errors:{[tunnel_name:string]:string}, at:number},   // 最近一次 apply 的结果（at = Unix 秒，0 = 尚未 apply 过）
                      clients_online:number, clients_total:number, tunnels_total:number,

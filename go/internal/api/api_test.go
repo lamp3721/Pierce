@@ -851,7 +851,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	want := api.SettingsDTO{
 		TunnelListen: []string{"0.0.0.0:5000"},
 		PublicListen: []string{"0.0.0.0:80", "0.0.0.0:443"},
-		PoolTarget:   32, PoolMax: 128, ReuseMax: 32,
+		PoolTarget:   64, PoolMax: 512, ReuseMax: 32,
 		PortRange: "", HeartbeatSec: 15,
 		UpdateKeepBackups: 1,
 	}
@@ -882,7 +882,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	}
 	if !reflect.DeepEqual(envelope.Settings.TunnelListen, []string{"0.0.0.0:5000"}) ||
 		!reflect.DeepEqual(envelope.Settings.PublicListen, []string{"0.0.0.0:80", "0.0.0.0:443"}) ||
-		envelope.Settings.PoolMax != 128 {
+		envelope.Settings.PoolMax != 512 {
 		t.Fatalf("PUT changed unspecified fields: %+v", envelope.Settings)
 	}
 
@@ -911,7 +911,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 		t.Fatalf("build config: %v", err)
 	}
 	if sc.PoolTarget != 64 || sc.ReuseMax != 40 || sc.PortRange != "10000-20000" ||
-		sc.HeartbeatSec != 20 || sc.PoolMax != 128 {
+		sc.HeartbeatSec != 20 || sc.PoolMax != 512 {
 		t.Fatalf("apply config not updated from settings: %+v", sc)
 	}
 
@@ -966,7 +966,7 @@ func TestSettingsValidationRejected(t *testing.T) {
 		{"reuse_max": 0},
 		{"heartbeat_sec": -1},
 		{"port_range": "bad"},
-		{"pool_target": 200}, // greater than default pool_max=128
+		{"pool_target": 600}, // greater than default pool_max=512
 		{"update_keep_backups": -1},
 		{"update_keep_backups": 11},
 	}
@@ -998,8 +998,8 @@ func TestSettingsValidationRejected(t *testing.T) {
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		t.Fatalf("decode settings: %v", err)
 	}
-	if envelope.Settings.PoolTarget != 32 ||
-		envelope.Settings.PoolMax != 128 || envelope.Settings.PortRange != "" {
+	if envelope.Settings.PoolTarget != 64 ||
+		envelope.Settings.PoolMax != 512 || envelope.Settings.PortRange != "" {
 		t.Fatalf("failed validation changed settings: %+v", envelope.Settings)
 	}
 }
@@ -1195,7 +1195,7 @@ func TestStaticFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	if sc.PoolTarget != 32 || sc.PoolMax != 128 || sc.ReuseMax != 32 {
+	if sc.PoolTarget != 64 || sc.PoolMax != 512 || sc.ReuseMax != 32 {
 		t.Fatalf("server config pool fields: %+v", sc)
 	}
 

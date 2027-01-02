@@ -10,7 +10,7 @@
 
 - **两类入口，各管一件事**：`tunnel_listen`（默认 `0.0.0.0:5000`）只给 Pierce 客户端接入；`public_listen`（默认 `0.0.0.0:80` 与 `0.0.0.0:443`）只给浏览器/公网访问，每个端口同时接 HTTP 与 HTTPS（按连接首字节嗅探），再按 Host/SNI 把请求转发到对应站点。`public_listen` 可以留空 `[]`（纯隧道服务器）。
 - **两个原语**：**域名路由**（`kind=domain`，按 Host 转发明文、按 SNI 把 TLS 直通到内网，**不解密**）+ **端口直连**（`kind=port`）。公网入口是一组 `public_listen` 地址（默认 80/443，可改可加，每个端口同时接 HTTP 与 HTTPS）。没有证书、没有 TLS 终止、没有出站协议。完整模型见 [`docs/model.md`](docs/model.md)。
-- **连接池零握手**：客户端启动即建满 `pool_target`(32) 条 work 连接；单隧道客户端是**绑定直连**（预拨内网，网关零帧 `splice` 直通），多隧道是**乐观 ATTACH**（不等确认就转发首包）。新连接 0 额外 RTT。
+- **连接池零握手**：客户端启动即建满 `pool_target`(64) 条 work 连接；单隧道客户端是**绑定直连**（预拨内网，网关零帧 `splice` 直通），多隧道是**乐观 ATTACH**（不等确认就转发首包）。新连接 0 额外 RTT。
 - **网页快**：直通路径双向 `splice(2)` 零拷贝、`TCP_NODELAY`/`TCP_QUICKACK`/`SO_REUSEPORT`/backlog ≥ 4096、TLS 1.3 会话复用、响应流式不整包缓冲；域名只做整条转发，keep-alive 由浏览器↔内网端到端保持。
 - **管理面**：JWT 登录 + 改密码、客户端 / 隧道 / **设置**（`GET/PUT /api/settings`）、SSE 2s 实时流量；**配置的唯一入口是控制台**，保存即写 SQLite 并 `apply` 热生效（不重启、不断在途连接）。
 - **端口映射**：独占 `bind_port` 做 1:1 映射（`bind_port` / `proto=tcp|udp` / `upstream`，SSH / 数据库 / RDP / 裸 80、443），不嗅探不解析，最快路径；端口冲突只影响本隧道（`port_errors`）。

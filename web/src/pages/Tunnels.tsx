@@ -38,6 +38,18 @@ export function Tunnels() {
   const toast = useToast();
   const { overview } = useEvents();
   const portErrors = overview?.server.apply?.port_errors ?? {};
+  const relay = overview?.server.relay;
+  const spliceHint = relay
+    ? [
+        relay.splice_enabled
+          ? '当前已启用 splice 零拷贝'
+          : `内核 pipe 只有 ${Math.max(1, Math.round(relay.pipe_capacity / 1024))} KiB（需要 ≥64 KiB 才会启用 splice；容器常拒绝调大 pipe）→ 当前走用户态 copy`,
+        '端口映射 / TLS 直通在大 pipe 下走 splice；域名 L7 走用户态转发',
+        ...(relay.splice_mode
+          ? [`模式：${relay.splice_mode}${relay.splice_mode === 'force' ? '（已强制）' : ''}`]
+          : []),
+      ].join('\n')
+    : '端口映射 / TLS 直通在大 pipe 下走 splice；域名 L7 走用户态转发';
   const tunnelsRef = useRef<Tunnel[]>([]);
   const recentRef = useRef<Map<string, number>>(new Map());
 
@@ -189,6 +201,10 @@ export function Tunnels() {
         const online = !!t.stats?.online;
         const hasErr = !!(err || portErr);
         const dotState = hasErr ? 'err' : online ? 'on' : 'warn';
+        const starved = t.stats?.starved === true;
+        const waitMsMax = t.stats?.wait_ms_max ?? 0;
+        const waitTimeouts = t.stats?.wait_timeouts ?? 0;
+        const starveTitle = `有请求等待超过 10 秒未拿到连接（最长 ${formatNumber(waitMsMax)} ms，超时 ${formatNumber(waitTimeouts)} 次）——连接池被其它隧道占满或客户端补连接失败`;
         const label = portErr
           ? online
             ? '在线 · 入口异常'
@@ -200,9 +216,14 @@ export function Tunnels() {
               : '离线';
         return (
           <div className="cell-stack tunnel-status-cell">
-            <span className="inline" style={{ fontSize: 12.5 }} title={portErr || err || undefined}>
+            <span className="inline tunnel-status-line" style={{ fontSize: 12.5 }} title={portErr || err || undefined}>
               <StatusDot state={dotState} />
               <span style={hasErr ? { color: '#fca5a5' } : undefined}>{label}</span>
+              {starved && (
+                <span className="pill pill--warn tunnel-starve" title={starveTitle}>
+                  饥饿
+                </span>
+              )}
             </span>
             {portErr && (
               <span className="pill pill--err tunnel-port-err" title={portErr}>
@@ -236,8 +257,17 @@ export function Tunnels() {
                 · 上游繁忙 {formatNumber(t.stats?.busy ?? 0)}
               </span>
             )}
+            {(t.stats?.waiters ?? 0) > 0 && t.stats?.starved !== true && (
+              <span
+                className="metric-waiters"
+                title={`当前 ${formatNumber(t.stats?.waiters ?? 0)} 个请求在等连接`}
+              >
+                {' '}
+                · 等待 {formatNumber(t.stats?.waiters ?? 0)}
+              </span>
+            )}
           </span>
-          <span className="cell-sub c5-line mono">
+          <span className="cell-sub c5-line mono splice-metric" title={spliceHint}>
             复用 {formatNumber(t.stats?.reuse_hits ?? 0)}/{formatNumber(t.stats?.reuse_misses ?? 0)} · splice{' '}
             {formatNumber(t.stats?.splice_conns ?? 0)} · copy {formatNumber(t.stats?.copy_conns ?? 0)}
           </span>

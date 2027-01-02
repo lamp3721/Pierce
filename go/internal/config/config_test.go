@@ -104,7 +104,7 @@ func TestLoadMissingFileUsesDefaults(t *testing.T) {
 			t.Fatalf("default lists must not contain 8443/7000: %v", addr)
 		}
 	}
-	if cfg.PoolTarget != 32 || cfg.PoolMax != 128 || cfg.ReuseMax != 32 {
+	if cfg.PoolTarget != 64 || cfg.PoolMax != 512 || cfg.ReuseMax != 32 {
 		t.Fatalf("unexpected pool defaults: %+v", cfg)
 	}
 	if cfg.PortRange != "" {

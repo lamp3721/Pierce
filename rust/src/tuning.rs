@@ -203,6 +203,10 @@ pub fn upstream_permit_wait() -> Duration {
 /// timeout. Waiting is event-driven (`Pool::refill_notify`), not polling.
 pub const BORROW_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A tunnel is flagged starved once a waiter has waited twice the borrow
+/// timeout without a connection (or the borrow timed out outright).
+pub const STARVE_WAIT_TIMEOUT: Duration = Duration::from_secs(BORROW_WAIT_TIMEOUT.as_secs() * 2);
+
 /// Maximum simultaneous borrow waiters per client. Past this, new requests
 /// fail immediately (`pool busy`) instead of piling up and timing out in a
 /// thundering herd.

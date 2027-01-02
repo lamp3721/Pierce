@@ -14,10 +14,10 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ClientSnapshot;
@@ -66,6 +66,63 @@ pub enum WorkCmd {
         reply: oneshot::Sender<RawWorkConn>,
     },
     Close,
+}
+
+/// A work connection handed directly to one FIFO waiter. The waiter turns it
+/// into a [`Borrowed`] via [`Pool::borrow_grant`]; if it is dropped before
+/// that, the command sender closes and the work task exits.
+pub struct WorkGrant {
+    pub work_id: u64,
+    pub cmd: mpsc::UnboundedSender<WorkCmd>,
+    /// `Some(tunnel)` for bound-direct sockets (use `Take`), `None` for
+    /// generic idle sockets (use `Attach`).
+    pub bound_tunnel: Option<String>,
+}
+
+/// One queued borrow waiter, ordered by enqueue time.
+struct Waiter {
+    id: u64,
+    tunnel: String,
+    /// `"udp"` waiters never take bound-direct TCP sockets.
+    proto: String,
+    enqueued: Instant,
+    tx: oneshot::Sender<WorkGrant>,
+    /// Set once this waiter has been counted in `starve_events` for crossing
+    /// the 2× borrow-timeout threshold.
+    starve_counted: bool,
+}
+
+/// Per-tunnel waiting/starvation bookkeeping, kept on the owning client slot
+/// (a tunnel belongs to exactly one client).
+#[derive(Debug, Clone, Default)]
+struct TunnelWaitState {
+    waiters: u32,
+    wait_us_max: u64,
+    wait_timeouts: u64,
+    starve_events: u64,
+    starved: bool,
+    starve_since_ms: u64,
+    /// Wait duration of the most recent timeout; keeps `starved` visible
+    /// until this tunnel next gets a connection.
+    sticky_timeout_us: u64,
+}
+
+/// Snapshot view of one tunnel's waiting/starvation state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TunnelWaitSnapshot {
+    pub waiters: u32,
+    pub wait_ms_max: f64,
+    pub wait_timeouts: u64,
+    pub starve_events: u64,
+    pub starved: bool,
+    pub starve_since_ms: u64,
+}
+
+/// Result of registering a waiter: the queue id used for cancellation plus
+/// the point-to-point grant receiver.
+pub struct WaitRegistration {
+    pub waiter_id: u64,
+    pub rx: oneshot::Receiver<WorkGrant>,
 }
 
 /// Owns the registry entry of an attached work connection; dropping it frees
@@ -121,9 +178,11 @@ struct ClientSlot {
     /// tunnel next to the id lets `pop_ready` match by name without scanning
     /// `works` for every ready entry (A3).
     ready: VecDeque<(u64, String)>,
-    /// Woken whenever a new work connection registers, so borrow waiters retry
-    /// immediately instead of polling every 15 ms (A1).
-    refill_notify: Arc<Notify>,
+    /// Per-client FIFO borrow waiters. New work connections are assigned to
+    /// the head (oldest compatible) waiter instead of waking everyone.
+    wait_queue: VecDeque<Waiter>,
+    /// Per-tunnel waiting/starvation state for this client.
+    wait_tunnels: HashMap<String, TunnelWaitState>,
     remote_addr: String,
     connected_at: u64,
     version: String,
@@ -146,8 +205,6 @@ struct ClientSlot {
     borrow_hits: u64,
     borrow_waits: u64,
     borrow_timeouts: u64,
-    /// Borrow callers currently waiting for a fresh work connection.
-    borrow_waiters: u32,
     /// `Some(true)` = bound-direct work connections, `Some(false)` = generic
     /// multi-tunnel pool, `None` = no work registered yet.
     bound_direct: Option<bool>,
@@ -162,7 +219,8 @@ impl Default for ClientSlot {
             works: Vec::new(),
             idle: VecDeque::new(),
             ready: VecDeque::new(),
-            refill_notify: Arc::new(Notify::new()),
+            wait_queue: VecDeque::new(),
+            wait_tunnels: HashMap::new(),
             remote_addr: String::new(),
             connected_at: 0,
             version: String::new(),
@@ -175,7 +233,6 @@ impl Default for ClientSlot {
             borrow_hits: 0,
             borrow_waits: 0,
             borrow_timeouts: 0,
-            borrow_waiters: 0,
             bound_direct: None,
             wait_us_sum: 0,
             wait_us_max: 0,
@@ -184,6 +241,49 @@ impl Default for ClientSlot {
 }
 
 impl ClientSlot {
+    /// Recompute per-tunnel waiters/oldest wait and count a starvation event
+    /// once for any waiter that crossed 2× `BORROW_WAIT_TIMEOUT`.
+    fn recompute_wait(&mut self, tunnel: &str, now: Instant) {
+        let mut waiters = 0u32;
+        let mut oldest: Option<Duration> = None;
+        let mut max_us = 0u64;
+        let mut new_starves = 0u64;
+        for w in self.wait_queue.iter_mut().filter(|w| w.tunnel == tunnel) {
+            let elapsed = now.saturating_duration_since(w.enqueued);
+            waiters += 1;
+            if oldest.is_none_or(|o| elapsed > o) {
+                oldest = Some(elapsed);
+            }
+            max_us = max_us.max(elapsed.as_micros() as u64);
+            if elapsed >= crate::tuning::STARVE_WAIT_TIMEOUT && !w.starve_counted {
+                w.starve_counted = true;
+                new_starves += 1;
+            }
+        }
+        let st = self.wait_tunnels.entry(tunnel.to_string()).or_default();
+        st.waiters = waiters;
+        st.wait_us_max = st.wait_us_max.max(max_us);
+        st.starve_events += new_starves;
+        st.starved = oldest.is_some_and(|d| d >= crate::tuning::STARVE_WAIT_TIMEOUT)
+            || st.sticky_timeout_us > 0;
+        st.starve_since_ms = match oldest {
+            Some(d) => d.as_millis() as u64,
+            None => st.sticky_timeout_us / 1000,
+        };
+    }
+
+    /// Drop the whole wait queue (client disappeared/reconnected). Cumulative
+    /// counters survive; current waiters and sticky starvation clear.
+    fn clear_wait_queue(&mut self) {
+        self.wait_queue.clear();
+        for st in self.wait_tunnels.values_mut() {
+            st.waiters = 0;
+            st.starved = false;
+            st.starve_since_ms = 0;
+            st.sticky_timeout_us = 0;
+        }
+    }
+
     fn prune(&mut self) {
         // An attached entry's idle task has already exited (its command channel
         // is closed), but the connection is still in use: only the WorkLease
@@ -269,6 +369,7 @@ impl Pool {
         }
         slot.idle.clear();
         slot.ready.clear();
+        slot.clear_wait_queue();
         // A new session starts a new pool; old pending refills are moot.
         slot.pending_refill = 0;
         slot.pending_since_ms = 0;
@@ -304,6 +405,7 @@ impl Pool {
                 }
                 slot.idle.clear();
                 slot.ready.clear();
+                slot.clear_wait_queue();
                 slot.pending_refill = 0;
                 slot.pending_since_ms = 0;
                 slot.repair_count = 0;
@@ -353,10 +455,67 @@ impl Pool {
         let id = self.next_id();
         let (tx, rx) = mpsc::unbounded_channel();
         let is_bound = bound.is_some();
-        let notify = {
-            let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = map.entry(client_id.to_string()).or_default();
-            slot.bound_direct = Some(is_bound);
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = map.entry(client_id.to_string()).or_default();
+        slot.bound_direct = Some(is_bound);
+        let work_state = if is_bound {
+            WorkState::Ready
+        } else {
+            WorkState::Idle
+        };
+        // Direct handoff: give this connection to the oldest compatible
+        // waiter (bound sockets only to a waiter for the same tunnel, generic
+        // idle sockets to the overall FIFO head). A stale waiter whose
+        // receiver was dropped is skipped, and the next one is tried.
+        let mut assigned = false;
+        loop {
+            let idx = match bound.as_deref() {
+                Some(tunnel) => slot
+                    .wait_queue
+                    .iter()
+                    .position(|w| w.tunnel == tunnel && w.proto != "udp"),
+                None => {
+                    if slot.wait_queue.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    }
+                }
+            };
+            let Some(idx) = idx else {
+                break;
+            };
+            let waiter = slot
+                .wait_queue
+                .remove(idx)
+                .expect("compatible waiter index exists");
+            let elapsed_us = now.saturating_duration_since(waiter.enqueued).as_micros() as u64;
+            {
+                let st = slot.wait_tunnels.entry(waiter.tunnel.clone()).or_default();
+                st.wait_us_max = st.wait_us_max.max(elapsed_us);
+                // A connection was delivered to this tunnel: clear the sticky
+                // timeout marker until the next timeout.
+                st.sticky_timeout_us = 0;
+            }
+            slot.recompute_wait(&waiter.tunnel, now);
+            let grant = WorkGrant {
+                work_id: id,
+                cmd: tx.clone(),
+                bound_tunnel: bound.clone(),
+            };
+            if waiter.tx.send(grant).is_ok() {
+                assigned = true;
+                break;
+            }
+        }
+        if assigned {
+            slot.works.push(WorkEntry {
+                id,
+                cmd: tx,
+                state: work_state,
+            });
+        } else {
             match bound {
                 Some(tunnel) => {
                     slot.works.push(WorkEntry {
@@ -375,27 +534,14 @@ impl Pool {
                     slot.idle.push_back(id);
                 }
             }
-            slot.pending_refill = slot.pending_refill.saturating_sub(1);
-            if slot.pending_refill == 0 {
-                slot.pending_since_ms = 0;
-                slot.repair_count = 0;
-                slot.repair_limit_logged = false;
-            }
-            slot.refill_notify.clone()
-        };
-        // Notify after releasing `inner`: woken borrow waiters immediately
-        // re-lock the pool, so notifying under the lock just adds contention.
-        notify.notify_waiters();
+        }
+        slot.pending_refill = slot.pending_refill.saturating_sub(1);
+        if slot.pending_refill == 0 {
+            slot.pending_since_ms = 0;
+            slot.repair_count = 0;
+            slot.repair_limit_logged = false;
+        }
         (id, rx)
-    }
-
-    /// Shared notification fired whenever a work connection registers.
-    pub fn refill_waiter(&self, client_id: &str) -> Arc<Notify> {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(client_id.to_string())
-            .or_default()
-            .refill_notify
-            .clone()
     }
 
     /// Per-`(client, tunnel)` upstream connection quota. Different tunnels of
@@ -550,6 +696,86 @@ impl Pool {
         }
     }
 
+    /// Turn a FIFO handoff [`WorkGrant`] into a [`Borrowed`] connection by
+    /// doing the same handover the immediate `borrow` path would do. The
+    /// registry entry is marked attached up front; a failed or cancelled
+    /// handover closes the connection.
+    pub async fn borrow_grant(
+        self: &Arc<Self>,
+        client_id: &str,
+        tunnel: &str,
+        mode: &str,
+        proto: &str,
+        upstream: Option<&str>,
+        grant: WorkGrant,
+    ) -> Result<Borrowed, PierceError> {
+        let WorkGrant {
+            work_id,
+            cmd,
+            bound_tunnel,
+        } = grant;
+        let valid = {
+            let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = map.get_mut(client_id) {
+                match slot.works.iter_mut().find(|w| w.id == work_id) {
+                    Some(w) if !w.cmd.is_closed() => {
+                        w.state = WorkState::Attached;
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        };
+        if !valid {
+            self.work_closed(client_id, work_id);
+            return Err(PierceError::NoIdle);
+        }
+        struct GrantGuard<'a> {
+            pool: &'a Pool,
+            client_id: &'a str,
+            work_id: u64,
+            armed: bool,
+        }
+        impl Drop for GrantGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.pool.work_closed(self.client_id, self.work_id);
+                }
+            }
+        }
+        let mut guard = GrantGuard {
+            pool: self.as_ref(),
+            client_id,
+            work_id,
+            armed: true,
+        };
+        let (rtx, rrx) = oneshot::channel();
+        let sent = if bound_tunnel.is_some() && proto != "udp" {
+            cmd.send(WorkCmd::Take { reply: rtx }).is_ok()
+        } else {
+            cmd.send(WorkCmd::Attach {
+                tunnel: tunnel.to_string(),
+                mode: mode.to_string(),
+                proto: proto.to_string(),
+                upstream: upstream.map(|u| u.to_string()),
+                reply: rtx,
+            })
+            .is_ok()
+        };
+        if !sent {
+            return Err(PierceError::NoIdle);
+        }
+        match tokio::time::timeout(HANDOVER_TIMEOUT, rrx).await {
+            Ok(Ok(conn)) => {
+                guard.armed = false;
+                Ok(self.borrowed(client_id, work_id, conn))
+            }
+            _ => Err(PierceError::NoIdle),
+        }
+    }
+
     fn borrowed(self: &Arc<Self>, client_id: &str, work_id: u64, conn: RawWorkConn) -> Borrowed {
         let cancel = {
             let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -616,34 +842,140 @@ impl Pool {
         true
     }
 
-    /// Register one borrow waiter. The caller must call [`Self::end_borrow_wait`]
-    /// (via an RAII guard) when it stops waiting.
-    pub fn begin_borrow_wait(&self, client_id: &str, pool_max: u32) -> Result<(), WaitReject> {
+    /// Enqueue one FIFO borrow waiter. The caller keeps the
+    /// [`WaitRegistration`] alive while it waits; `waiter_id` cancels it
+    /// explicitly (and a dropped registration cleans up on its own).
+    pub fn enqueue_borrow_wait(
+        &self,
+        client_id: &str,
+        tunnel: &str,
+        proto: &str,
+        pool_max: u32,
+    ) -> Result<WaitRegistration, WaitReject> {
+        self.enqueue_borrow_wait_at(client_id, tunnel, proto, pool_max, Instant::now())
+    }
+
+    fn enqueue_borrow_wait_at(
+        &self,
+        client_id: &str,
+        tunnel: &str,
+        proto: &str,
+        pool_max: u32,
+        enqueued: Instant,
+    ) -> Result<WaitRegistration, WaitReject> {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slot = map.entry(client_id.to_string()).or_default();
         slot.prune();
-        if slot.borrow_waiters >= crate::tuning::BORROW_MAX_WAITERS {
+        if slot.wait_queue.len() as u32 >= crate::tuning::BORROW_MAX_WAITERS {
             return Err(WaitReject::TooManyWaiters);
         }
         if slot.works.len() as u32 >= pool_max.max(1) {
             return Err(WaitReject::AtCapacity);
         }
-        slot.borrow_waiters += 1;
-        Ok(())
+        let waiter_id = self.next_id();
+        let (tx, rx) = oneshot::channel();
+        slot.wait_queue.push_back(Waiter {
+            id: waiter_id,
+            tunnel: tunnel.to_string(),
+            proto: proto.to_string(),
+            enqueued,
+            tx,
+            starve_counted: false,
+        });
+        slot.recompute_wait(tunnel, Instant::now());
+        Ok(WaitRegistration { waiter_id, rx })
     }
 
-    /// Drop one borrow waiter (saturating, safe if the client disappeared).
-    pub fn end_borrow_wait(&self, client_id: &str) {
+    /// Cancel a queued waiter (timeout/cancel/early exit). A waiter that was
+    /// already handed off is not in the queue any more: this is a no-op then.
+    pub fn cancel_borrow_wait(&self, client_id: &str, waiter_id: u64) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = map.get_mut(client_id) {
-            slot.borrow_waiters = slot.borrow_waiters.saturating_sub(1);
+        let Some(slot) = map.get_mut(client_id) else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(idx) = slot.wait_queue.iter().position(|w| w.id == waiter_id) {
+            let waiter = slot.wait_queue.remove(idx).expect("waiter index exists");
+            slot.recompute_wait(&waiter.tunnel, now);
         }
+    }
+
+    /// Record a timed-out waiter: removes it from the queue and books one
+    /// `wait_timeouts` + one `starve_events` for the tunnel.
+    pub fn timeout_borrow_wait(
+        &self,
+        client_id: &str,
+        waiter_id: u64,
+        tunnel: &str,
+        elapsed_us: u64,
+    ) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = map.get_mut(client_id) else {
+            return;
+        };
+        let now = Instant::now();
+        let tunnel_name = if let Some(idx) = slot.wait_queue.iter().position(|w| w.id == waiter_id)
+        {
+            slot.wait_queue
+                .remove(idx)
+                .expect("waiter index exists")
+                .tunnel
+        } else {
+            tunnel.to_string()
+        };
+        let st = slot.wait_tunnels.entry(tunnel_name.clone()).or_default();
+        st.wait_timeouts += 1;
+        st.starve_events += 1;
+        st.wait_us_max = st.wait_us_max.max(elapsed_us);
+        st.sticky_timeout_us = st.sticky_timeout_us.max(elapsed_us);
+        slot.recompute_wait(&tunnel_name, now);
+    }
+
+    #[cfg(test)]
+    fn enqueue_borrow_wait_backdated(
+        &self,
+        client_id: &str,
+        tunnel: &str,
+        pool_max: u32,
+        enqueued: Instant,
+    ) -> Result<WaitRegistration, WaitReject> {
+        self.enqueue_borrow_wait_at(client_id, tunnel, "", pool_max, enqueued)
+    }
+
+    /// Per-tunnel waiting/starvation state for the stats snapshot. Also
+    /// refreshes "waited >= 2× borrow timeout" events from the live queue.
+    pub fn tunnel_wait_snapshot(&self) -> HashMap<String, TunnelWaitSnapshot> {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let mut out = HashMap::new();
+        for slot in map.values_mut() {
+            let names: Vec<String> = slot.wait_tunnels.keys().cloned().collect();
+            for name in names {
+                slot.recompute_wait(&name, now);
+                if let Some(st) = slot.wait_tunnels.get(&name) {
+                    out.insert(
+                        name.clone(),
+                        TunnelWaitSnapshot {
+                            waiters: st.waiters,
+                            wait_ms_max: st.wait_us_max as f64 / 1000.0,
+                            wait_timeouts: st.wait_timeouts,
+                            starve_events: st.starve_events,
+                            starved: st.starved,
+                            starve_since_ms: st.starve_since_ms,
+                        },
+                    );
+                }
+            }
+        }
+        out
     }
 
     #[cfg(test)]
     pub(crate) fn borrow_waiters_for_test(&self, client_id: &str) -> u32 {
         let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(client_id).map(|s| s.borrow_waiters).unwrap_or(0)
+        map.get(client_id)
+            .map(|s| s.wait_queue.len() as u32)
+            .unwrap_or(0)
     }
 
     /// Record a borrow that was satisfied without waiting (C5).
@@ -698,9 +1030,10 @@ impl Pool {
         // the server sends the full desired count. Pending requests are
         // subtracted to avoid double-asking, and the batch stays under
         // pool_max.
-        let desired_new = pool_target.max(slot.borrow_waiters).saturating_sub(idle);
+        let waiters = slot.wait_queue.len() as u32;
+        let desired_new = pool_target.max(waiters).saturating_sub(idle);
         let request = if slot.bound_direct == Some(false) {
-            slot.borrow_waiters.saturating_sub(pool_target.max(idle))
+            waiters.saturating_sub(pool_target.max(idle))
         } else {
             desired_new
         };
@@ -767,9 +1100,14 @@ impl Pool {
         }
         let idle = (slot.idle.len() + slot.ready.len()) as u32;
         let total = slot.works.len() as u32;
-        let want = pool_target
-            .saturating_sub(idle)
-            .min(pool_max.saturating_sub(total));
+        let waiters = slot.wait_queue.len() as u32;
+        let desired_new = pool_target.max(waiters).saturating_sub(idle);
+        let request = if slot.bound_direct == Some(false) {
+            waiters.saturating_sub(pool_target.max(idle))
+        } else {
+            desired_new
+        };
+        let want = request.min(pool_max.saturating_sub(total));
         if want == 0 {
             // The pool is already at target/max; the old pending is stale.
             slot.pending_refill = 0;
@@ -1016,27 +1354,132 @@ mod tests {
     #[test]
     fn waiters_are_capped_and_pool_max_blocks_waiting() {
         let pool = Pool::default();
+        let mut regs = Vec::new();
         for _ in 0..crate::tuning::BORROW_MAX_WAITERS {
-            pool.begin_borrow_wait("home", 512).expect("below cap");
+            regs.push(
+                pool.enqueue_borrow_wait("home", "web1", "", 512)
+                    .expect("below cap"),
+            );
         }
-        assert_eq!(
-            pool.begin_borrow_wait("home", 512),
+        assert!(matches!(
+            pool.enqueue_borrow_wait("home", "web1", "", 512),
             Err(WaitReject::TooManyWaiters)
-        );
+        ));
         assert_eq!(
             pool.borrow_waiters_for_test("home"),
             crate::tuning::BORROW_MAX_WAITERS
         );
-        for _ in 0..crate::tuning::BORROW_MAX_WAITERS {
-            pool.end_borrow_wait("home");
+        drop(regs);
+        for id in 1..=crate::tuning::BORROW_MAX_WAITERS as u64 {
+            pool.cancel_borrow_wait("home", id);
         }
         assert_eq!(pool.borrow_waiters_for_test("home"), 0);
 
         let (_id, _rx) = pool.register_work("home", Some("web1".into()));
-        assert_eq!(
-            pool.begin_borrow_wait("home", 1),
+        assert!(matches!(
+            pool.enqueue_borrow_wait("home", "web1", "", 1),
             Err(WaitReject::AtCapacity)
+        ));
+    }
+
+    #[test]
+    fn fifo_handoff_assigns_each_connection_to_the_oldest_waiter() {
+        let pool = Pool::default();
+        let mut w1 = pool
+            .enqueue_borrow_wait("home", "web1", "", 4)
+            .expect("first waiter");
+        let mut w2 = pool
+            .enqueue_borrow_wait("home", "web1", "", 4)
+            .expect("second waiter");
+        let (id1, _rx1) = pool.register_work("home", Some("web1".into()));
+        let (id2, _rx2) = pool.register_work("home", Some("web1".into()));
+
+        let g1 = w1.rx.try_recv().expect("first waiter got a grant");
+        let g2 = w2.rx.try_recv().expect("second waiter got a grant");
+        assert_eq!(g1.work_id, id1, "grant order must follow FIFO order");
+        assert_eq!(g2.work_id, id2);
+        assert!(g1.bound_tunnel.is_some());
+        assert_eq!(pool.borrow_waiters_for_test("home"), 0);
+        // No waiters left: the next connection parks in the idle pool.
+        let (id3, _rx3) = pool.register_work("home", None);
+        assert_eq!(pool.idle_count("home"), 1);
+        let _ = id3;
+    }
+
+    #[test]
+    fn cross_tunnel_waiters_get_the_next_connection_in_finite_steps() {
+        let pool = Pool::default();
+        let mut wb = pool
+            .enqueue_borrow_wait("home", "tunnel-b", "", 8)
+            .expect("b waiter");
+        let mut wa1 = pool
+            .enqueue_borrow_wait("home", "tunnel-a", "", 8)
+            .expect("a waiter 1");
+        let mut wa2 = pool
+            .enqueue_borrow_wait("home", "tunnel-a", "", 8)
+            .expect("a waiter 2");
+
+        // A generic idle connection goes to the overall FIFO head, so a busy
+        // tunnel-a cannot starve tunnel-b.
+        let (id_b, _rb) = pool.register_work("home", None);
+        assert_eq!(
+            wb.rx.try_recv().expect("b gets the generic conn").work_id,
+            id_b
         );
+        assert!(wa1.rx.try_recv().is_err(), "a1 is behind b");
+        assert!(wa2.rx.try_recv().is_err(), "a2 is behind b");
+
+        // A bound tunnel-a socket cannot serve tunnel-b; the next tunnel-a
+        // waiter takes it, then the remaining a waiter takes the next generic.
+        let (id_a, _ra) = pool.register_work("home", Some("tunnel-a".into()));
+        assert_eq!(wa1.rx.try_recv().expect("a1 gets bound a").work_id, id_a);
+        let (id_a2, _ra2) = pool.register_work("home", None);
+        assert_eq!(
+            wa2.rx
+                .try_recv()
+                .expect("a2 served in finite steps")
+                .work_id,
+            id_a2
+        );
+    }
+
+    #[test]
+    fn borrow_timeout_records_wait_timeouts_and_starve_events() {
+        let pool = Pool::default();
+        let w = pool
+            .enqueue_borrow_wait("home", "web1", "", 4)
+            .expect("waiter");
+        pool.timeout_borrow_wait("home", w.waiter_id, "web1", 5_000_000);
+        let snap = pool.tunnel_wait_snapshot();
+        let st = snap.get("web1").expect("tunnel wait state exists");
+        assert_eq!(st.waiters, 0);
+        assert_eq!(st.wait_timeouts, 1);
+        assert_eq!(st.starve_events, 1);
+        assert!(st.starved, "a borrow timeout must flag the tunnel");
+        assert!(st.starve_since_ms >= 5000, "{:?}", st);
+        assert!(st.wait_ms_max >= 5000.0, "{:?}", st);
+    }
+
+    #[test]
+    fn a_waiter_beyond_two_borrow_timeouts_is_flagged_starved() {
+        let pool = Pool::default();
+        let old = Instant::now() - Duration::from_secs(11);
+        let mut w = pool
+            .enqueue_borrow_wait_backdated("home", "web1", 4, old)
+            .expect("waiter");
+        let snap = pool.tunnel_wait_snapshot();
+        let st = snap.get("web1").expect("tunnel wait state exists");
+        assert!(st.starved);
+        assert!(st.starve_since_ms >= 10_000, "{:?}", st);
+        assert_eq!(st.starve_events, 1, "one event, not one per snapshot");
+
+        // A handoff clears the starvation marker without double counting.
+        let (_id, _rx) = pool.register_work("home", None);
+        assert!(w.rx.try_recv().is_ok());
+        let snap = pool.tunnel_wait_snapshot();
+        let st = snap.get("web1").expect("state survives");
+        assert!(!st.starved);
+        assert_eq!(st.starve_events, 1);
     }
 
     #[test]
@@ -1047,9 +1490,9 @@ mod tests {
         assert_eq!(pool.pending_refill_for_test("home"), 1);
         // Three more waiters join: demand rises to four, pending already one,
         // so exactly three more are requested (never four).
-        for _ in 0..4 {
-            pool.begin_borrow_wait("home", 4).unwrap();
-        }
+        let _regs: Vec<_> = (0..4)
+            .map(|_| pool.enqueue_borrow_wait("home", "web1", "", 4).unwrap())
+            .collect();
         assert_eq!(pool.reconcile_refill("home", 1, 4, 1_001), Some(3));
         assert_eq!(pool.pending_refill_for_test("home"), 4);
         // Repeating with the same waiter set asks for nothing more.

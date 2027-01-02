@@ -99,14 +99,14 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 | 看什么 | 接口 | 关键字段 |
 |---|---|---|
 | 存活探针（免鉴权） | `GET /api/health` | `{ok:true}` |
-| 总览 | `GET /api/overview` | `server.entry[]`（`addr`/`role`/`listening`/`error`）、`server.apply.{ok,pending,error,port_errors}`、`server.relay.{splice_enabled,pipe_capacity}`、`server.rejected`、`totals`、`tunnels[]` |
-| 隧道 | `GET /api/tunnels` | 每条 `stats.{online,error,errors,busy,active_streams,reuse_hits,reuse_misses}` |
+| 总览 | `GET /api/overview` | `server.entry[]`（`addr`/`role`/`listening`/`error`）、`server.apply.{ok,pending,error,port_errors}`、`server.relay.{splice_mode,splice_enabled,pipe_capacity}`、`server.rejected`、`totals`、`tunnels[]` |
+| 隧道 | `GET /api/tunnels` | 每条 `stats.{online,error,errors,busy,active_streams,reuse_hits,reuse_misses,waiters,wait_ms_max,wait_timeouts,starve_events,starved,starve_since_ms}` |
 | 客户端 | `GET /api/clients` | `online`、`work_conns`/`idle_conns`/`ready_conns`/`reuse_conns`、`borrow_hits`/`borrow_waits`/`borrow_timeouts`、`wait_ms_avg`/`wait_ms_max`、`version`、`update` |
 | 更新 | `GET /api/version` + SSE `event: version` | `state`、`stage`（进行中阶段）、`current_version`、`latest_version`、`last_error` |
 | 日志（受保护） | `GET /api/logs?limit=&level=&since=` | `{lines:[{ts,level,source,msg}]}`，正序；`level` 按 ≥ 过滤（debug/info/warn/error）；limit 默认 200、上限 2000 |
 | 实时日志 | `GET /api/logs/follow?level=` | SSE `event: log`：先回放最近 200 行，之后实时推，20 s 一次注释心跳 |
 | 实时统计 | `GET /api/events` | SSE `event: stats`（Overview，每 2 s）与 `event: version` |
-| 数据面自检 | `GET /api/overview` 的 `relay` | `splice_enabled=false` 时看 `pipe_capacity`（容器里 pipe < 64 KiB 会退回用户态 copy，见 `e2e.md` §4） |
+| 数据面自检 | `GET /api/overview` 的 `relay` | `splice_mode`（`auto`/`force`/`off`）、`splice_enabled`、`pipe_capacity`；`splice_enabled=false` 时按 §3.8 看原因 |
 
 **先分三层**：入口没起来（`entry[].listening=false` + `error`）→ 看端口占用/权限/保留端口；数据面没生效（`apply.ok=false` 或 `port_errors` 非空）→ 看配置校验与绑定冲突；链路不通（`online` 正常但请求失败）→ 看客户端 `online`、隧道 `error`/`busy`/`errors` 与日志。
 
@@ -174,6 +174,23 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 | `stage=restarting` 不走 | 已替换完在等启动器拉起与健康闸门；看 `pierce-server-init` 日志与 `GET /api/health`，超时会回滚为 `rolled_back` |
 | `stage=pushing` 不走 | 正在向在线客户端下发；多为数据面 `apply` 卡住或客户端不可达，看 `server.apply` 与 `/api/clients` |
 | 更新结束后 `stage` 消失 | 正常：终态（`updated`/`failed`/`rolled_back`/`idle`）会清空 `stage`；以 `state` + `last_error` 判断结果 |
+
+### 3.8 为什么 splice 没启用 / 怎么强制
+
+总览里的 `relay` 同时给出 `splice_mode`、`splice_enabled`、`pipe_capacity`；启动日志 `data plane relay path` 会写 `mode/requested/effective/enabled/reason`。
+
+`auto` 先看 pipe 容量：**effective ≥ 64 KiB 直接判定可用，不跑基准**（正常主机完全跳过）。只有容量探针不可信（`F_SETPIPE_SZ`/`F_GETPIPE_SZ` 被拒，effective 明显小于 64 KiB）时，才在启动早期做一次进程内微基准，不进每连接路径：同一个 memfd 源、同样的 AF_UNIX socketpair 出口，各跑 2 次 **256 KiB / 128 KiB 块**的 `splice` 与 64 KiB 用户态 copy，取最小值比较，splice 更快且调用成功才启用。因此 `F_SETPIPE_SZ`/`F_GETPIPE_SZ` 被沙箱拒绝、但 `splice()` 本身可用时，仍以实测为准。
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `splice_mode=auto`、`splice_enabled=false`、`reason=splice syscall failed: EPERM` | 沙箱拦截了 `splice()`（`EPERM`/`ENOSYS`/`ENODEV`） | 正常，安全退回用户态 copy；换到允许 splice 的内核/权限再试 |
+| `splice_mode=auto`、`splice_enabled=false`、`reason=copy measured faster (...)` | 实测 copy 更快（常见于只有 8 KiB pipe 的容器） | 正常，保留 copy；想看强制路径可 `PIERCE_SPLICE=force` |
+| `splice_mode=auto`、`splice_enabled=true`、`reason=splice measured faster (...)` | 实测 splice 更快 | 无需处理；括号里是两种路径的最小耗时（µs） |
+| `reason` 末尾带 `pipe probe denied; benchmark still picked splice` | `F_SETPIPE_SZ` 被拒但实测 splice 仍更快 | 正常，继续使用 splice |
+| `splice_mode=off` | 显式 `PIERCE_SPLICE=off` | 去掉环境变量或设为 `auto` |
+| `splice_mode=force`、`splice_enabled=true`、`reason=forced` | 强制使用 splice，chunk = max(effective, 4096) | 仅用于诊断/压测；8 KiB pipe 下 syscall 更多，吞吐可能低于 copy |
+
+`PIERCE_SPLICE` 取值：`auto`（默认，启动微基准选更快的路径）、`force`（pipe2 可用即启用，日志 `reason=forced`）、`off`（永不启用）。三种模式都不改协议与快照形状，只影响本进程的数据面选择。
 
 ## 4. 相关文档
 

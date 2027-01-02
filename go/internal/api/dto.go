@@ -14,18 +14,23 @@ type UserDTO struct {
 
 // TunnelStatsDTO is the runtime part of a Tunnel.
 type TunnelStatsDTO struct {
-	RxBytes       int64  `json:"rx_bytes"`
-	TxBytes       int64  `json:"tx_bytes"`
-	Requests      int64  `json:"requests"`
-	Errors        int64  `json:"errors"`
-	Busy          int64  `json:"busy"`
-	ActiveStreams int64  `json:"active_streams"`
-	Online        bool   `json:"online"`
-	Error         string `json:"error"`
-	ReuseHits     int64  `json:"reuse_hits"`
-	ReuseMisses   int64  `json:"reuse_misses"`
-	SpliceConns   int64  `json:"splice_conns"`
-	CopyConns     int64  `json:"copy_conns"`
+	RxBytes       int64   `json:"rx_bytes"`
+	TxBytes       int64   `json:"tx_bytes"`
+	Requests      int64   `json:"requests"`
+	Errors        int64   `json:"errors"`
+	Busy          int64   `json:"busy"`
+	ActiveStreams int64   `json:"active_streams"`
+	Online        bool    `json:"online"`
+	Error         string  `json:"error"`
+	ReuseHits     int64   `json:"reuse_hits"`
+	ReuseMisses   int64   `json:"reuse_misses"`
+	SpliceConns   int64   `json:"splice_conns"`
+	CopyConns     int64   `json:"copy_conns"`
+	Waiters       int64   `json:"waiters"`
+	WaitMsMax     float64 `json:"wait_ms_max"`
+	WaitTimeouts  int64   `json:"wait_timeouts"`
+	StarveEvents  int64   `json:"starve_events"`
+	Starved       bool    `json:"starved"`
 }
 
 // TunnelDTO matches the contract Tunnel type: one record per row, either a
@@ -170,6 +175,11 @@ func (s *Server) tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelSta
 			ReuseMisses:   st.ReuseMisses,
 			SpliceConns:   st.SpliceConns,
 			CopyConns:     st.CopyConns,
+			Waiters:       st.Waiters,
+			WaitMsMax:     st.WaitMsMax,
+			WaitTimeouts:  st.WaitTimeouts,
+			StarveEvents:  st.StarveEvents,
+			Starved:       st.Starved,
 		},
 	}
 	if t.IsPort() {

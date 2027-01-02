@@ -26,6 +26,16 @@ export interface TunnelStats {
   copy_conns: number;
   /** 因每隧道上游配额返回 503 的累计次数；旧快照可能缺失 */
   busy?: number;
+  /** 连接池饥饿：当前在等连接的请求数 */
+  waiters?: number;
+  /** 最长等待毫秒数 */
+  wait_ms_max?: number;
+  /** 等待超时次数 */
+  wait_timeouts?: number;
+  /** 饥饿事件累计次数 */
+  starve_events?: number;
+  /** true = 已判饥饿（有请求等待超过 10 秒） */
+  starved?: boolean;
 }
 
 /** 两个原语：域名路由 / 端口直连 */
@@ -174,9 +184,13 @@ export interface EntryStatus {
 }
 
 /** 转发路径（数据面 C5 指标） */
+export type SpliceMode = 'auto' | 'force' | 'off';
+
 export interface RelayStats {
   /** true = splice 零拷贝；false = 用户态 copy */
   splice_enabled: boolean;
+  /** 后端可选的 splice 模式：auto / force / off */
+  splice_mode?: SpliceMode;
   /** 管道容量（字节） */
   pipe_capacity: number;
   /** 当前走 splice 的连接数 */

@@ -66,3 +66,31 @@ func TestMergePortErrorNamesPassthrough(t *testing.T) {
 		t.Fatalf("port_errors = %+v", got)
 	}
 }
+
+func TestTunnelStatsStarvationPassthrough(t *testing.T) {
+	st := supervisor.TunnelStats{
+		Waiters: 3, WaitMsMax: 12500, WaitTimeouts: 2, StarveEvents: 4, Starved: true,
+	}
+	dto := (&Server{}).tunnelDTO(store.Tunnel{ID: "t1", Name: "web1", Kind: store.TunnelKindPort},
+		map[string]supervisor.TunnelStats{"web1": st})
+	if dto.Stats == nil {
+		t.Fatal("missing stats")
+	}
+	if dto.Stats.Waiters != 3 || dto.Stats.WaitMsMax != 12500 ||
+		dto.Stats.WaitTimeouts != 2 || dto.Stats.StarveEvents != 4 || !dto.Stats.Starved {
+		t.Fatalf("starvation fields not passed through: %+v", dto.Stats)
+	}
+}
+
+func TestTunnelStatsStarvationDefaultsZero(t *testing.T) {
+	// An older data plane omits all five fields; they must decode/map as zero.
+	dto := (&Server{}).tunnelDTO(store.Tunnel{ID: "t1", Name: "web1", Kind: store.TunnelKindPort},
+		map[string]supervisor.TunnelStats{"web1": {Online: true}})
+	if dto.Stats == nil {
+		t.Fatal("missing stats")
+	}
+	if dto.Stats.Waiters != 0 || dto.Stats.WaitMsMax != 0 ||
+		dto.Stats.WaitTimeouts != 0 || dto.Stats.StarveEvents != 0 || dto.Stats.Starved {
+		t.Fatalf("starvation defaults = %+v, want 0/false", dto.Stats)
+	}
+}

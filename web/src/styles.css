@@ -1539,6 +1539,52 @@ table.data-table tbody tr:hover td:first-child {
   white-space: nowrap;
 }
 
+.splice-metric {
+  cursor: help;
+}
+
+.relay-mode {
+  color: var(--text-faint);
+}
+
+.relay-mode.is-forced {
+  color: var(--warn);
+}
+
+.relay-waiters {
+  color: var(--warn);
+}
+
+.metric-waiters {
+  color: var(--warn);
+}
+.tunnel-status-line {
+  flex-wrap: wrap;
+}
+
+.relay-hint {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-left: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  color: var(--text-faint);
+  font-family: var(--sans);
+  font-size: 10px;
+  line-height: 1;
+  vertical-align: middle;
+  cursor: help;
+  user-select: none;
+}
+
+.relay-hint:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .token-box {
   border-radius: var(--radius-sm);
   border: 1px solid rgba(52, 211, 153, 0.32);
