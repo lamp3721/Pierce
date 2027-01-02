@@ -212,8 +212,8 @@ client_id = "home"
 token     = "…"                 # 控制台创建客户端时只显示一次
 tls       = false               # true：TLS 连服务端并声明 ALPN pierce/1
 # ca_file = "/path/ca.pem"      # 可选：校验服务端证书（缺省不校验，适配自签）
-pool      = 32
-pool_max  = 128
+pool      = 64
+pool_max  = 512
 [[tunnels]]
 name  = "nas"
 local = "127.0.0.1:80"          # 客户端只认「名字 + 待拨地址」；host:port 或 unix:/path

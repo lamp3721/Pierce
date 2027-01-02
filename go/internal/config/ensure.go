@@ -79,7 +79,7 @@ func renderDefaultConfig(c *Config) string {
 		{"admin_password", str(c.AdminPassword), "首次启动以 bcrypt 写入 SQLite，之后改密码走 POST /api/auth/password"},
 		{"pool_target", intv(c.PoolTarget), "每个客户端预建 work 连接目标数"},
 		{"pool_max", intv(c.PoolMax), "空闲池上限（idle+inflight 均不可超）"},
-		{"reuse_max", intv(c.ReuseMax), "每隧道复用连接上限"},
+		{"reuse_max", intv(c.ReuseMax), "每隧道复用连接上限（默认 64）"},
 		{"heartbeat_sec", intv(c.HeartbeatSec), "控制连接心跳间隔（秒）"},
 		{"web_dir", str(c.WebDir), "控制台静态产物目录（SPA 回退 index.html）；相对路径按本配置文件所在目录解析（默认 ./web）"},
 		{"port_range", str(c.PortRange), "可选：port 模式 bind_port 允许范围，留空 = 不限（如 10000-20000）；tunnel/public 入口与控制台端口始终保留"},

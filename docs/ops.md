@@ -124,7 +124,7 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 
 ### 3.3 503 Service Unavailable（`upstream busy`）
 
-- **每隧道上游配额**：默认 `64` 条（`PIERCE_UPSTREAM_MAX_PER_TUNNEL`），超过后等 5 s（`PIERCE_UPSTREAM_PERMIT_WAIT_MS`）仍拿不到就回 `503 upstream busy`，计入该隧道 `busy`（不是 `errors`）。
+- **每隧道上游配额**：默认 `128` 条（`PIERCE_UPSTREAM_MAX_PER_TUNNEL`），超过后等 5 s（`PIERCE_UPSTREAM_PERMIT_WAIT_MS`）仍拿不到就回 `503 upstream busy`，计入该隧道 `busy`（不是 `errors`）。
 - 触发：单隧道并发持续打满；h2 单连接可能开大量流。缓解：调高 `PIERCE_UPSTREAM_MAX_PER_TUNNEL`、分散域名/路径到多条隧道、降客户端并发；h2 侧服务端按 `pool_max/2` 给每槽流数做上限，避免一条 h2 连接吃光池。
 - 与 502 的分界：**借不到 work 连接是 502，拿到 work 连接但上游并发配额满了是 503**。
 

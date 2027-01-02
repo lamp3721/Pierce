@@ -851,7 +851,7 @@ func TestSettingsReadWriteAndApply(t *testing.T) {
 	want := api.SettingsDTO{
 		TunnelListen: []string{"0.0.0.0:5000"},
 		PublicListen: []string{"0.0.0.0:80", "0.0.0.0:443"},
-		PoolTarget:   64, PoolMax: 512, ReuseMax: 32,
+		PoolTarget:   64, PoolMax: 512, ReuseMax: 64,
 		PortRange: "", HeartbeatSec: 15,
 		UpdateKeepBackups: 1,
 	}
@@ -1195,7 +1195,7 @@ func TestStaticFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	if sc.PoolTarget != 64 || sc.PoolMax != 512 || sc.ReuseMax != 32 {
+	if sc.PoolTarget != 64 || sc.PoolMax != 512 || sc.ReuseMax != 64 {
 		t.Fatalf("server config pool fields: %+v", sc)
 	}
 

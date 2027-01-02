@@ -11,9 +11,9 @@ func testDefaults() RuntimeSettings {
 	return RuntimeSettings{
 		TunnelListen: append([]string(nil), config.DefaultTunnelListen...),
 		PublicListen: append([]string(nil), config.DefaultPublicListen...),
-		PoolTarget:   32,
-		PoolMax:      128,
-		ReuseMax:     32,
+		PoolTarget:   64,
+		PoolMax:      512,
+		ReuseMax:     64,
 		HeartbeatSec: 15,
 	}
 }

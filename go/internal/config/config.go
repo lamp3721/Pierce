@@ -177,7 +177,7 @@ func Default() *Config {
 		AdminPassword:     "admin123",
 		PoolTarget:        64,
 		PoolMax:           512,
-		ReuseMax:          32,
+		ReuseMax:          64,
 		PortRange:         "",
 		HeartbeatSec:      15,
 		AllowPlainToken:   true,
