@@ -8,7 +8,6 @@ import {
   MonitorSmartphone,
   ScrollText,
   Settings,
-  ShieldCheck,
   Waves,
   Waypoints,
 } from 'lucide-react';
@@ -21,17 +20,15 @@ const PAGE_META: Record<string, { title: string; crumb: string }> = {
   '/': { title: '概览', crumb: '实时监控' },
   '/clients': { title: '客户端', crumb: '接入管理' },
   '/tunnels': { title: '隧道', crumb: '路由配置' },
-  '/certs': { title: '证书', crumb: 'TLS 证书' },
   '/logs': { title: '日志', crumb: '运行输出' },
   '/settings': { title: '设置', crumb: '系统配置' },
 };
 
-/** 手机端底部固定 tab：5 个主入口均分（设置走顶栏齿轮） */
+/** 手机端底部固定 tab：主入口均分（设置走顶栏齿轮） */
 const MOBILE_TABS = [
   { to: '/', label: '概览', icon: LayoutDashboard, end: true },
   { to: '/clients', label: '客户端', icon: MonitorSmartphone, end: false },
   { to: '/tunnels', label: '隧道', icon: Waypoints, end: false },
-  { to: '/certs', label: '证书', icon: ShieldCheck, end: false },
   { to: '/logs', label: '日志', icon: ScrollText, end: false },
 ];
 

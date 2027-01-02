@@ -20,14 +20,14 @@ pub struct TunnelStats {
     pub active_streams: AtomicI64,
     /// Reported by the client via `STATS`.
     pub dial_errors: AtomicU64,
-    /// `mode=http`: upstream connections taken from the reuse pool vs. requests
+    /// Domain L7: upstream connections taken from the reuse pool vs. requests
     /// that had to borrow a fresh work connection (C5).
     pub reuse_hits: AtomicU64,
     pub reuse_misses: AtomicU64,
     /// Relays on this tunnel per primitive (C5).
     pub splice_conns: AtomicU64,
     pub copy_conns: AtomicU64,
-    /// `mode=port` transport reported in the snapshot (`"udp"` or empty/TCP).
+    /// `kind=port` transport reported in the snapshot (`"udp"` or empty/TCP).
     proto: Mutex<String>,
 }
 
@@ -50,7 +50,7 @@ impl TunnelStats {
         }
     }
 
-    /// Record the `mode=port` transport (`""` for TCP / non-port tunnels).
+    /// Record the `kind=port` transport (`""` for TCP / non-port tunnels).
     pub fn set_proto(&self, proto: &str) {
         *self.proto.lock().unwrap_or_else(|e| e.into_inner()) = proto.to_string();
     }

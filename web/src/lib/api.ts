@@ -1,7 +1,6 @@
 import { ApiError } from './errors';
 import { mockEnabled, mockEvents, mockRequest, mockVersion } from './mock';
 import type {
-  Cert,
   Client,
   ClientUpdateResult,
   LoginResponse,
@@ -218,10 +217,6 @@ export const api = {
     return request<LogsResponse>('GET', `/api/logs${qs ? `?${qs}` : ''}`);
   },
 
-  certs: () => request<{ certs: Cert[] }>('GET', '/api/certs'),
-  createCert: (domain: string, cert_pem: string, key_pem: string) =>
-    request<Cert>('POST', '/api/certs', { domain, cert_pem, key_pem }),
-  deleteCert: (id: string) => request<void>('DELETE', `/api/certs/${encodeURIComponent(id)}`),
 };
 
 export type SseStatus = 'connecting' | 'connected' | 'error';

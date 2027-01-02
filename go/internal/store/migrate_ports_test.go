@@ -12,19 +12,15 @@ func TestClearLegacySitePorts(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 
-	if err := s.CreateTunnel(Tunnel{
-		ID: "t1", Name: "nas", ClientID: "home", Kind: TunnelKindSite, Enabled: true,
-		Domains: []string{"nas.example.com"},
-		HTTP:    &SiteHTTP{Upstream: "127.0.0.1:80", Paths: []SitePath{{Prefix: "/api", Upstream: "127.0.0.1:8080"}}},
-		HTTPS:   &SiteHTTPS{Upstream: "127.0.0.1:443", Backend: HTTPSBackendPlain},
-	}); err != nil {
-		t.Fatalf("create site: %v", err)
-	}
-	// Rewrite the blocks into the v3.2 shape that still carries `ports`.
+	// A removed v3 site row whose blocks still carry the per-entry `ports` key.
 	httpCfg := `{"upstream":"127.0.0.1:80","ports":[18091],"paths":[{"prefix":"/api","upstream":"127.0.0.1:8080"}]}`
 	httpsCfg := `{"upstream":"127.0.0.1:443","backend":"plain","ports":[18444]}`
-	if _, err := s.db.Exec(`UPDATE tunnels SET http_cfg = ?, https_cfg = ? WHERE id = ?`, httpCfg, httpsCfg, "t1"); err != nil {
-		t.Fatalf("seed legacy ports: %v", err)
+	if _, err := s.db.Exec(
+		`INSERT INTO tunnels (id, name, client_id, kind, domains, http_cfg, https_cfg, bind_port, bind_addr, proto, upstream, enabled, created_at, updated_at)
+		 VALUES ('t1','nas','home','site','["nas.example.com"]',?,?,NULL,'','','',1,1,1)`,
+		httpCfg, httpsCfg,
+	); err != nil {
+		t.Fatalf("seed legacy site: %v", err)
 	}
 
 	n, err := s.ClearLegacySitePorts()
@@ -42,16 +38,9 @@ func TestClearLegacySitePorts(t *testing.T) {
 	if strings.Contains(rawHTTP, `"ports"`) || strings.Contains(rawHTTPS, `"ports"`) {
 		t.Fatalf("ports still persisted: http=%s https=%s", rawHTTP, rawHTTPS)
 	}
-
-	// The row still decodes into usable blocks (upstream/paths preserved), so it
-	// keeps producing the same line routes minus the port filter.
-	got, err := s.GetTunnel("t1")
-	if err != nil {
-		t.Fatalf("get tunnel: %v", err)
-	}
-	if got.HTTP == nil || got.HTTP.Upstream != "127.0.0.1:80" || len(got.HTTP.Paths) != 1 ||
-		got.HTTPS == nil || got.HTTPS.Upstream != "127.0.0.1:443" {
-		t.Fatalf("migrated blocks = %+v / %+v", got.HTTP, got.HTTPS)
+	// Other fields survive in the legacy JSON.
+	if !strings.Contains(rawHTTP, `"upstream":"127.0.0.1:80"`) || !strings.Contains(rawHTTP, `"/api"`) {
+		t.Fatalf("http block lost data: %s", rawHTTP)
 	}
 
 	// Idempotent: a second run touches nothing.

@@ -14,18 +14,16 @@ func TestOverviewExposesRejectedAndBusy(t *testing.T) {
 		Stats: supervisor.StatsSnapshot{
 			Rejected: 42,
 			Tunnels: map[string]supervisor.TunnelStats{
-				"nas":       {Busy: 2, Online: true},
-				"nas#https": {Busy: 3, Online: true},
-				"ssh":       {Busy: 7, Online: true},
+				"nas": {Busy: 5, Online: true},
+				"ssh": {Busy: 7, Online: true},
 			},
 		},
 	}}
 	e := newTestEnvWith(t, nil, withSupervisor(sup))
 	token := e.login("admin", "admin123")
 
-	mustCreateSite(t, e, token, siteBodyFull("nas", "home", []string{"nas.example.com"},
-		map[string]any{"upstream": "127.0.0.1:80"},
-		map[string]any{"upstream": "127.0.0.1:443", "backend": "tls"}))
+	mustCreateSite(t, e, token, domainBody("nas", "home", []string{"nas.example.com"},
+		"127.0.0.1:80", "127.0.0.1:443", nil))
 	mustCreateSite(t, e, token, siteBody("quiet", "home",
 		[]string{"quiet.example.com"}, "127.0.0.1:8080", "", ""))
 	if resp, body := e.do(http.MethodPost, "/api/tunnels", portBody("ssh", "home", 2222, "127.0.0.1:22"), token); resp.StatusCode != http.StatusCreated {
@@ -58,7 +56,7 @@ func TestOverviewExposesRejectedAndBusy(t *testing.T) {
 		busy[tn.Name] = tn.Stats.Busy
 	}
 	if busy["nas"] != 5 {
-		t.Fatalf("site nas busy = %d, want 2+3 merged from #https side: %s", busy["nas"], body)
+		t.Fatalf("domain nas busy = %d, want 5: %s", busy["nas"], body)
 	}
 	if busy["ssh"] != 7 {
 		t.Fatalf("port ssh busy = %d, want 7", busy["ssh"])

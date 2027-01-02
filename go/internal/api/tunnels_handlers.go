@@ -1,8 +1,10 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -10,73 +12,63 @@ import (
 	"pierce/pierced/internal/store"
 )
 
-// tunnelPathInput is one L7 path route of a site's plaintext block.
+// tunnelPathInput is one L7 path route of a domain's plaintext upstream.
 type tunnelPathInput struct {
 	Prefix   string `json:"prefix"`
 	Upstream string `json:"upstream"`
 }
 
-// tunnelHTTPInput is a site's plaintext entry (spec-v3 §2.1). Backend selects
-// the outbound protocol: plain (default) or tls (re-encrypt at the edge).
-// Ports is the removed v3.2 field: it is only decoded so the handler can reject
-// it with a clear error instead of silently ignoring a caller's intent.
-type tunnelHTTPInput struct {
-	Upstream  string            `json:"upstream"`
-	Ports     []int             `json:"ports"`
-	Paths     []tunnelPathInput `json:"paths"`
-	Backend   string            `json:"backend"`
-	TLSVerify *bool             `json:"tls_verify"`
-	TLSSNI    string            `json:"tls_sni"`
-}
-
-// tunnelHTTPSInput is a site's TLS entry (spec-v3 §2.1). tls_verify/tls_sni are
-// accepted as fields only so the handler can reject them: passthrough never
-// opens a new TLS connection. Ports is the removed v3.2 field (rejected).
-type tunnelHTTPSInput struct {
-	Upstream  string            `json:"upstream"`
-	Backend   string            `json:"backend"`
-	Ports     []int             `json:"ports"`
-	Paths     []tunnelPathInput `json:"paths"`
-	TLSVerify *bool             `json:"tls_verify"`
-	TLSSNI    string            `json:"tls_sni"`
-}
-
-// tunnelInput is the v3 POST/PUT body. The v2 fields (mode/local/path_prefix)
-// only exist so the handler can reject the old shape with a pointer to
-// docs/spec-v3.md.
+// tunnelInput is the POST/PUT /api/tunnels body for the two primitives:
+// kind=domain (domains + upstream + optional tls_upstream/paths) or kind=port.
+// The removed https blocks and v2 fields are decoded only so the handler can
+// reject them with a clear message instead of silently dropping them.
 type tunnelInput struct {
-	Kind     string   `json:"kind"`
-	Name     string   `json:"name"`
-	ClientID string   `json:"client_id"`
-	Enabled  *bool    `json:"enabled"`
-	Domains  []string `json:"domains"`
+	Kind     string `json:"kind"`
+	Name     string `json:"name"`
+	ClientID string `json:"client_id"`
+	Enabled  *bool  `json:"enabled"`
 
-	HTTP  *tunnelHTTPInput  `json:"http"`
-	HTTPS *tunnelHTTPSInput `json:"https"`
+	// kind=domain
+	Domains     []string          `json:"domains"`
+	Upstream    string            `json:"upstream"`
+	TLSUpstream string            `json:"tls_upstream"`
+	Paths       []tunnelPathInput `json:"paths"`
 
+	// kind=port
 	BindPort *int   `json:"bind_port"`
 	BindAddr string `json:"bind_addr"`
 	Proto    string `json:"proto"`
-	Upstream string `json:"upstream"`
 
-	// v2-only fields (rejected).
-	Mode       string `json:"mode"`
-	PathPrefix string `json:"path_prefix"`
-	Local      string `json:"local"`
+	// Removed shapes (rejected).
+	HTTP       json.RawMessage `json:"http"`
+	HTTPS      json.RawMessage `json:"https"`
+	Mode       string          `json:"mode"`
+	PathPrefix string          `json:"path_prefix"`
+	Local      string          `json:"local"`
+	Ports      []int           `json:"ports"` // v3.2 top-level (never existed, guard)
 }
 
-const v2ShapeMessage = "v2 隧道格式（mode/local/path_prefix）已移除；POST/PUT /api/tunnels 只接受 docs/spec-v3.md 的 kind=site|port 结构"
+const (
+	legacyShapeMessage  = "旧 site 格式（http/https 块、mode/local/path_prefix）已移除；请改用 kind=domain 的 domains/upstream/tls_upstream/paths，或 kind=port"
+	portsRemovedMessage = "ports 已移除：域名路由在所有公网入口端口生效，无需也无法按端口过滤"
+)
 
-const portsRemovedMessage = "http.ports / https.ports 已移除：站点现在一律在所有公网入口端口生效，无需也无法按端口过滤"
+// hasRemovedShape reports whether the body still uses a removed field.
+func (in *tunnelInput) hasRemovedShape() bool {
+	return len(in.HTTP) > 0 || len(in.HTTPS) > 0 ||
+		strings.TrimSpace(in.Mode) != "" || strings.TrimSpace(in.Local) != "" ||
+		strings.TrimSpace(in.PathPrefix) != ""
+}
 
-// hasRemovedPorts reports whether the body still selects entry ports. A `ports`
-// key with an empty/null list is accepted (treated as absent); a non-empty list
-// is rejected so callers are not misled into thinking it still filters.
 func (in *tunnelInput) hasRemovedPorts() bool {
-	return (in.HTTP != nil && len(in.HTTP.Ports) > 0) || (in.HTTPS != nil && len(in.HTTPS.Ports) > 0)
+	if len(in.Ports) > 0 {
+		return true
+	}
+	// http/https blocks are rejected wholesale, so their ports never reach here.
+	return false
 }
 
-// normalize converts the request body into the v3 storage model.
+// normalize converts the request body into the storage model.
 func (in *tunnelInput) normalize() (store.Tunnel, error) {
 	var t store.Tunnel
 	t.Name = strings.TrimSpace(in.Name)
@@ -87,13 +79,10 @@ func (in *tunnelInput) normalize() (store.Tunnel, error) {
 	if t.ClientID == "" {
 		return t, errors.New("client_id is required")
 	}
-	if strings.TrimSpace(in.Mode) != "" || strings.TrimSpace(in.Local) != "" || strings.TrimSpace(in.PathPrefix) != "" {
-		return t, errors.New(v2ShapeMessage)
-	}
 	t.Kind = strings.ToLower(strings.TrimSpace(in.Kind))
 	switch t.Kind {
-	case store.TunnelKindSite:
-		if err := normalizeSiteInput(&t, in); err != nil {
+	case store.TunnelKindDomain:
+		if err := normalizeDomainInput(&t, in); err != nil {
 			return store.Tunnel{}, err
 		}
 	case store.TunnelKindPort:
@@ -101,37 +90,38 @@ func (in *tunnelInput) normalize() (store.Tunnel, error) {
 			return store.Tunnel{}, err
 		}
 	default:
-		return store.Tunnel{}, fmt.Errorf(`kind must be "site" or "port" (see docs/spec-v3.md)`)
+		return store.Tunnel{}, errors.New(`kind must be "domain" or "port"`)
 	}
 	return t, nil
 }
 
-func normalizeSiteInput(t *store.Tunnel, in *tunnelInput) error {
-	if in.BindPort != nil || strings.TrimSpace(in.BindAddr) != "" ||
-		strings.TrimSpace(in.Proto) != "" || strings.TrimSpace(in.Upstream) != "" {
-		return errors.New("bind_port / bind_addr / proto / upstream 只用于 kind=port")
+func normalizeDomainInput(t *store.Tunnel, in *tunnelInput) error {
+	if in.BindPort != nil || strings.TrimSpace(in.BindAddr) != "" || strings.TrimSpace(in.Proto) != "" {
+		return errors.New("bind_port / bind_addr / proto 只用于 kind=port")
 	}
 	domains, err := normalizeDomains(in.Domains)
 	if err != nil {
 		return err
 	}
-	t.Domains = domains
-	if in.HTTP == nil && in.HTTPS == nil {
-		return errors.New("kind=site 至少需要 http 或 https 其中一个入口块")
+	upstream := strings.TrimSpace(in.Upstream)
+	if err := validateUpstream("upstream", upstream); err != nil {
+		return err
 	}
-	if in.HTTP != nil {
-		block, err := normalizeHTTPBlock(in.HTTP)
-		if err != nil {
+	tlsUpstream := strings.TrimSpace(in.TLSUpstream)
+	if tlsUpstream != "" {
+		if err := validateUpstream("tls_upstream", tlsUpstream); err != nil {
 			return err
 		}
-		t.HTTP = block
 	}
-	if in.HTTPS != nil {
-		block, err := normalizeHTTPSBlock(in.HTTPS)
-		if err != nil {
-			return err
-		}
-		t.HTTPS = block
+	paths, err := normalizeSitePaths("paths", in.Paths)
+	if err != nil {
+		return err
+	}
+	t.Domain = &store.Domain{
+		Domains:     domains,
+		Upstream:    upstream,
+		TLSUpstream: tlsUpstream,
+		Paths:       paths,
 	}
 	t.BindPort = nil
 	t.BindAddr = ""
@@ -141,8 +131,8 @@ func normalizeSiteInput(t *store.Tunnel, in *tunnelInput) error {
 }
 
 func normalizePortInput(t *store.Tunnel, in *tunnelInput) error {
-	if len(in.Domains) > 0 || in.HTTP != nil || in.HTTPS != nil {
-		return errors.New("kind=port 不接受 domains / http / https")
+	if len(in.Domains) > 0 || strings.TrimSpace(in.TLSUpstream) != "" || len(in.Paths) > 0 {
+		return errors.New("kind=port 不接受 domains / tls_upstream / paths")
 	}
 	if in.BindPort == nil {
 		return errors.New("bind_port is required for kind=port")
@@ -154,8 +144,8 @@ func normalizePortInput(t *store.Tunnel, in *tunnelInput) error {
 	t.BindPort = &v
 	t.BindAddr = strings.TrimSpace(in.BindAddr)
 	t.Upstream = strings.TrimSpace(in.Upstream)
-	if t.Upstream == "" {
-		return errors.New("upstream is required for kind=port")
+	if err := validateUpstream("upstream", t.Upstream); err != nil {
+		return err
 	}
 	t.Proto = strings.ToLower(strings.TrimSpace(in.Proto))
 	switch t.Proto {
@@ -165,9 +155,7 @@ func normalizePortInput(t *store.Tunnel, in *tunnelInput) error {
 	default:
 		return errors.New(`proto must be "tcp" or "udp"`)
 	}
-	t.Domains = []string{}
-	t.HTTP = nil
-	t.HTTPS = nil
+	t.Domain = nil
 	return nil
 }
 
@@ -183,6 +171,9 @@ func normalizeDomains(in []string) ([]string, error) {
 		if norm == "" {
 			continue
 		}
+		if strings.ContainsAny(norm, " /\\") {
+			return nil, fmt.Errorf("domain %q is not valid", d)
+		}
 		if _, ok := seen[norm]; ok {
 			continue
 		}
@@ -190,7 +181,7 @@ func normalizeDomains(in []string) ([]string, error) {
 		out = append(out, d)
 	}
 	if len(out) == 0 {
-		return nil, errors.New("domains is required for kind=site")
+		return nil, errors.New("domains is required for kind=domain")
 	}
 	return out, nil
 }
@@ -201,8 +192,8 @@ func normalizeSitePaths(field string, in []tunnelPathInput) ([]store.SitePath, e
 	for _, p := range in {
 		prefix := store.NormalizeSitePathPrefix(p.Prefix)
 		pathUpstream := strings.TrimSpace(p.Upstream)
-		if pathUpstream == "" {
-			return nil, fmt.Errorf("%s[%s].upstream is required", field, prefix)
+		if err := validateUpstream(field+"["+prefix+"].upstream", pathUpstream); err != nil {
+			return nil, err
 		}
 		if _, ok := seen[prefix]; ok {
 			return nil, fmt.Errorf("%s 中 %s 重复", field, prefix)
@@ -213,88 +204,26 @@ func normalizeSitePaths(field string, in []tunnelPathInput) ([]store.SitePath, e
 	return out, nil
 }
 
-func normalizeHTTPBlock(in *tunnelHTTPInput) (*store.SiteHTTP, error) {
-	upstream := strings.TrimSpace(in.Upstream)
+// validateUpstream accepts host:port or a unix:/path target.
+func validateUpstream(field, upstream string) error {
+	upstream = strings.TrimSpace(upstream)
 	if upstream == "" {
-		return nil, errors.New("http.upstream is required")
+		return fmt.Errorf("%s is required", field)
 	}
-	paths, err := normalizeSitePaths("http.paths", in.Paths)
+	if strings.HasPrefix(upstream, "unix:") {
+		if strings.TrimSpace(strings.TrimPrefix(upstream, "unix:")) == "" {
+			return fmt.Errorf("%s: unix target path is empty", field)
+		}
+		return nil
+	}
+	_, port, err := net.SplitHostPort(upstream)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("%s must be host:port or unix:/path (got %q)", field, upstream)
 	}
-	backend := strings.ToLower(strings.TrimSpace(in.Backend))
-	if backend == "" {
-		backend = store.HTTPSBackendPlain
+	if port == "" {
+		return fmt.Errorf("%s port is empty", field)
 	}
-	switch backend {
-	case store.HTTPSBackendPlain:
-		if strings.TrimSpace(in.TLSSNI) != "" {
-			return nil, errors.New("http.tls_sni is only valid with http.backend=tls")
-		}
-		if in.TLSVerify != nil && !*in.TLSVerify {
-			return nil, errors.New("http.tls_verify=false is only valid with http.backend=tls")
-		}
-		return &store.SiteHTTP{Upstream: upstream, Paths: paths, Backend: backend}, nil
-	case store.HTTPSBackendTLS:
-	default:
-		return nil, errors.New(`http.backend must be "tls" or "plain"`)
-	}
-	sni := strings.ToLower(strings.TrimSpace(in.TLSSNI))
-	if sni != "" && !validTLSHostname(sni) {
-		return nil, fmt.Errorf("http.tls_sni %q is not a valid hostname", sni)
-	}
-	verify := true
-	if in.TLSVerify != nil {
-		verify = *in.TLSVerify
-	}
-	return &store.SiteHTTP{
-		Upstream: upstream, Paths: paths,
-		Backend: backend, TLSVerify: &verify, TLSSNI: sni,
-	}, nil
-}
-
-func normalizeHTTPSBlock(in *tunnelHTTPSInput) (*store.SiteHTTPS, error) {
-	upstream := strings.TrimSpace(in.Upstream)
-	if upstream == "" {
-		return nil, errors.New("https.upstream is required")
-	}
-	if in.TLSVerify != nil || strings.TrimSpace(in.TLSSNI) != "" {
-		return nil, errors.New("https 块不接受 tls_verify / tls_sni（透传不会发起新的 TLS 连接）")
-	}
-	backend := strings.ToLower(strings.TrimSpace(in.Backend))
-	switch backend {
-	case "":
-		backend = store.HTTPSBackendTLS
-	case store.HTTPSBackendTLS, store.HTTPSBackendPlain:
-	default:
-		return nil, errors.New(`https.backend must be "tls" or "plain"`)
-	}
-	paths, err := normalizeSitePaths("https.paths", in.Paths)
-	if err != nil {
-		return nil, err
-	}
-	return &store.SiteHTTPS{Upstream: upstream, Backend: backend, Paths: paths}, nil
-}
-
-func validTLSHostname(host string) bool {
-	host = strings.TrimSuffix(host, ".")
-	if host == "" || len(host) > 253 {
-		return false
-	}
-	for _, label := range strings.Split(host, ".") {
-		if len(label) == 0 || len(label) > 63 {
-			return false
-		}
-		if label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for _, r := range label {
-			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
-				return false
-			}
-		}
-	}
-	return true
+	return nil
 }
 
 func (s *Server) handleListTunnels(w http.ResponseWriter, _ *http.Request) {
@@ -324,6 +253,10 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ports_removed", portsRemovedMessage)
 		return
 	}
+	if in.hasRemovedShape() {
+		writeError(w, http.StatusBadRequest, "invalid_request", legacyShapeMessage)
+		return
+	}
 	f, err := in.normalize()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -347,7 +280,7 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeRefCheckError(w, status, msg)
 		return
 	}
-	if status, msg := s.checkSiteDomains(f, ""); status != 0 {
+	if status, msg := s.checkDomainConflicts(f, ""); status != 0 {
 		writeRefCheckError(w, status, msg)
 		return
 	}
@@ -398,6 +331,10 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ports_removed", portsRemovedMessage)
 		return
 	}
+	if in.hasRemovedShape() {
+		writeError(w, http.StatusBadRequest, "invalid_request", legacyShapeMessage)
+		return
+	}
 	f, err := in.normalize()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -421,7 +358,7 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeRefCheckError(w, status, msg)
 		return
 	}
-	if status, msg := s.checkSiteDomains(f, id); status != 0 {
+	if status, msg := s.checkDomainConflicts(f, id); status != 0 {
 		writeRefCheckError(w, status, msg)
 		return
 	}
@@ -430,9 +367,7 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 	updated.ClientID = f.ClientID
 	updated.Kind = f.Kind
 	updated.Enabled = f.Enabled
-	updated.Domains = f.Domains
-	updated.HTTP = f.HTTP
-	updated.HTTPS = f.HTTPS
+	updated.Domain = f.Domain
 	updated.BindPort = f.BindPort
 	updated.BindAddr = f.BindAddr
 	updated.Proto = f.Proto
@@ -519,32 +454,29 @@ func (s *Server) checkTunnelRefs(name, excludeID string) (int, string) {
 	return 0, ""
 }
 
-// checkSiteDomains enforces the v3 invariant "one domain belongs to exactly one
-// site" (spec-v3 §2.1): a domain may not appear in two site rows, because a
-// domain is one exposed unit with both entry sides on the same record.
-func (s *Server) checkSiteDomains(t store.Tunnel, excludeID string) (int, string) {
-	if !t.IsSite() || len(t.Domains) == 0 {
+// checkDomainConflicts enforces the global one-owner-per-domain invariant. Exact
+// and wildcard names are compared literally, so *.example.com and example.com
+// can coexist. A conflict names the owning device and tunnel.
+func (s *Server) checkDomainConflicts(t store.Tunnel, excludeID string) (int, string) {
+	if !t.IsDomain() || t.Domain == nil || len(t.Domain.Domains) == 0 {
 		return 0, ""
 	}
 	existing, err := s.store.ListTunnels()
 	if err != nil {
 		s.log.Error("list tunnels for domain conflict check failed", "err", err)
-		return http.StatusInternalServerError, "failed to validate site domains"
+		return http.StatusInternalServerError, "failed to validate domains"
 	}
-	seen := make(map[string]struct{}, len(t.Domains))
-	for _, d := range t.Domains {
+	seen := make(map[string]struct{}, len(t.Domain.Domains))
+	for _, d := range t.Domain.Domains {
 		if norm := store.NormalizeTunnelDomain(d); norm != "" {
 			seen[norm] = struct{}{}
 		}
 	}
 	for _, other := range existing {
-		if other.ID == excludeID {
+		if other.ID == excludeID || !other.IsDomain() || other.Domain == nil {
 			continue
 		}
-		if other.IsPort() || other.Mode == "port" {
-			continue
-		}
-		for _, od := range other.Domains {
+		for _, od := range other.Domain.Domains {
 			norm := store.NormalizeTunnelDomain(od)
 			if norm == "" {
 				continue
@@ -553,9 +485,21 @@ func (s *Server) checkSiteDomains(t store.Tunnel, excludeID string) (int, string
 				continue
 			}
 			return http.StatusConflict, fmt.Sprintf(
-				"域名 %s 已被站点 %s 占用；同一域名只能属于一个 site，同域的多条路径请写进该站点的 http.paths",
-				norm, other.Name)
+				"域名 %s 已被设备「%s」的隧道「%s」占用；同一域名只能属于一条记录",
+				norm, s.clientName(other.ClientID), other.Name)
 		}
 	}
 	return 0, ""
+}
+
+// clientName returns the device name for a client_id, falling back to the id.
+func (s *Server) clientName(id string) string {
+	if strings.TrimSpace(id) == "" {
+		return "unknown"
+	}
+	c, err := s.store.GetClient(id)
+	if err != nil || strings.TrimSpace(c.Name) == "" {
+		return id
+	}
+	return c.Name
 }

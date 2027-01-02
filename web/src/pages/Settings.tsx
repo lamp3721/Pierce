@@ -6,7 +6,6 @@ import { Card } from '../components/Card';
 import { PageHeader } from '../components/PageHeader';
 import { ErrorBanner, LoadingState } from '../components/State';
 import { StatusDot } from '../components/StatusDot';
-import { Switch } from '../components/Switch';
 import { UpdateUploadPanel } from '../components/UpdateUpload';
 import { useToast } from '../components/Toast';
 import { api } from '../lib/api';
@@ -215,37 +214,26 @@ function SettingRow({
   return (
     <div className={`setting-row${disabled ? ' is-disabled' : ''}`}>
       <div className="setting-meta">
-        {field.kind === 'switch' ? (
-          <span className="setting-label">{field.key}</span>
-        ) : (
-          <label className="setting-label" htmlFor={`set-${field.key}`}>
-            {field.key}
-          </label>
-        )}
+        <label className="setting-label" htmlFor={`set-${field.key}`}>
+          {field.key}
+        </label>
         <div className="setting-hint">{field.hint}</div>
         <div className="setting-default">
           默认/示例 <code>{field.example}</code>
         </div>
       </div>
       <div className="setting-control">
-        {field.kind === 'switch' ? (
-          <div className="switch-field">
-            <Switch checked={value === '1'} label={field.key} disabled={disabled} onChange={(next) => onChange(next ? '1' : '0')} />
-            <span className="hint">{value === '1' ? '已开启：跳过 TLS 校验，可能装到伪造包' : '未开启：正常校验 TLS 证书'}</span>
-          </div>
-        ) : (
-          <div className={`input-unit-wrap${field.unit ? ' has-unit' : ''}`}>
-            <input
-              id={`set-${field.key}`}
-              className={`input mono${error ? ' invalid' : ''}`}
-              inputMode={field.kind === 'number' ? 'numeric' : undefined}
-              value={value}
-              disabled={disabled}
-              onChange={(e) => onChange(field.kind === 'number' ? e.target.value.replace(/[^\d]/g, '').slice(0, 6) : e.target.value)}
-            />
-            {field.unit && <span className="input-unit">{field.unit}</span>}
-          </div>
-        )}
+        <div className={`input-unit-wrap${field.unit ? ' has-unit' : ''}`}>
+          <input
+            id={`set-${field.key}`}
+            className={`input mono${error ? ' invalid' : ''}`}
+            inputMode={field.kind === 'number' ? 'numeric' : undefined}
+            value={value}
+            disabled={disabled}
+            onChange={(e) => onChange(field.kind === 'number' ? e.target.value.replace(/[^\d]/g, '').slice(0, 6) : e.target.value)}
+          />
+          {field.unit && <span className="input-unit">{field.unit}</span>}
+        </div>
         {error && <div className="field-error">{error}</div>}
       </div>
     </div>

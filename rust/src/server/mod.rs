@@ -21,16 +21,15 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    reserved_ports, Backend, EntryRole, EntrySnapshot, RelaySnapshot, ServerConfig, Side,
-    StatsSnapshot, TunnelCfg,
+    reserved_ports, EntryRole, EntrySnapshot, RelaySnapshot, ServerConfig, StatsSnapshot,
+    TunnelCfg, TunnelKind,
 };
 use crate::error::PierceError;
 use crate::proto::{ConfigPayload, ConfigTunnel, Frame, FrameType, NeedWorkPayload};
 use crate::server::pool::{Borrowed, Pool};
 use crate::server::ports::PortListener;
-use crate::server::routing::RouteTable;
+use crate::server::routing::{normalize_host, RouteTable};
 use crate::server::stats::StatsStore;
-use crate::server::tls::CertStore;
 use crate::util::{now_ms, now_unix};
 
 #[derive(Debug, Clone)]
@@ -52,7 +51,6 @@ impl ApplyError {
 pub struct ActiveConfig {
     pub cfg: ServerConfig,
     pub routes: RouteTable,
-    pub certs: CertStore,
     pub tokens: HashMap<String, String>,
     pub tunnels: Vec<TunnelCfg>,
     pub client_ids: Vec<String>,
@@ -94,10 +92,13 @@ impl ActiveConfig {
     /// The complete client-managed config pushed over `CONFIG`: tunnels plus
     /// the effective pool settings and the forced-direct override.
     pub fn config_payload_for(&self, client_id: &str) -> ConfigPayload {
-        let tunnels = self
+        let owned: Vec<&TunnelCfg> = self
             .tunnels
             .iter()
             .filter(|t| t.client_id == client_id && t.enabled)
+            .collect();
+        let tunnels = owned
+            .iter()
             .map(|t| ConfigTunnel {
                 name: t.name.clone(),
                 // The client only distinguishes the UDP port relay; every
@@ -107,7 +108,7 @@ impl ActiveConfig {
                 } else {
                     "site".to_string()
                 },
-                local: t.local.clone(),
+                local: t.upstream.clone(),
                 proto: if t.is_udp_port() {
                     "udp".to_string()
                 } else {
@@ -115,12 +116,24 @@ impl ActiveConfig {
                 },
             })
             .collect();
-        let direct = self
-            .cfg
-            .clients
-            .iter()
-            .find(|c| c.id == client_id)
-            .and_then(|c| c.direct);
+        // Bound-direct work connections pre-dial the configured `upstream`.
+        // When a record needs a per-request target (TLS passthrough or a path
+        // split to a different upstream), the server must hand over a generic
+        // work connection and send the target via ATTACH instead.
+        let needs_attach = owned.iter().any(|t| {
+            t.is_domain()
+                && (t.tls_upstream_target().is_some_and(|u| u != t.upstream)
+                    || t.paths.iter().any(|p| p.upstream != t.upstream))
+        });
+        let direct = if needs_attach {
+            Some(false)
+        } else {
+            self.cfg
+                .clients
+                .iter()
+                .find(|c| c.id == client_id)
+                .and_then(|c| c.direct)
+        };
         // A push directive is part of the same snapshot: the client applies it
         // right away (no manifest poll) and reports back over `STATS`.
         let update = self
@@ -158,7 +171,7 @@ struct Listeners {
     /// Public-only entry listeners keyed by their listen address. One address
     /// serves both HTTP and HTTPS (protocol is sniffed per connection).
     publics: HashMap<String, EntryListener>,
-    /// `mode=port` exclusive listeners keyed by tunnel name.
+    /// `kind=port` exclusive listeners keyed by tunnel name.
     ports: HashMap<String, PortListener>,
 }
 
@@ -172,47 +185,6 @@ fn normalize_addrs(list: &[String]) -> Vec<String> {
     out.sort();
     out.dedup();
     out
-}
-
-/// Lines that may enter routing, plus per-line errors.
-///
-/// `side=https backend=plain` requires a managed certificate for every domain
-/// (spec v3 §2.1); without one the TLS side stays out of the routing table and
-/// the line reports an error. Legacy v2 lines keep the old default-certificate
-/// tolerance.
-fn routable_tunnels(cfg: &ServerConfig, certs: &CertStore) -> RoutableLines {
-    let mut out = RoutableLines {
-        routable: Vec::new(),
-        unavailable_https: Vec::new(),
-        errors: BTreeMap::new(),
-    };
-    for t in &cfg.tunnels {
-        if t.is_site() && t.side() == Some(Side::Https) && !t.backend_tls() && !t.legacy {
-            if let Some(d) = t.domains.iter().find(|d| !certs.has_managed(d)) {
-                out.errors.insert(
-                    t.name.clone(),
-                    format!("cert_missing: no certificate for {d}"),
-                );
-                // Keep the line as a routing marker: TLS for this host must
-                // fail closed instead of falling back to `default_cert` +
-                // plaintext Host routing.
-                out.unavailable_https.push(t.clone());
-                continue;
-            }
-        }
-        out.routable.push(t.clone());
-    }
-    out
-}
-
-/// Output of [`routable_tunnels`].
-struct RoutableLines {
-    /// Lines that may serve traffic.
-    routable: Vec<TunnelCfg>,
-    /// Declared `https` sides that cannot be served (kept as TLS fail markers).
-    unavailable_https: Vec<TunnelCfg>,
-    /// Per-line error reported in `port_errors`.
-    errors: BTreeMap<String, String>,
 }
 
 /// Number of accept loops (SO_REUSEPORT fans connections out across them).
@@ -274,6 +246,8 @@ pub struct ServerState {
     pub(crate) public_conns: Arc<Semaphore>,
     /// Downstream connections rejected because `public_conns` was exhausted.
     pub(crate) public_rejected: AtomicU64,
+    /// Self-signed TLS config for the tunnel transport entry (ALPN `pierce/1`).
+    pub(crate) tunnel_tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 impl ServerState {
@@ -301,12 +275,18 @@ impl ServerState {
             "connection budgets"
         );
         let public_conns = Arc::new(Semaphore::new(public_max));
+        let tunnel_tls = match tls::tunnel_server_config() {
+            Ok(cfg) => Some(cfg),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot build tunnel transport TLS config");
+                None
+            }
+        };
         Arc::new(ServerState {
             started_at: now_unix(),
             active: RwLock::new(Arc::new(ActiveConfig {
                 cfg: ServerConfig::default(),
                 routes: RouteTable::default(),
-                certs: CertStore::default(),
                 tokens: HashMap::new(),
                 tunnels: Vec::new(),
                 client_ids: Vec::new(),
@@ -327,6 +307,7 @@ impl ServerState {
             log_seq: AtomicU64::new(0),
             public_conns,
             public_rejected: AtomicU64::new(0),
+            tunnel_tls,
         })
     }
 
@@ -346,65 +327,66 @@ impl ServerState {
     }
 
     /// Hot-apply a full configuration (§3). Returns per-tunnel port binding
-    /// errors (`mode=port`); everything else still applies.
+    /// errors (`kind=port`); everything else still applies.
     pub async fn apply(
         self: &Arc<Self>,
-        mut cfg: ServerConfig,
+        cfg: ServerConfig,
     ) -> Result<BTreeMap<String, String>, ApplyError> {
-        // Legacy v2 `mode` input is expanded into v3 line entries first; the
-        // routing engine below only ever sees `kind/side/backend`.
-        cfg.expand_legacy_tunnels();
         // --- validate + derive -------------------------------------------
         for t in &cfg.tunnels {
             if t.name.is_empty() {
                 return Err(ApplyError::new("invalid_config", "tunnel with empty name"));
             }
-            if t.is_site() {
-                if t.domains.is_empty() {
+            match t.kind {
+                Some(TunnelKind::Domain) => {
+                    if t.domains.is_empty() {
+                        return Err(ApplyError::new(
+                            "invalid_config",
+                            format!("domain {}: no domains", t.name),
+                        ));
+                    }
+                    if t.upstream.trim().is_empty() {
+                        return Err(ApplyError::new(
+                            "invalid_config",
+                            format!("domain {}: no upstream", t.name),
+                        ));
+                    }
+                }
+                Some(TunnelKind::Port) => {}
+                None => {
                     return Err(ApplyError::new(
                         "invalid_config",
-                        format!("site {}: no domains", t.name),
+                        format!("tunnel {}: unknown kind", t.name),
                     ));
                 }
-                let Some(side) = t.side() else {
-                    return Err(ApplyError::new(
-                        "invalid_config",
-                        format!("site {}: missing side", t.name),
-                    ));
-                };
-                if side == Side::Https && t.backend.is_none() {
-                    return Err(ApplyError::new(
-                        "invalid_config",
-                        format!("site {}: https side needs backend", t.name),
-                    ));
-                }
-                if side == Side::Https
-                    && matches!(t.backend, Some(Backend::Tls))
-                    && (t.tls_verify.is_some() || t.tls_sni.is_some())
-                {
-                    return Err(ApplyError::new(
-                        "invalid_config",
-                        format!(
-                            "site {}: https passthrough does not accept tls_verify/tls_sni",
-                            t.name
-                        ),
-                    ));
-                }
-            } else if !t.is_port() {
-                return Err(ApplyError::new(
-                    "invalid_config",
-                    format!("tunnel {}: unknown kind", t.name),
-                ));
             }
         }
-        let certs =
-            CertStore::build(&cfg).map_err(|e| ApplyError::new("cert_error", format!("{e:#}")))?;
-        let RoutableLines {
-            routable,
-            unavailable_https,
-            errors: mut port_errors,
-        } = routable_tunnels(&cfg, &certs);
-        let routes = RouteTable::build_full(&routable, &unavailable_https);
+        // Domain uniqueness: exact names and wildcards are separate namespaces
+        // (exact beats wildcard at lookup). Conflicts name the owner.
+        let mut owners: HashMap<String, (String, String)> = HashMap::new();
+        for t in &cfg.tunnels {
+            if !t.enabled || !t.is_domain() {
+                continue;
+            }
+            for d in &t.domains {
+                let host = normalize_host(d);
+                if host.is_empty() {
+                    continue;
+                }
+                if let Some((client, name)) = owners.get(&host) {
+                    if *client == t.client_id && *name == t.name {
+                        continue;
+                    }
+                    return Err(ApplyError::new(
+                        "domain_conflict",
+                        format!("域名 {host} 已被设备「{client}」的隧道「{name}」占用"),
+                    ));
+                }
+                owners.insert(host, (t.client_id.clone(), t.name.clone()));
+            }
+        }
+        let mut port_errors: BTreeMap<String, String> = BTreeMap::new();
+        let routes = RouteTable::build(&cfg.tunnels);
         let tokens: HashMap<String, String> = cfg
             .clients
             .iter()
@@ -415,7 +397,7 @@ impl ServerState {
         let port_range = ports::parse_port_range(&cfg.port_range)
             .map_err(|e| ApplyError::new("invalid_config", e))?;
 
-        // Ports a `mode=port` tunnel may never claim: every entry address.
+        // Ports a `kind=port` tunnel may never claim: every entry address.
         let reserved = reserved_ports(&cfg);
 
         let active = Arc::new(ActiveConfig {
@@ -426,7 +408,6 @@ impl ServerState {
             allow_plain_token: cfg.allow_plain_token,
             cfg: cfg.clone(),
             routes,
-            certs,
             tokens,
             tunnels: cfg.tunnels.clone(),
             client_ids: client_ids.clone(),
@@ -661,7 +642,7 @@ impl ServerState {
         Ok(port_errors)
     }
 
-    /// Spawn the accept/recv loop for one `mode=port` listener and wrap it.
+    /// Spawn the accept/recv loop for one `kind=port` listener and wrap it.
     fn spawn_port(
         self: &Arc<Self>,
         name: String,
@@ -1207,71 +1188,70 @@ mod tests {
         });
     }
 
-    #[test]
-    fn https_plain_without_managed_cert_stays_out_of_routing() {
-        use crate::config::{Backend, Side, TunnelKind};
-        let line = TunnelCfg {
-            name: "nas#https".into(),
-            client_id: "home".into(),
-            kind: Some(TunnelKind::Site),
-            domains: vec!["nas.example.com".into()],
-            side: Some(Side::Https),
-            backend: Some(Backend::Plain),
-            local: "127.0.0.1:80".into(),
+    #[tokio::test]
+    async fn domain_conflict_is_rejected_with_owner_names() {
+        use crate::config::TunnelKind;
+        let domain = |name: &str, client: &str, d: &str| TunnelCfg {
+            name: name.into(),
+            client_id: client.into(),
+            kind: Some(TunnelKind::Domain),
+            domains: vec![d.into()],
+            upstream: "127.0.0.1:8080".into(),
+            tls_upstream: None,
             paths: Vec::new(),
-            tls_verify: None,
-            tls_sni: None,
             enabled: true,
             bind_port: None,
             bind_addr: None,
             proto: None,
-            mode: String::new(),
-            path_prefix: String::new(),
-            legacy: false,
         };
+        let state = ServerState::new();
         let cfg = ServerConfig {
-            tunnels: vec![line.clone()],
+            tunnel_listen: Vec::new(),
+            public_listen: Vec::new(),
+            tunnels: vec![
+                domain("nas", "home", "nas.example.com"),
+                domain("other", "office", "nas.example.com"),
+            ],
             ..ServerConfig::default()
         };
-        // No managed certificate is configured for the domain (only the
-        // process self-signed default), so the TLS side is not routable.
-        let certs = CertStore::build(&cfg).expect("certs");
-        assert!(!certs.has_managed("nas.example.com"));
-        let lines = routable_tunnels(&cfg, &certs);
-        assert!(
-            lines.routable.is_empty(),
-            "TLS side must stay out of routing"
-        );
-        assert!(
-            lines.errors["nas#https"].starts_with("cert_missing"),
-            "{:?}",
-            lines.errors
-        );
-        assert_eq!(lines.unavailable_https.len(), 1);
-        // The declared-but-unusable https side is a marker: TLS must fail
-        // closed rather than fall back to `default_cert` + Host plaintext.
-        let routes = crate::server::routing::RouteTable::build_full(
-            &lines.routable,
-            &lines.unavailable_https,
-        );
-        let marker = routes
-            .lookup_tls("nas.example.com")
-            .expect("declared https side must be a marker");
-        assert!(marker.tls_unavailable);
-        assert_eq!(marker.tunnel, "nas#https");
+        let err = state
+            .apply(cfg)
+            .await
+            .expect_err("duplicate domain must fail");
+        assert_eq!(err.code, "domain_conflict");
+        assert!(err.message.contains("nas.example.com"), "{}", err.message);
+        assert!(err.message.contains("home"), "{}", err.message);
+        assert!(err.message.contains("nas"), "{}", err.message);
 
-        // A legacy v2 line keeps the old default-certificate tolerance.
-        let mut legacy = line;
-        legacy.legacy = true;
+        // Exact and wildcard are separate namespaces and may coexist.
         let cfg = ServerConfig {
-            tunnels: vec![legacy],
+            tunnel_listen: Vec::new(),
+            public_listen: Vec::new(),
+            tunnels: vec![
+                domain("wide", "home", "*.example.com"),
+                domain("exact", "home", "nas.example.com"),
+            ],
             ..ServerConfig::default()
         };
-        let certs = CertStore::build(&cfg).expect("certs");
-        let lines = routable_tunnels(&cfg, &certs);
-        assert_eq!(lines.routable.len(), 1);
-        assert!(lines.unavailable_https.is_empty());
-        assert!(lines.errors.is_empty());
+        state.apply(cfg).await.expect("exact + wildcard coexist");
+
+        // Same-layer wildcard conflict is rejected too.
+        let cfg = ServerConfig {
+            tunnel_listen: Vec::new(),
+            public_listen: Vec::new(),
+            tunnels: vec![
+                domain("wide", "home", "*.example.com"),
+                domain("wide2", "office", "*.example.com"),
+            ],
+            ..ServerConfig::default()
+        };
+        let err = state
+            .apply(cfg)
+            .await
+            .expect_err("duplicate wildcard must fail");
+        assert_eq!(err.code, "domain_conflict");
+        assert!(err.message.contains("*.example.com"), "{}", err.message);
+        assert!(err.message.contains("wide"), "{}", err.message);
     }
 
     #[tokio::test]
@@ -1321,7 +1301,6 @@ mod tests {
         *state.active.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(ActiveConfig {
             cfg,
             routes: cur.routes.clone(),
-            certs: cur.certs.clone(),
             tokens: cur.tokens.clone(),
             tunnels: cur.tunnels.clone(),
             client_ids: cur.client_ids.clone(),

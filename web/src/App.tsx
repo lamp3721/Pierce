@@ -7,7 +7,6 @@ import { Login } from './pages/Login';
 import { Overview } from './pages/Overview';
 import { Clients } from './pages/Clients';
 import { Tunnels } from './pages/Tunnels';
-import { Certs } from './pages/Certs';
 import { SettingsPage } from './pages/Settings';
 import { Logs } from './pages/Logs';
 
@@ -50,7 +49,6 @@ function AppRoutes() {
         <Route index element={<Overview />} />
         <Route path="clients" element={<Clients />} />
         <Route path="tunnels" element={<Tunnels />} />
-        <Route path="certs" element={<Certs />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="logs" element={<Logs />} />
       </Route>

@@ -405,10 +405,14 @@ impl State {
             .direct_override
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        if map.len() == 1 || forced == Some(true) {
-            candidate
-        } else {
-            None
+        match forced {
+            Some(true) => candidate,
+            // Explicit off: the server needs generic work connections so it
+            // can pick per-request targets via ATTACH (TLS passthrough / path
+            // splits).
+            Some(false) => None,
+            None if map.len() == 1 => candidate,
+            None => None,
         }
     }
 
@@ -1609,6 +1613,10 @@ local = "127.0.0.1:8080"
                 proto: String::new(),
             },
         ]);
+        assert!(st.direct_tunnel().is_none());
+        // An explicit server override of false disables bound-direct even for
+        // a single tunnel (generic work connections carry ATTACH targets).
+        *st.direct_override.write().unwrap() = Some(false);
         assert!(st.direct_tunnel().is_none());
     }
 

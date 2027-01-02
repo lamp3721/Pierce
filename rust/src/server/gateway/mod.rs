@@ -4,15 +4,15 @@
 //!   plaintext `0x01` HELLO frame, or a TLS ClientHello that offers ALPN
 //!   `pierce/1`. Anything else (normal HTTPS, other first bytes) is dropped
 //!   without a response.
-//! * **Public ports** ([`run_public_entry`]) accept browsers only: TLS whose
-//!   ClientHello does *not* offer `pierce/1` (routed by SNI: tcp passthrough /
-//!   https terminate+pass bytes / http terminate+L7 / unknown SNI with the
-//!   default cert), or plaintext HTTP routed by `Host`. A TLS ClientHello
-//!   offering `pierce/1` is dropped, and `0x01` is treated as invalid HTTP.
+//! * **Public ports** ([`run_public_entry`]) accept browsers only: plaintext
+//!   HTTP routed by `Host` to an L7 forwarder (or a Chinese 404 page), or TLS
+//!   routed by SNI to a raw passthrough when the matching domain record has
+//!   `tls_upstream` (otherwise the connection is dropped; business TLS is
+//!   never terminated). A TLS ClientHello offering `pierce/1` is dropped, and
+//!   `0x01` is treated as invalid HTTP.
 
 pub mod forward;
 pub mod sniff;
-pub mod tls;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use crate::io::{PrefixedStream, Stream};
 use crate::proto::ALPN_TUNNEL;
 use crate::relay::{relay, ByteCounter};
-use crate::server::routing::RouteEntry;
+use crate::server::routing::TlsRoute;
 use crate::server::ServerState;
 
 /// How long a fresh connection may stay silent before its first byte before we
@@ -214,7 +214,6 @@ pub async fn handle_tunnel_entry_conn(
 /// Tunnel-port TLS: only a ClientHello offering ALPN `pierce/1` may enter the
 /// tunnel. Normal HTTPS is disconnected without a handshake or HTTP reply.
 async fn handle_tunnel_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
-    let active = state.active();
     let (buf, info) = match sniff::read_client_hello(&mut stream).await {
         Some(v) => v,
         None => return,
@@ -223,12 +222,11 @@ async fn handle_tunnel_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<S
         tracing::debug!(%peer, "tunnel entry rejected TLS without ALPN {ALPN_TUNNEL}");
         return;
     }
-    let sni = info.sni.clone().unwrap_or_default();
-    let Some(pair) = active.certs.tunnel_profile(&sni) else {
+    let Some(cfg) = state.tunnel_tls.clone() else {
         return;
     };
     let public = PrefixedStream::new(buf.freeze(), Box::new(stream));
-    if let Some(tls_stream) = tls::accept(public, pair.tunnel).await {
+    if let Some(tls_stream) = crate::server::tls::accept_tunnel(public, cfg).await {
         tracing::debug!(%peer, "tunnel entry via ALPN {ALPN_TUNNEL}");
         let boxed: Box<dyn Stream> = Box::new(tls_stream);
         crate::server::tunnel::serve_tunnel(boxed, peer, state).await;
@@ -259,7 +257,9 @@ pub async fn handle_public_entry_conn(
 }
 
 /// Public-port TLS: a ClientHello offering ALPN `pierce/1` is dropped (public
-/// ports are browser-only); otherwise route by SNI across the four cases.
+/// ports are browser-only). Otherwise the SNI selects a domain record with
+/// `tls_upstream` and the TLS stream is passed through untouched; an unknown
+/// SNI or a record without `tls_upstream` closes the connection.
 async fn handle_public_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
     let active = state.active();
     let (buf, info) = match sniff::read_client_hello(&mut stream).await {
@@ -271,89 +271,21 @@ async fn handle_public_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc<S
         return;
     }
     let sni = info.sni.clone().unwrap_or_default();
-
+    let Some(route) = active.routes.lookup_tls(&sni) else {
+        tracing::debug!(sni = %sni, "no tls route for SNI, dropping");
+        return;
+    };
     let public = PrefixedStream::new(buf.freeze(), Box::new(stream));
-
-    // TLS side of this host (spec v3 §3): backend=tls passes the ClientHello
-    // through; backend=plain terminates with that domain's managed certificate
-    // (L7 only when the line splits by path).
-    if let Some(entry) = active.routes.lookup_tls(&sni) {
-        if entry.tls_unavailable {
-            // The site declares an https side but it cannot be served (e.g.
-            // cert_missing). Fail closed: never fall back to `default_cert` +
-            // Host plaintext routing, which would serve the wrong content.
-            tracing::debug!(sni = %sni, tunnel = %entry.tunnel, "declared https side unavailable, dropping");
-            return;
-        }
-        if entry.backend_tls() {
-            passthrough(public, entry, state, false).await;
-            return;
-        }
-        let pair = active.certs.managed_for(&sni).or_else(|| {
-            // Legacy v2 lines tolerated the default certificate; v3 native
-            // lines require a managed one.
-            if entry.legacy {
-                active.certs.default_config()
-            } else {
-                None
-            }
-        });
-        let Some(pair) = pair else {
-            tracing::debug!(sni = %sni, "no managed certificate for site TLS side, dropping");
-            return;
-        };
-        if entry.has_paths() {
-            if let Some(tls_stream) = tls::accept(public, pair.l7).await {
-                forward::serve_l7(tls_stream, state, entry, Some(sni), "https", peer.ip()).await;
-            }
-        } else if let Some(tls_stream) = tls::accept(public, pair.h1).await {
-            passthrough(
-                PrefixedStream::boxed(Box::new(tls_stream)),
-                entry,
-                state,
-                true,
-            )
-            .await;
-        }
-        return;
-    }
-
-    // No TLS side for this SNI: terminate with the domain's managed certificate
-    // (or the default one) and route the decrypted request by `Host`, which is
-    // how an http-only site is reached over TLS (spec v3 §3).
-    let Some(pair) = active
-        .certs
-        .managed_for(&sni)
-        .or_else(|| active.certs.default_config())
-    else {
-        tracing::debug!(sni = %sni, "no certificate for TLS entry, dropping");
-        return;
-    };
-    let Some(tls_stream) = tls::accept(public, pair.h1).await else {
-        return;
-    };
-    let sni_opt = if sni.is_empty() { None } else { Some(sni) };
-    dispatch(Box::new(tls_stream), sni_opt, "https", peer.ip(), state).await;
+    passthrough_tls(public, route, state).await;
 }
 
 async fn handle_plain(stream: TcpStream, peer: SocketAddr, state: Arc<ServerState>) {
-    dispatch(Box::new(stream), None, "http", peer.ip(), state).await;
+    dispatch(Box::new(stream), peer.ip(), state).await;
 }
 
-/// Route one HTTP request by its `Host` header: sniff the head, look up the
-/// route and forward at L7 (`mode=http`), relay raw bytes (`mode=https`/`tcp`)
-/// or answer 404.
-///
-/// Both ways of arriving at an HTTP request use this: a plaintext one on the
-/// gateway port (`handle_plain`) and one decrypted with the default cert after
-/// TLS termination (`handle_tls` unknown-SNI branch).
-async fn dispatch(
-    mut io: Box<dyn Stream>,
-    sni: Option<String>,
-    tls_scheme: &'static str,
-    peer_ip: IpAddr,
-    state: Arc<ServerState>,
-) {
+/// Route one plaintext HTTP request by its `Host` header: sniff the head,
+/// look up the domain route and forward at L7, or answer the Chinese 404 page.
+async fn dispatch(mut io: Box<dyn Stream>, peer_ip: IpAddr, state: Arc<ServerState>) {
     let active = state.active();
     let mut buf = BytesMut::with_capacity(4096);
     if sniff::read_http_head(&mut io, &mut buf, sniff::SNIFF_TIMEOUT)
@@ -367,26 +299,13 @@ async fn dispatch(
     let head_only = sniff::parse_request_method(&buf)
         .map(|m| m.eq_ignore_ascii_case("HEAD"))
         .unwrap_or(false);
-    // Plaintext HTTP only serves the `side=http` line; an https-only host (or
-    // an unmatched path) is a 404 — never a fallback to a TLS-passthrough line.
     let route = active.routes.lookup_plain(&host, &path);
     let public = PrefixedStream::new(buf.freeze(), io);
     match route {
-        Some(r) if r.entry.has_paths() || r.entry.outbound_tls() => {
-            forward::serve_l7(public, state, r.entry, sni, tls_scheme, peer_ip).await
-        }
-        Some(r) => passthrough(public, r.entry, state, true).await,
+        Some(r) => forward::serve_l7(public, state, r.entry, peer_ip).await,
         None => {
             let mut public = public;
-            let target = match (host.trim().is_empty(), sni.as_deref()) {
-                (false, Some(s)) if !s.is_empty() && !host.eq_ignore_ascii_case(s) => {
-                    format!("{host}（SNI: {s}）")
-                }
-                (false, _) => host.clone(),
-                (true, Some(s)) => s.to_string(),
-                (true, None) => String::new(),
-            };
-            sniff::write_404(&mut public, &target, head_only).await;
+            sniff::write_404(&mut public, &host, head_only).await;
         }
     }
 }
@@ -394,27 +313,30 @@ async fn dispatch(
 /// Borrow a work connection for `tunnel` and move bytes until either side
 /// closes or `cancel` fires. No HTTP parsing, no rewriting, no idle timeout.
 ///
-/// Shared by `mode=https` / `mode=tcp` passthrough and the exclusive
-/// `mode=port` listener, which differ only in how they fail: when the attach
-/// fails the error counter is bumped and the untouched `public` stream is
-/// handed back so the caller can answer in its own dialect (HTTP 502 on the
-/// gateway, plain close on a port listener).
+/// Shared by TLS SNI passthrough (`upstream = Some(tls_upstream)`) and the
+/// exclusive `kind=port` listener (`upstream = None`, dials the record's
+/// configured upstream). On attach failure the error counter is bumped and
+/// the connection closes.
 pub(crate) async fn serve_raw(
     state: &Arc<ServerState>,
     client_id: &str,
     tunnel: &str,
     mode: &str,
     public: PrefixedStream,
+    upstream: Option<&str>,
     idle: Option<Duration>,
-) -> Option<PrefixedStream> {
+) {
     let stats = state.stats.get_or_create(tunnel);
     let _guard = stats.stream_guard();
-    let borrowed = match state.acquire_live(client_id, tunnel, mode, "", None).await {
+    let borrowed = match state
+        .acquire_live(client_id, tunnel, mode, "", upstream)
+        .await
+    {
         Ok(b) => b,
         Err(e) => {
             stats.errors.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(error = %e, tunnel, "attach failed");
-            return Some(public);
+            return;
         }
     };
     // Bound-direct clients cannot observe `Take` (no frames), so tell them
@@ -452,30 +374,20 @@ pub(crate) async fn serve_raw(
     }
     drop(lease);
     state.maybe_replenish(client_id, false);
-    None
 }
 
-/// `mode=https` / `mode=tcp`: one browser connection borrows one work connection
-/// and the bytes flow untouched in both directions. `requests` stays 0.
-async fn passthrough(
-    public: PrefixedStream,
-    entry: RouteEntry,
-    state: Arc<ServerState>,
-    http_fallback: bool,
-) {
-    if let Some(mut leftover) = serve_raw(
+/// TLS passthrough: one browser TLS connection borrows one work connection to
+/// the record's `tls_upstream` and bytes flow untouched (zero decryption).
+/// `requests` stays 0; a failed attach simply closes the connection.
+async fn passthrough_tls(public: PrefixedStream, route: TlsRoute, state: Arc<ServerState>) {
+    serve_raw(
         &state,
-        &entry.client_id,
-        &entry.tunnel,
+        &route.client_id,
+        &route.tunnel,
         "site",
         public,
+        Some(&route.upstream),
         crate::tuning::public_idle_timeout(),
     )
-    .await
-    {
-        if http_fallback {
-            // §10 ruling 8: a failed attach maps to HTTP 502.
-            sniff::write_simple_response(&mut leftover, "502 Bad Gateway", "bad gateway\n").await;
-        }
-    }
+    .await;
 }

@@ -160,18 +160,18 @@ func TestTunnelWriteResponseCarriesPortErrors(t *testing.T) {
 	}
 }
 
-func TestTunnelWriteResponseMergesHTTPSSidePortErrors(t *testing.T) {
+func TestTunnelWriteResponseReportsPortErrors(t *testing.T) {
 	sup := &fakeSupervisor{state: supervisor.State{
 		Series: []supervisor.SeriesPoint{},
 		Apply: supervisor.ApplyStatus{
-			Ok: true, PortErrors: map[string]string{"nas#https": "缺少证书"},
+			Ok: true, PortErrors: map[string]string{"nas": "bind_failed: address in use"},
 		},
 	}}
 	e := newTestEnvWith(t, nil, withSupervisor(sup))
 	token := e.login("admin", "admin123")
 
-	resp, body := e.do(http.MethodPost, "/api/tunnels", siteBody("nas", "home",
-		[]string{"nas.example.com"}, "127.0.0.1:8080", "127.0.0.1:8443", "plain"), token)
+	resp, body := e.do(http.MethodPost, "/api/tunnels", domainBody("nas", "home",
+		[]string{"nas.example.com"}, "127.0.0.1:8080", "", nil), token)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create tunnel: status %d body %s", resp.StatusCode, body)
 	}
@@ -181,11 +181,8 @@ func TestTunnelWriteResponseMergesHTTPSSidePortErrors(t *testing.T) {
 	if err := json.Unmarshal(body, &out); err != nil {
 		t.Fatalf("decode tunnel: %v body %s", err, body)
 	}
-	if out.PortErrors["nas"] != "缺少证书" {
-		t.Fatalf("port_errors were not merged back onto the site: %v body %s", out.PortErrors, body)
-	}
-	if _, leaked := out.PortErrors["nas#https"]; leaked {
-		t.Fatalf("port_errors leaks the #https suffix: %v", out.PortErrors)
+	if out.PortErrors["nas"] != "bind_failed: address in use" {
+		t.Fatalf("port_errors = %v body %s", out.PortErrors, body)
 	}
 }
 

@@ -42,7 +42,7 @@ func tunnelByName(t *testing.T, st *Store, name string) Tunnel {
 	return Tunnel{}
 }
 
-func TestMigrateTunnelsToV3MergesHTTPAndTCP(t *testing.T) {
+func TestMigrateTunnelsMergesHTTPAndTCP(t *testing.T) {
 	st, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -57,43 +57,37 @@ func TestMigrateTunnelsToV3MergesHTTPAndTCP(t *testing.T) {
 	insertV2Tunnel(t, st, "id-tls1", "tls1", "tcp", []string{"app.example.com"}, nil, "", "127.0.0.1:443", true, 2)
 	insertV2Tunnel(t, st, "id-api", "api", "http", []string{"api.example.com"}, nil, "/v1", "127.0.0.1:9000", true, 3)
 	insertV2Tunnel(t, st, "id-ssh", "ssh", "port", nil, &bindPort, "", "127.0.0.1:22", true, 4)
-	// A second plain-terminating site on the same domain cannot merge: it is
-	// kept but disabled with the domain released.
+	// A second plain record on the same domain competes (different upstream):
+	// it is kept but disabled and its domains released.
 	insertV2Tunnel(t, st, "id-web2", "web2", "https", []string{"app.example.com"}, nil, "", "127.0.0.1:81", true, 5)
 
-	logs, err := st.MigrateTunnelsToV3()
+	logs, err := st.MigrateTunnels()
 	if err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if len(logs) == 0 {
-		t.Fatal("migration produced no log lines")
-	}
-	joined := make([]string, 0, len(logs))
+	all := make([]string, 0, len(logs))
 	for _, m := range logs {
-		joined = append(joined, m.Message)
+		all = append(all, m.Message)
 	}
-	all := strings.Join(joined, "\n")
+	joined := strings.Join(all, "\n")
 	for _, want := range []string{
-		"tunnel web1 migrated: mode=https -> site(http+https/plain)",
-		"tunnel tls1 merged into site web1: mode=tcp -> https/tls",
-		"tunnel api migrated: mode=http -> site(http+https/plain)",
+		"tunnel web1 migrated: site -> domain",
+		"mode=tcp -> domain tls_upstream=127.0.0.1:443",
+		"tunnel api migrated: site -> domain",
 		"tunnel ssh migrated: mode=port -> port",
 		"tunnel web2 disabled",
 	} {
-		if !strings.Contains(all, want) {
-			t.Fatalf("migration log missing %q:\n%s", want, all)
+		if !strings.Contains(joined, want) {
+			t.Fatalf("migration log missing %q:\n%s", want, joined)
 		}
 	}
 
 	web1 := tunnelByName(t, st, "web1")
-	if web1.Kind != TunnelKindSite || web1.HTTP == nil || web1.HTTPS == nil {
-		t.Fatalf("web1 = %+v, want a site with both sides", web1)
+	if web1.Kind != TunnelKindDomain || web1.Domain == nil {
+		t.Fatalf("web1 = %+v, want a domain", web1)
 	}
-	if web1.HTTP.Upstream != "127.0.0.1:80" {
-		t.Fatalf("web1 http upstream = %q", web1.HTTP.Upstream)
-	}
-	if web1.HTTPS.Upstream != "127.0.0.1:443" || web1.HTTPS.Backend != HTTPSBackendTLS {
-		t.Fatalf("web1 https side = %+v, want tls passthrough from the tcp row", web1.HTTPS)
+	if web1.Domain.Upstream != "127.0.0.1:80" || web1.Domain.TLSUpstream != "127.0.0.1:443" {
+		t.Fatalf("web1 domain = %+v, want plain 80 + tls passthrough 443", web1.Domain)
 	}
 	if web1.Mode != "" || web1.Local != "" || web1.PathPrefix != "" {
 		t.Fatalf("v2 columns must be cleared: %+v", web1)
@@ -105,12 +99,10 @@ func TestMigrateTunnelsToV3MergesHTTPAndTCP(t *testing.T) {
 	}
 
 	api := tunnelByName(t, st, "api")
-	if api.HTTP == nil || len(api.HTTP.Paths) != 1 || api.HTTP.Paths[0].Prefix != "/v1" ||
-		api.HTTP.Paths[0].Upstream != "127.0.0.1:9000" {
-		t.Fatalf("api http paths = %+v", api.HTTP)
-	}
-	if api.HTTPS == nil || api.HTTPS.Backend != HTTPSBackendPlain {
-		t.Fatalf("api https side = %+v, want plain termination", api.HTTPS)
+	if api.Domain == nil || api.Domain.Upstream != "127.0.0.1:9000" ||
+		len(api.Domain.Paths) != 1 || api.Domain.Paths[0].Prefix != "/v1" ||
+		api.Domain.Paths[0].Upstream != "127.0.0.1:9000" {
+		t.Fatalf("api domain = %+v", api.Domain)
 	}
 
 	ssh := tunnelByName(t, st, "ssh")
@@ -122,8 +114,8 @@ func TestMigrateTunnelsToV3MergesHTTPAndTCP(t *testing.T) {
 	}
 
 	web2 := tunnelByName(t, st, "web2")
-	if web2.Enabled || len(web2.Domains) != 0 {
-		t.Fatalf("unmergeable duplicate must be disabled with the domain released: %+v", web2)
+	if web2.Enabled || len(web2.DomainList()) != 0 {
+		t.Fatalf("conflicting duplicate must be disabled with domains released: %+v", web2)
 	}
 
 	version, ok, err := st.GetSetting("schema_version")
@@ -132,7 +124,7 @@ func TestMigrateTunnelsToV3MergesHTTPAndTCP(t *testing.T) {
 	}
 
 	// Second start: the version gate makes the migration a no-op.
-	logs, err = st.MigrateTunnelsToV3()
+	logs, err = st.MigrateTunnels()
 	if err != nil {
 		t.Fatalf("second migrate: %v", err)
 	}
@@ -141,7 +133,7 @@ func TestMigrateTunnelsToV3MergesHTTPAndTCP(t *testing.T) {
 	}
 }
 
-func TestMigrateTunnelsToV3MergesWhenTCPComesFirst(t *testing.T) {
+func TestMigrateTunnelsMergesWhenTCPComesFirst(t *testing.T) {
 	st, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -151,23 +143,18 @@ func TestMigrateTunnelsToV3MergesWhenTCPComesFirst(t *testing.T) {
 	insertV2Tunnel(t, st, "id-tls", "tls", "tcp", []string{"dual.example.com"}, nil, "", "127.0.0.1:443", true, 1)
 	insertV2Tunnel(t, st, "id-web", "web", "https", []string{"dual.example.com"}, nil, "", "127.0.0.1:80", true, 2)
 
-	logs, err := st.MigrateTunnelsToV3()
-	if err != nil {
+	if _, err := st.MigrateTunnels(); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if len(logs) != 2 {
-		t.Fatalf("migration logs = %+v", logs)
+	domain := tunnelByName(t, st, "tls")
+	if domain.Kind != TunnelKindDomain || domain.Domain == nil {
+		t.Fatalf("tcp-first merge = %+v", domain)
 	}
-	site := tunnelByName(t, st, "tls")
-	if site.Kind != TunnelKindSite || site.HTTP == nil || site.HTTPS == nil {
-		t.Fatalf("tcp-first merge = %+v", site)
-	}
-	if site.HTTP.Upstream != "127.0.0.1:80" || site.HTTPS.Upstream != "127.0.0.1:443" ||
-		site.HTTPS.Backend != HTTPSBackendTLS {
-		t.Fatalf("merged site sides = http %+v https %+v", site.HTTP, site.HTTPS)
+	if domain.Domain.Upstream != "127.0.0.1:80" || domain.Domain.TLSUpstream != "127.0.0.1:443" {
+		t.Fatalf("merged domain = %+v", domain.Domain)
 	}
 	if len(mustList(t, st)) != 1 {
-		t.Fatalf("merge must leave exactly one site: %+v", mustList(t, st))
+		t.Fatalf("merge must leave exactly one row: %+v", mustList(t, st))
 	}
 }
 
@@ -218,11 +205,11 @@ func TestListTunnelsToleratesLegacyNullColumns(t *testing.T) {
 	if len(all) != 1 || all[0].Proto != "" || all[0].Mode != "https" {
 		t.Fatalf("legacy row = %+v", all)
 	}
-	if _, err := st.MigrateTunnelsToV3(); err != nil {
+	if _, err := st.MigrateTunnels(); err != nil {
 		t.Fatalf("migrate legacy row: %v", err)
 	}
 	web := tunnelByName(t, st, "web1")
-	if web.Kind != TunnelKindSite || web.HTTP == nil || web.HTTPS == nil {
-		t.Fatalf("migrated legacy site = %+v", web)
+	if web.Kind != TunnelKindDomain || web.Domain == nil || web.Domain.Upstream != "127.0.0.1:80" {
+		t.Fatalf("migrated legacy domain = %+v", web)
 	}
 }

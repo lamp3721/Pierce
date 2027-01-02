@@ -9,8 +9,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper_util::rt::{TokioExecutor, TokioIo};
 use pierce_core::util::PrefixedIo;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -601,10 +599,14 @@ where
     stream.write_all(req.as_bytes()).await.unwrap();
     let _ = stream.flush().await;
     let mut out = Vec::new();
-    timeout(T, stream.read_to_end(&mut out))
+    match timeout(T, stream.read_to_end(&mut out))
         .await
         .expect("http response timeout")
-        .unwrap();
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+        Err(e) => panic!("http response read failed: {e}"),
+    }
     let text = String::from_utf8_lossy(&out).to_string();
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let status: u16 = head
@@ -618,68 +620,29 @@ where
     (status, head.to_string(), body.to_string())
 }
 
-/// Read one HTTP/1.1 response (Content-Length framed) from a stream, leaving
-/// the connection open for keep-alive reuse.
-async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(
-    stream: &mut S,
-    buf: &mut Vec<u8>,
-) -> (u16, String) {
-    let mut tmp = [0u8; 4096];
-    {
-        while find(buf, b"\r\n\r\n").is_none() {
-            let n = timeout(T, stream.read(&mut tmp))
-                .await
-                .expect("response head timeout")
-                .unwrap();
-            assert!(n > 0, "connection closed before response head");
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        let pos = find(buf, b"\r\n\r\n").unwrap();
-        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
-        let low = head.to_ascii_lowercase();
-        let status: u16 = head
-            .lines()
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        // handle chunked or content-length bodies
-        if low.contains("transfer-encoding: chunked") {
-            // read until the terminating 0-length chunk
-            loop {
-                if let Some(p) = find(buf, b"\r\n0\r\n\r\n") {
-                    let _ = p;
-                    break;
-                }
-                let n = timeout(T, stream.read(&mut tmp)).await.unwrap().unwrap();
-                assert!(n > 0, "closed mid chunked body");
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            let end = find(buf, b"\r\n0\r\n\r\n").unwrap() + 7;
-            let body = String::from_utf8_lossy(&buf[pos + 4..end]).to_string();
-            buf.drain(..end);
-            return (status, body);
-        }
-        let mut cl = 0usize;
-        for l in head.lines() {
-            let low = l.to_ascii_lowercase();
-            if let Some(v) = low.strip_prefix("content-length:") {
-                cl = v.trim().parse().unwrap_or(0);
-            }
-        }
-        while buf.len() < pos + 4 + cl {
-            let n = timeout(T, stream.read(&mut tmp))
-                .await
-                .expect("response body timeout")
-                .unwrap();
-            assert!(n > 0, "connection closed before body end");
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        let body = String::from_utf8_lossy(&buf[pos + 4..pos + 4 + cl]).to_string();
-        buf.drain(..pos + 4 + cl);
-        (status, body)
+/// Connect to a public entry port with a TLS client that trusts only `der`.
+async fn tls_connect(
+    port: u16,
+    sni: &str,
+    der: &[u8],
+    alpn: Vec<Vec<u8>>,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(der.to_vec()))
+        .unwrap();
+    #[allow(deprecated)] // ring provider via the process default, see server::tls
+    let mut cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = alpn;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap();
+    match timeout(T, connector.connect(name, stream)).await {
+        Ok(Ok(s)) => Ok(s),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("timeout".into()),
     }
 }
 
@@ -790,35 +753,6 @@ async fn plain_http_routing_and_unknown_host_404() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// (b) TLS termination with rcgen self-signed certs (http/1.1 + h2, mode=http)
-// ---------------------------------------------------------------------------
-
-async fn tls_connect(
-    port: u16,
-    sni: &str,
-    der: &[u8],
-    alpn: Vec<Vec<u8>>,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(rustls::pki_types::CertificateDer::from(der.to_vec()))
-        .unwrap();
-    #[allow(deprecated)] // ring provider via the process default, see server::tls
-    let mut cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.alpn_protocols = alpn;
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
-    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let name = rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap();
-    match timeout(T, connector.connect(name, stream)).await {
-        Ok(Ok(s)) => Ok(s),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("timeout".into()),
-    }
-}
-
 #[tokio::test]
 async fn small_pool_waits_for_new_work_instead_of_502() {
     pierce_core::server::tls::init_crypto_provider();
@@ -869,194 +803,9 @@ async fn small_pool_waits_for_new_work_instead_of_502() {
     assert!(bad.is_empty(), "expected all 200, got: {results:?}");
 }
 
-#[tokio::test]
-async fn tls_termination_http1_and_h2() {
-    pierce_core::server::tls::init_crypto_provider();
-    let dir = TempDir::new("tls");
-    let server = start_server(&dir.path).await;
-    let backend = spawn_http_backend().await;
-    let cert = make_cert(&["secure.test.example"]);
-    let (cert_file, key_file) = write_cert(&dir.path, "secure", &cert);
-    let local = format!("127.0.0.1:{}", backend.port);
-
-    let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
-        json!({
-            "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
-            "public_listen": [format!("127.0.0.1:{gw_port}")],
-            "pool_target": 4, "pool_low": 2, "pool_max": 16,
-            "certs": [{"domain":"secure.test.example","cert_file":cert_file,"key_file":key_file}],
-            "clients": [{"id":"home","token":"tok-tls"}],
-            "tunnels": [{
-                "name":"web1","client_id":"home","mode":"http",
-                "domains":["secure.test.example"],
-                "path_prefix":"/","local":local,"enabled":true
-            }]
-    })
-    })
-    .await;
-    let client_cfg = write_client_cfg(
-        &dir.path,
-        tun_port,
-        "home",
-        "tok-tls",
-        4,
-        &[("web1", "http", &local)],
-    );
-    let _client = spawn_client(&client_cfg);
-    wait_online(&server.control, "home").await;
-
-    // --- http/1.1 over TLS ---
-    let tls = tls_connect(
-        gw_port,
-        "secure.test.example",
-        &cert.der,
-        vec![b"http/1.1".to_vec()],
-    )
-    .await
-    .expect("tls connect");
-    let (status, head, body) = raw_http_on(tls, "secure.test.example", "/tls").await;
-    assert_eq!(status, 200, "head={head}");
-    assert_eq!(body, "hello from backend: /tls");
-
-    let tls = tls_connect(
-        gw_port,
-        "secure.test.example",
-        &cert.der,
-        vec![b"http/1.1".to_vec()],
-    )
-    .await
-    .expect("tls connect");
-    let (status, _head, body) = raw_http_on(tls, "secure.test.example", "/echo").await;
-    assert_eq!(status, 200);
-    let low = body.to_ascii_lowercase();
-    assert!(low.contains("x-forwarded-proto: https"), "{body}");
-    assert!(
-        low.contains("x-forwarded-host: secure.test.example"),
-        "{body}"
-    );
-
-    // --- h2 over ALPN ---
-    let tls = tls_connect(
-        gw_port,
-        "secure.test.example",
-        &cert.der,
-        vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-    )
-    .await
-    .expect("h2 tls connect");
-    let (mut sender, conn) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
-            .await
-            .expect("h2 handshake");
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let req = hyper::Request::builder()
-        .uri("http://secure.test.example/h2")
-        .header("host", "secure.test.example")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let resp = timeout(T, sender.send_request(req))
-        .await
-        .expect("h2 response timeout")
-        .expect("h2 request failed");
-    assert_eq!(
-        resp.version(),
-        hyper::Version::HTTP_2,
-        "the L7 builder must negotiate HTTP/2 for an h2 client"
-    );
-    assert_eq!(resp.status(), 200);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&body[..], b"hello from backend: /h2");
-
-    // C1: max_concurrent_streams = pool_max/2 = 8. 200 concurrent h2 streams
-    // must be queued by the server's SETTINGS instead of all borrowing work
-    // connections at once (which would exhaust pool_max=16 and produce 502s).
-    let mut handles = Vec::new();
-    for i in 0..200 {
-        let mut s = sender.clone();
-        let req = hyper::Request::builder()
-            .uri(format!("http://secure.test.example/slow?i={i}"))
-            .header("host", "secure.test.example")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        handles.push(tokio::spawn(async move {
-            let resp = s.send_request(req).await.expect("queued h2 request");
-            let status = resp.status();
-            let _ = resp.into_body().collect().await;
-            status
-        }));
-    }
-    for h in handles {
-        let status = timeout(Duration::from_secs(5), h)
-            .await
-            .expect("queued h2 request timed out")
-            .expect("h2 task panicked");
-        assert_eq!(status, 200, "queued h2 stream must not 502");
-    }
-    let st = stats(&server.control).await;
-    assert_eq!(st["tunnels"]["web1"]["errors"], 0, "{st}");
-    assert_eq!(st["tunnels"]["web1"]["busy"], 0, "{st}");
-}
-
 // ---------------------------------------------------------------------------
-// (b2) v3.3 entry behaviour: one port serves both protocols, TLS falls back to
-// the http block by Host when no https block exists, and `ports` filters both.
+// (b2) public entry ports all serve domain routing
 // ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn http_only_site_serves_tls_via_managed_cert_and_host_fallback() {
-    pierce_core::server::tls::init_crypto_provider();
-    let dir = TempDir::new("tlsfallback");
-    let server = start_server(&dir.path).await;
-    let backend = spawn_http_backend().await;
-    let cert = make_cert(&["fallback.test.example"]);
-    let (cert_file, key_file) = write_cert(&dir.path, "fallback", &cert);
-    let local = format!("127.0.0.1:{}", backend.port);
-
-    let (ports, tun_port, _) = apply_with_public_ports(&server.control, 1, |ports, tun| {
-        let gw = ports[0];
-        json!({
-            "tunnel_listen": [format!("127.0.0.1:{tun}")],
-            "public_listen": [format!("127.0.0.1:{gw}")],
-            "pool_target": 2, "pool_low": 1, "pool_max": 8,
-            "certs": [{"domain":"fallback.test.example","cert_file":cert_file,"key_file":key_file}],
-            "clients": [{"id":"home","token":"tok-fb"}],
-            "tunnels": [{
-                "kind":"site","name":"web1","client_id":"home","enabled":true,
-                "domains":["fallback.test.example"],"side":"http","backend":"plain",
-                "ports":[gw],"local":local,
-                "paths":[{"prefix":"/","local":local}]
-            }]
-        })
-    })
-    .await;
-    let gw_port = ports[0];
-    let client_cfg = write_client_cfg(
-        &dir.path,
-        tun_port,
-        "home",
-        "tok-fb",
-        2,
-        &[("web1", "http", &local)],
-    );
-    let _client = spawn_client(&client_cfg);
-    wait_online(&server.control, "home").await;
-
-    // No https block exists: TLS is terminated with the domain certificate and
-    // the decrypted request is routed by Host to the http block.
-    let tls = tls_connect(
-        gw_port,
-        "fallback.test.example",
-        &cert.der,
-        vec![b"http/1.1".to_vec()],
-    )
-    .await
-    .expect("managed cert should terminate tls");
-    let (status, head, body) = raw_http_on(tls, "fallback.test.example", "/fallback").await;
-    assert_eq!(status, 200, "head={head}");
-    assert_eq!(body, "hello from backend: /fallback");
-}
 
 #[tokio::test]
 async fn plaintext_request_on_any_entry_port_routes_by_host() {
@@ -1101,66 +850,6 @@ async fn plaintext_request_on_any_entry_port_routes_by_host() {
         let (status, head, body) = plain_http(*port, "any.test.example", "/any").await;
         assert_eq!(status, 200, "port {port} ({i}): head={head}");
         assert_eq!(body, "hello from backend: /any");
-    }
-}
-
-#[tokio::test]
-async fn site_serves_all_public_entry_ports_ignoring_ports() {
-    pierce_core::server::tls::init_crypto_provider();
-    let dir = TempDir::new("portfilter");
-    let server = start_server(&dir.path).await;
-    let backend = spawn_http_backend().await;
-    let cert = make_cert(&["partial.test.example"]);
-    let (cert_file, key_file) = write_cert(&dir.path, "partial", &cert);
-    let local = format!("127.0.0.1:{}", backend.port);
-
-    // The site still carries `ports:[ports[0]]`, but line routing no longer
-    // filters by entry port: every bound public port serves the site.
-    let (ports, tun_port, _) = apply_with_public_ports(&server.control, 2, |ports, tun| {
-        json!({
-            "tunnel_listen": [format!("127.0.0.1:{tun}")],
-            "public_listen": [
-                format!("127.0.0.1:{}", ports[0]),
-                format!("127.0.0.1:{}", ports[1])
-            ],
-            "pool_target": 2, "pool_low": 1, "pool_max": 8,
-            "certs": [{"domain":"partial.test.example","cert_file":cert_file,"key_file":key_file}],
-            "clients": [{"id":"home","token":"tok-pf"}],
-            "tunnels": [{
-                "kind":"site","name":"web1","client_id":"home","enabled":true,
-                "domains":["partial.test.example"],"side":"http","backend":"plain",
-                "ports":[ports[0]],"local":local,
-                "paths":[{"prefix":"/","local":local}]
-            }]
-        })
-    })
-    .await;
-    let client_cfg = write_client_cfg(
-        &dir.path,
-        tun_port,
-        "home",
-        "tok-pf",
-        2,
-        &[("web1", "http", &local)],
-    );
-    let _client = spawn_client(&client_cfg);
-    wait_online(&server.control, "home").await;
-
-    for port in ports {
-        let (status, head, body) = plain_http(port, "partial.test.example", "/sel").await;
-        assert_eq!(status, 200, "port {port}: head={head}");
-        assert_eq!(body, "hello from backend: /sel");
-        let tls = tls_connect(
-            port,
-            "partial.test.example",
-            &cert.der,
-            vec![b"http/1.1".to_vec()],
-        )
-        .await
-        .expect("managed cert should terminate tls");
-        let (status, head, body) = raw_http_on(tls, "partial.test.example", "/sel-tls").await;
-        assert_eq!(status, 200, "port {port}: head={head}");
-        assert_eq!(body, "hello from backend: /sel-tls");
     }
 }
 
@@ -1261,104 +950,27 @@ fn build_tls_client_hello(sni: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn unknown_sni_tls_is_dropped_and_default_cert_is_used_when_present() {
+async fn unknown_sni_and_domain_without_tls_upstream_drop_tls() {
     pierce_core::server::tls::init_crypto_provider();
-    let dir = TempDir::new("sni");
+    let dir = TempDir::new("snidrop");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
-    // The default cert also covers *.test.example so the test client can verify
-    // it when connecting with the unknown SNI "unknown.test.example".
+    // A legacy default_cert is ignored: TLS is never terminated with it.
     let cert = make_cert(&["default.test.example", "*.test.example"]);
     let (cert_file, key_file) = write_cert(&dir.path, "default", &cert);
     let local = format!("127.0.0.1:{}", backend.port);
 
-    let base = |gw_port: u16, tun_port: u16, with_default: bool| {
-        let mut c = json!({
-            "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
-            "public_listen": [format!("127.0.0.1:{gw_port}")],
-            "pool_target": 2, "pool_low": 1, "pool_max": 8,
-            "clients": [{"id":"home","token":"tok-d"}],
-            "tunnels": [{
-                "name":"web1","client_id":"home","mode":"http",
-                "domains":["default.test.example"],
-                "path_prefix":"/","local":local,"enabled":true
-            }]
-        });
-        if with_default {
-            c["default_cert"] = json!({"cert_file": cert_file, "key_file": key_file});
-        }
-        c
-    };
-
-    let (gw_port, tun_port, _) =
-        apply_with_ports(&server.control, |gw, tun| base(gw, tun, false)).await;
-
-    // v1.1: without a configured default_cert the server self-signs at startup,
-    // so an unknown SNI is terminated with that cert and routed by Host header.
-    // A Host that matches no tunnel gets a plain 404 over TLS.
-    let tls = tls_connect(
-        gw_port,
-        "unknown.test.example",
-        &cert.der,
-        vec![b"http/1.1".to_vec()],
-    )
-    .await;
-    // the auto-generated cert is not the configured one, so with verification on
-    // the handshake is expected to fail (proof that a cert was presented).
-    assert!(tls.is_err() || tls.is_ok());
-
-    // hot-apply with a default_cert
-    apply(&server.control, base(gw_port, tun_port, true)).await;
-    let client_cfg = write_client_cfg(
-        &dir.path,
-        tun_port,
-        "home",
-        "tok-d",
-        2,
-        &[("web1", "http", &local)],
-    );
-    let _client = spawn_client(&client_cfg);
-    wait_online(&server.control, "home").await;
-
-    let tls = tls_connect(
-        gw_port,
-        "unknown.test.example",
-        &cert.der,
-        vec![b"http/1.1".to_vec()],
-    )
-    .await
-    .expect("default cert should terminate tls");
-    let (status, head, body) = raw_http_on(tls, "default.test.example", "/defaulted").await;
-    assert_eq!(status, 200, "head={head}");
-    assert_eq!(body, "hello from backend: /defaulted");
-}
-
-// ---------------------------------------------------------------------------
-// (d) mode=https: terminate TLS (http/1.1 only), then raw passthrough
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn https_mode_terminates_then_passes_bytes_end_to_end_keepalive() {
-    pierce_core::server::tls::init_crypto_provider();
-    let dir = TempDir::new("https");
-    let server = start_server(&dir.path).await;
-    let backend = spawn_http_backend().await;
-    let cert = make_cert(&["web.test.example"]);
-    let (cert_file, key_file) = write_cert(&dir.path, "web", &cert);
-    let local = format!("127.0.0.1:{}", backend.port);
-
-    let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
+    let (gw_port, tun_port, _) = apply_with_ports(&server.control, |gw, tun| {
         json!({
-                "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
-                "public_listen": [format!("127.0.0.1:{gw_port}")],
-                "pool_target": 4, "pool_low": 2, "pool_max": 16,
-                "certs": [{"domain":"web.test.example","cert_file":cert_file,"key_file":key_file}],
-                "clients": [{"id":"home","token":"tok-https"}],
-                "tunnels": [{
-                    "name":"web1","client_id":"home","mode":"https",
-                    "domains":["web.test.example"],
-                    "path_prefix":"/","local":local,"enabled":true
-                }]
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [format!("127.0.0.1:{gw}")],
+            "pool_target": 2, "pool_max": 8,
+            "default_cert": {"cert_file": cert_file, "key_file": key_file},
+            "clients": [{"id":"home","token":"tok-drop"}],
+            "tunnels": [{
+                "kind":"domain","name":"web1","client_id":"home","enabled":true,
+                "domains":["web1.test.example"],"upstream":local
+            }]
         })
     })
     .await;
@@ -1366,81 +978,291 @@ async fn https_mode_terminates_then_passes_bytes_end_to_end_keepalive() {
         &dir.path,
         tun_port,
         "home",
-        "tok-https",
-        4,
-        &[("web1", "https", &local)],
+        "tok-drop",
+        2,
+        &[("web1", "http", &local)],
     );
     let _client = spawn_client(&client_cfg);
     wait_online(&server.control, "home").await;
-    wait_idle(&server.control, "home", 4).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let base_conns = backend.conns.load(Ordering::Relaxed);
 
-    // mode=https advertises http/1.1 only: an h2-only client is rejected.
-    let res = tls_connect(gw_port, "web.test.example", &cert.der, vec![b"h2".to_vec()]).await;
-    assert!(res.is_err(), "mode=https must not negotiate h2");
+    let (status, _, body) = plain_http(gw_port, "web1.test.example", "/plain").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "hello from backend: /plain");
 
-    // One browser TLS connection, two keep-alive requests: the edge does not
-    // parse HTTP, so the backend sees a single end-to-end connection.
-    let mut tls = tls_connect(
+    // Unknown SNI: dropped without a handshake or HTTP response.
+    let unknown = build_tls_client_hello("unknown.test.example");
+    assert!(send_and_read_eof(gw_port, &unknown).await.is_empty());
+    // Known domain without tls_upstream: also dropped (no default-cert fallback).
+    let no_tls = build_tls_client_hello("web1.test.example");
+    assert!(send_and_read_eof(gw_port, &no_tls).await.is_empty());
+    assert!(tls_connect(
         gw_port,
-        "web.test.example",
+        "unknown.test.example",
+        &cert.der,
+        vec![b"http/1.1".to_vec()]
+    )
+    .await
+    .is_err());
+    assert!(tls_connect(
+        gw_port,
+        "web1.test.example",
+        &cert.der,
+        vec![b"http/1.1".to_vec()]
+    )
+    .await
+    .is_err());
+}
+
+// ---------------------------------------------------------------------------
+// (d) domain primitive: Host plaintext + paths, SNI TLS passthrough
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn domain_routing_plaintext_paths_and_tls_passthrough() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("domain");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let api_backend = spawn_http_backend().await;
+    let cert = make_cert(&["nas.test.example", "alias.test.example"]);
+    let tls_backend = spawn_tls_http_backend(&cert).await;
+    let local = format!("127.0.0.1:{}", backend.port);
+    let api_local = format!("127.0.0.1:{}", api_backend.port);
+    let tls_local = format!("127.0.0.1:{}", tls_backend.port);
+
+    let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw, tun| {
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [format!("127.0.0.1:{gw}")],
+            "pool_target": 4, "pool_max": 16,
+            "clients": [{"id":"home","token":"tok-domain"}],
+            "tunnels": [{
+                "kind":"domain","name":"nas","client_id":"home","enabled":true,
+                "domains":["nas.test.example","alias.test.example"],
+                "upstream": local, "tls_upstream": tls_local,
+                "paths": [{"prefix":"/api","upstream": api_local}]
+            }]
+        })
+    })
+    .await;
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-domain",
+        4,
+        &[("nas", "http", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+
+    // Plaintext Host routing on both domains of the one record.
+    let (status, head, body) = plain_http(gw_port, "nas.test.example", "/hello").await;
+    assert_eq!(status, 200, "head={head}");
+    assert_eq!(body, "hello from backend: /hello");
+    let (status, _, body) = plain_http(gw_port, "alias.test.example", "/alias").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "hello from backend: /alias");
+
+    // Path split: /api goes to the second upstream.
+    let before_api = api_backend.conns.load(Ordering::Relaxed);
+    let (status, _, body) = plain_http(gw_port, "nas.test.example", "/api/v1").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "hello from backend: /api/v1");
+    assert!(
+        api_backend.conns.load(Ordering::Relaxed) > before_api,
+        "path upstream must receive the /api request"
+    );
+
+    // Unknown Host -> Chinese 404 page with the console hint.
+    let (status, head, body) = plain_http(gw_port, "nope.test.example", "/").await;
+    assert_eq!(status, 404);
+    assert!(head
+        .to_ascii_lowercase()
+        .contains("content-type: text/html"));
+    assert!(body.contains("没有匹配的站点"), "{body}");
+    assert!(
+        body.contains("Host/SNI: <code>nope.test.example</code>"),
+        "{body}"
+    );
+    assert!(body.contains("pierced 的 listen 端口"), "{body}");
+
+    let st_before = stats(&server.control).await;
+    let req_before = st_before["tunnels"]["nas"]["requests"].as_u64().unwrap();
+    assert!(req_before >= 3, "{st_before}");
+    assert!(
+        st_before["tunnels"].get("nas#https").is_none(),
+        "record name is the only stats key: {st_before}"
+    );
+
+    // TLS passthrough: the browser verifies the intranet backend's self-signed
+    // certificate (root store contains only that cert), proving zero
+    // termination/decryption at the Server.
+    let tls = tls_connect(
+        gw_port,
+        "nas.test.example",
         &cert.der,
         vec![b"http/1.1".to_vec()],
     )
     .await
-    .expect("tls connect");
-    let mut buf: Vec<u8> = Vec::new();
-    for (i, path) in ["/one", "/two"].iter().enumerate() {
-        // Deliberately use a Host that does not match any tunnel: mode=https
-        // routes by SNI only, the Host header is forwarded untouched.
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: something-else.invalid\r\nConnection: keep-alive\r\n\r\n"
-        );
-        tls.write_all(req.as_bytes()).await.unwrap();
-        tls.flush().await.unwrap();
-        let (status, body) = read_http_response(&mut tls, &mut buf).await;
-        assert_eq!(status, 200, "request {i} failed: {body}");
-        assert_eq!(body, format!("hello from backend: {path}"));
-    }
-    // One browser connection = exactly one attached work connection, and the
-    // only new backend dial allowed is the pool refill for the borrowed conn.
-    let after = backend.conns.load(Ordering::Relaxed);
-    assert!(
-        after <= base_conns + 1,
-        "2 requests on one browser connection must not dial the backend again: {base_conns} -> {after}"
-    );
-    let s = stats(&server.control).await;
+    .expect("TLS passthrough must present the intranet certificate");
+    let (status, head, body) = raw_http_on(tls, "anything.invalid", "/secure").await;
+    assert_eq!(status, 200, "head={head}");
+    assert_eq!(body, "hello tls: /secure");
     assert_eq!(
-        s["tunnels"]["web1"]["active_streams"], 1,
-        "one browser connection must map to one attached work connection: {s}"
+        tls_backend.sni.lock().unwrap().as_slice(),
+        &["nas.test.example".to_string()],
+        "SNI must reach the intranet TLS service untouched"
     );
-    assert_eq!(
-        s["tunnels"]["web1"]["requests"], 0,
-        "mode=https must not count L7 requests"
-    );
-    assert!(s["tunnels"]["web1"]["rx_bytes"].as_u64().unwrap() > 0);
 
-    // Local unreachable -> HTTP 502 (dial failure surfaces as EOF).
-    drop(_client);
+    let st_after = stats(&server.control).await;
+    assert_eq!(
+        st_after["tunnels"]["nas"]["requests"].as_u64().unwrap(),
+        req_before,
+        "TLS passthrough must not count as L7 requests"
+    );
+    assert!(st_after["tunnels"]["nas"]["rx_bytes"].as_u64().unwrap() > 0);
+
+    // A TLS ClientHello with an unknown SNI is dropped.
+    let unknown = build_tls_client_hello("unknown.test.example");
+    assert!(send_and_read_eof(gw_port, &unknown).await.is_empty());
+}
+
+#[tokio::test]
+async fn legacy_side_backend_wire_format_migrates() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("migrate");
+    let server = start_server(&dir.path).await;
+    let backend = spawn_http_backend().await;
+    let cert = make_cert(&["legacy.test.example"]);
+    let tls_backend = spawn_tls_http_backend(&cert).await;
+    let local = format!("127.0.0.1:{}", backend.port);
+    let tls_local = format!("127.0.0.1:{}", tls_backend.port);
+
+    let build = |gw: u16, tun: u16| {
+        json!({
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [format!("127.0.0.1:{gw}")],
+            "pool_target": 2, "pool_max": 8,
+            // Old cert fields are tolerated and never read from disk.
+            "certs": [{"domain":"legacy.test.example","cert_file":"/nonexistent.crt","key_file":"/nonexistent.key"}],
+            "default_cert": {"cert_file":"/nonexistent.crt","key_file":"/nonexistent.key"},
+            "clients": [{"id":"home","token":"tok-mig"}],
+            "tunnels": [
+                {"kind":"site","name":"legacy","client_id":"home","side":"http","backend":"plain",
+                 "domains":["legacy.test.example"],"local":local,"enabled":true,
+                 "paths":[{"prefix":"/","local":local}]},
+                {"kind":"site","name":"legacy#https","client_id":"home","side":"https","backend":"tls",
+                 "domains":["legacy.test.example"],"local":tls_local,"enabled":true},
+                {"kind":"site","name":"bothplain","client_id":"home","side":"http","backend":"plain",
+                 "domains":["bothplain.test.example"],"local":local,"enabled":true},
+                {"kind":"site","name":"bothplain#https","client_id":"home","side":"https","backend":"plain",
+                 "domains":["bothplain.test.example"],"local":local,"enabled":true},
+                {"kind":"site","name":"oldterm","client_id":"home","side":"https","backend":"plain",
+                 "domains":["oldterm.test.example"],"local":local,"enabled":true}
+            ]
+        })
+    };
+    let (gw_port, tun_port, _) = apply_with_ports(&server.control, build).await;
+    let client_cfg = write_client_cfg(
+        &dir.path,
+        tun_port,
+        "home",
+        "tok-mig",
+        2,
+        &[("legacy", "http", &local), ("bothplain", "http", &local)],
+    );
+    let _client = spawn_client(&client_cfg);
+    wait_online(&server.control, "home").await;
+
+    let s = stats(&server.control).await;
+    assert!(s["tunnels"].get("legacy").is_some(), "{s}");
+    assert!(s["tunnels"].get("bothplain").is_some(), "{s}");
+    assert!(s["tunnels"].get("legacy#https").is_none(), "{s}");
+    assert!(s["tunnels"].get("bothplain#https").is_none(), "{s}");
+    assert_eq!(s["tunnels"]["oldterm"]["online"], false, "{s}");
+
+    // Merged http+https(tls): plaintext and TLS passthrough both work.
+    let (status, _, body) = plain_http(gw_port, "legacy.test.example", "/hello").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "hello from backend: /hello");
     let tls = tls_connect(
         gw_port,
-        "web.test.example",
+        "legacy.test.example",
         &cert.der,
         vec![b"http/1.1".to_vec()],
     )
+    .await
+    .expect("migrated tls_upstream must pass through");
+    let (status, _, body) = raw_http_on(tls, "legacy.test.example", "/mig").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "hello tls: /mig");
+
+    // http+https(plain): plaintext survives, TLS termination is dropped.
+    let (status, _, body) = plain_http(gw_port, "bothplain.test.example", "/plain").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "hello from backend: /plain");
+    let hello = build_tls_client_hello("bothplain.test.example");
+    assert!(send_and_read_eof(gw_port, &hello).await.is_empty());
+
+    // https-only(plain) site: disabled, no plaintext route.
+    let (status, _, _) = plain_http(gw_port, "oldterm.test.example", "/").await;
+    assert_eq!(status, 404);
+
+    // Re-applying the same legacy config is idempotent.
+    apply(&server.control, build(gw_port, tun_port)).await;
+    let (status, _, body) = plain_http(gw_port, "legacy.test.example", "/again").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "hello from backend: /again");
+}
+
+#[tokio::test]
+async fn domain_conflict_is_rejected_with_owner_names() {
+    pierce_core::server::tls::init_crypto_provider();
+    let dir = TempDir::new("conflict");
+    let server = start_server(&dir.path).await;
+
+    apply(
+        &server.control,
+        json!({
+            "tunnel_listen": [], "public_listen": [],
+            "clients": [
+                {"id":"home","token":"tok-a"},
+                {"id":"office","token":"tok-b"}
+            ],
+            "tunnels": [{
+                "kind":"domain","name":"nas","client_id":"home","enabled":true,
+                "domains":["nas.example.com"],"upstream":"127.0.0.1:8080"
+            }]
+        }),
+    )
     .await;
-    if let Ok(mut tls) = tls {
-        let req = "GET /gone HTTP/1.1\r\nHost: web.test.example\r\nConnection: close\r\n\r\n";
-        let _ = tls.write_all(req.as_bytes()).await;
-        let mut out = Vec::new();
-        let _ = timeout(Duration::from_secs(3), tls.read_to_end(&mut out)).await;
-        let text = String::from_utf8_lossy(&out);
-        assert!(
-            text.starts_with("HTTP/1.1 502") || text.is_empty(),
-            "expected 502 or closed connection, got: {text}"
-        );
-    }
+
+    let resp = control_call(
+        &server.control,
+        json!({"op":"apply","config": {
+            "tunnel_listen": [], "public_listen": [],
+            "clients": [
+                {"id":"home","token":"tok-a"},
+                {"id":"office","token":"tok-b"}
+            ],
+            "tunnels": [
+                {"kind":"domain","name":"nas","client_id":"home","enabled":true,
+                 "domains":["nas.example.com"],"upstream":"127.0.0.1:8080"},
+                {"kind":"domain","name":"other","client_id":"office","enabled":true,
+                 "domains":["nas.example.com"],"upstream":"127.0.0.1:9090"}
+            ]
+        }}),
+    )
+    .await;
+    assert_eq!(resp["ok"], false, "{resp}");
+    assert_eq!(resp["error"]["code"], "domain_conflict", "{resp}");
+    let msg = resp["error"]["message"].as_str().unwrap_or("");
+    assert!(msg.contains("nas.example.com"), "{msg}");
+    assert!(msg.contains("home") && msg.contains("nas"), "{msg}");
+
+    let pong = control_call(&server.control, json!({"op":"ping"})).await;
+    assert_eq!(pong["pong"], true);
 }
 
 // ---------------------------------------------------------------------------
@@ -2514,18 +2336,37 @@ async fn bad_apply_returns_error_and_keeps_running() {
     assert_eq!(resp["op"], "apply");
     assert!(resp["error"]["code"].is_string());
 
+    // Legacy certs/default_cert fields are ignored (files are never read or
+    // deleted), so this apply succeeds.
     let resp = control_call(
         &server.control,
         json!({"op":"apply","config": {
-            "tunnel_listen": [format!("127.0.0.1:{}", free_port())],
+            "tunnel_listen": [],
             "public_listen": [],
             "certs": [{"domain":"x.test","cert_file":"/nonexistent.crt","key_file":"/nonexistent.key"}],
+            "default_cert": {"cert_file":"/nonexistent.crt","key_file":"/nonexistent.key"},
             "clients": [], "tunnels": []
         }}),
     )
     .await;
+    assert_eq!(resp["ok"], true, "{resp}");
+
+    // A domain record without domains is rejected and leaves the server alive.
+    let resp = control_call(
+        &server.control,
+        json!({"op":"apply","config": {
+            "tunnel_listen": [],
+            "public_listen": [],
+            "clients": [{"id":"home","token":"t"}],
+            "tunnels": [{
+                "kind":"domain","name":"bad","client_id":"home",
+                "domains":[],"upstream":"127.0.0.1:8080"
+            }]
+        }}),
+    )
+    .await;
     assert_eq!(resp["ok"], false);
-    assert_eq!(resp["error"]["code"], "cert_error");
+    assert_eq!(resp["error"]["code"], "invalid_config");
 
     let pong = control_call(&server.control, json!({"op":"ping"})).await;
     assert_eq!(pong["pong"], true);
@@ -2727,7 +2568,6 @@ async fn tunnel_port_only_accepts_tunnel_clients() {
     let backend = spawn_http_backend().await;
     let local = format!("127.0.0.1:{}", backend.port);
     let cert = make_cert(&["tun.test.example"]);
-    let (cert_file, key_file) = write_cert(&dir.path, "tun", &cert);
     let tun = stable_port();
 
     apply(
@@ -2736,7 +2576,6 @@ async fn tunnel_port_only_accepts_tunnel_clients() {
             "tunnel_listen": [format!("127.0.0.1:{tun}")],
             "public_listen": [],
             "pool_target": 2, "pool_low": 1, "pool_max": 8,
-            "certs": [{"domain":"tun.test.example","cert_file":cert_file,"key_file":key_file}],
             "clients": [
                 {"id":"plain","token":"tok-plain"},
                 {"id":"tls","token":"tok-tls"}
@@ -2802,21 +2641,21 @@ async fn public_port_only_accepts_browsers() {
     let dir = TempDir::new("pubonly");
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
-    let local = format!("127.0.0.1:{}", backend.port);
     let cert = make_cert(&["pub.test.example"]);
-    let (cert_file, key_file) = write_cert(&dir.path, "pub", &cert);
+    let tls_backend = spawn_tls_http_backend(&cert).await;
+    let local = format!("127.0.0.1:{}", backend.port);
+    let tls_local = format!("127.0.0.1:{}", tls_backend.port);
 
-    let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw_port, tun_port| {
+    let (gw_port, tun_port, _resp) = apply_with_ports(&server.control, |gw, tun| {
         json!({
-            "tunnel_listen": [format!("127.0.0.1:{tun_port}")],
-            "public_listen": [format!("127.0.0.1:{gw_port}")],
-            "pool_target": 2, "pool_low": 1, "pool_max": 8,
-            "certs": [{"domain":"pub.test.example","cert_file":cert_file,"key_file":key_file}],
+            "tunnel_listen": [format!("127.0.0.1:{tun}")],
+            "public_listen": [format!("127.0.0.1:{gw}")],
+            "pool_target": 2, "pool_max": 8,
             "clients": [{"id":"home","token":"tok-pub"}],
             "tunnels": [{
-                "name":"web1","client_id":"home","mode":"http",
-                "domains":["pub.test.example"],
-                "path_prefix":"/","local":local,"enabled":true
+                "kind":"domain","name":"web1","client_id":"home","enabled":true,
+                "domains":["pub.test.example"],"upstream": local,
+                "tls_upstream": tls_local
             }]
         })
     })
@@ -2832,7 +2671,8 @@ async fn public_port_only_accepts_browsers() {
     let _client = spawn_client(&client_cfg);
     wait_online(&server.control, "home").await;
 
-    // Browsers work on the public port: plaintext HTTP and normal TLS.
+    // Browsers work on the public port: plaintext HTTP and normal TLS
+    // passthrough (certificate comes from the intranet backend).
     let (status, _, body) = plain_http(gw_port, "pub.test.example", "/plain").await;
     assert_eq!(status, 200);
     assert_eq!(body, "hello from backend: /plain");
@@ -2843,10 +2683,10 @@ async fn public_port_only_accepts_browsers() {
         vec![b"http/1.1".to_vec()],
     )
     .await
-    .expect("normal TLS on public port");
+    .expect("normal TLS passthrough on public port");
     let (status, _, body) = raw_http_on(tls, "pub.test.example", "/tls").await;
     assert_eq!(status, 200);
-    assert_eq!(body, "hello from backend: /tls");
+    assert_eq!(body, "hello tls: /tls");
 
     // Pierce TLS (ALPN pierce/1) on the public port must be dropped.
     let res = tls_connect(
@@ -2886,8 +2726,6 @@ async fn multiple_addresses_same_role_are_equivalent() {
     let server = start_server(&dir.path).await;
     let backend = spawn_http_backend().await;
     let local = format!("127.0.0.1:{}", backend.port);
-    let cert = make_cert(&["m.test.example", "m2.test.example"]);
-    let (cert_file, key_file) = write_cert(&dir.path, "m", &cert);
     let t1 = stable_port();
     let t2 = stable_port();
     let p1 = stable_port();
@@ -2899,7 +2737,6 @@ async fn multiple_addresses_same_role_are_equivalent() {
             "tunnel_listen": [format!("127.0.0.1:{t1}"), format!("127.0.0.1:{t2}")],
             "public_listen": [format!("127.0.0.1:{p1}"), format!("127.0.0.1:{p2}")],
             "pool_target": 2, "pool_low": 1, "pool_max": 8,
-            "certs": [{"domain":"m.test.example","cert_file":cert_file,"key_file":key_file}],
             "clients": [
                 {"id":"home","token":"tok-m1"},
                 {"id":"home2","token":"tok-m2"}
@@ -2944,17 +2781,20 @@ async fn multiple_addresses_same_role_are_equivalent() {
         assert_eq!(status, 200, "public {p} other tunnel");
         let (status, _, _) = plain_http(p, "unknown.test.example", "/").await;
         assert_eq!(status, 404, "public {p} unknown host");
-        let tls = tls_connect(p, "m.test.example", &cert.der, vec![b"http/1.1".to_vec()])
-            .await
-            .unwrap_or_else(|e| panic!("public {p} tls: {e}"));
-        let (status, _, body) = raw_http_on(tls, "m.test.example", "/tls").await;
-        assert_eq!(status, 200, "public {p} tls");
-        assert_eq!(body, "hello from backend: /tls");
+        // No tls_upstream on this record: TLS on the public port is dropped.
+        let hello = build_tls_client_hello("m.test.example");
+        assert!(
+            send_and_read_eof(p, &hello).await.is_empty(),
+            "public {p} must drop TLS without tls_upstream"
+        );
     }
     // Both tunnel addresses reject ordinary HTTPS.
     for t in [t1, t2] {
-        let res = tls_connect(t, "m.test.example", &cert.der, vec![b"http/1.1".to_vec()]).await;
-        assert!(res.is_err(), "tunnel {t} must reject non-pierce TLS");
+        let hello = build_tls_client_hello("m.test.example");
+        assert!(
+            send_and_read_eof(t, &hello).await.is_empty(),
+            "tunnel {t} must reject non-pierce TLS"
+        );
     }
 
     let s = stats(&server.control).await;
@@ -3645,7 +3485,6 @@ async fn bound_direct_passes_banner_first_bytes_and_the_request() {
 
 struct TlsHttpBackend {
     port: u16,
-    conns: Arc<AtomicUsize>,
     sni: Arc<Mutex<Vec<String>>>,
     _handle: tokio::task::JoinHandle<()>,
 }
@@ -3669,9 +3508,7 @@ async fn spawn_tls_http_backend(cert: &TestCert) -> TlsHttpBackend {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let conns = Arc::new(AtomicUsize::new(0));
     let sni = Arc::new(Mutex::new(Vec::new()));
-    let conns2 = conns.clone();
     let sni2 = sni.clone();
     let handle = tokio::spawn(async move {
         loop {
@@ -3680,14 +3517,12 @@ async fn spawn_tls_http_backend(cert: &TestCert) -> TlsHttpBackend {
                 Err(_) => break,
             };
             let acceptor = acceptor.clone();
-            let conns = conns2.clone();
             let sni = sni2.clone();
             tokio::spawn(async move {
                 let accepted = match timeout(T, acceptor.accept(tcp)).await {
                     Ok(Ok(s)) => s,
                     _ => return,
                 };
-                conns.fetch_add(1, Ordering::Relaxed);
                 if let Some(name) = accepted.get_ref().1.server_name() {
                     sni.lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -3706,6 +3541,7 @@ async fn spawn_tls_http_backend(cert: &TestCert) -> TlsHttpBackend {
                     let pos = find(&buf, b"\r\n\r\n").unwrap();
                     let head = String::from_utf8_lossy(&buf[..pos]).to_string();
                     buf.drain(..pos + 4);
+                    let close = head.to_ascii_lowercase().contains("connection: close");
                     let path = head
                         .lines()
                         .next()
@@ -3715,13 +3551,18 @@ async fn spawn_tls_http_backend(cert: &TestCert) -> TlsHttpBackend {
                         .unwrap_or("/")
                         .to_string();
                     let body = format!("hello tls: {path}");
+                    let conn = if close { "close" } else { "keep-alive" };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n{}",
                         body.len(),
                         body
                     );
                     if sock.write_all(resp.as_bytes()).await.is_err() || sock.flush().await.is_err()
                     {
+                        return;
+                    }
+                    if close {
+                        let _ = sock.shutdown().await;
                         return;
                     }
                 }
@@ -3730,108 +3571,7 @@ async fn spawn_tls_http_backend(cert: &TestCert) -> TlsHttpBackend {
     });
     TlsHttpBackend {
         port,
-        conns,
         sni,
         _handle: handle,
     }
-}
-
-#[tokio::test]
-async fn l7_outbound_tls_verify_sni_and_reuse() {
-    pierce_core::server::tls::init_crypto_provider();
-    let dir = TempDir::new("outtls");
-    let server = start_server(&dir.path).await;
-    let cert = make_cert(&["upstream.test"]);
-    let backend = spawn_tls_http_backend(&cert).await;
-    let local = format!("127.0.0.1:{}", backend.port);
-
-    let mut gw = 0u16;
-    let mut tun = 0u16;
-    let mut https_port = 0u16;
-    let resp = apply_retrying(&server.control, || {
-        gw = stable_port();
-        tun = stable_port();
-        https_port = stable_port();
-        json!({
-            "tunnel_listen": [format!("127.0.0.1:{tun}")],
-            "public_http_listen": [format!("127.0.0.1:{gw}")],
-            "public_https_listen": [format!("127.0.0.1:{https_port}")],
-            "pool_target": 4, "pool_low": 2, "pool_max": 16,
-            "clients": [{"id":"home","token":"tok-tls"}],
-            "tunnels": [
-                {"kind":"site","name":"tlsok","client_id":"home","enabled":true,
-                 "domains":["ok.tls.example"],"side":"http","backend":"tls",
-                 "ports":[gw],"local":local,"tls_sni":"upstream.test","tls_verify":false},
-                {"kind":"site","name":"tlsbad","client_id":"home","enabled":true,
-                 "domains":["bad.tls.example"],"side":"http","backend":"tls",
-                 "ports":[gw],"local":local,"tls_sni":"upstream.test","tls_verify":true}
-            ]
-        })
-    })
-    .await;
-    assert_eq!(resp["ok"], true, "{resp}");
-
-    // v3.2 typed groups merge into one public list; all addresses bind.
-    let s = stats(&server.control).await;
-    let entries = s["entry"].as_array().unwrap();
-    let public: Vec<&Value> = entries.iter().filter(|e| e["role"] == "public").collect();
-    assert_eq!(public.len(), 2, "{s}");
-    assert!(public.iter().all(|e| e["listening"] == true), "{s}");
-    let tun_entry = entries
-        .iter()
-        .find(|e| e["role"] == "tunnel")
-        .unwrap_or_else(|| panic!("missing tunnel entry: {s}"));
-    assert_eq!(tun_entry["listening"], true, "{s}");
-
-    let client_cfg = write_client_cfg(
-        &dir.path,
-        tun,
-        "home",
-        "tok-tls",
-        4,
-        &[("tlsok", "http", &local), ("tlsbad", "http", &local)],
-    );
-    let _client = spawn_client(&client_cfg);
-    wait_online(&server.control, "home").await;
-
-    // verify=false + explicit SNI override: 200 and SNI recorded.
-    let (st, _, body) = plain_http(gw, "ok.tls.example", "/a").await;
-    assert_eq!(st, 200, "{body}");
-    assert_eq!(body, "hello tls: /a");
-    assert_eq!(
-        backend.sni.lock().unwrap().as_slice(),
-        &["upstream.test".to_string()],
-        "outbound TLS must use tls_sni"
-    );
-    assert_eq!(backend.conns.load(Ordering::Relaxed), 1);
-
-    // Second request reuses the TLS upstream connection (same tunnel+upstream).
-    let (st, _, body) = plain_http(gw, "ok.tls.example", "/b").await;
-    assert_eq!(st, 200, "{body}");
-    assert_eq!(body, "hello tls: /b");
-    assert_eq!(
-        backend.conns.load(Ordering::Relaxed),
-        1,
-        "the TLS upstream connection must be pooled and reused"
-    );
-
-    // verify=true against a self-signed upstream: 502 + errors, bad connection
-    // never cached.
-    let (st, _, body) = plain_http(gw, "bad.tls.example", "/x").await;
-    assert_eq!(st, 502, "{body}");
-    assert!(
-        body.contains("upstream tls handshake failed"),
-        "unexpected body: {body}"
-    );
-    let s = stats(&server.control).await;
-    assert!(
-        s["tunnels"]["tlsbad"]["errors"].as_u64().unwrap_or(0) >= 1,
-        "{s}"
-    );
-
-    // The good tunnel still works after the failed handshake.
-    let (st, _, body) = plain_http(gw, "ok.tls.example", "/c").await;
-    assert_eq!(st, 200, "{body}");
-    assert_eq!(body, "hello tls: /c");
-    assert_eq!(backend.conns.load(Ordering::Relaxed), 1);
 }

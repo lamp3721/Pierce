@@ -237,14 +237,7 @@ pub fn heartbeat_dead_after_ms(heartbeat_sec: u64) -> u64 {
         .saturating_mul(1000)
 }
 
-/// Handshake budget for `side=http backend=tls` upstream connections.
-///
-/// Mirrors the client's local dial timeout (5 s) plus TLS headroom: a hung
-/// intranet endpoint must become a 502, never hold a per-tunnel upstream quota
-/// permit forever.
-pub const UPSTREAM_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Background sweep interval for the `mode=http` reuse pool.
+/// Background sweep interval for the domain L7 reuse pool.
 ///
 /// Idle upstream connections are only known to be stale when someone next
 /// touches the pool; without a sweep a cold tunnel keeps those FDs (and the
@@ -264,7 +257,7 @@ pub const REFILL_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// (and log once) — a dead client must not turn into an endless NEED_WORK loop.
 pub const REFILL_MAX_REPAIRS: u8 = 3;
 
-/// Idle cutoff for parked `mode=http` upstream connections in the reuse pool.
+/// Idle cutoff for parked domain L7 upstream connections in the reuse pool.
 /// Matches the lazy `REUSE_IDLE` used on take/put, now also enforced by the
 /// periodic reaper. Kept here so the reaper interval and idle window live
 /// together; `pool.rs` re-exports it.

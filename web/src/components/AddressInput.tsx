@@ -8,6 +8,7 @@ interface AddressInputProps {
   portPlaceholder?: string;
   invalid?: boolean;
   allowUnix?: boolean;
+  optional?: boolean;
   disabled?: boolean;
 }
 
@@ -27,6 +28,7 @@ export function AddressInput({
   portPlaceholder = '80',
   invalid,
   allowUnix,
+  optional,
   disabled,
 }: AddressInputProps) {
   const uid = useId();
@@ -39,12 +41,14 @@ export function AddressInput({
 
   const { host, port } = splitAddress(value);
   const portNum = Number(port);
-  const hostError = mode === 'host' && !host.trim() ? '请填写主机' : '';
+  const emptyBoth = !host.trim() && !port.trim();
+  const skipEmpty = !!optional && emptyBoth;
+  const hostError = mode === 'host' && !skipEmpty && !host.trim() ? '请填写主机' : '';
   const portError =
     mode === 'host' && port.trim() && (!/^\d+$/.test(port) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535)
       ? '端口必须是 1–65535'
       : '';
-  const missingPort = mode === 'host' && host.trim() && !port.trim() ? '请填写端口' : '';
+  const missingPort = mode === 'host' && !skipEmpty && host.trim() && !port.trim() ? '请填写端口' : '';
   const error = hostError || portError || missingPort;
 
   const setHost = (next: string) => onChange(`${next}:${port}`);

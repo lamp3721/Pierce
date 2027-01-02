@@ -12,26 +12,26 @@ import { useToast } from '../components/Toast';
 import { TunnelDrawer } from '../components/TunnelDrawer';
 import { api } from '../lib/api';
 import { ApiError } from '../lib/errors';
-import type { PortTunnel, Settings, SiteTunnel, Tunnel, TunnelInput } from '../lib/types';
-import { listenPorts, portTokens } from '../lib/entryPorts';
+import type { DomainTunnel, PortTunnel, Tunnel, TunnelInput } from '../lib/types';
 import { formatBytes, formatNumber } from '../lib/format';
 import { useLoader } from '../lib/useLoader';
 import { useEvents } from '../lib/events';
 
 const KIND_HINT = {
-  site: '站点：同一域名同时管明文与 TLS 两侧，一条记录就够',
-  port: '端口映射：独占一个端口，原样转发',
+  domain: '域名路由：按域名把请求送到内网；TLS 按 SNI 直通、不解密',
+  port: '端口直连：独占一个端口，原样转发',
 };
 
 function toInput(t: Tunnel): TunnelInput {
-  if (t.kind === 'site') {
+  if (t.kind === 'domain') {
     return {
-      kind: 'site',
+      kind: 'domain',
       name: t.name,
       client_id: t.client_id,
       domains: [...t.domains],
-      ...(t.http ? { http: { ...t.http, paths: t.http.paths?.map((p) => ({ ...p })) } } : {}),
-      ...(t.https ? { https: { ...t.https } } : {}),
+      upstream: t.upstream,
+      ...(t.tls_upstream ? { tls_upstream: t.tls_upstream } : {}),
+      ...(t.paths?.length ? { paths: t.paths.map((p) => ({ ...p })) } : {}),
       enabled: t.enabled,
     };
   }
@@ -52,27 +52,9 @@ function portLine(t: PortTunnel) {
   return `${pub}/${t.proto} → ${t.upstream}`;
 }
 
-function siteLines(t: SiteTunnel, publicPorts: number[]) {
-  const lines: { key: string; text: string; title?: string }[] = [];
-  if (t.http) {
-    const paths = t.http.paths ?? [];
-    const ports = portTokens(t.http.ports, publicPorts, '全部入口');
-    lines.push({
-      key: 'http',
-      text: `${ports}${t.http.backend === 'tls' ? '（TLS 出站）' : ''} → ${t.http.upstream}${
-        paths.length ? ` · ${paths.length} 条路径` : ''
-      }`,
-      title: paths.length ? paths.map((p) => `${p.prefix} → ${p.upstream}`).join('\n') : undefined,
-    });
-  }
-  if (t.https) {
-    const ports = portTokens(t.https.ports, publicPorts, '全部入口');
-    lines.push({
-      key: 'https',
-      text: `${ports} ${t.https.backend === 'tls' ? '透传' : '终止'} → ${t.https.upstream}`,
-    });
-  }
-  return lines;
+function domainLine(t: DomainTunnel) {
+  const paths = t.paths ?? [];
+  return `→ ${t.upstream}${paths.length ? ` · ${paths.length} 条路径` : ''}`;
 }
 
 const POLL_MS = 4500;
@@ -87,11 +69,7 @@ export function Tunnels() {
   const recentRef = useRef<Map<string, number>>(new Map());
 
   const loadAll = useCallback(async () => {
-    const [t, c, st] = await Promise.all([
-      api.tunnels(),
-      api.clients(),
-      api.settings().catch(() => null),
-    ]);
+    const [t, c] = await Promise.all([api.tunnels(), api.clients()]);
     const nowMs = Date.now();
     const local = tunnelsRef.current;
     const remoteIds = new Set(t.tunnels.map((x) => x.id));
@@ -107,13 +85,11 @@ export function Tunnels() {
       const savedAt = recentRef.current.get(localRow.id) ?? 0;
       if (!remoteIds.has(localRow.id) && nowMs - savedAt < RECENT_MS) merged.push(localRow);
     }
-    return { tunnels: merged, clients: c.clients, settings: st?.settings ?? null };
+    return { tunnels: merged, clients: c.clients };
   }, []);
   const { data, loading, error, reload, setData } = useLoader(loadAll, '加载隧道失败', POLL_MS);
   const tunnels = data?.tunnels ?? [];
   const clients = data?.clients ?? [];
-  const settings: Settings | null = data?.settings ?? null;
-  const publicPorts = listenPorts(settings?.public_listen);
 
   useEffect(() => {
     tunnelsRef.current = tunnels;
@@ -208,11 +184,11 @@ export function Tunnels() {
     },
     {
       key: 'kind',
-      title: '形态',
+      title: '类型',
       width: 76,
       render: (t) => (
         <span className={`badge-mode ${t.kind}`} title={KIND_HINT[t.kind]}>
-          {t.kind}
+          {t.kind === 'domain' ? '域名' : '端口'}
         </span>
       ),
     },
@@ -227,7 +203,7 @@ export function Tunnels() {
             </span>
           );
         }
-        const lines = siteLines(t, publicPorts);
+        const paths = t.paths ?? [];
         return (
           <div className="cell-stack site-entry-cell">
             <div className="chips-inline">
@@ -237,11 +213,17 @@ export function Tunnels() {
                 </span>
               ))}
             </div>
-            {lines.map((line) => (
-              <span className="cell-sub mono site-side-line" key={line.key} title={line.title}>
-                {line.text}
+            <span
+              className="cell-sub mono site-side-line"
+              title={paths.length ? paths.map((p) => `${p.prefix} → ${p.upstream}`).join('\n') : undefined}
+            >
+              {domainLine(t)}
+            </span>
+            {t.tls_upstream && (
+              <span className="pill pill--ok tunnel-tls-badge" title={`TLS 直通 → ${t.tls_upstream}`}>
+                TLS 直通
               </span>
-            ))}
+            )}
           </div>
         );
       },
@@ -263,7 +245,7 @@ export function Tunnels() {
       render: (t) => {
         const err = t.stats?.error?.trim();
         const portErr =
-          (t.kind === 'port' ? portErrors[t.name] : portErrors[t.name] || portErrors[`${t.name}#https`])?.trim() ?? '';
+          portErrors[t.name]?.trim() ?? '';
         const online = !!t.stats?.online && t.enabled;
         const hasErr = !!(err || portErr);
         const dotState = hasErr ? 'err' : online ? 'on' : t.enabled ? 'warn' : 'off';
@@ -348,7 +330,7 @@ export function Tunnels() {
     <>
       <PageHeader
         title="隧道"
-        desc={`一条站点管域名与入口端口，一条端口映射管一个独占端口 · 共 ${tunnels.length} 条 · 启用 ${tunnels.filter((t) => t.enabled).length} 条 · 在线 ${onlineCount} 条，状态每 4.5 秒自动刷新`}
+        desc={`域名路由按域名把请求送到内网；端口直连独占一个端口原样转发 · 共 ${tunnels.length} 条 · 启用 ${tunnels.filter((t) => t.enabled).length} 条 · 在线 ${onlineCount} 条，状态每 4.5 秒自动刷新`}
         actions={
           <>
             <RefreshButton onClick={() => void reload()} loading={loading} />
@@ -392,7 +374,7 @@ export function Tunnels() {
             确认删除隧道 <b className="mono">{pendingDelete?.name}</b>？
             {pendingDelete?.kind === 'port'
               ? `公网端口 ${pendingDelete.bind_port} 的独占监听将立即释放。`
-              : '对应域名的明文与 TLS 入口将立即停止转发。'}
+              : '对应域名的明文路由与 TLS 直通将立即停止。'}
           </>
         }
         busy={deleting}

@@ -28,40 +28,14 @@ export interface TunnelStats {
   busy?: number;
 }
 
-/** v3：隧道只有两种形态：域名站点 / 端口映射 */
-export type TunnelKind = 'site' | 'port';
-export type SiteBackend = 'plain' | 'tls';
+/** 两个原语：域名路由 / 端口直连 */
+export type TunnelKind = 'domain' | 'port';
 export type TunnelProto = 'tcp' | 'udp';
 
-/** 站点 HTTP 侧的路径分流：prefix 命中后转给自己的 upstream */
-export interface SitePath {
+/** 域名路由的路径分流：prefix 命中后转给自己的 upstream（仅明文） */
+export interface DomainPath {
   prefix: string;
   upstream: string;
-}
-
-/** 站点 80 侧（明文 HTTP 入口）；upstream 为空表示该侧不开启 */
-export interface SiteHttp {
-  upstream: string;
-  /** 只在这些公网入口端口生效；空/缺省 = 全部入口端口 */
-  ports?: number[];
-  /** 有 paths 才做 L7；paths 只对明文/终止后的明文生效 */
-  paths?: SitePath[];
-  /** Server 端向内网的出站协议：plain 明文（默认），tls 重新加密 */
-  backend?: SiteBackend;
-  /** 仅 backend=tls：是否校验上游证书，默认 true */
-  tls_verify?: boolean;
-  /** 仅 backend=tls：SNI 覆盖，留空 = 使用上游主机名 */
-  tls_sni?: string;
-}
-
-/** 站点 TLS 侧：backend=plain 由 Server 端终止，tls = SNI 直通 */
-export interface SiteHttps {
-  upstream: string;
-  /** 出站协议：plain 由 Server 端终止（需托管证书），tls SNI 透传 */
-  backend: SiteBackend;
-  /** 只在这些公网入口端口生效；空/缺省 = 全部入口端口 */
-  ports?: number[];
-  paths?: SitePath[];
 }
 
 interface TunnelBase {
@@ -74,13 +48,19 @@ interface TunnelBase {
   stats?: TunnelStats;
 }
 
-export interface SiteTunnel extends TunnelBase {
-  kind: 'site';
+/** 域名路由：明文按 Host（有 paths 按最长前缀）、TLS 按 SNI 直通，均不解密 */
+export interface DomainTunnel extends TunnelBase {
+  kind: 'domain';
   domains: string[];
-  http?: SiteHttp;
-  https?: SiteHttps;
+  /** 明文 HTTP 的去处 */
+  upstream: string;
+  /** TLS 直通的去处；不填 = 不支持 TLS */
+  tls_upstream?: string;
+  /** 可选，仅明文 */
+  paths?: DomainPath[];
 }
 
+/** 端口直连：独占一个公网端口，原样搬运字节 */
 export interface PortTunnel extends TunnelBase {
   kind: 'port';
   bind_port: number;
@@ -89,15 +69,16 @@ export interface PortTunnel extends TunnelBase {
   upstream: string;
 }
 
-export type Tunnel = SiteTunnel | PortTunnel;
+export type Tunnel = DomainTunnel | PortTunnel;
 
-export interface SiteTunnelInput {
-  kind: 'site';
+export interface DomainTunnelInput {
+  kind: 'domain';
   name: string;
   client_id: string;
   domains: string[];
-  http?: SiteHttp;
-  https?: SiteHttps;
+  upstream: string;
+  tls_upstream?: string;
+  paths?: DomainPath[];
   enabled: boolean;
 }
 
@@ -112,7 +93,7 @@ export interface PortTunnelInput {
   enabled: boolean;
 }
 
-export type TunnelInput = SiteTunnelInput | PortTunnelInput;
+export type TunnelInput = DomainTunnelInput | PortTunnelInput;
 
 /** 服务端下发的客户端更新状态（Client.update.state） */
 export type ClientUpdateState = 'idle' | 'requested' | 'updating' | 'updated' | 'failed';
@@ -165,13 +146,6 @@ export interface Client {
   /** 借出等待耗时（毫秒） */
   wait_ms_avg: number;
   wait_ms_max: number;
-}
-
-export interface Cert {
-  id: string;
-  domain: string;
-  not_after: number | null;
-  created_at: number;
 }
 
 export interface Settings {

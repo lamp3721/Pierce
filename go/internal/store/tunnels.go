@@ -8,87 +8,57 @@ import (
 	"strings"
 )
 
-// Tunnel kinds (docs/spec-v3.md §2).
+// Tunnel kinds (docs/model.md §2).
 const (
-	TunnelKindSite = "site"
-	TunnelKindPort = "port"
+	TunnelKindDomain = "domain"
+	TunnelKindPort   = "port"
 )
 
-// HTTPS backends (docs/spec-v3.md §2.1).
-const (
-	HTTPSBackendTLS   = "tls"   // SNI passthrough, certificate stays in the intranet
-	HTTPSBackendPlain = "plain" // terminate TLS at the edge with the managed cert
-)
-
-// TunnelHTTPSSuffix is appended to a site name for the TLS side line entry
-// (spec-v3 §8.1). It is a wire/stat detail, never shown in the console.
-const TunnelHTTPSSuffix = "#https"
-
-// SitePath is one L7 path route of a site's plaintext (http) block.
+// SitePath is one L7 path route of a domain's plaintext upstream.
 type SitePath struct {
 	Prefix   string `json:"prefix"`
 	Upstream string `json:"upstream"`
 }
 
-// SiteHTTP is the plaintext entry of a site. Sites apply on every public entry
-// port; the v3.2 per-entry `ports` restriction was removed and is cleared on
-// startup by Store.ClearLegacySitePorts.
-type SiteHTTP struct {
+// Domain is the domain-routing payload of a kind=domain tunnel. Domains are the
+// host names routed to Upstream (plaintext HTTP, with optional path routes) and
+// TLSUpstream (TLS passthrough by SNI, never decrypted). TLSUpstream empty means
+// the domain does not accept TLS.
+type Domain struct {
+	Domains     []string   `json:"domains,omitempty"`
+	Upstream    string     `json:"upstream"`
+	TLSUpstream string     `json:"tls_upstream,omitempty"`
+	Paths       []SitePath `json:"paths,omitempty"`
+}
+
+// legacySiteHTTP is the v3 site `http` block, read only by the one-off
+// site -> domain migration. Ports were already dropped before this model.
+type legacySiteHTTP struct {
 	Upstream string     `json:"upstream"`
 	Paths    []SitePath `json:"paths,omitempty"`
-	// Backend selects the outbound protocol to the intranet: "" / "plain"
-	// (default) forwards plaintext, "tls" re-encrypts at the edge.
-	Backend string `json:"backend,omitempty"`
-	// TLSVerify scores the intranet certificate for backend=tls; nil means the
-	// default (verify).
-	TLSVerify *bool  `json:"tls_verify,omitempty"`
-	TLSSNI    string `json:"tls_sni,omitempty"`
+	Backend  string     `json:"backend,omitempty"`
 }
 
-// EffectiveBackend reports the http block's outbound protocol ("plain" when
-// unset, for old rows and older clients).
-func (h *SiteHTTP) EffectiveBackend() string {
-	if h == nil || strings.TrimSpace(h.Backend) == "" {
-		return HTTPSBackendPlain
-	}
-	return strings.ToLower(strings.TrimSpace(h.Backend))
-}
-
-// VerifyOutboundTLS reports whether the edge validates the intranet cert.
-func (h *SiteHTTP) VerifyOutboundTLS() bool {
-	return h == nil || h.TLSVerify == nil || *h.TLSVerify
-}
-
-// EffectiveBackend reports the https block's behaviour ("plain" when unset).
-func (h *SiteHTTPS) EffectiveBackend() string {
-	if h == nil || strings.TrimSpace(h.Backend) == "" {
-		return HTTPSBackendPlain
-	}
-	return strings.ToLower(strings.TrimSpace(h.Backend))
-}
-
-// SiteHTTPS is the TLS entry of a site. Like SiteHTTP it applies on every
-// public entry port; the legacy `ports` restriction is no longer stored.
-type SiteHTTPS struct {
+// legacySiteHTTPS is the v3 site `https` block (migration source only).
+type legacySiteHTTPS struct {
 	Upstream string     `json:"upstream"`
-	Backend  string     `json:"backend"`
+	Backend  string     `json:"backend,omitempty"`
 	Paths    []SitePath `json:"paths,omitempty"`
 }
 
-// Tunnel is a routing rule persisted in SQLite. v3 models one exposed unit:
-// kind=site (domains + http/https entry blocks) or kind=port (exclusive port).
+// Tunnel is a routing rule persisted in SQLite. There are two primitives:
+// kind=domain (domain routing) and kind=port (exclusive port passthrough).
 //
-// Mode/Local/PathPrefix are the v2 layout and only exist so the one-off v2→v3
-// migration (store.MigrateTunnelsToV3) can read old rows; v3 rows keep them
-// empty.
+// Mode/Local/PathPrefix are the v2 layout and only exist so the one-off
+// migration (store.MigrateTunnels) can read old rows; new rows keep them empty.
+// legacyHTTP/legacyHTTPS are populated for the old kind=site rows during that
+// same migration and are never written back.
 type Tunnel struct {
 	ID        string
 	Name      string
 	ClientID  string
 	Kind      string
-	Domains   []string
-	HTTP      *SiteHTTP
-	HTTPS     *SiteHTTPS
+	Domain    *Domain
 	BindPort  *int
 	BindAddr  string
 	Proto     string
@@ -101,13 +71,28 @@ type Tunnel struct {
 	Mode       string
 	Local      string
 	PathPrefix string
+
+	// v3 site blocks (migration source only).
+	legacyHTTP  *legacySiteHTTP
+	legacyHTTPS *legacySiteHTTPS
 }
 
 // IsPort reports whether the tunnel is a port mapping.
 func (t Tunnel) IsPort() bool { return t.Kind == TunnelKindPort }
 
-// IsSite reports whether the tunnel is a domain site.
-func (t Tunnel) IsSite() bool { return t.Kind == TunnelKindSite }
+// IsDomain reports whether the tunnel is a domain route.
+func (t Tunnel) IsDomain() bool { return t.Kind == TunnelKindDomain }
+
+// IsLegacySite reports whether the row still uses the removed kind=site model.
+func (t Tunnel) IsLegacySite() bool { return t.Kind == "site" }
+
+// DomainList returns the routed host names (nil for port rows).
+func (t Tunnel) DomainList() []string {
+	if t.Domain == nil {
+		return nil
+	}
+	return t.Domain.Domains
+}
 
 const tunnelColumns = `id, name, client_id, kind, domains, http_cfg, https_cfg, bind_port, bind_addr,
 	proto, upstream, enabled, created_at, updated_at, mode, path_prefix, local`
@@ -120,23 +105,15 @@ func (s *Store) CreateTunnel(t Tunnel) error {
 	if t.UpdatedAt == 0 {
 		t.UpdatedAt = t.CreatedAt
 	}
-	domains, err := json.Marshal(nonNilStrings(t.Domains))
-	if err != nil {
-		return fmt.Errorf("encode domains: %w", err)
-	}
-	httpCfg, err := encodeSiteHTTP(t.HTTP)
-	if err != nil {
-		return err
-	}
-	httpsCfg, err := encodeSiteHTTPS(t.HTTPS)
+	domains, httpCfg, httpsCfg, upstream, err := encodeTunnelConfig(t)
 	if err != nil {
 		return err
 	}
 	_, err = s.db.Exec(
 		`INSERT INTO tunnels (`+tunnelColumns+`)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.Name, t.ClientID, t.Kind, string(domains), httpCfg, httpsCfg,
-		nullablePort(t.BindPort), nullableText(t.BindAddr), t.Proto, t.Upstream,
+		t.ID, t.Name, t.ClientID, t.Kind, domains, httpCfg, httpsCfg,
+		nullablePort(t.BindPort), nullableText(t.BindAddr), t.Proto, upstream,
 		boolInt(t.Enabled), t.CreatedAt, t.UpdatedAt, "", "", "",
 	)
 	if isUniqueErr(err) {
@@ -148,18 +125,10 @@ func (s *Store) CreateTunnel(t Tunnel) error {
 	return nil
 }
 
-// UpdateTunnel replaces mutable fields of a tunnel. Legacy v2 columns are
-// always cleared: an updated row is v3 by definition.
+// UpdateTunnel replaces the mutable fields of a tunnel. Legacy v2 columns are
+// always cleared: an updated row is current-model by definition.
 func (s *Store) UpdateTunnel(t Tunnel) error {
-	domains, err := json.Marshal(nonNilStrings(t.Domains))
-	if err != nil {
-		return fmt.Errorf("encode domains: %w", err)
-	}
-	httpCfg, err := encodeSiteHTTP(t.HTTP)
-	if err != nil {
-		return err
-	}
-	httpsCfg, err := encodeSiteHTTPS(t.HTTPS)
+	domains, httpCfg, httpsCfg, upstream, err := encodeTunnelConfig(t)
 	if err != nil {
 		return err
 	}
@@ -168,8 +137,8 @@ func (s *Store) UpdateTunnel(t Tunnel) error {
 		 bind_port = ?, bind_addr = ?, proto = ?, upstream = ?, enabled = ?, updated_at = ?,
 		 mode = '', path_prefix = '', local = ''
 		 WHERE id = ?`,
-		t.Name, t.ClientID, t.Kind, string(domains), httpCfg, httpsCfg,
-		nullablePort(t.BindPort), nullableText(t.BindAddr), t.Proto, t.Upstream,
+		t.Name, t.ClientID, t.Kind, domains, httpCfg, httpsCfg,
+		nullablePort(t.BindPort), nullableText(t.BindAddr), t.Proto, upstream,
 		boolInt(t.Enabled), t.UpdatedAt, t.ID,
 	)
 	if isUniqueErr(err) {
@@ -186,6 +155,35 @@ func (s *Store) UpdateTunnel(t Tunnel) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// encodeTunnelConfig renders the persisted columns. Domain rows keep their
+// payload (including domains) in http_cfg, mirror the host list into the
+// domains column for inspection, and leave https_cfg empty.
+func encodeTunnelConfig(t Tunnel) (domains, httpCfg, httpsCfg, upstream string, err error) {
+	if t.IsPort() {
+		upstream = t.Upstream
+	}
+	if t.Domain == nil {
+		domains = "[]"
+		return domains, "", "", upstream, nil
+	}
+	domains = string(mustJSON(nonNilStrings(t.Domain.Domains)))
+	data, err := json.Marshal(t.Domain)
+	if err != nil {
+		return "", "", "", "", fmt.Errorf("encode tunnel domain: %w", err)
+	}
+	upstream = t.Domain.Upstream
+	return domains, string(data), "", upstream, nil
+}
+
+func mustJSON(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		// v is always a []string here; a failure is impossible.
+		return []byte("[]")
+	}
+	return b
 }
 
 // DeleteTunnel removes a tunnel.
@@ -277,52 +275,55 @@ func scanTunnel(sc scanner) (Tunnel, error) {
 		t.BindPort = &v
 	}
 	t.BindAddr = bindAddr.String
-	t.Domains = []string{}
-	if domains != "" && domains != "null" {
-		if err := json.Unmarshal([]byte(domains), &t.Domains); err != nil {
-			return t, fmt.Errorf("decode domains: %w", err)
+
+	hosts := decodeDomains(domains)
+	switch {
+	case t.IsDomain():
+		if httpCfg != "" {
+			var d Domain
+			if err := json.Unmarshal([]byte(httpCfg), &d); err != nil {
+				return t, fmt.Errorf("decode tunnel domain: %w", err)
+			}
+			if len(d.Domains) == 0 {
+				d.Domains = hosts
+			}
+			t.Domain = &d
+		} else {
+			t.Domain = &Domain{Domains: hosts}
 		}
-	}
-	if t.Domains == nil {
-		t.Domains = []string{}
-	}
-	if httpCfg != "" {
-		var h SiteHTTP
-		if err := json.Unmarshal([]byte(httpCfg), &h); err != nil {
-			return t, fmt.Errorf("decode tunnel http block: %w", err)
+	case t.IsLegacySite() || strings.TrimSpace(t.Mode) != "":
+		if httpCfg != "" {
+			var h legacySiteHTTP
+			if err := json.Unmarshal([]byte(httpCfg), &h); err != nil {
+				return t, fmt.Errorf("decode tunnel http block: %w", err)
+			}
+			t.legacyHTTP = &h
 		}
-		t.HTTP = &h
-	}
-	if httpsCfg != "" {
-		var h SiteHTTPS
-		if err := json.Unmarshal([]byte(httpsCfg), &h); err != nil {
-			return t, fmt.Errorf("decode tunnel https block: %w", err)
+		if httpsCfg != "" {
+			var h legacySiteHTTPS
+			if err := json.Unmarshal([]byte(httpsCfg), &h); err != nil {
+				return t, fmt.Errorf("decode tunnel https block: %w", err)
+			}
+			t.legacyHTTPS = &h
 		}
-		t.HTTPS = &h
+		// Keep the legacy host list so the migration can build Domain.Domains.
+		t.Domain = &Domain{Domains: hosts}
 	}
 	return t, nil
 }
 
-func encodeSiteHTTP(h *SiteHTTP) (string, error) {
-	if h == nil {
-		return "", nil
+func decodeDomains(raw string) []string {
+	out := []string{}
+	if raw == "" || raw == "null" {
+		return out
 	}
-	data, err := json.Marshal(h)
-	if err != nil {
-		return "", fmt.Errorf("encode tunnel http block: %w", err)
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return []string{}
 	}
-	return string(data), nil
-}
-
-func encodeSiteHTTPS(h *SiteHTTPS) (string, error) {
-	if h == nil {
-		return "", nil
+	if out == nil {
+		return []string{}
 	}
-	data, err := json.Marshal(h)
-	if err != nil {
-		return "", fmt.Errorf("encode tunnel https block: %w", err)
-	}
-	return string(data), nil
+	return out
 }
 
 func nonNilStrings(in []string) []string {

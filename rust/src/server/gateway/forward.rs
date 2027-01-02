@@ -1,4 +1,4 @@
-//! `mode=http`: the Server terminates HTTP (h1 keep-alive or h2) and forwards
+//! Domain L7: the Server parses HTTP (h1 keep-alive or h2) and forwards
 //! each request as HTTP/1.1 over a borrowed work connection.
 //!
 //! The upstream connection is kept alive across requests and parked in the
@@ -348,58 +348,6 @@ enum CheckoutError {
     /// The per-tunnel upstream quota stayed exhausted past its wait budget:
     /// HTTP 503 `upstream busy` (counted separately from 502).
     Busy,
-    /// `side=http backend=tls`: the TLS handshake with the intranet failed or
-    /// timed out: HTTP 502 (never reuses the broken connection).
-    Tls,
-}
-
-/// Outbound TLS parameters for an L7 upstream (`side=http backend=tls`).
-#[derive(Clone, Copy)]
-struct UpstreamTls<'a> {
-    verify: bool,
-    sni: Option<&'a str>,
-}
-
-/// Host part of an upstream `host:port` (or IPv6 `[addr]:port`). `unix:` has
-/// no host name; an SNI override is then required.
-fn upstream_host(upstream: &str) -> Option<&str> {
-    if upstream.starts_with("unix:") {
-        return None;
-    }
-    if let Some(rest) = upstream.strip_prefix('[') {
-        return rest.split(']').next();
-    }
-    match upstream.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
-            Some(host)
-        }
-        _ => Some(upstream),
-    }
-}
-
-/// Build the rustls server name: explicit `tls_sni` override, else the
-/// upstream host (IP literals are checked as IP SANs).
-fn upstream_server_name(
-    sni: Option<&str>,
-    upstream: &str,
-) -> Result<rustls::pki_types::ServerName<'static>, CheckoutError> {
-    let raw = match sni.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => s.to_string(),
-        None => match upstream_host(upstream) {
-            Some(h) => h.to_string(),
-            None => {
-                tracing::warn!(
-                    upstream,
-                    "upstream tls needs tls_sni when the target has no host name"
-                );
-                return Err(CheckoutError::Tls);
-            }
-        },
-    };
-    rustls::pki_types::ServerName::try_from(raw.clone()).map_err(|e| {
-        tracing::warn!(upstream, sni = %raw, error = %e, "invalid upstream tls server name");
-        CheckoutError::Tls
-    })
 }
 
 /// Borrow an upstream HTTP/1.1 connection: reuse a parked one when possible,
@@ -416,7 +364,6 @@ async fn checkout(
     tunnel: &str,
     upstream: &str,
     reuse_key: &str,
-    tls: Option<UpstreamTls<'_>>,
 ) -> Result<
     (
         HttpSender,
@@ -484,72 +431,23 @@ async fn checkout(
         inner: counted,
         cancel,
     };
-    let sender = match tls {
-        None => {
-            let (sender, conn) = match http1::handshake(TokioIo::new(io)).await {
-                Ok(v) => v,
-                Err(_) => {
-                    // `permit`/`lease` drop here: an early handshake failure
-                    // releases the quota immediately and cannot starve the
-                    // tunnel.
-                    return Err(CheckoutError::Offline);
-                }
-            };
-            tokio::spawn(async move {
-                // The work lease lives for the whole connection lifetime; the
-                // quota permit lives with the response body instead.
-                let _lease = lease;
-                if let Err(e) = conn.with_upgrades().await {
-                    tracing::debug!(error = %e, "upstream http/1.1 connection closed");
-                }
-            });
-            sender
-        }
-        Some(t) => {
-            // L7 re-encryption to the intranet: wrap the borrowed work
-            // connection in a rustls client session. A failed handshake drops
-            // `lease`/`permit` here and never enters the reuse pool.
-            let name = upstream_server_name(t.sni, upstream)?;
-            let cfg = crate::server::tls::upstream_client_config(t.verify);
-            let connector = tokio_rustls::TlsConnector::from(cfg);
-            let connect = connector.connect_with(name, io, |conn| {
-                conn.set_buffer_limit(Some(crate::server::tls::TLS_BUF_LIMIT))
-            });
-            let tls_io =
-                match tokio::time::timeout(crate::tuning::UPSTREAM_TLS_HANDSHAKE_TIMEOUT, connect)
-                    .await
-                {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => {
-                        tracing::warn!(
-                            tunnel,
-                            upstream,
-                            error = %e,
-                            "upstream tls handshake failed"
-                        );
-                        return Err(CheckoutError::Tls);
-                    }
-                    Err(_) => {
-                        tracing::warn!(tunnel, upstream, "upstream tls handshake timed out");
-                        return Err(CheckoutError::Tls);
-                    }
-                };
-            let (sender, conn) = match http1::handshake(TokioIo::new(tls_io)).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::debug!(tunnel, upstream, error = %e, "upstream tls http handshake failed");
-                    return Err(CheckoutError::Offline);
-                }
-            };
-            tokio::spawn(async move {
-                let _lease = lease;
-                if let Err(e) = conn.with_upgrades().await {
-                    tracing::debug!(error = %e, "upstream https/1.1 connection closed");
-                }
-            });
-            sender
+    let (sender, conn) = match http1::handshake(TokioIo::new(io)).await {
+        Ok(v) => v,
+        Err(_) => {
+            // `permit`/`lease` drop here: an early handshake failure releases
+            // the quota immediately and cannot starve the tunnel.
+            return Err(CheckoutError::Offline);
         }
     };
+    tokio::spawn(async move {
+        // The work lease lives for the whole connection lifetime; the quota
+        // permit lives with the response body instead.
+        let _lease = lease;
+        if let Err(e) = conn.with_upgrades().await {
+            tracing::debug!(error = %e, "upstream http/1.1 connection closed");
+        }
+    });
+    let sender = sender;
     Ok((sender, permit, counters))
 }
 
@@ -660,14 +558,8 @@ impl<B: Body + Unpin> Body for ActivityBody<B> {
 }
 
 /// Serve one browser connection at L7.
-pub async fn serve_l7<S>(
-    io: S,
-    state: Arc<ServerState>,
-    entry: RouteEntry,
-    sni: Option<String>,
-    scheme: &'static str,
-    peer_ip: IpAddr,
-) where
+pub async fn serve_l7<S>(io: S, state: Arc<ServerState>, entry: RouteEntry, peer_ip: IpAddr)
+where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let pool_max = state.active().pool_max_for(&entry.client_id);
@@ -678,11 +570,10 @@ pub async fn serve_l7<S>(
     let svc_activity = activity.clone();
     let svc = service_fn(move |req| {
         let st = st.clone();
-        let sni = sni.clone();
         let entry = entry.clone();
         let act = svc_activity.clone();
         async move {
-            let resp = handle_http(req, st, entry, sni, scheme, peer_ip, act).await;
+            let resp = handle_http(req, st, entry, peer_ip, act).await;
             Ok::<Response<HttpBody>, Infallible>(resp)
         }
     });
@@ -732,20 +623,16 @@ async fn handle_http(
     mut req: Request<Incoming>,
     state: Arc<ServerState>,
     entry: Arc<RouteEntry>,
-    sni: Option<String>,
-    scheme: &'static str,
     peer_ip: IpAddr,
     activity: Arc<Activity>,
 ) -> Response<HttpBody> {
     activity.touch();
-    // HeaderValue clones are cheap refcount clones; only convert to a string
-    // when a Host value is actually missing (SNI fallback).
+    // HeaderValue clones are cheap refcount clones; plaintext routing matched
+    // on Host, so a missing Host stays empty.
     let host_header = req.headers().get(HOST).cloned();
-    let original_host = host_header.clone().unwrap_or_else(|| {
-        sni.as_deref()
-            .and_then(|s| HeaderValue::from_str(s).ok())
-            .unwrap_or_else(|| HeaderValue::from_static(""))
-    });
+    let original_host = host_header
+        .clone()
+        .unwrap_or_else(|| HeaderValue::from_static(""));
     // v3 §2.1: this L7 line splits by `paths`; a path with no match is a 404.
     let path = req.uri().path();
     let Some((upstream, reuse_key)) = entry.upstream_ref(path) else {
@@ -791,17 +678,12 @@ async fn handle_http(
     };
     let mut attempt = 0u32;
     let (sender, resp, permit, counters) = loop {
-        let tls = entry.outbound_tls().then_some(UpstreamTls {
-            verify: entry.tls_verify,
-            sni: entry.tls_sni.as_deref(),
-        });
         let (mut s, permit, counters) = match checkout(
             &state,
             &entry.client_id,
             &entry.tunnel,
             upstream,
             &reuse_key,
-            tls,
         )
         .await
         {
@@ -816,11 +698,6 @@ async fn handle_http(
                 tracing::debug!(tunnel = %entry.tunnel, "upstream quota busy");
                 return plain_response(StatusCode::SERVICE_UNAVAILABLE, "upstream busy");
             }
-            Err(CheckoutError::Tls) => {
-                stats.errors.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(tunnel = %entry.tunnel, upstream, "upstream tls failed");
-                return plain_response(StatusCode::BAD_GATEWAY, "upstream tls handshake failed");
-            }
         };
         let body: HttpBody = match body_opt.take() {
             Some(incoming) => incoming.map_err(|e| -> BoxError { Box::new(e) }).boxed(),
@@ -833,7 +710,7 @@ async fn handle_http(
         };
         // Upload frames count as connection activity for the idle TTL.
         let body: HttpBody = ActivityBody::new(body, activity.clone()).boxed();
-        let upstream = make_upstream_request(&parts, body, peer_ip, &original_host, scheme);
+        let upstream = make_upstream_request(&parts, body, peer_ip, &original_host, "http");
         let sent = tokio::time::timeout(UPSTREAM_HEADER_TIMEOUT, s.send_request(upstream)).await;
         let result = match sent {
             Ok(r) => r,

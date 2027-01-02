@@ -8,20 +8,22 @@ import (
 	"pierce/pierced/internal/store"
 )
 
-func TestBuildConfigSiteAppliesOnEveryPublicEntry(t *testing.T) {
+func TestBuildConfigDomainAppliesOnEveryPublicEntry(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
 	defer func() { _ = st.Close() }()
 	if err := st.CreateTunnel(store.Tunnel{
-		ID: "t-site", Name: "nas", ClientID: "home", Kind: store.TunnelKindSite, Enabled: true,
+		ID: "t-domain", Name: "nas", ClientID: "home", Kind: store.TunnelKindDomain, Enabled: true,
 		CreatedAt: 1,
-		Domains:   []string{"nas.example.com"},
-		HTTP:      &store.SiteHTTP{Upstream: "127.0.0.1:80"},
-		HTTPS:     &store.SiteHTTPS{Upstream: "127.0.0.1:443", Backend: store.HTTPSBackendTLS},
+		Domain: &store.Domain{
+			Domains:     []string{"nas.example.com"},
+			Upstream:    "127.0.0.1:80",
+			TLSUpstream: "127.0.0.1:443",
+		},
 	}); err != nil {
-		t.Fatalf("create site: %v", err)
+		t.Fatalf("create domain: %v", err)
 	}
 	cfg := config.Default()
 	cfg.DataDir = st.DataDir()
@@ -30,21 +32,19 @@ func TestBuildConfigSiteAppliesOnEveryPublicEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	if len(sc.Tunnels) != 2 {
+	if len(sc.Tunnels) != 1 {
 		t.Fatalf("tunnels = %+v", sc.Tunnels)
 	}
-	// A site now yields one line per side regardless of port selection; the
-	// TunnelCfg has no Ports field, so the wire carries no `ports` key and the
-	// data plane treats the line as "every public entry port".
-	httpSide, httpsSide := sc.Tunnels[0], sc.Tunnels[1]
-	if httpSide.Side != "http" || httpsSide.Side != "https" {
-		t.Fatalf("sides = %q / %q", httpSide.Side, httpsSide.Side)
+	line := sc.Tunnels[0]
+	if line.Kind != store.TunnelKindDomain || line.Local != "127.0.0.1:80" ||
+		line.TLSUpstream != "127.0.0.1:443" {
+		t.Fatalf("domain line = %+v", line)
 	}
-	if want := []string{"0.0.0.0:18080", "0.0.0.0:18081", "0.0.0.0:18443"}; !reflect.DeepEqual(sc.PublicListen, want) {
-		t.Fatalf("server config public_listen = %v, want %v", sc.PublicListen, want)
+	if !reflect.DeepEqual(line.Domains, []string{"nas.example.com"}) {
+		t.Fatalf("domains = %v", line.Domains)
 	}
 	if !sc.AllowPlainToken {
-		t.Fatalf("server config allow_plain_token = false, want the compatible default true")
+		t.Fatalf("allow_plain_token = false, want the compatible default true")
 	}
 }
 
@@ -55,12 +55,10 @@ func TestBuildConfigSkipsSidesWhenPublicListenEmpty(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 	if err := st.CreateTunnel(store.Tunnel{
-		ID: "t-site", Name: "web", ClientID: "home", Kind: store.TunnelKindSite, Enabled: true,
-		Domains: []string{"web.example.com"},
-		HTTP:    &store.SiteHTTP{Upstream: "127.0.0.1:8080"},
-		HTTPS:   &store.SiteHTTPS{Upstream: "127.0.0.1:443", Backend: store.HTTPSBackendPlain},
+		ID: "t-domain", Name: "web", ClientID: "home", Kind: store.TunnelKindDomain, Enabled: true,
+		Domain: &store.Domain{Domains: []string{"web.example.com"}, Upstream: "127.0.0.1:8080"},
 	}); err != nil {
-		t.Fatalf("create site: %v", err)
+		t.Fatalf("create domain: %v", err)
 	}
 	cfg := config.Default()
 	cfg.DataDir = st.DataDir()
@@ -69,29 +67,23 @@ func TestBuildConfigSkipsSidesWhenPublicListenEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	// With no public entry there is nothing to bind, so neither side produces a
-	// line.
 	if len(sc.Tunnels) != 0 {
-		t.Fatalf("empty public_listen must not produce site lines: %+v", sc.Tunnels)
+		t.Fatalf("empty public_listen must not produce domain lines: %+v", sc.Tunnels)
 	}
 }
 
-func TestBuildConfigHTTPOutboundTLSWire(t *testing.T) {
+func TestBuildConfigTLSPassthroughOnlyDomain(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
 	defer func() { _ = st.Close() }()
-	verify := false
+	// A tls-only domain (migrated from v2 tcp) carries no plaintext upstream.
 	if err := st.CreateTunnel(store.Tunnel{
-		ID: "t-site", Name: "nas", ClientID: "home", Kind: store.TunnelKindSite, Enabled: true,
-		Domains: []string{"nas.example.com"},
-		HTTP: &store.SiteHTTP{
-			Upstream: "127.0.0.1:8443", Backend: store.HTTPSBackendTLS,
-			TLSVerify: &verify, TLSSNI: "backend.internal",
-		},
+		ID: "t-tls", Name: "tls", ClientID: "home", Kind: store.TunnelKindDomain, Enabled: true,
+		Domain: &store.Domain{Domains: []string{"tls.example.com"}, TLSUpstream: "127.0.0.1:8443"},
 	}); err != nil {
-		t.Fatalf("create site: %v", err)
+		t.Fatalf("create domain: %v", err)
 	}
 	cfg := config.Default()
 	cfg.DataDir = st.DataDir()
@@ -99,12 +91,8 @@ func TestBuildConfigHTTPOutboundTLSWire(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	if len(sc.Tunnels) != 1 {
-		t.Fatalf("tunnels = %+v", sc.Tunnels)
-	}
-	line := sc.Tunnels[0]
-	if line.Side != "http" || line.Backend != "tls" || line.TLSVerify == nil || *line.TLSVerify ||
-		line.TLSSNI != "backend.internal" || line.Local != "127.0.0.1:8443" {
-		t.Fatalf("http outbound TLS line = %+v", line)
+	if len(sc.Tunnels) != 1 || sc.Tunnels[0].TLSUpstream != "127.0.0.1:8443" ||
+		sc.Tunnels[0].Local != "" {
+		t.Fatalf("tls-only line = %+v", sc.Tunnels)
 	}
 }

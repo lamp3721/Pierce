@@ -112,11 +112,10 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 |---|---|---|
 | `http.paths` L7 借不到 work 连接（5 s 超时 / 等待者 >256 / `attached+idle >= pool_max`） | 客户端 `borrow_timeouts` 增长、`wait_ms_max` 升高；直通模式此时是**关连接**不是 502 | 调高 `pool_max` / 客户端 `pool_target`；看 `work_conns` 是否接近 `pool_max`；减少并发或给该客户端单独调池 |
 | 客户端 `dial local` 失败（上游不可达/超时 5 s）或隧道未知 | 日志 `connect to local` / 隧道 `errors`；`client` 侧日志 | 在客户端机器上验证 `upstream` 可达；`unix:` 路径检查文件与权限；`proto=udp` 只支持 `host:port` |
-| `http.backend=tls` 握手失败（上游证书校验失败、SNI 不对） | 日志 `upstream TLS` / 隧道 `errors`；坏连接不进复用池 | 自签上游设 `tls_verify=false`；证书名不一致设 `tls_sni` |
 | 上游响应头 60 s 超时 | 504（不是 502） | 查上游服务本身 |
 | 复用池连接已死（内网关了） | 幂等无体重试一次；非幂等 502 | 正常自愈；频繁出现看上游 keep-alive 配置 |
 
-- L7 对 `GET/HEAD` 无请求体遇流已死**重试一次**；直通（`backend=tls` / `https.backend=tls` / 端口映射）不重试，直接关连接。
+- L7 对 `GET/HEAD` 无请求体遇流已死**重试一次**；明文直通、TLS 直通与端口映射不重试，直接关连接。
 - 502 计入隧道 `errors`（`busy` 只记 503）。
 
 ### 3.3 503 Service Unavailable（`upstream busy`）
@@ -125,23 +124,21 @@ docker compose --profile client up -d pierce-client   # 客户端（可选）
 - 触发：单隧道并发持续打满；h2 单连接可能开大量流。缓解：调高 `PIERCE_UPSTREAM_MAX_PER_TUNNEL`、分散域名/路径到多条隧道、降客户端并发；h2 侧服务端按 `pool_max/2` 给每槽流数做上限，避免一条 h2 连接吃光池。
 - 与 502 的分界：**借不到 work 连接是 502，拿到 work 连接但上游并发配额满了是 503**。
 
-### 3.4 证书警告与 404
+### 3.4 域名路由、TLS 直通与 404
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| 证书页显示「已过期」/「15 天内到期」 | 按 `not_after` 判定 | 重新上传新证书（`POST /api/certs`）；同域名已有证书会 `409 conflict`，先删旧证 |
-| 上传证书报 `400 invalid_certificate` | PEM 解析失败或 cert/key 不匹配 | 检查 PEM 内容与 key 是否一对 |
-| `https.backend=plain` 的站点 TLS 入口不通、隧道 `error`/`port_errors` 提示缺证书 | 该域名没有托管证书 → `tls_unavailable`（TLS 直接断开，不进路由） | 上传该域名证书（或配 `default_cert`）后重新保存 |
-| 浏览器证书不受信（自签） | 未配 `default_cert` 时服务端自动生成自签证书 | 客户端/浏览器显式信任，或上传正式证书；客户端 `ca_file` 可选校验证书（缺省不校验） |
-| 访问返回 404 HTML 页「没有匹配的站点」 | Host/SNI 没有对应站点，或站点 `enabled=false`、客户端离线 | 核对域名拼写（忽略大小写、去端口）、站点是否启用、客户端是否 `online`；页面提示控制台在 `pierced` 的 `:8080`，不是公网入口 |
-| 明文请求 404，但该域名有 `https` 块 | 该域名只有 `https` 块（没有 `http` 块）时明文按设计 404 | 需要明文访问就补 `http` 块 |
-| 同域创建/修改报 `409 conflict` | 同一域名只能属于一个 site | 把多路径写进该站点 `http.paths`，443 透传写进 `https.backend=tls` |
-| 请求体带 `ports` 报 `400 ports_removed` | v3.3+ 已移除按隧道选端口 | 删掉 `ports`；站点在所有 `public_listen` 端口生效 |
+| 访问返回 404 HTML 页「没有匹配的站点」 | 明文 Host 没有对应 domain 记录，或记录 `enabled=false`、客户端离线 | 核对域名拼写（忽略大小写、去端口）、记录是否启用、客户端是否 `online`；页面提示控制台在 `pierced` 的 `:8080`，不是公网入口 |
+| 该域名浏览器能开明文，但 HTTPS 直接断开 | 该 domain 没有配 `tls_upstream`（按设计不支持 TLS） | 内网服务本身有证书时把它的端口填进 `tls_upstream`；否则改用端口映射暴露 443 |
+| TLS 直通后浏览器证书告警 | 证书来自内网服务，Pierce 不解密也不签发 | 在内网服务上换正式证书；客户端/浏览器信任该证书即可（`ca_file` 只用于客户端↔服务端隧道传输层） |
+| 同域创建/修改报 `409 conflict` | 同一域名只能属于一条 domain 记录 | message 会点名占用者的设备名 + 隧道名；把多路径写进同一记录的 `paths`，或给不同域名 |
+| 请求体带 `ports` 报 `400 ports_removed` | 端口过滤已移除 | 删掉 `ports`；domain 在所有 `public_listen` 端口生效 |
+| 请求体带 `http`/`https` 块报 `400 invalid_request` | 旧 site 形状已移除 | 改用 `kind=domain` 的 `domains`/`upstream`/`tls_upstream`/`paths` |
 
 ### 3.5 入口与端口
 
 - `server.entry[]` 每个地址一条 `{addr, role:"tunnel"|"public", listening, error}`：绑定失败只影响该地址（`error` 形如 `bind_failed: address in use`），不阻断 `apply`；全部失败也不阻断（控制台仍可改配置）。
-- `server.apply.{ok,pending,error,port_errors}` 是最近一次 `apply` 的结果：`ok:false` 时旧配置继续生效；`port_errors` 非空表示部分端口映射/证书入口没绑上（`bind_failed` / `port_not_allowed` / `port_reserved` / 缺证书）。
+- `server.apply.{ok,pending,error,port_errors}` 是最近一次 `apply` 的结果：`ok:false` 时旧配置继续生效；`port_errors` 非空表示部分端口映射没绑上（`bind_failed` / `port_not_allowed` / `port_reserved`）。
 - 端口映射申请保留端口：API 直接 `400 port_reserved`（保留 = `tunnel_listen` ∪ `public_listen` ∪ 控制台 `listen`）；从列表里删掉某地址，它的端口立刻释放。
 - 入口地址同址跨列表、列表内重复、撞控制台端口：配置校验直接报错（`apply` 失败，旧配置继续生效）。
 

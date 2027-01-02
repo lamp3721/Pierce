@@ -1,7 +1,6 @@
 // dev 下 API 不可用时的本地 mock，仅用于界面预览（不参与生产构建逻辑）
 import { ApiError } from './errors';
 import type {
-  Cert,
   Client,
   LogLine,
   Overview,
@@ -51,7 +50,6 @@ interface MockState {
   settings: Settings;
   clients: Client[];
   tunnels: Tunnel[];
-  certs: Cert[];
   series: SeriesPoint[];
   totals: { rx_bytes: number; tx_bytes: number; requests: number; errors: number };
   startedAt: number;
@@ -159,10 +157,10 @@ function createState(): MockState {
       id: 't-web1',
       name: 'web1',
       client_id: 'home',
-      kind: 'site',
+      kind: 'domain',
       domains: ['app.example.com', 'www.example.com'],
-      http: { upstream: '127.0.0.1:8080', backend: 'tls', tls_verify: false, tls_sni: 'web1.internal', ports: [80] },
-      https: { upstream: '127.0.0.1:8443', backend: 'plain', ports: [443] },
+      upstream: '127.0.0.1:8080',
+      tls_upstream: '127.0.0.1:8443',
       enabled: true,
       created_at: t - 86400 * 6,
       updated_at: t - 3600,
@@ -172,14 +170,11 @@ function createState(): MockState {
       id: 't-nas',
       name: 'nas',
       client_id: 'home',
-      kind: 'site',
+      kind: 'domain',
       domains: ['nas.example.com'],
-      http: {
-        upstream: '127.0.0.1:80',
-        ports: [80],
-        paths: [{ prefix: '/api', upstream: '127.0.0.1:8080' }],
-      },
-      https: { upstream: '127.0.0.1:443', backend: 'tls', ports: [443] },
+      upstream: '127.0.0.1:80',
+      tls_upstream: '127.0.0.1:443',
+      paths: [{ prefix: '/api', upstream: '127.0.0.1:8080' }],
       enabled: true,
       created_at: t - 86400 * 5,
       updated_at: t - 7200,
@@ -189,9 +184,10 @@ function createState(): MockState {
       id: 't-api',
       name: 'api',
       client_id: 'office-nas',
-      kind: 'site',
+      kind: 'domain',
       domains: ['api.example.com'],
-      http: { upstream: '10.0.0.12:9000', paths: [{ prefix: '/v1', upstream: '10.0.0.12:9000' }] },
+      upstream: '10.0.0.12:9000',
+      paths: [{ prefix: '/v1', upstream: '10.0.0.12:9000' }],
       enabled: false,
       created_at: t - 86400,
       updated_at: t - 1800,
@@ -238,16 +234,11 @@ function createState(): MockState {
       },
     },
   ];
-  const certs: Cert[] = [
-    { id: 'c-1', domain: 'app.example.com', not_after: t + 86400 * 72, created_at: t - 86400 * 30 },
-    { id: 'c-2', domain: '*.example.com', not_after: t + 86400 * 12, created_at: t - 86400 * 60 },
-  ];
   return {
     username: 'admin',
     settings: { ...DEFAULT_SETTINGS },
     clients,
     tunnels,
-    certs,
     series: seedSeries(),
     totals: { rx_bytes: 1_372_440, tx_bytes: 8_805_110, requests: 1284, errors: 3 },
     startedAt: t - 5400,
@@ -337,10 +328,10 @@ export function mockTick() {
       ...tunnel.stats,
       rx_bytes: tunnel.stats.rx_bytes + Math.round(rx * 2 * share),
       tx_bytes: tunnel.stats.tx_bytes + Math.round(tx * 2 * share),
-      requests: tunnel.stats.requests + (tunnel.kind === 'site' ? Math.round(point.reqs * share) : 0),
+      requests: tunnel.stats.requests + (tunnel.kind === 'domain' ? Math.round(point.reqs * share) : 0),
       active_streams: Math.max(0, tunnel.stats.active_streams + (Math.random() < 0.3 ? 1 : Math.random() < 0.3 ? -1 : 0)),
-      reuse_hits: tunnel.stats.reuse_hits + (tunnel.kind === 'site' ? Math.round(point.reqs * share * 0.8) : 0),
-      reuse_misses: tunnel.stats.reuse_misses + (tunnel.kind === 'site' && Math.random() < 0.2 ? 1 : 0),
+      reuse_hits: tunnel.stats.reuse_hits + (tunnel.kind === 'domain' ? Math.round(point.reqs * share * 0.8) : 0),
+      reuse_misses: tunnel.stats.reuse_misses + (tunnel.kind === 'domain' && Math.random() < 0.2 ? 1 : 0),
       // 本机 splice 未启用，全部走用户态 copy
       splice_conns: 0,
       copy_conns: Math.max(0, tunnel.stats.active_streams),
@@ -437,49 +428,30 @@ function normalizeTunnel(input: TunnelInput, selfId: string | null, prev?: Tunne
   };
   const prevStats = prev?.stats ?? EMPTY_STATS;
 
-  if (input.kind === 'site') {
+  if (input.kind === 'domain') {
     const domains = (input.domains ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean);
-    if (domains.length === 0) throw new ApiError(400, 'bad_request', '站点至少需要一个域名');
+    if (domains.length === 0) throw new ApiError(400, 'bad_request', '域名路由至少需要一个域名');
     const conflict = state.tunnels.find(
-      (x) => x.id !== selfId && x.kind === 'site' && x.domains.some((d) => domains.includes(d)),
+      (x) => x.id !== selfId && x.kind === 'domain' && x.domains.some((d) => domains.includes(d)),
     );
     if (conflict) {
-      const d = domains.find((x) => conflict.kind === 'site' && conflict.domains.includes(x));
-      throw new ApiError(409, 'conflict', `域名 ${d} 已被站点 ${conflict.name} 使用`);
+      const d = domains.find((x) => conflict.kind === 'domain' && conflict.domains.includes(x));
+      const device = state.clients.find((c) => c.id === conflict.client_id)?.name ?? conflict.client_id;
+      throw new ApiError(409, 'conflict', `域名 ${d} 已被设备「${device}」的隧道「${conflict.name}」占用`);
     }
-    const http = input.http?.upstream
-      ? {
-          upstream: input.http.upstream.trim(),
-          backend: input.http.backend === 'tls' ? ('tls' as const) : ('plain' as const),
-          ...(input.http.ports?.length ? { ports: [...input.http.ports] } : {}),
-          ...(input.http.paths?.length
-            ? { paths: input.http.paths.map((p) => ({ prefix: p.prefix, upstream: p.upstream })) }
-            : {}),
-          ...(input.http.backend === 'tls'
-            ? {
-                tls_verify: input.http.tls_verify !== false,
-                ...(input.http.tls_sni?.trim() ? { tls_sni: input.http.tls_sni.trim() } : {}),
-              }
-            : {}),
-        }
-      : undefined;
-    const https = input.https?.upstream
-      ? {
-          upstream: input.https.upstream.trim(),
-          backend: input.https.backend === 'tls' ? ('tls' as const) : ('plain' as const),
-          ...(input.https.ports?.length ? { ports: [...input.https.ports] } : {}),
-          ...(input.https.paths?.length
-            ? { paths: input.https.paths.map((p) => ({ prefix: p.prefix, upstream: p.upstream })) }
-            : {}),
-        }
-      : undefined;
-    if (!http && !https) throw new ApiError(400, 'bad_request', '站点至少需要 80 或 443 一侧的上游');
+    const upstream = (input.upstream ?? '').trim();
+    if (!upstream) throw new ApiError(400, 'bad_request', '域名路由需要明文上游');
+    const tlsUpstream = (input.tls_upstream ?? '').trim();
+    const paths = (input.paths ?? [])
+      .map((p) => ({ prefix: p.prefix.trim(), upstream: p.upstream.trim() }))
+      .filter((p) => p.prefix || p.upstream);
     return {
       ...base,
-      kind: 'site',
+      kind: 'domain',
       domains,
-      ...(http ? { http } : {}),
-      ...(https ? { https } : {}),
+      upstream,
+      ...(tlsUpstream ? { tls_upstream: tlsUpstream } : {}),
+      ...(paths.length ? { paths } : {}),
       stats: { ...prevStats, online: !!input.enabled && !prevStats.error, error: prevStats.error ?? '' },
     };
   }
@@ -889,29 +861,6 @@ export function mockRequest<T>(method: string, rawPath: string, input?: unknown)
       state.tunnels = state.tunnels.filter((t) => t.client_id !== id);
       return undefined as T;
     }
-  }
-
-  if (path === '/api/certs') {
-    if (m === 'GET') return { certs: clone(state.certs) } as T;
-    if (m === 'POST') {
-      const b = body<{ domain?: string; cert_pem?: string; key_pem?: string }>(input);
-      const domain = (b.domain ?? '').trim();
-      if (!domain) throw new ApiError(400, 'bad_request', '域名不能为空');
-      if (!(b.cert_pem ?? '').includes('-----BEGIN CERTIFICATE-----'))
-        throw new ApiError(400, 'bad_request', '证书 PEM 无效');
-      if (!(b.key_pem ?? '').includes('-----BEGIN')) throw new ApiError(400, 'bad_request', '私钥 PEM 无效');
-      const cert: Cert = { id: `c-${uid(6)}`, domain, not_after: now() + 86400 * 90, created_at: now() };
-      state.certs.push(cert);
-      return clone(cert) as T;
-    }
-  }
-
-  if (seg[1] === 'certs' && seg[2] && m === 'DELETE') {
-    const id = decodeURIComponent(seg[2]);
-    const idx = state.certs.findIndex((c) => c.id === id);
-    if (idx < 0) throw new ApiError(404, 'not_found', '证书不存在');
-    state.certs.splice(idx, 1);
-    return undefined as T;
   }
 
   throw new ApiError(404, 'not_found', `mock 未实现: ${m} ${path}`);

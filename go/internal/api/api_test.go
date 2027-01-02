@@ -3,16 +3,9 @@ package api_test
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/json"
-	"encoding/pem"
 	"io"
 	"log/slog"
-	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -341,15 +334,11 @@ func TestTunnelCRUD(t *testing.T) {
 	}
 	clientID := createdClient.Client.ID
 
-	createBody := siteBodyFull("web1", clientID, []string{"app.example.com"},
-		map[string]any{
-			"upstream": "127.0.0.1:8080",
-			"paths": []map[string]any{
-				{"prefix": "/api", "upstream": "127.0.0.1:9090"},
-				{"prefix": "/", "upstream": "127.0.0.1:8080"},
-			},
-		},
-		map[string]any{"upstream": "127.0.0.1:8443", "backend": "plain"})
+	createBody := domainBody("web1", clientID, []string{"app.example.com"},
+		"127.0.0.1:8080", "127.0.0.1:8443", []map[string]any{
+			pathInput("/api", "127.0.0.1:9090"),
+			pathInput("/", "127.0.0.1:8080"),
+		})
 	resp, body := e.do(http.MethodPost, "/api/tunnels", createBody, token)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create tunnel: status %d body %s", resp.StatusCode, body)
@@ -358,7 +347,7 @@ func TestTunnelCRUD(t *testing.T) {
 	if err := json.Unmarshal(body, &raw); err != nil {
 		t.Fatalf("decode tunnel: %v", err)
 	}
-	for _, key := range []string{"id", "name", "client_id", "kind", "domains", "http", "https", "enabled", "created_at", "updated_at", "stats"} {
+	for _, key := range []string{"id", "name", "client_id", "kind", "domains", "upstream", "tls_upstream", "paths", "enabled", "created_at", "updated_at", "stats"} {
 		if _, ok := raw[key]; !ok {
 			t.Fatalf("tunnel response missing %q: %s", key, body)
 		}
@@ -387,7 +376,7 @@ func TestTunnelCRUD(t *testing.T) {
 	if id == "" {
 		t.Fatalf("tunnel id missing")
 	}
-	if raw["name"] != "web1" || raw["kind"] != "site" {
+	if raw["name"] != "web1" || raw["kind"] != "domain" {
 		t.Fatalf("unexpected tunnel fields: %s", body)
 	}
 	if raw["enabled"] != true {
@@ -397,17 +386,12 @@ func TestTunnelCRUD(t *testing.T) {
 	if len(domains) != 1 || domains[0] != "app.example.com" {
 		t.Fatalf("domains: %v", raw["domains"])
 	}
-	httpBlock, _ := raw["http"].(map[string]any)
-	if httpBlock == nil || httpBlock["upstream"] != "127.0.0.1:8080" {
-		t.Fatalf("http block: %v", raw["http"])
+	if raw["upstream"] != "127.0.0.1:8080" || raw["tls_upstream"] != "127.0.0.1:8443" {
+		t.Fatalf("domain upstreams: upstream=%v tls_upstream=%v", raw["upstream"], raw["tls_upstream"])
 	}
-	paths, _ := httpBlock["paths"].([]any)
+	paths, _ := raw["paths"].([]any)
 	if len(paths) != 2 {
-		t.Fatalf("http paths: %v", httpBlock["paths"])
-	}
-	httpsBlock, _ := raw["https"].(map[string]any)
-	if httpsBlock == nil || httpsBlock["upstream"] != "127.0.0.1:8443" || httpsBlock["backend"] != "plain" {
-		t.Fatalf("https block: %v", raw["https"])
+		t.Fatalf("domain paths: %v", raw["paths"])
 	}
 
 	// Duplicate name -> 409.
@@ -421,7 +405,7 @@ func TestTunnelCRUD(t *testing.T) {
 		"name": "legacy", "client_id": clientID, "mode": "https",
 		"domains": []string{"legacy.example.com"}, "local": "127.0.0.1:8080",
 	}, token)
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "docs/spec-v3.md") {
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "已移除") {
 		t.Fatalf("v2 tunnel shape: status %d body %s", resp.StatusCode, body)
 	}
 
@@ -457,6 +441,9 @@ func TestTunnelCRUD(t *testing.T) {
 	}
 	if _, ok := raw["http"]; ok {
 		t.Fatalf("port tunnel must not carry http block: %s", body)
+	}
+	if _, ok := raw["upstream"]; !ok {
+		t.Fatalf("port tunnel must expose upstream: %s", body)
 	}
 	updatedDomains, _ := raw["domains"].([]any)
 	if len(updatedDomains) != 0 {
@@ -614,12 +601,12 @@ func TestTunnelKindValidation(t *testing.T) {
 	e := newTestEnv(t)
 	token := e.login("admin", "admin123")
 
-	// kind is required and must be site|port.
+	// kind is required and must be domain|port.
 	resp, body := e.do(http.MethodPost, "/api/tunnels", map[string]any{
 		"name": "no-kind", "client_id": "home",
 		"domains": []string{"app.example.com"}, "local": "127.0.0.1:8080",
 	}, token)
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "docs/spec-v3.md") {
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "已移除") {
 		t.Fatalf("missing kind: status %d body %s", resp.StatusCode, body)
 	}
 	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
@@ -630,74 +617,83 @@ func TestTunnelKindValidation(t *testing.T) {
 		t.Fatalf("invalid kind: status %d body %s", resp.StatusCode, body)
 	}
 
-	// site: domains and at least one entry block are required.
+	// domain: domains and a valid upstream are required.
 	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"kind": "site", "name": "no-domains", "client_id": "home",
-		"http": map[string]any{"upstream": "127.0.0.1:8080"},
+		"kind": "domain", "name": "no-domains", "client_id": "home",
+		"upstream": "127.0.0.1:8080",
 	}, token)
 	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("site without domains: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("domain without domains: status %d body %s", resp.StatusCode, body)
 	}
 	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"kind": "site", "name": "no-blocks", "client_id": "home",
+		"kind": "domain", "name": "no-upstream", "client_id": "home",
 		"domains": []string{"app.example.com"},
 	}, token)
 	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("site without entry blocks: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("domain without upstream: status %d body %s", resp.StatusCode, body)
 	}
 	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"kind": "site", "name": "bad-https", "client_id": "home",
-		"domains": []string{"b.example.com"},
-		"https":   map[string]any{"upstream": "127.0.0.1:443", "backend": "quic"},
+		"kind": "domain", "name": "bad-upstream", "client_id": "home",
+		"domains": []string{"app.example.com"}, "upstream": "not-a-host-port",
 	}, token)
 	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("invalid https.backend: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("domain with bad upstream: status %d body %s", resp.StatusCode, body)
+	}
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"kind": "domain", "name": "bad-tls", "client_id": "home",
+		"domains": []string{"app.example.com"}, "upstream": "127.0.0.1:8080",
+		"tls_upstream": "also-bad",
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("domain with bad tls_upstream: status %d body %s", resp.StatusCode, body)
 	}
 
-	// http-only site: the https side is simply absent.
-	resp, body = e.do(http.MethodPost, "/api/tunnels", siteBody("web-http", "home",
-		[]string{"app.example.com"}, "127.0.0.1:8080", "", ""), token)
+	// Removed shapes are rejected, not silently dropped.
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"kind": "domain", "name": "old-http", "client_id": "home",
+		"domains": []string{"app.example.com"}, "upstream": "127.0.0.1:8080",
+		"http": map[string]any{"upstream": "127.0.0.1:8080"},
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "已移除") {
+		t.Fatalf("removed http block: status %d body %s", resp.StatusCode, body)
+	}
+	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
+		"kind": "domain", "name": "with-ports", "client_id": "home",
+		"domains": []string{"app.example.com"}, "upstream": "127.0.0.1:8080",
+		"ports": []int{80},
+	}, token)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "ports_removed") {
+		t.Fatalf("removed ports: status %d body %s", resp.StatusCode, body)
+	}
+
+	// Create a plaintext domain, then add the TLS passthrough upstream.
+	resp, body = e.do(http.MethodPost, "/api/tunnels",
+		domainBody("web-http", "home", []string{"app.example.com"}, "127.0.0.1:8080", "", nil), token)
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("http-only site: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("domain create: status %d body %s", resp.StatusCode, body)
 	}
 	var created map[string]any
 	if err := json.Unmarshal(body, &created); err != nil {
-		t.Fatalf("decode site: %v", err)
+		t.Fatalf("decode domain: %v", err)
 	}
-	if created["kind"] != "site" || created["http"] == nil {
-		t.Fatalf("http-only site fields: %s", body)
+	if created["kind"] != "domain" || created["upstream"] != "127.0.0.1:8080" {
+		t.Fatalf("domain fields: %s", body)
 	}
-	if _, ok := created["https"]; ok {
-		t.Fatalf("http-only site must not carry an https block: %s", body)
+	if _, ok := created["tls_upstream"]; ok {
+		t.Fatalf("plaintext-only domain must omit tls_upstream: %s", body)
 	}
 	id, _ := created["id"].(string)
 
-	// https-only site with backend defaulting to tls.
-	resp, body = e.do(http.MethodPost, "/api/tunnels", siteBodyFull("tls-only", "home",
-		[]string{"tls.example.com"}, nil, map[string]any{"upstream": "127.0.0.1:443"}), token)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("https-only site: status %d body %s", resp.StatusCode, body)
-	}
-	raw := map[string]any{}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		t.Fatalf("decode tls site: %v", err)
-	}
-	httpsBlock, _ := raw["https"].(map[string]any)
-	if httpsBlock == nil || httpsBlock["backend"] != "tls" {
-		t.Fatalf("https backend default = %v, want tls", raw["https"])
-	}
-
-	// Update site -> site adds the TLS side; the response stays one row.
-	resp, body = e.do(http.MethodPut, "/api/tunnels/"+id, siteBody("web-http", "home",
-		[]string{"app.example.com"}, "127.0.0.1:8080", "127.0.0.1:8443", "plain"), token)
+	resp, body = e.do(http.MethodPut, "/api/tunnels/"+id,
+		domainBody("web-http", "home", []string{"app.example.com"}, "127.0.0.1:8080", "127.0.0.1:8443", nil), token)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("update site: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("update domain: status %d body %s", resp.StatusCode, body)
 	}
 	if err := json.Unmarshal(body, &created); err != nil {
-		t.Fatalf("decode updated site: %v", err)
+		t.Fatalf("decode updated domain: %v", err)
 	}
-	if created["https"] == nil {
-		t.Fatalf("updated site missing https block: %s", body)
+	if created["tls_upstream"] != "127.0.0.1:8443" {
+		t.Fatalf("updated domain missing tls_upstream: %s", body)
 	}
 }
 
@@ -772,15 +768,14 @@ func TestPortKindTunnel(t *testing.T) {
 		t.Fatalf("updated port tunnel fields: %s", body)
 	}
 
-	// A site must not carry port fields.
+	// A domain must not carry port fields.
 	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"kind": "site", "name": "web-ignore", "client_id": "home",
+		"kind": "domain", "name": "web-ignore", "client_id": "home",
 		"bind_port": 2223, "bind_addr": "127.0.0.1",
-		"domains": []string{"app.example.com"},
-		"http":    map[string]any{"upstream": "127.0.0.1:8080"},
+		"domains": []string{"app.example.com"}, "upstream": "127.0.0.1:8080",
 	}, token)
 	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("site with bind_port: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("domain with bind_port: status %d body %s", resp.StatusCode, body)
 	}
 
 	// ServerConfig carries the port mapping as one kind=port entry.
@@ -1202,48 +1197,11 @@ func TestPasswordChange(t *testing.T) {
 	}
 }
 
-func TestCertsAndStaticFallback(t *testing.T) {
+func TestStaticFallback(t *testing.T) {
 	e := newTestEnv(t)
 	token := e.login("admin", "admin123")
 
-	certPEM, keyPEM := makeSelfSignedCert(t, "app.example.com")
-
-	// Invalid PEM -> 400.
-	resp, body := e.do(http.MethodPost, "/api/certs", map[string]string{
-		"domain":   "bad.example.com",
-		"cert_pem": "not a pem",
-		"key_pem":  "not a pem",
-	}, token)
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("invalid cert: status %d body %s", resp.StatusCode, body)
-	}
-
-	resp, body = e.do(http.MethodPost, "/api/certs", map[string]string{
-		"domain":   "app.example.com",
-		"cert_pem": certPEM,
-		"key_pem":  keyPEM,
-	}, token)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create cert: status %d body %s", resp.StatusCode, body)
-	}
-	var cert api.CertDTO
-	if err := json.Unmarshal(body, &cert); err != nil {
-		t.Fatalf("decode cert: %v", err)
-	}
-	if cert.ID == "" || cert.Domain != "app.example.com" || cert.NotAfter == nil || *cert.NotAfter <= time.Now().Unix() {
-		t.Fatalf("unexpected cert: %+v body %s", cert, body)
-	}
-	if strings.Contains(string(body), "BEGIN CERTIFICATE") || strings.Contains(string(body), "PRIVATE KEY") {
-		t.Fatalf("cert response leaked PEM: %s", body)
-	}
-	if _, err := os.Stat(filepath.Join(e.cfg.DataDir, "certs", cert.ID+".crt")); err != nil {
-		t.Fatalf("cert file not written: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(e.cfg.DataDir, "certs", cert.ID+".key")); err != nil {
-		t.Fatalf("key file not written: %v", err)
-	}
-
-	// Config build points at the persisted files.
+	// BuildConfig no longer carries any certificate state.
 	sc, err := supervisor.BuildConfig(e.st, e.cfg)
 	if err != nil {
 		t.Fatalf("build config: %v", err)
@@ -1251,17 +1209,9 @@ func TestCertsAndStaticFallback(t *testing.T) {
 	if sc.PoolTarget != 32 || sc.PoolMax != 128 || sc.ReuseMax != 32 {
 		t.Fatalf("server config pool fields: %+v", sc)
 	}
-	if len(sc.Certs) != 1 || sc.Certs[0].Domain != "app.example.com" || !filepath.IsAbs(sc.Certs[0].CertFile) {
-		t.Fatalf("server config certs: %+v", sc.Certs)
-	}
-
-	resp, _ = e.do(http.MethodDelete, "/api/certs/"+cert.ID, nil, token)
-	if resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("delete cert: status %d", resp.StatusCode)
-	}
 
 	// Static SPA fallback: index.html must be no-cache.
-	resp, body = e.do(http.MethodGet, "/", nil, "")
+	resp, body := e.do(http.MethodGet, "/", nil, "")
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "pierce-console") {
 		t.Fatalf("GET /: status %d body %s", resp.StatusCode, body)
 	}
@@ -1275,7 +1225,6 @@ func TestCertsAndStaticFallback(t *testing.T) {
 	if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-cache") {
 		t.Fatalf("SPA fallback Cache-Control = %q, want no-cache", cc)
 	}
-	// Navigation path without an extension also falls back.
 	resp, body = e.do(http.MethodGet, "/tunnels", nil, "")
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "pierce-console") {
 		t.Fatalf("SPA fallback /tunnels: status %d body %s", resp.StatusCode, body)
@@ -1308,35 +1257,6 @@ func TestCertsAndStaticFallback(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound || !strings.Contains(string(body), `"not_found"`) {
 		t.Fatalf("unknown api: status %d body %s", resp.StatusCode, body)
 	}
-}
-
-func makeSelfSignedCert(t *testing.T, domain string) (certPEM, keyPEM string) {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate key: %v", err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: domain},
-		DNSNames:              []string{domain},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("create certificate: %v", err)
-	}
-	certPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
-	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		t.Fatalf("marshal key: %v", err)
-	}
-	keyPEM = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
-	return certPEM, keyPEM
 }
 
 func TestClientUpdateEndpoints(t *testing.T) {

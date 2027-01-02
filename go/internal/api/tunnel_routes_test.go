@@ -70,13 +70,13 @@ func TestSiteDomainConflictUpdateExcludesSelf(t *testing.T) {
 	}
 }
 
-func TestSiteOneRecordCoversBothSides(t *testing.T) {
+func TestDomainOneRecordCoversPlainAndTLS(t *testing.T) {
 	e := newTestEnv(t)
 	token := e.login("admin", "admin123")
 
-	// One site = 80 and 443 upstreams on the same record; no second row needed.
-	mustCreateSite(t, e, token, siteBody("nas", "home", []string{"nas.example.com"},
-		"127.0.0.1:19001", "127.0.0.1:19003", "tls"))
+	// One record = plaintext upstream + TLS passthrough upstream.
+	mustCreateSite(t, e, token, domainBody("nas", "home", []string{"nas.example.com"},
+		"127.0.0.1:19001", "127.0.0.1:19003", nil))
 
 	resp, body := e.do(http.MethodGet, "/api/tunnels", nil, token)
 	if resp.StatusCode != http.StatusOK {
@@ -89,39 +89,34 @@ func TestSiteOneRecordCoversBothSides(t *testing.T) {
 		t.Fatalf("decode tunnels: %v", err)
 	}
 	if len(list.Tunnels) != 1 {
-		t.Fatalf("one site must be one row, got %d: %s", len(list.Tunnels), body)
+		t.Fatalf("one domain must be one row, got %d: %s", len(list.Tunnels), body)
 	}
 	row := list.Tunnels[0]
-	httpBlock, _ := row["http"].(map[string]any)
-	httpsBlock, _ := row["https"].(map[string]any)
-	if httpBlock == nil || httpsBlock == nil ||
-		httpBlock["upstream"] != "127.0.0.1:19001" ||
-		httpsBlock["upstream"] != "127.0.0.1:19003" || httpsBlock["backend"] != "tls" {
-		t.Fatalf("site sides not rendered on one row: %s", body)
+	if row["kind"] != "domain" || row["upstream"] != "127.0.0.1:19001" ||
+		row["tls_upstream"] != "127.0.0.1:19003" {
+		t.Fatalf("domain fields not rendered on one row: %s", body)
 	}
-	if _, ok := row["mode"]; ok {
-		t.Fatalf("v3 row must not expose mode: %s", body)
+	for _, gone := range []string{"http", "https", "backend", "mode"} {
+		if _, ok := row[gone]; ok {
+			t.Fatalf("domain row must not expose %q: %s", gone, body)
+		}
 	}
 }
 
-// TestSitePortsRemovedFromDTOAndWire pins that a site has no per-entry port
-// filter: the DTO never emits `ports`, and the apply wire carries no `ports`
-// key. A site applies on every public entry port.
-func TestSitePortsRemovedFromDTOAndWire(t *testing.T) {
+// TestDomainHasNoPorts pins that a domain route has no per-entry port filter:
+// the DTO never emits `ports`, and the apply wire carries no `ports` key.
+func TestDomainHasNoPorts(t *testing.T) {
 	e := newTestEnv(t)
 	token := e.login("admin", "admin123")
-	mustCreateSite(t, e, token, siteBody("nas", "home", []string{"nas.example.com"},
-		"127.0.0.1:80", "127.0.0.1:443", "plain"))
+	mustCreateSite(t, e, token, domainBody("nas", "home", []string{"nas.example.com"},
+		"127.0.0.1:80", "127.0.0.1:443", nil))
 
 	resp, body := e.do(http.MethodGet, "/api/tunnels", nil, token)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("list tunnels: status %d body %s", resp.StatusCode, body)
 	}
 	var list struct {
-		Tunnels []struct {
-			HTTP  map[string]any `json:"http"`
-			HTTPS map[string]any `json:"https"`
-		} `json:"tunnels"`
+		Tunnels []map[string]any `json:"tunnels"`
 	}
 	if err := json.Unmarshal(body, &list); err != nil {
 		t.Fatalf("decode tunnels: %v", err)
@@ -129,60 +124,46 @@ func TestSitePortsRemovedFromDTOAndWire(t *testing.T) {
 	if len(list.Tunnels) != 1 {
 		t.Fatalf("tunnels = %s", body)
 	}
-	if _, ok := list.Tunnels[0].HTTP["ports"]; ok {
-		t.Fatalf("http block must not expose ports: %s", body)
-	}
-	if _, ok := list.Tunnels[0].HTTPS["ports"]; ok {
-		t.Fatalf("https block must not expose ports: %s", body)
+	if _, ok := list.Tunnels[0]["ports"]; ok {
+		t.Fatalf("domain must not expose ports: %s", body)
 	}
 
 	sc, err := supervisor.BuildConfig(e.st, e.cfg)
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	if len(sc.Tunnels) != 2 {
+	if len(sc.Tunnels) != 1 {
 		t.Fatalf("line entries = %+v", sc.Tunnels)
 	}
-	for _, tc := range sc.Tunnels {
-		raw, err := json.Marshal(tc)
-		if err != nil {
-			t.Fatalf("marshal line %s: %v", tc.Name, err)
-		}
-		if strings.Contains(string(raw), `"ports"`) {
-			t.Fatalf("line %s must not carry ports: %s", tc.Name, raw)
-		}
+	raw, err := json.Marshal(sc.Tunnels[0])
+	if err != nil {
+		t.Fatalf("marshal line: %v", err)
+	}
+	if strings.Contains(string(raw), `"ports"`) {
+		t.Fatalf("line must not carry ports: %s", raw)
 	}
 }
 
-// TestSitePortsRejected pins the API contract: a non-empty legacy `ports` list
-// is rejected with 400 ports_removed (create and update) instead of silently
-// ignored. An empty list means "no selection" and is accepted.
-func TestSitePortsRejected(t *testing.T) {
+// TestPortsRejected pins the API contract: a non-empty legacy `ports` list is
+// rejected with 400 ports_removed instead of silently ignored. An empty list
+// means "no selection" and is accepted.
+func TestPortsRejected(t *testing.T) {
 	e := newTestEnv(t)
 	token := e.login("admin", "admin123")
 
-	withPorts := map[string]any{
-		"kind": "site", "name": "nas", "client_id": "home",
-		"domains": []string{"nas.example.com"}, "enabled": true,
-		"http": map[string]any{"upstream": "127.0.0.1:80", "ports": []int{18091}},
-	}
+	withPorts := domainBody("nas", "home", []string{"nas.example.com"}, "127.0.0.1:80", "", nil)
+	withPorts["ports"] = []int{18091}
 	resp, body := e.do(http.MethodPost, "/api/tunnels", withPorts, token)
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"ports_removed"`) {
 		t.Fatalf("create with ports: status %d body %s", resp.StatusCode, body)
 	}
 
-	emptyPorts := map[string]any{
-		"kind": "site", "name": "nas", "client_id": "home",
-		"domains": []string{"nas.example.com"}, "enabled": true,
-		"http": map[string]any{"upstream": "127.0.0.1:80", "ports": []int{}},
-	}
+	emptyPorts := domainBody("nas", "home", []string{"nas.example.com"}, "127.0.0.1:80", "", nil)
+	emptyPorts["ports"] = []int{}
 	id := mustCreateSite(t, e, token, emptyPorts)
 
-	upd := map[string]any{
-		"kind": "site", "name": "nas", "client_id": "home",
-		"domains": []string{"nas.example.com"}, "enabled": true,
-		"https": map[string]any{"upstream": "127.0.0.1:443", "ports": []int{18444}},
-	}
+	upd := domainBody("nas", "home", []string{"nas.example.com"}, "127.0.0.1:80", "", nil)
+	upd["ports"] = []int{18444}
 	resp, body = e.do(http.MethodPut, "/api/tunnels/"+id, upd, token)
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), `"ports_removed"`) {
 		t.Fatalf("update with ports: status %d body %s", resp.StatusCode, body)

@@ -91,12 +91,13 @@ func run() error {
 		}
 	}()
 
-	// v3 model migration (docs/spec-v3.md §4): convert v2 mode/local/path_prefix
-	// rows to kind=site|port once. Each converted row leaves one log line; a
-	// second start is a no-op (settings.schema_version).
-	migrations, err := st.MigrateTunnelsToV3()
+	// Tunnel model migration (docs/design-domain-port.md §5): convert v2 and
+	// removed v3 site rows into the two primitives (domain|port) once. Each
+	// converted/dropped row leaves one log line; a second start is a no-op
+	// (settings.schema_version). Legacy per-site `ports` are cleared here too.
+	migrations, err := st.MigrateTunnels()
 	if err != nil {
-		return fmt.Errorf("migrate tunnels to v3: %w", err)
+		return fmt.Errorf("migrate tunnels: %w", err)
 	}
 	for _, m := range migrations {
 		if m.Warning {
@@ -104,16 +105,6 @@ func run() error {
 			continue
 		}
 		logger.Info(m.Message)
-	}
-
-	// v3.2 removed-port cleanup (spec-v3 §2.1): sites now apply on every public
-	// entry port, so any stored `http.ports`/`https.ports` list is dropped. This
-	// matters for sites created before the entry port last changed: a stale list
-	// no longer matches and would 404 with no way to fix it in the console.
-	if n, err := st.ClearLegacySitePorts(); err != nil {
-		return fmt.Errorf("clear legacy site ports: %w", err)
-	} else if n > 0 {
-		logger.Info("cleared legacy site ports", "count", n)
 	}
 
 	created, err := st.EnsureAdmin(cfg.AdminUser, cfg.AdminPassword)

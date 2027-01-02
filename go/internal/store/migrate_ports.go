@@ -6,15 +6,11 @@ import (
 	"strings"
 )
 
-// ClearLegacySitePorts removes the v3.2 per-site `ports` restriction from the
-// stored http/https blocks. The console no longer exposes port selection and a
-// site now applies on every public entry port, so a leftover list is not just
-// meaningless but actively harmful: an old site pinned to a since-renumbered
-// entry port stops matching and 404s with no way to fix it in the UI.
-//
-// It rewrites only rows whose JSON still carries a `ports` key and returns how
-// many rows changed. Running on a clean database is a no-op (returns 0), so it
-// is safe on every start.
+// ClearLegacySitePorts removes the long-removed per-site `ports` restriction
+// from any stored http/https block. It is retained as part of the tunnel model
+// migration: an old site pinned to a since-renumbered entry port would
+// otherwise keep a meaningless filter. Rows without a `ports` key are left
+// byte-for-byte unchanged, so running it on a current database is a no-op.
 func (s *Store) ClearLegacySitePorts() (int, error) {
 	rows, err := s.db.Query(`SELECT id, http_cfg, https_cfg FROM tunnels`)
 	if err != nil {
@@ -36,25 +32,13 @@ func (s *Store) ClearLegacySitePorts() (int, error) {
 
 	changed := 0
 	for _, r := range recs {
-		httpCfg, hChanged, err := clearBlockPorts(r.httpCfg, func(raw string) (string, error) {
-			var h SiteHTTP
-			if err := json.Unmarshal([]byte(raw), &h); err != nil {
-				return "", fmt.Errorf("decode tunnel %s http block: %w", r.id, err)
-			}
-			return encodeSiteHTTP(&h)
-		})
+		httpCfg, hChanged, err := stripPortsKey(r.httpCfg)
 		if err != nil {
-			return changed, err
+			return changed, fmt.Errorf("strip ports from tunnel %s http block: %w", r.id, err)
 		}
-		httpsCfg, sChanged, err := clearBlockPorts(r.httpsCfg, func(raw string) (string, error) {
-			var h SiteHTTPS
-			if err := json.Unmarshal([]byte(raw), &h); err != nil {
-				return "", fmt.Errorf("decode tunnel %s https block: %w", r.id, err)
-			}
-			return encodeSiteHTTPS(&h)
-		})
+		httpsCfg, sChanged, err := stripPortsKey(r.httpsCfg)
 		if err != nil {
-			return changed, err
+			return changed, fmt.Errorf("strip ports from tunnel %s https block: %w", r.id, err)
 		}
 		if !hChanged && !sChanged {
 			continue
@@ -68,14 +52,18 @@ func (s *Store) ClearLegacySitePorts() (int, error) {
 	return changed, nil
 }
 
-// clearBlockPorts re-encodes one block without its legacy `ports` key.
-func clearBlockPorts(raw string, reencode func(string) (string, error)) (string, bool, error) {
+func stripPortsKey(raw string) (string, bool, error) {
 	if raw == "" || !strings.Contains(raw, `"ports"`) {
 		return raw, false, nil
 	}
-	enc, err := reencode(raw)
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return raw, false, err
+	}
+	delete(m, "ports")
+	out, err := json.Marshal(m)
 	if err != nil {
 		return raw, false, err
 	}
-	return enc, true, nil
+	return string(out), true, nil
 }

@@ -44,9 +44,9 @@ const columns: Column<Tunnel>[] = [
   },
   {
     key: 'kind',
-    title: '形态',
+    title: '类型',
     width: 76,
-    render: (t) => <span className={`badge-mode ${t.kind}`}>{t.kind}</span>,
+    render: (t) => <span className={`badge-mode ${t.kind}`}>{t.kind === 'domain' ? '域名' : '端口'}</span>,
   },
   {
     key: 'status',

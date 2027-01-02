@@ -24,13 +24,13 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 			PortRange:       "10000-20000",
 			HeartbeatSec:    15,
 			AllowPlainToken: true,
-			Certs:           []CertConfig{},
 			Clients:         []ClientCred{{ID: "home", Token: "tok"}},
 			Tunnels: []TunnelCfg{
 				{
-					Kind: "site", Name: "web1", ClientID: "home", Side: "http", Backend: "plain",
-					Domains: []string{"app.example.com"},
-					Local:   "127.0.0.1:8080", Enabled: true,
+					Kind: "domain", Name: "web1", ClientID: "home",
+					Domains:     []string{"app.example.com"},
+					Local:       "127.0.0.1:8080",
+					TLSUpstream: "127.0.0.1:8443", Enabled: true,
 				},
 				{
 					Kind: "port", Name: "nas-ssh", ClientID: "home",
@@ -136,9 +136,9 @@ func TestControlLoopApplyStatsAndShutdown(t *testing.T) {
 	if len(tunnels) != 2 {
 		t.Fatalf("apply config tunnels: %v", cfg["tunnels"])
 	}
-	if t0, ok := tunnels[0].(map[string]any); !ok || t0["kind"] != "site" ||
-		t0["side"] != "http" || t0["backend"] != "plain" || t0["local"] != "127.0.0.1:8080" {
-		t.Fatalf("apply config site tunnel: %v", tunnels[0])
+	if t0, ok := tunnels[0].(map[string]any); !ok || t0["kind"] != "domain" ||
+		t0["local"] != "127.0.0.1:8080" || t0["tls_upstream"] != "127.0.0.1:8443" {
+		t.Fatalf("apply config domain tunnel: %v", tunnels[0])
 	}
 	if t1, ok := tunnels[1].(map[string]any); !ok || t1["kind"] != "port" ||
 		t1["bind_port"] != float64(15000) || t1["bind_addr"] != "127.0.0.1" ||
@@ -299,7 +299,6 @@ func TestApplySendsLatestProviderConfig(t *testing.T) {
 		PoolMax:      128,
 		ReuseMax:     32,
 		HeartbeatSec: 15,
-		Certs:        []CertConfig{},
 		Clients:      []ClientCred{},
 		Tunnels:      []TunnelCfg{},
 	}

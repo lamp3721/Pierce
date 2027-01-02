@@ -33,53 +33,40 @@ func TestDTOMirrorsC5Metrics(t *testing.T) {
 	}
 }
 
-func TestTunnelDTOMergesHTTPSSideStats(t *testing.T) {
-	site := store.Tunnel{
-		ID: "t1", Name: "nas", Kind: store.TunnelKindSite, Enabled: true,
-		Domains: []string{"nas.example.com"},
-		HTTP:    &store.SiteHTTP{Upstream: "127.0.0.1:80"},
-		HTTPS:   &store.SiteHTTPS{Upstream: "127.0.0.1:443", Backend: store.HTTPSBackendTLS},
+func TestTunnelDTODomainFields(t *testing.T) {
+	domain := store.Tunnel{
+		ID: "t1", Name: "nas", Kind: store.TunnelKindDomain, Enabled: true,
+		Domain: &store.Domain{
+			Domains:     []string{"nas.example.com"},
+			Upstream:    "127.0.0.1:80",
+			TLSUpstream: "127.0.0.1:443",
+			Paths:       []store.SitePath{{Prefix: "/api", Upstream: "127.0.0.1:8080"}},
+		},
 	}
 	stats := map[string]supervisor.TunnelStats{
-		"nas":        {RxBytes: 10, TxBytes: 20, Requests: 2, ActiveStreams: 1, Online: true},
-		"nas#https":  {RxBytes: 5, TxBytes: 7, Requests: 3, ActiveStreams: 2, Online: true, Error: "tls side"},
-		"other#http": {RxBytes: 99},
+		"nas": {RxBytes: 10, TxBytes: 20, Requests: 2, ActiveStreams: 1, Online: true},
 	}
-	dto := (&Server{}).tunnelDTO(site, stats)
-	if dto.Stats == nil {
-		t.Fatal("site DTO has no stats")
+	dto := (&Server{}).tunnelDTO(domain, stats)
+	if dto.Kind != store.TunnelKindDomain || len(dto.Domains) != 1 || dto.Domains[0] != "nas.example.com" {
+		t.Fatalf("domain dto = %+v", dto)
 	}
-	if dto.Stats.RxBytes != 15 || dto.Stats.TxBytes != 27 || dto.Stats.Requests != 5 || dto.Stats.ActiveStreams != 3 {
-		t.Fatalf("site stats were not merged: %+v", dto.Stats)
+	if dto.Upstream != "127.0.0.1:80" || dto.TLSUpstream != "127.0.0.1:443" {
+		t.Fatalf("domain upstreams = %q / %q", dto.Upstream, dto.TLSUpstream)
 	}
-	if !dto.Stats.Online || dto.Stats.Error != "tls side" {
-		t.Fatalf("site online/error = %v/%q", dto.Stats.Online, dto.Stats.Error)
+	if len(dto.Paths) != 1 || dto.Paths[0].Prefix != "/api" || dto.Paths[0].Upstream != "127.0.0.1:8080" {
+		t.Fatalf("domain paths = %+v", dto.Paths)
 	}
-	if dto.HTTP == nil || dto.HTTPS == nil || dto.HTTP.Upstream != "127.0.0.1:80" ||
-		dto.HTTPS.Upstream != "127.0.0.1:443" || dto.HTTPS.Backend != store.HTTPSBackendTLS {
-		t.Fatalf("site blocks not rendered: %+v", dto)
+	if dto.Stats == nil || dto.Stats.RxBytes != 10 || !dto.Stats.Online {
+		t.Fatalf("domain stats = %+v", dto.Stats)
 	}
-	if dto.HTTP.Backend != store.HTTPSBackendPlain || dto.HTTP.TLSVerify == nil || !*dto.HTTP.TLSVerify {
-		t.Fatalf("http block defaults must be plain/verify=true: %+v", dto.HTTP)
-	}
-	if dto.BindPort != nil || dto.Upstream != "" {
-		t.Fatalf("site must not expose port fields: %+v", dto)
+	if dto.BindPort != nil {
+		t.Fatalf("domain must not expose port fields: %+v", dto)
 	}
 }
 
-func TestMergePortErrorNamesHidesSuffix(t *testing.T) {
-	got := mergePortErrorNames(map[string]string{
-		"nas":       "",
-		"nas#https": "缺少证书",
-		"ssh":       "bind failed",
-	})
-	if got["nas"] != "缺少证书" {
-		t.Fatalf("nas port_errors = %q, want the https-side reason", got["nas"])
-	}
+func TestMergePortErrorNamesPassthrough(t *testing.T) {
+	got := mergePortErrorNames(map[string]string{"ssh": "bind failed"})
 	if got["ssh"] != "bind failed" {
-		t.Fatalf("ssh port_errors = %q", got["ssh"])
-	}
-	if _, ok := got["nas#https"]; ok {
-		t.Fatalf("port_errors still leaks the #https suffix: %+v", got)
+		t.Fatalf("port_errors = %+v", got)
 	}
 }

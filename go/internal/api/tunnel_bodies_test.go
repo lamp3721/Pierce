@@ -1,41 +1,42 @@
 package api_test
 
-// v3 tunnel request builders shared by the API tests (docs/spec-v3.md §2).
+// Request builders for the two-primitive tunnel model (docs/model.md §2).
 
-func siteBody(name, clientID string, domains []string, httpUpstream string, httpsUpstream, backend string) map[string]any {
-	var httpBlock, httpsBlock map[string]any
-	if httpUpstream != "" {
-		httpBlock = map[string]any{"upstream": httpUpstream}
-	}
-	if httpsUpstream != "" {
-		httpsBlock = map[string]any{"upstream": httpsUpstream, "backend": backend}
-	}
-	return siteBodyFull(name, clientID, domains, httpBlock, httpsBlock)
-}
-
-func siteBodyFull(name, clientID string, domains []string, httpBlock, httpsBlock map[string]any) map[string]any {
+func domainBody(name, clientID string, domains []string, upstream, tlsUpstream string, paths []map[string]any) map[string]any {
 	body := map[string]any{
-		"kind":      "site",
+		"kind":      "domain",
 		"name":      name,
 		"client_id": clientID,
 		"domains":   domains,
+		"upstream":  upstream,
 		"enabled":   true,
 	}
-	if httpBlock != nil {
-		body["http"] = httpBlock
+	if tlsUpstream != "" {
+		body["tls_upstream"] = tlsUpstream
 	}
-	if httpsBlock != nil {
-		body["https"] = httpsBlock
+	if len(paths) > 0 {
+		body["paths"] = paths
 	}
 	return body
 }
 
-func httpPathsBlock(upstream string, prefixes ...string) map[string]any {
-	paths := make([]map[string]any, 0, len(prefixes))
-	for _, p := range prefixes {
-		paths = append(paths, map[string]any{"prefix": p, "upstream": upstream})
+// siteBody is a compatibility helper for older tests: it builds a domain route
+// where httpUpstream becomes the plaintext upstream and (only when
+// backend=tls) httpsUpstream becomes the TLS passthrough upstream.
+func siteBody(name, clientID string, domains []string, httpUpstream string, httpsUpstream, backend string) map[string]any {
+	upstream := httpUpstream
+	if upstream == "" {
+		upstream = httpsUpstream
 	}
-	return map[string]any{"upstream": upstream, "paths": paths}
+	tlsUpstream := ""
+	if httpsUpstream != "" && backend == "tls" {
+		tlsUpstream = httpsUpstream
+	}
+	return domainBody(name, clientID, domains, upstream, tlsUpstream, nil)
+}
+
+func pathInput(prefix, upstream string) map[string]any {
+	return map[string]any{"prefix": prefix, "upstream": upstream}
 }
 
 func portBody(name, clientID string, bindPort int, upstream string) map[string]any {

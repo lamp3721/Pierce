@@ -3,7 +3,7 @@
 //! A work connection is always in exactly one of three states:
 //! * **ready**  — bound to a tunnel and already dialed to `local` (direct mode),
 //! * **idle**   — unattached, generic (needs an optimistic `ATTACH`),
-//! * **reuse**  — attached, keep-alive still valid (`mode=http` upstream reuse).
+//! * **reuse**  — attached, keep-alive still valid (domain L7 upstream reuse).
 //!
 //! Everything else (control connections, session tokens, stats snapshots) hangs
 //! off the same structure because they share the per-client lock.
@@ -210,7 +210,7 @@ pub enum WaitReject {
 #[derive(Default)]
 pub struct Pool {
     inner: Mutex<HashMap<String, ClientSlot>>,
-    /// Attached `mode=http` connections whose local side kept the connection
+    /// Attached domain L7 connections whose local side kept the connection
     /// alive, keyed by tunnel name (state three: reuse).
     reuse: Mutex<HashMap<String, Vec<ReuseEntry>>>,
     /// Per-(client, tunnel) upstream connection quota (C3). Kept separate from
@@ -568,7 +568,7 @@ impl Pool {
         }
     }
 
-    // ---- state three: attached keep-alive connections (mode=http) --------
+    // ---- state three: attached keep-alive connections (domain L7) --------
 
     /// Take a reusable upstream connection for `tunnel`, if one is still good.
     pub fn take_reuse(&self, tunnel: &str) -> Option<(HttpSender, Arc<ConnCounters>)> {
@@ -833,7 +833,7 @@ impl Pool {
         map.get(client_id).map(|s| s.pending_refill).unwrap_or(0)
     }
 
-    /// Attached keep-alive connections parked for `tunnel` (`mode=http`).
+    /// Attached keep-alive connections parked for `tunnel` (domain L7).
     pub fn reuse_count(&self, tunnel: &str) -> u32 {
         let mut map = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
         let Some(list) = map.get_mut(tunnel) else {

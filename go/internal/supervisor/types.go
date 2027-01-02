@@ -19,17 +19,8 @@ type ServerConfig struct {
 	// AllowPlainToken tells the data plane whether to keep accepting the v1
 	// HELLO shape (clear-text token). Default true for old clients.
 	AllowPlainToken bool         `json:"allow_plain_token"`
-	DefaultCert     *CertConfig  `json:"default_cert"`
-	Certs           []CertConfig `json:"certs"`
 	Clients         []ClientCred `json:"clients"`
 	Tunnels         []TunnelCfg  `json:"tunnels"`
-}
-
-// CertConfig points at PEM files on disk.
-type CertConfig struct {
-	Domain   string `json:"domain,omitempty"`
-	CertFile string `json:"cert_file"`
-	KeyFile  string `json:"key_file"`
 }
 
 // ClientUpdateDirective is the server-pushed client update instruction sent in
@@ -70,30 +61,25 @@ type ClientCred struct {
 	Update     *ClientUpdateDirective `json:"update,omitempty"`
 }
 
-// TunnelCfg is one line route entry pushed to the data plane (spec-v3 §8.1).
-// A site is expanded into one entry for the plaintext side (side=http, name =
-// site name) and one for the TLS side (side=https, name = "<site>#https"). A
-// port mapping stays a single entry. The data plane never has to guess the
-// edge action: side + backend are explicit.
+// TunnelCfg is one routing entry pushed to the data plane. kind=domain carries
+// the routed host names, the plaintext upstream (with optional path routes) and
+// the optional TLS passthrough upstream; kind=port is a single exclusive port
+// mapping. The data plane never decrypts business TLS.
 type TunnelCfg struct {
 	Kind string `json:"kind"`
 	Name string `json:"name"`
-	// Tunnel is the v3.2 line-route name (same value as Name); older readers
-	// still use Name, new ones may read Tunnel.
+	// Tunnel is the legacy line-route name (same value as Name).
 	Tunnel   string `json:"tunnel,omitempty"`
 	ClientID string `json:"client_id"`
 	Enabled  bool   `json:"enabled"`
 
 	Domains []string `json:"domains,omitempty"`
-	Side    string   `json:"side,omitempty"`
-	Backend string   `json:"backend,omitempty"`
-	// Sites carry no `ports` field: a line applies on every public entry port
-	// (spec-v3 §8.1). The data plane treats a missing list as "all ports".
+	// Local is the plaintext upstream (domain) or the passthrough target (port).
 	Local string          `json:"local"`
 	Paths []TunnelPathCfg `json:"paths,omitempty"`
-	// TLS outbound (side=http, backend=tls): re-encrypt to the intranet.
-	TLSSNI    string `json:"tls_sni,omitempty"`
-	TLSVerify *bool  `json:"tls_verify,omitempty"`
+	// TLSUpstream, when set on a domain, is where matching SNI traffic is passed
+	// through without decryption.
+	TLSUpstream string `json:"tls_upstream,omitempty"`
 
 	BindPort *int   `json:"bind_port,omitempty"`
 	BindAddr string `json:"bind_addr,omitempty"`

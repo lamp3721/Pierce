@@ -604,20 +604,10 @@ h4 {
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
-.badge-mode.http {
+.badge-mode.domain {
   color: #9fd0ff;
   border-color: rgba(77, 159, 255, 0.32);
   background: var(--accent-soft);
-}
-.badge-mode.https {
-  color: #86efdc;
-  border-color: rgba(45, 212, 191, 0.32);
-  background: rgba(45, 212, 191, 0.12);
-}
-.badge-mode.tcp {
-  color: #c9bcff;
-  border-color: rgba(167, 139, 250, 0.32);
-  background: rgba(167, 139, 250, 0.12);
 }
 .badge-mode.port {
   color: #f9a8d4;
@@ -3935,9 +3925,7 @@ table.data-table tbody tr:hover td:first-child {
 
 /* 模式徽标统一中性色，只保留单一强调色 */
 .badge-mode,
-.badge-mode.http,
-.badge-mode.https,
-.badge-mode.tcp,
+.badge-mode.domain,
 .badge-mode.port {
   color: var(--text-dim);
   border-color: var(--border-strong);

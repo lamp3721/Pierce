@@ -28,48 +28,31 @@ type TunnelStatsDTO struct {
 	CopyConns     int64  `json:"copy_conns"`
 }
 
-// TunnelPathDTO is one L7 path route of a site (spec-v3 §2.1).
+// TunnelPathDTO is one L7 path route of a domain (docs/model.md §2.1).
 type TunnelPathDTO struct {
 	Prefix   string `json:"prefix"`
 	Upstream string `json:"upstream"`
 }
 
-// SiteHTTPDTO is a site's plaintext entry.
-type SiteHTTPDTO struct {
-	Upstream string          `json:"upstream"`
-	Paths    []TunnelPathDTO `json:"paths,omitempty"`
-	// Backend is the outbound protocol: plain (default) or tls.
-	Backend   string `json:"backend"`
-	TLSVerify *bool  `json:"tls_verify,omitempty"`
-	TLSSNI    string `json:"tls_sni,omitempty"`
-}
-
-// SiteHTTPSDTO is a site's TLS entry.
-type SiteHTTPSDTO struct {
-	Upstream string          `json:"upstream"`
-	Backend  string          `json:"backend"`
-	Paths    []TunnelPathDTO `json:"paths,omitempty"`
-}
-
-// TunnelDTO matches the contract Tunnel type: one exposed unit per row, either
-// a site (domains + http/https blocks) or a port mapping. Line entries such as
-// "<name>#https" are merged back into the site before rendering.
+// TunnelDTO matches the contract Tunnel type: one record per row, either a
+// domain route (domains + upstream + optional tls_upstream/paths) or a port
+// mapping. There is no side/backend/cert concept.
 type TunnelDTO struct {
-	ID        string          `json:"id"`
-	Name      string          `json:"name"`
-	ClientID  string          `json:"client_id"`
-	Kind      string          `json:"kind"`
-	Enabled   bool            `json:"enabled"`
-	Domains   []string        `json:"domains"`
-	HTTP      *SiteHTTPDTO    `json:"http,omitempty"`
-	HTTPS     *SiteHTTPSDTO   `json:"https,omitempty"`
-	BindPort  *int            `json:"bind_port,omitempty"`
-	BindAddr  string          `json:"bind_addr,omitempty"`
-	Proto     string          `json:"proto,omitempty"`
-	Upstream  string          `json:"upstream,omitempty"`
-	CreatedAt int64           `json:"created_at"`
-	UpdatedAt int64           `json:"updated_at"`
-	Stats     *TunnelStatsDTO `json:"stats,omitempty"`
+	ID          string          `json:"id"`
+	Name        string          `json:"name"`
+	ClientID    string          `json:"client_id"`
+	Kind        string          `json:"kind"`
+	Enabled     bool            `json:"enabled"`
+	Domains     []string        `json:"domains"`
+	Upstream    string          `json:"upstream,omitempty"`
+	TLSUpstream string          `json:"tls_upstream,omitempty"`
+	Paths       []TunnelPathDTO `json:"paths,omitempty"`
+	BindPort    *int            `json:"bind_port,omitempty"`
+	BindAddr    string          `json:"bind_addr,omitempty"`
+	Proto       string          `json:"proto,omitempty"`
+	CreatedAt   int64           `json:"created_at"`
+	UpdatedAt   int64           `json:"updated_at"`
+	Stats       *TunnelStatsDTO `json:"stats,omitempty"`
 	// PortErrors is set on tunnel write responses only when the data plane
 	// reported bind failures in the apply ack (tunnel name -> reason).
 	PortErrors map[string]string `json:"port_errors,omitempty"`
@@ -99,14 +82,6 @@ type ClientDTO struct {
 	Direct     *bool `json:"direct"`
 	// Server-pushed update directive lifecycle (omitted when no record).
 	Update *supervisor.ClientUpdateStatus `json:"update,omitempty"`
-}
-
-// CertDTO matches the contract Cert type (PEMs are never returned).
-type CertDTO struct {
-	ID        string `json:"id"`
-	Domain    string `json:"domain"`
-	NotAfter  *int64 `json:"not_after"`
-	CreatedAt int64  `json:"created_at"`
 }
 
 // ServerOverview is the Overview.server object.
@@ -173,14 +148,11 @@ type Overview struct {
 }
 
 func (s *Server) tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelStats) TunnelDTO {
-	domains := make([]string, len(t.Domains))
-	copy(domains, t.Domains)
-	st := mergedTunnelStats(t, stats)
-	if t.IsSite() && t.HTTPS != nil && t.HTTPS.Backend == store.HTTPSBackendPlain && st.Error == "" {
-		if missing := s.missingCertDomain(t); missing != "" {
-			st.Error = "缺少 " + missing + " 的托管证书（https.backend=plain），TLS 入口未生效"
-		}
+	domains := []string{}
+	if t.Domain != nil {
+		domains = append(domains, t.Domain.Domains...)
 	}
+	st := mergedTunnelStats(t, stats)
 	dto := TunnelDTO{
 		ID:        t.ID,
 		Name:      t.Name,
@@ -215,97 +187,20 @@ func (s *Server) tunnelDTO(t store.Tunnel, stats map[string]supervisor.TunnelSta
 		dto.Upstream = t.Upstream
 		return dto
 	}
-	if t.HTTP != nil {
-		verify := t.HTTP.VerifyOutboundTLS()
-		h := &SiteHTTPDTO{
-			Upstream:  t.HTTP.Upstream,
-			Backend:   t.HTTP.EffectiveBackend(),
-			TLSVerify: &verify,
-			TLSSNI:    t.HTTP.TLSSNI,
+	if t.Domain != nil {
+		dto.Upstream = t.Domain.Upstream
+		dto.TLSUpstream = t.Domain.TLSUpstream
+		for _, p := range t.Domain.Paths {
+			dto.Paths = append(dto.Paths, TunnelPathDTO{Prefix: p.Prefix, Upstream: p.Upstream})
 		}
-		for _, p := range t.HTTP.Paths {
-			h.Paths = append(h.Paths, TunnelPathDTO{Prefix: p.Prefix, Upstream: p.Upstream})
-		}
-		dto.HTTP = h
-	}
-	if t.HTTPS != nil {
-		h := &SiteHTTPSDTO{
-			Upstream: t.HTTPS.Upstream,
-			Backend:  t.HTTPS.EffectiveBackend(),
-		}
-		for _, p := range t.HTTPS.Paths {
-			h.Paths = append(h.Paths, TunnelPathDTO{Prefix: p.Prefix, Upstream: p.Upstream})
-		}
-		dto.HTTPS = h
 	}
 	return dto
 }
 
-// mergedTunnelStats folds the site's line-route stats back into one site row.
-// The data plane reports "<name>" (plaintext side) and "<name>#https" (TLS
-// side); the console must never see the suffix.
+// mergedTunnelStats returns the data-plane stats for the tunnel. There is one
+// line entry per domain route now, named exactly like the tunnel.
 func mergedTunnelStats(t store.Tunnel, stats map[string]supervisor.TunnelStats) supervisor.TunnelStats {
-	out := stats[t.Name]
-	if !t.IsSite() {
-		return out
-	}
-	https := stats[t.Name+store.TunnelHTTPSSuffix]
-	out.RxBytes += https.RxBytes
-	out.TxBytes += https.TxBytes
-	out.Requests += https.Requests
-	out.Errors += https.Errors
-	out.Busy += https.Busy
-	out.ActiveStreams += https.ActiveStreams
-	out.ReuseHits += https.ReuseHits
-	out.ReuseMisses += https.ReuseMisses
-	out.SpliceConns += https.SpliceConns
-	out.CopyConns += https.CopyConns
-	out.Online = out.Online || https.Online
-	switch {
-	case out.Error == "":
-		out.Error = https.Error
-	case https.Error != "" && https.Error != out.Error:
-		out.Error += "; " + https.Error
-	}
-	return out
-}
-
-// missingCertDomain returns the first site domain (or wildcard form) that has
-// no managed certificate, when https.backend=plain needs one. Empty means every
-// domain is covered (or a "*" default certificate exists).
-func (s *Server) missingCertDomain(t store.Tunnel) string {
-	if s.store == nil {
-		return ""
-	}
-	certs, err := s.store.ListCerts()
-	if err != nil {
-		return ""
-	}
-	covered := make(map[string]struct{}, len(certs))
-	for _, c := range certs {
-		if norm := store.NormalizeTunnelDomain(c.Domain); norm != "" {
-			covered[norm] = struct{}{}
-		}
-	}
-	if _, ok := covered["*"]; ok {
-		return ""
-	}
-	for _, d := range t.Domains {
-		host := store.NormalizeTunnelDomain(d)
-		if host == "" {
-			continue
-		}
-		if _, ok := covered[host]; ok {
-			continue
-		}
-		if i := strings.Index(host, "."); i > 0 {
-			if _, ok := covered["*"+host[i:]]; ok {
-				continue
-			}
-		}
-		return host
-	}
-	return ""
+	return stats[t.Name]
 }
 
 // effectiveProto reports the tunnel's transport protocol. Only kind=port is
@@ -320,19 +215,12 @@ func effectiveProto(t store.Tunnel) string {
 	return t.Proto
 }
 
-// mergePortErrorNames folds "<name>#https" port errors into the site name so
-// apply status never leaks the line-entry suffix.
+// mergePortErrorNames returns a copy of the apply's port error map. Line entry
+// names are now the tunnel names themselves, so no suffix folding is needed.
 func mergePortErrorNames(in map[string]string) map[string]string {
-	if len(in) == 0 {
-		return map[string]string{}
-	}
 	out := make(map[string]string, len(in))
 	for name, msg := range in {
-		base := strings.TrimSuffix(name, store.TunnelHTTPSSuffix)
-		if prev, ok := out[base]; ok && prev != "" {
-			continue
-		}
-		out[base] = msg
+		out[name] = msg
 	}
 	return out
 }
@@ -367,8 +255,4 @@ func clientDTO(c store.Client, stats map[string]supervisor.ClientStats, update *
 		}
 	}
 	return dto
-}
-
-func certDTO(c store.Cert) CertDTO {
-	return CertDTO{ID: c.ID, Domain: c.Domain, NotAfter: c.NotAfter, CreatedAt: c.CreatedAt}
 }

@@ -3,16 +3,17 @@ package store
 import (
 	"fmt"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 )
 
-// TunnelModelSchemaVersion is the settings.schema_version value that marks the
-// v3 tunnel model (kind=site|port). v2 databases carry "3"; the migration below
-// runs once and bumps it to this value.
-const TunnelModelSchemaVersion = 4
+// TunnelModelSchemaVersion marks the two-primitive tunnel model
+// (kind=domain|port). Databases using the removed v3 site model carry "4" and
+// are migrated by MigrateTunnels; older v2 databases carry "3".
+const TunnelModelSchemaVersion = 5
 
-// TunnelMigration is one line of the v2 -> v3 migration report.
+// TunnelMigration is one line of the tunnel model migration report.
 type TunnelMigration struct {
 	Message string
 	Warning bool
@@ -59,13 +60,21 @@ func schemaVersionAtLeast(raw string, want int) bool {
 	return n >= want
 }
 
-// MigrateTunnelsToV3 converts v2 rows (mode/local/path_prefix) into the v3 site
-// / port model exactly once. The guard is settings.schema_version: it is bumped
-// to TunnelModelSchemaVersion after a successful run, so a second start is a
-// no-op. Rows that still carry a v2 mode also re-trigger the conversion (a
-// partially written migration is repaired instead of silently kept).
-func (s *Store) MigrateTunnelsToV3() ([]TunnelMigration, error) {
+// MigrateTunnels converts the removed models into the two-primitive one:
+//   - v2 rows (mode/local/path_prefix) -> domain | port;
+//   - v3 site rows (http/https blocks) -> domain, dropping https(plain).
+//
+// It runs once (settings.schema_version = TunnelModelSchemaVersion), is
+// idempotent, and leaves one log line per converted/dropped row. Rows still in
+// a removed shape re-trigger the run so a partially written migration is
+// repaired instead of silently kept.
+func (s *Store) MigrateTunnels() ([]TunnelMigration, error) {
 	version, _, err := s.GetSetting("schema_version")
+	if err != nil {
+		return nil, err
+	}
+	// Fold the old per-site `ports` cleanup into the same one-off migration.
+	clearedPorts, err := s.ClearLegacySitePorts()
 	if err != nil {
 		return nil, err
 	}
@@ -73,124 +82,158 @@ func (s *Store) MigrateTunnelsToV3() ([]TunnelMigration, error) {
 	if err != nil {
 		return nil, err
 	}
-	legacy := make([]Tunnel, 0)
-	for _, t := range all {
-		if strings.TrimSpace(t.Mode) != "" {
-			legacy = append(legacy, t)
+	need := !schemaVersionAtLeast(version, TunnelModelSchemaVersion)
+	if !need {
+		for _, t := range all {
+			if strings.TrimSpace(t.Mode) != "" || t.IsLegacySite() {
+				need = true
+				break
+			}
 		}
 	}
-	if schemaVersionAtLeast(version, TunnelModelSchemaVersion) && len(legacy) == 0 {
+	if !need {
 		return nil, nil
 	}
 
 	var logs []TunnelMigration
-	// v3 sites already present plus the ones converted in this run. Used both
-	// for the https+tcp merge and for the one-site-per-domain invariant.
-	sites := make([]Tunnel, 0, len(all))
-	occupied := make(map[string]string)
-	registerSite := func(t Tunnel) {
-		sites = append(sites, t)
-		for _, d := range t.Domains {
-			if norm := NormalizeTunnelDomain(d); norm != "" {
-				occupied[norm] = t.Name
-			}
-		}
+	if clearedPorts > 0 {
+		logs = append(logs, TunnelMigration{Message: fmt.Sprintf(
+			"cleared legacy site ports from %d tunnel(s)", clearedPorts)})
 	}
+	items := make([]*domainItem, 0)
+	type portItem struct {
+		t  Tunnel
+		v2 bool
+	}
+	ports := make([]portItem, 0)
+	byKey := make(map[string]*domainItem)
+	occupied := make(map[string]string) // normalized domain -> tunnel name
+
 	for _, t := range all {
-		if strings.TrimSpace(t.Mode) == "" && t.IsSite() {
-			registerSite(t)
+		switch {
+		case t.IsPort() || t.Mode == "port":
+			ports = append(ports, portItem{t: convertToPort(t), v2: strings.TrimSpace(t.Mode) != ""})
+		case t.IsDomain():
+			// Already current model: leave untouched, but reserve its domains.
+			for _, d := range t.DomainList() {
+				if norm := NormalizeTunnelDomain(d); norm != "" {
+					occupied[norm] = t.Name
+				}
+			}
+		default:
+			dom, msgs, disable, reason := domainFromLegacy(t)
+			item := &domainItem{base: t, domain: dom, messages: msgs, disable: disable, reason: reason}
+			key := domainSetKey(dom.Domains)
+			if key == "" {
+				item.disable = true
+				if reason == "" {
+					reason = "no usable domains"
+				}
+				item.reason = reason
+				items = append(items, item)
+				continue
+			}
+			if existing, ok := byKey[key]; ok {
+				if domainConflict(existing.domain, dom) {
+					item.disable = true
+					item.reason = fmt.Sprintf("domain already served by tunnel %s", existing.base.Name)
+					items = append(items, item)
+					continue
+				}
+				mergeDomainFields(&existing.domain, dom)
+				existing.messages = append(existing.messages, msgs...)
+				existing.mergedIDs = append(existing.mergedIDs, t.ID)
+				existing.mergedNames = append(existing.mergedNames, t.Name)
+				continue
+			}
+			byKey[key] = item
+			items = append(items, item)
 		}
 	}
 
-	for _, old := range legacy {
-		switch old.Mode {
-		case "port":
-			converted := convertV2Port(old)
-			if err := s.UpdateTunnel(converted); err != nil {
-				return logs, fmt.Errorf("migrate tunnel %s: %w", old.Name, err)
+	// Reserve domains for items in creation order; a later item that overlaps an
+	// existing/earlier owner is disabled (never silently steals the domain).
+	claimed := make(map[string]string)
+	for _, it := range items {
+		if it.disable {
+			continue
+		}
+		owner := ""
+		for _, d := range it.domain.Domains {
+			norm := NormalizeTunnelDomain(d)
+			if norm == "" {
+				continue
 			}
-			logs = append(logs, TunnelMigration{Message: fmt.Sprintf("tunnel %s migrated: mode=port -> port", old.Name)})
+			if who, ok := occupied[norm]; ok {
+				owner = who
+				break
+			}
+			if who, ok := claimed[norm]; ok {
+				owner = who
+				break
+			}
+		}
+		if owner != "" {
+			it.disable = true
+			it.reason = fmt.Sprintf("domain already belongs to %s", owner)
+			continue
+		}
+		for _, d := range it.domain.Domains {
+			if norm := NormalizeTunnelDomain(d); norm != "" {
+				claimed[norm] = it.base.Name
+			}
+		}
+	}
 
-		case "tcp":
-			domains := normalizedDomains(old.Domains)
-			// Merge into an existing plain-terminating site of the same domain:
-			// its https block becomes SNI passthrough (https/tls).
-			if idx := findMergeCandidate(sites, domains, func(c Tunnel) bool {
-				return c.HTTP != nil && c.HTTPS != nil && c.HTTPS.Backend == HTTPSBackendPlain
-			}); idx >= 0 {
-				base := sites[idx]
-				base.HTTPS = &SiteHTTPS{Upstream: old.Local, Backend: HTTPSBackendTLS}
-				base.UpdatedAt = nowUnix()
-				if err := s.UpdateTunnel(base); err != nil {
-					return logs, fmt.Errorf("merge tunnel %s into %s: %w", old.Name, base.Name, err)
-				}
-				if err := s.DeleteTunnel(old.ID); err != nil {
-					return logs, fmt.Errorf("delete merged tunnel %s: %w", old.Name, err)
-				}
-				sites[idx] = base
-				logs = append(logs, TunnelMigration{Message: fmt.Sprintf(
-					"tunnel %s merged into site %s: mode=tcp -> https/tls", old.Name, base.Name)})
-				continue
-			}
-			if owner := domainOwner(occupied, domains); owner != "" {
-				if err := s.disableMigratedSite(old, owner); err != nil {
-					return logs, err
-				}
-				logs = append(logs, TunnelMigration{Warning: true, Message: fmt.Sprintf(
-					"tunnel %s disabled: domain %s already belongs to site %s", old.Name, firstDomain(domains), owner)})
-				continue
-			}
-			converted := convertV2TCP(old)
-			if err := s.UpdateTunnel(converted); err != nil {
-				return logs, fmt.Errorf("migrate tunnel %s: %w", old.Name, err)
-			}
-			registerSite(converted)
-			logs = append(logs, TunnelMigration{Message: fmt.Sprintf("tunnel %s migrated: mode=tcp -> site(https/tls)", old.Name)})
+	// Persist port rows (also clears any leftover legacy columns).
+	for _, p := range ports {
+		if err := s.UpdateTunnel(p.t); err != nil {
+			return logs, fmt.Errorf("migrate tunnel %s: %w", p.t.Name, err)
+		}
+		if p.v2 {
+			logs = append(logs, TunnelMigration{Message: fmt.Sprintf("tunnel %s migrated: mode=port -> port", p.t.Name)})
+		}
+	}
 
-		case "https", "http":
-			domains := normalizedDomains(old.Domains)
-			// The mirror case: a tcp-only site already exists for the domain.
-			if idx := findMergeCandidate(sites, domains, func(c Tunnel) bool {
-				return c.HTTP == nil && c.HTTPS != nil && c.HTTPS.Backend == HTTPSBackendTLS
-			}); idx >= 0 {
-				base := sites[idx]
-				httpBlock := httpBlockFromV2(old)
-				base.HTTP = httpBlock
-				base.UpdatedAt = nowUnix()
-				if err := s.UpdateTunnel(base); err != nil {
-					return logs, fmt.Errorf("merge tunnel %s into %s: %w", old.Name, base.Name, err)
-				}
-				if err := s.DeleteTunnel(old.ID); err != nil {
-					return logs, fmt.Errorf("delete merged tunnel %s: %w", old.Name, err)
-				}
-				sites[idx] = base
-				logs = append(logs, TunnelMigration{Message: fmt.Sprintf(
-					"tunnel %s merged into site %s: mode=%s -> http+https/tls", old.Name, base.Name, old.Mode)})
-				continue
+	// Persist domain conversions.
+	for _, it := range items {
+		final := it.base
+		final.Kind = TunnelKindDomain
+		final.BindPort = nil
+		final.BindAddr = ""
+		final.Proto = ""
+		final.Upstream = ""
+		final.Mode = ""
+		final.Local = ""
+		final.PathPrefix = ""
+		final.legacyHTTP = nil
+		final.legacyHTTPS = nil
+		final.UpdatedAt = nowUnix()
+		if it.disable {
+			final.Enabled = false
+			it.domain.Domains = nil
+		}
+		final.Domain = &it.domain
+		if err := s.UpdateTunnel(final); err != nil {
+			return logs, fmt.Errorf("migrate tunnel %s: %w", final.Name, err)
+		}
+		for _, id := range it.mergedIDs {
+			if err := s.DeleteTunnel(id); err != nil {
+				return logs, fmt.Errorf("delete merged tunnel %s: %w", id, err)
 			}
-			if owner := domainOwner(occupied, domains); owner != "" {
-				if err := s.disableMigratedSite(old, owner); err != nil {
-					return logs, err
-				}
-				logs = append(logs, TunnelMigration{Warning: true, Message: fmt.Sprintf(
-					"tunnel %s disabled: domain %s already belongs to site %s (both sides terminate TLS and cannot merge)",
-					old.Name, firstDomain(domains), owner)})
-				continue
-			}
-			converted := convertV2PlainSite(old)
-			if err := s.UpdateTunnel(converted); err != nil {
-				return logs, fmt.Errorf("migrate tunnel %s: %w", old.Name, err)
-			}
-			registerSite(converted)
-			logs = append(logs, TunnelMigration{Message: fmt.Sprintf(
-				"tunnel %s migrated: mode=%s -> site(http+https/plain)", old.Name, old.Mode)})
-
-		default:
-			if err := s.disableMigratedSite(old, "unknown v2 mode "+old.Mode); err != nil {
-				return logs, err
-			}
+		}
+		logs = append(logs, it.messages...)
+		domains := strings.Join(it.domain.Domains, ",")
+		switch {
+		case it.disable:
 			logs = append(logs, TunnelMigration{Warning: true, Message: fmt.Sprintf(
-				"tunnel %s disabled: unsupported v2 mode %q", old.Name, old.Mode)})
+				"tunnel %s disabled: %s", final.Name, it.reason)})
+		case it.domain.TLSUpstream != "":
+			logs = append(logs, TunnelMigration{Message: fmt.Sprintf(
+				"tunnel %s migrated: site -> domain(%s, tls_upstream=%s)", final.Name, domains, it.domain.TLSUpstream)})
+		default:
+			logs = append(logs, TunnelMigration{Message: fmt.Sprintf(
+				"tunnel %s migrated: site -> domain(%s)", final.Name, domains)})
 		}
 	}
 
@@ -200,147 +243,149 @@ func (s *Store) MigrateTunnelsToV3() ([]TunnelMigration, error) {
 	return logs, nil
 }
 
-// findMergeCandidate returns the index of a site that shares a domain and
-// satisfies want, or -1.
-func findMergeCandidate(sites []Tunnel, domains []string, want func(Tunnel) bool) int {
-	if len(domains) == 0 {
-		return -1
-	}
-	for i := range sites {
-		if !want(sites[i]) {
-			continue
-		}
-		if domainsOverlap(sites[i].Domains, domains) {
-			return i
-		}
-	}
-	return -1
+type domainItem struct {
+	base        Tunnel
+	domain      Domain
+	messages    []TunnelMigration
+	mergedIDs   []string
+	mergedNames []string
+	disable     bool
+	reason      string
 }
 
-func domainsOverlap(a, b []string) bool {
-	if len(a) == 0 || len(b) == 0 {
-		return false
+// domainFromLegacy turns a v2 row or a v3 site row into a domain payload,
+// following docs/design-domain-port.md §5.
+func domainFromLegacy(t Tunnel) (Domain, []TunnelMigration, bool, string) {
+	domains := normalizedDomains(t.DomainList())
+	dom := Domain{Domains: domains}
+	var msgs []TunnelMigration
+
+	if mode := strings.ToLower(strings.TrimSpace(t.Mode)); mode != "" {
+		switch mode {
+		case "tcp":
+			// TLS passthrough only: there is no plaintext upstream to invent.
+			dom.TLSUpstream = t.Local
+			msgs = append(msgs, TunnelMigration{Message: fmt.Sprintf(
+				"tunnel %s migrated: mode=tcp -> domain tls_upstream=%s", t.Name, t.Local)})
+		case "https":
+			dom.Upstream = t.Local
+			msgs = append(msgs, TunnelMigration{Warning: true, Message: fmt.Sprintf(
+				"tunnel %s: 旧 mode=https 的 TLS 终止已移除，仅保留明文 upstream=%s；内网服务若支持 TLS 请写 tls_upstream，或改用端口映射", t.Name, t.Local)})
+		case "http":
+			dom.Upstream = t.Local
+			if p := strings.TrimSpace(t.PathPrefix); p != "" {
+				dom.Paths = []SitePath{{Prefix: NormalizeSitePathPrefix(p), Upstream: t.Local}}
+			}
+			msgs = append(msgs, TunnelMigration{Message: fmt.Sprintf(
+				"tunnel %s migrated: mode=http -> domain upstream=%s", t.Name, t.Local)})
+		default:
+			return dom, msgs, true, "unsupported v2 mode " + mode
+		}
+		return dom, msgs, false, ""
 	}
-	seen := make(map[string]struct{}, len(a))
-	for _, d := range a {
-		if norm := NormalizeTunnelDomain(d); norm != "" {
-			seen[norm] = struct{}{}
+
+	// kind=site: http block -> plaintext, https(tls) -> tls_upstream.
+	h := t.legacyHTTP
+	if h != nil {
+		dom.Upstream = strings.TrimSpace(h.Upstream)
+		dom.Paths = h.Paths
+		if strings.EqualFold(strings.TrimSpace(h.Backend), "tls") {
+			msgs = append(msgs, TunnelMigration{Warning: true, Message: fmt.Sprintf(
+				"tunnel %s: http.backend=tls 的出站重新加密已移除，按明文 upstream=%s 保留", t.Name, h.Upstream)})
 		}
 	}
-	for _, d := range b {
-		if norm := NormalizeTunnelDomain(d); norm != "" {
-			if _, ok := seen[norm]; ok {
-				return true
+	if hs := t.legacyHTTPS; hs != nil {
+		switch strings.ToLower(strings.TrimSpace(hs.Backend)) {
+		case "", "tls":
+			dom.TLSUpstream = strings.TrimSpace(hs.Upstream)
+		case "plain":
+			msgs = append(msgs, TunnelMigration{Warning: true, Message: fmt.Sprintf(
+				"tunnel %s: https(plain) 的 TLS 终止已移除，丢弃 https 侧；需要 HTTPS 请写 tls_upstream 或改用端口映射", t.Name)})
+			if h == nil {
+				return dom, msgs, true, "only https(plain); cannot preserve without TLS termination"
 			}
 		}
+	}
+	if dom.Upstream == "" && dom.TLSUpstream == "" {
+		return dom, msgs, true, "no upstream"
+	}
+	return dom, msgs, false, ""
+}
+
+func convertToPort(t Tunnel) Tunnel {
+	out := t
+	out.Kind = TunnelKindPort
+	if strings.TrimSpace(t.Mode) != "" {
+		out.Upstream = t.Local
+	}
+	if strings.TrimSpace(out.Proto) == "" {
+		out.Proto = "tcp"
+	}
+	out.Domain = nil
+	out.legacyHTTP = nil
+	out.legacyHTTPS = nil
+	out.Mode = ""
+	out.Local = ""
+	out.PathPrefix = ""
+	out.UpdatedAt = nowUnix()
+	return out
+}
+
+func domainSetKey(domains []string) string {
+	norm := normalizedDomains(domains)
+	if len(norm) == 0 {
+		return ""
+	}
+	sort.Strings(norm)
+	return strings.Join(norm, ",")
+}
+
+// domainConflict reports whether two contributions for the same host set
+// provide different plaintext or TLS upstreams (i.e. they are competing
+// records, not complementary http/tls halves).
+func domainConflict(a, b Domain) bool {
+	if a.Upstream != "" && b.Upstream != "" && a.Upstream != b.Upstream {
+		return true
+	}
+	if a.TLSUpstream != "" && b.TLSUpstream != "" && a.TLSUpstream != b.TLSUpstream {
+		return true
 	}
 	return false
 }
 
+func mergeDomainFields(dst *Domain, src Domain) {
+	if dst.Upstream == "" {
+		dst.Upstream = src.Upstream
+	}
+	if dst.TLSUpstream == "" {
+		dst.TLSUpstream = src.TLSUpstream
+	}
+	seen := make(map[string]struct{}, len(dst.Paths))
+	for _, p := range dst.Paths {
+		seen[p.Prefix] = struct{}{}
+	}
+	for _, p := range src.Paths {
+		if _, ok := seen[p.Prefix]; ok {
+			continue
+		}
+		dst.Paths = append(dst.Paths, p)
+		seen[p.Prefix] = struct{}{}
+	}
+}
+
 func normalizedDomains(domains []string) []string {
 	out := make([]string, 0, len(domains))
+	seen := make(map[string]struct{}, len(domains))
 	for _, d := range domains {
-		if norm := NormalizeTunnelDomain(d); norm != "" {
-			out = append(out, norm)
+		norm := NormalizeTunnelDomain(d)
+		if norm == "" {
+			continue
 		}
+		if _, ok := seen[norm]; ok {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
 	}
 	return out
-}
-
-func firstDomain(domains []string) string {
-	if len(domains) == 0 {
-		return ""
-	}
-	return domains[0]
-}
-
-func domainOwner(occupied map[string]string, domains []string) string {
-	for _, d := range domains {
-		if owner, ok := occupied[d]; ok {
-			return owner
-		}
-	}
-	return ""
-}
-
-func convertV2Port(old Tunnel) Tunnel {
-	t := old
-	t.Kind = TunnelKindPort
-	t.Upstream = old.Local
-	t.BindAddr = old.BindAddr
-	if strings.TrimSpace(t.Proto) == "" {
-		t.Proto = "tcp"
-	}
-	t.Domains = []string{}
-	t.HTTP = nil
-	t.HTTPS = nil
-	t.Mode = ""
-	t.Local = ""
-	t.PathPrefix = ""
-	t.UpdatedAt = nowUnix()
-	return t
-}
-
-func convertV2TCP(old Tunnel) Tunnel {
-	t := old
-	t.Kind = TunnelKindSite
-	t.HTTP = nil
-	t.HTTPS = &SiteHTTPS{Upstream: old.Local, Backend: HTTPSBackendTLS}
-	t.BindPort = nil
-	t.BindAddr = ""
-	t.Proto = ""
-	t.Upstream = ""
-	t.Mode = ""
-	t.Local = ""
-	t.PathPrefix = ""
-	t.UpdatedAt = nowUnix()
-	return t
-}
-
-func convertV2PlainSite(old Tunnel) Tunnel {
-	httpBlock := httpBlockFromV2(old)
-	t := old
-	t.Kind = TunnelKindSite
-	t.HTTP = httpBlock
-	t.HTTPS = &SiteHTTPS{Upstream: old.Local, Backend: HTTPSBackendPlain}
-	t.BindPort = nil
-	t.BindAddr = ""
-	t.Proto = ""
-	t.Upstream = ""
-	t.Mode = ""
-	t.Local = ""
-	t.PathPrefix = ""
-	t.UpdatedAt = nowUnix()
-	return t
-}
-
-// httpBlockFromV2 maps a v2 https/http row's upstream (and http mode's single
-// path_prefix) to a v3 http block.
-func httpBlockFromV2(old Tunnel) *SiteHTTP {
-	block := &SiteHTTP{Upstream: old.Local}
-	if strings.TrimSpace(old.PathPrefix) != "" {
-		block.Paths = []SitePath{{
-			Prefix:   NormalizeSitePathPrefix(old.PathPrefix),
-			Upstream: old.Local,
-		}}
-	}
-	return block
-}
-
-// disableMigratedSite keeps a v2 row that cannot share its domain but marks it
-// disabled and releases the domain, preserving the one-domain-one-site rule.
-func (s *Store) disableMigratedSite(old Tunnel, reason string) error {
-	t := convertV2PlainSite(old)
-	if old.Mode == "tcp" {
-		t = convertV2TCP(old)
-	}
-	if old.Mode == "port" {
-		t = convertV2Port(old)
-	}
-	t.Enabled = false
-	t.Domains = []string{}
-	if err := s.UpdateTunnel(t); err != nil {
-		return fmt.Errorf("disable tunnel %s (%s): %w", old.Name, reason, err)
-	}
-	return nil
 }

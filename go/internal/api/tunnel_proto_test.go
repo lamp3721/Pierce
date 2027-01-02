@@ -55,30 +55,29 @@ func TestTunnelProtoAndUnixUpstream(t *testing.T) {
 		t.Fatalf("default proto = %v, want tcp: %s", tcpTunnel["proto"], body)
 	}
 
-	// A site does not carry proto; sending one is rejected as a port-only field.
+	// A domain does not carry proto; sending one is rejected as a port-only field.
 	resp, body = e.do(http.MethodPost, "/api/tunnels", map[string]any{
-		"kind": "site", "name": "web-https", "client_id": "home",
-		"domains": []string{"app.example.com"},
-		"https":   map[string]any{"upstream": "127.0.0.1:8080", "backend": "plain"},
-		"proto":   "udp", "enabled": true,
+		"kind": "domain", "name": "web-https", "client_id": "home",
+		"domains":  []string{"app.example.com"},
+		"upstream": "127.0.0.1:8080",
+		"proto":    "udp", "enabled": true,
 	}, token)
 	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("site with proto: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("domain with proto: status %d body %s", resp.StatusCode, body)
 	}
 
 	// upstream=unix:/path is accepted verbatim and reaches apply unchanged.
-	resp, body = e.do(http.MethodPost, "/api/tunnels", siteBody("unix-web", "home",
-		[]string{"unix.example.com"}, "unix:/tmp/pierce-test.sock", "", ""), token)
+	resp, body = e.do(http.MethodPost, "/api/tunnels", domainBody("unix-web", "home",
+		[]string{"unix.example.com"}, "unix:/tmp/pierce-test.sock", "", nil), token)
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create unix upstream site: status %d body %s", resp.StatusCode, body)
+		t.Fatalf("create unix upstream domain: status %d body %s", resp.StatusCode, body)
 	}
 	var unixTunnel map[string]any
 	if err := json.Unmarshal(body, &unixTunnel); err != nil {
 		t.Fatalf("decode tunnel: %v", err)
 	}
-	httpBlock, _ := unixTunnel["http"].(map[string]any)
-	if httpBlock == nil || httpBlock["upstream"] != "unix:/tmp/pierce-test.sock" {
-		t.Fatalf("unix upstream not preserved: %v", unixTunnel["http"])
+	if unixTunnel["upstream"] != "unix:/tmp/pierce-test.sock" {
+		t.Fatalf("unix upstream not preserved: %v", unixTunnel["upstream"])
 	}
 	sc, err = supervisor.BuildConfig(e.st, e.cfg)
 	if err != nil {
@@ -90,7 +89,7 @@ func TestTunnelProtoAndUnixUpstream(t *testing.T) {
 			unixCfg = &sc.Tunnels[i]
 		}
 	}
-	if unixCfg == nil || unixCfg.Local != "unix:/tmp/pierce-test.sock" || unixCfg.Side != "http" {
+	if unixCfg == nil || unixCfg.Local != "unix:/tmp/pierce-test.sock" {
 		t.Fatalf("apply config lost unix upstream: %+v", unixCfg)
 	}
 

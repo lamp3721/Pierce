@@ -1,4 +1,4 @@
-//! `mode=port`: exclusive public port with 1:1 raw byte forwarding (TCP) or
+//! `kind=port`: exclusive public port with 1:1 raw byte forwarding (TCP) or
 //! datagram relay with source-address preservation (UDP).
 
 use std::collections::HashMap;
@@ -23,7 +23,7 @@ pub struct PortListener {
     pub handle: JoinHandle<()>,
 }
 
-/// A freshly bound `mode=port` listener (TCP stream or UDP datagram socket).
+/// A freshly bound `kind=port` listener (TCP stream or UDP datagram socket).
 pub enum PortBind {
     Tcp(TcpListener),
     Udp(UdpSocket),
@@ -68,7 +68,7 @@ pub fn bind_port_listener(addr: &str) -> std::io::Result<TcpListener> {
     crate::util::bind_listener_socket(addr, 4096, false)
 }
 
-/// Bind a `mode=port` listener: TCP stream by default, UDP datagram socket
+/// Bind a `kind=port` listener: TCP stream by default, UDP datagram socket
 /// when `proto=udp`.
 pub fn bind_port(addr: &str, udp: bool) -> std::io::Result<PortBind> {
     if udp {
@@ -82,7 +82,7 @@ pub fn bind_port(addr: &str, udp: bool) -> std::io::Result<PortBind> {
     }
 }
 
-/// Spawn the accept/recv loop for one `mode=port` listener.
+/// Spawn the accept/recv loop for one `kind=port` listener.
 pub fn spawn_port_listener(
     addr: String,
     bind: PortBind,
@@ -149,8 +149,8 @@ async fn handle_conn(
     // Exclusive port: no sniffing, no routing — borrow and relay. A failed
     // attach has nowhere to write an error, so the connection just closes.
     let public = PrefixedStream::boxed(Box::new(stream));
-    let _ =
-        crate::server::gateway::serve_raw(&state, &client_id, &tunnel, "port", public, None).await;
+    crate::server::gateway::serve_raw(&state, &client_id, &tunnel, "port", public, None, None)
+        .await;
 }
 
 // ---------------------------------------------------------------------------

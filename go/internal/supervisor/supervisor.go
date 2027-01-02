@@ -355,7 +355,7 @@ func (s *Supervisor) sendApply(conn net.Conn) error {
 		return fmt.Errorf("send apply: %w", err)
 	}
 	s.log.Info("applied server config",
-		"tunnels", len(cfg.Tunnels), "clients", len(cfg.Clients), "certs", len(cfg.Certs))
+		"tunnels", len(cfg.Tunnels), "clients", len(cfg.Clients))
 	return nil
 }
 

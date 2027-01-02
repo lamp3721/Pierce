@@ -7,7 +7,7 @@ import (
 	"pierce/pierced/internal/store"
 )
 
-func TestBuildConfigExpandsSiteIntoLineEntries(t *testing.T) {
+func TestBuildConfigExpandsDomainAndPort(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -16,16 +16,15 @@ func TestBuildConfigExpandsSiteIntoLineEntries(t *testing.T) {
 
 	port := 2222
 	if err := st.CreateTunnel(store.Tunnel{
-		ID: "t-site", Name: "nas", ClientID: "home", Kind: store.TunnelKindSite, Enabled: true,
+		ID: "t-domain", Name: "nas", ClientID: "home", Kind: store.TunnelKindDomain, Enabled: true,
 		CreatedAt: 1,
-		Domains:   []string{"nas.example.com"},
-		HTTP: &store.SiteHTTP{
+		Domain: &store.Domain{
+			Domains:  []string{"nas.example.com"},
 			Upstream: "127.0.0.1:80",
 			Paths:    []store.SitePath{{Prefix: "/api", Upstream: "127.0.0.1:8080"}},
 		},
-		HTTPS: &store.SiteHTTPS{Upstream: "127.0.0.1:443", Backend: store.HTTPSBackendTLS},
 	}); err != nil {
-		t.Fatalf("create site: %v", err)
+		t.Fatalf("create domain: %v", err)
 	}
 	if err := st.CreateTunnel(store.Tunnel{
 		ID: "t-port", Name: "ssh", ClientID: "home", Kind: store.TunnelKindPort, Enabled: true,
@@ -41,56 +40,23 @@ func TestBuildConfigExpandsSiteIntoLineEntries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build config: %v", err)
 	}
-	if len(sc.Tunnels) != 3 {
-		t.Fatalf("tunnels = %+v, want one entry per side plus the port", sc.Tunnels)
+	if len(sc.Tunnels) != 2 {
+		t.Fatalf("tunnels = %+v, want one domain line plus the port", sc.Tunnels)
 	}
-	httpSide, httpsSide, portSide := sc.Tunnels[0], sc.Tunnels[1], sc.Tunnels[2]
+	domainLine, portLine := sc.Tunnels[0], sc.Tunnels[1]
 
-	if httpSide.Kind != "site" || httpSide.Name != "nas" || httpSide.Side != "http" ||
-		httpSide.Backend != "plain" || httpSide.Local != "127.0.0.1:80" {
-		t.Fatalf("http side = %+v", httpSide)
+	if domainLine.Kind != "domain" || domainLine.Name != "nas" || domainLine.Local != "127.0.0.1:80" {
+		t.Fatalf("domain line = %+v", domainLine)
 	}
-	if len(httpSide.Paths) != 1 || httpSide.Paths[0].Prefix != "/api" || httpSide.Paths[0].Local != "127.0.0.1:8080" {
-		t.Fatalf("http side paths = %+v", httpSide.Paths)
+	if len(domainLine.Paths) != 1 || domainLine.Paths[0].Prefix != "/api" || domainLine.Paths[0].Local != "127.0.0.1:8080" {
+		t.Fatalf("domain paths = %+v", domainLine.Paths)
 	}
-	if len(httpSide.Domains) != 1 || httpSide.Domains[0] != "nas.example.com" || httpSide.ClientID != "home" {
-		t.Fatalf("http side routing fields = %+v", httpSide)
+	if len(domainLine.Domains) != 1 || domainLine.Domains[0] != "nas.example.com" || domainLine.ClientID != "home" {
+		t.Fatalf("domain routing fields = %+v", domainLine)
 	}
-	if httpsSide.Name != "nas#https" || httpsSide.Side != "https" ||
-		httpsSide.Backend != "tls" || httpsSide.Local != "127.0.0.1:443" {
-		t.Fatalf("https side = %+v", httpsSide)
-	}
-	if len(httpsSide.Paths) != 0 {
-		t.Fatalf("https side must not carry paths: %+v", httpsSide.Paths)
-	}
-	if portSide.Kind != "port" || portSide.Name != "ssh" || portSide.Local != "127.0.0.1:22" ||
-		portSide.BindPort == nil || *portSide.BindPort != 2222 || portSide.BindAddr != "0.0.0.0" ||
-		portSide.Proto != "udp" || len(portSide.Domains) != 0 || portSide.Side != "" {
-		t.Fatalf("port entry = %+v", portSide)
-	}
-}
-
-func TestBuildConfigSiteWithOnlyOneSide(t *testing.T) {
-	st, err := store.Open(t.TempDir())
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	defer func() { _ = st.Close() }()
-
-	if err := st.CreateTunnel(store.Tunnel{
-		ID: "t-one", Name: "web", ClientID: "home", Kind: store.TunnelKindSite, Enabled: true,
-		Domains: []string{"web.example.com"},
-		HTTP:    &store.SiteHTTP{Upstream: "127.0.0.1:8080"},
-	}); err != nil {
-		t.Fatalf("create site: %v", err)
-	}
-	cfg := config.Default()
-	cfg.DataDir = st.DataDir()
-	sc, err := BuildConfig(st, cfg)
-	if err != nil {
-		t.Fatalf("build config: %v", err)
-	}
-	if len(sc.Tunnels) != 1 || sc.Tunnels[0].Side != "http" || sc.Tunnels[0].Name != "web" {
-		t.Fatalf("http-only site should expand to one line entry: %+v", sc.Tunnels)
+	if portLine.Kind != "port" || portLine.Name != "ssh" || portLine.Local != "127.0.0.1:22" ||
+		portLine.BindPort == nil || *portLine.BindPort != 2222 || portLine.BindAddr != "0.0.0.0" ||
+		portLine.Proto != "udp" || len(portLine.Domains) != 0 {
+		t.Fatalf("port entry = %+v", portLine)
 	}
 }

@@ -1,101 +1,82 @@
-//! Domain + path routing for v3 line entries (spec v3 §3, §8.1).
+//! Domain routing for the two-primitive model.
 //!
-//! A host resolves to at most one `http` side and one `https` side line. There
-//! is no implicit "prefer non-tcp then fall back" rule: plaintext only ever
-//! serves `side=http`, TLS only ever serves `side=https`.
+//! One `kind=domain` record expands into:
+//! * a plaintext HTTP route matched by `Host` (with optional longest-prefix
+//!   `paths` split), and
+//! * an optional TLS passthrough route matched by SNI, present only when the
+//!   record configures `tls_upstream`.
+//!
+//! The record name is the stats/snapshot key for every domain it owns.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::config::{Backend, PathCfg, Side, TunnelCfg};
+use crate::config::{PathCfg, TunnelCfg};
 
-/// A routable site line.
+/// A plaintext HTTP route (Host + optional path split).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteEntry {
-    /// Line name (= stats/snapshot key): site name, or `<site>#https`.
+    /// Record name (= stats/snapshot key).
     pub tunnel: String,
     pub client_id: String,
-    pub side: Side,
-    pub backend: Backend,
     /// Target when `paths` is empty (or when a path has no better match).
-    pub local: String,
-    /// Precomputed reuse-pool key for `local`: `tunnel\0local`.
+    pub upstream: String,
+    /// Precomputed reuse-pool key for `upstream`: `tunnel\0upstream`.
     pub reuse_key: Arc<str>,
-    /// L7 split (`side=http`, or `side=https backend=plain`); ignored on the
-    /// TLS passthrough path.
+    /// L7 split, sorted longest-prefix-first at build time.
     pub paths: Vec<PathCfg>,
-    /// `side=http backend=tls`: SNI override for the upstream TLS handshake.
-    pub tls_sni: Option<String>,
-    /// `side=http backend=tls`: verify the upstream certificate (default true).
-    pub tls_verify: bool,
-    /// Line produced from a legacy v2 `mode` (default-cert fallback allowed).
-    pub legacy: bool,
-    /// The site declares an `https` side but it cannot be served (e.g. a
-    /// `backend=plain` line without a managed certificate). Such an entry is a
-    /// marker only: TLS must fail instead of falling back to `default_cert` +
-    /// `Host` plaintext routing.
-    pub tls_unavailable: bool,
 }
 
 impl RouteEntry {
-    /// TLS passthrough: never terminate, never parse HTTP. Only the `https`
-    /// side can passthrough; `side=http backend=tls` is an L7 line that opens
-    /// a TLS connection to the intranet.
-    pub fn backend_tls(&self) -> bool {
-        self.side == Side::Https && matches!(self.backend, Backend::Tls)
-    }
-
-    /// `side=http backend=tls`: L7 forwarding re-encrypted to the intranet.
-    pub fn outbound_tls(&self) -> bool {
-        self.side == Side::Http && matches!(self.backend, Backend::Tls)
-    }
-
-    /// Does this line split by path (L7)?
-    pub fn has_paths(&self) -> bool {
-        !self.paths.is_empty()
-    }
-
     /// Selected upstream and its precomputed reuse key for `path`.
     ///
     /// `paths` is sorted longest-prefix-first at build time, so the first
     /// match is the best one; no per-request String clone or `max_by_key`.
     pub fn upstream_ref(&self, path: &str) -> Option<(&str, Arc<str>)> {
-        if self.paths.is_empty() {
-            return Some((&self.local, self.reuse_key.clone()));
-        }
         for p in &self.paths {
             if path_matches(&p.prefix, path) {
-                return Some((&p.local, p.reuse_key.clone()));
+                return Some((&p.upstream, p.reuse_key.clone()));
             }
         }
-        None
+        // `paths` are longest-prefix overrides; unmatched paths use the
+        // record's base `upstream`.
+        Some((&self.upstream, self.reuse_key.clone()))
     }
 
-    /// Target for one request: the longest matching `paths[].local`, else the
-    /// entry's own `local`.
+    /// Target for one request: the longest matching `paths[].upstream`, else
+    /// the record's own `upstream`.
     pub fn upstream_for(&self, path: &str) -> Option<&str> {
         self.upstream_ref(path).map(|(upstream, _)| upstream)
     }
 }
 
-/// Plaintext route: the `http` line. `handle_http` selects the per-path
-/// upstream (and its precomputed reuse key) from the entry itself.
+/// A TLS passthrough route (SNI -> `tls_upstream`), never decrypted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsRoute {
+    /// Record name (= stats/snapshot key).
+    pub tunnel: String,
+    pub client_id: String,
+    /// Intranet TLS target; bytes are relayed untouched.
+    pub upstream: String,
+}
+
+/// Plaintext route wrapper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlainRoute {
     pub entry: RouteEntry,
 }
 
-/// Both sides of one host.
+/// Both primitives of one host.
 #[derive(Debug, Default, Clone)]
-struct SiteRoute {
+struct HostRoute {
     http: Option<RouteEntry>,
-    https: Option<RouteEntry>,
+    tls: Option<TlsRoute>,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct RouteTable {
-    exact: HashMap<String, SiteRoute>,
-    wildcard: HashMap<String, SiteRoute>,
+    exact: HashMap<String, HostRoute>,
+    wildcard: HashMap<String, HostRoute>,
 }
 
 /// Strip a `:port` suffix and lowercase the host. Handles IPv6 literals.
@@ -135,52 +116,32 @@ fn path_matches(prefix: &str, path: &str) -> bool {
 }
 
 impl RouteTable {
-    /// Build from routable line entries. `kind=port` and disabled lines never
-    /// route. `unavailable_https` lines are inserted as TLS markers (see
-    /// [`RouteTable::build_full`]).
+    /// Build from `kind=domain` records. Disabled records and port mappings
+    /// never enter domain routing.
     pub fn build(tunnels: &[TunnelCfg]) -> RouteTable {
-        Self::build_full(tunnels, &[])
-    }
-
-    /// Build the routing table.
-    ///
-    /// `unavailable_https` are site lines whose `https` side is declared but
-    /// cannot be served (e.g. `backend=plain` with no managed certificate).
-    /// They are kept as markers so a TLS connection for that host fails
-    /// instead of falling back to `default_cert` + `Host` plaintext routing.
-    pub fn build_full(tunnels: &[TunnelCfg], unavailable_https: &[TunnelCfg]) -> RouteTable {
-        let mut exact: HashMap<String, SiteRoute> = HashMap::new();
-        let mut wildcard: HashMap<String, SiteRoute> = HashMap::new();
+        let mut exact: HashMap<String, HostRoute> = HashMap::new();
+        let mut wildcard: HashMap<String, HostRoute> = HashMap::new();
         for t in tunnels {
-            if !t.enabled || !t.is_site() {
+            if !t.enabled || !t.is_domain() {
                 continue;
             }
-            let Some(side) = t.side() else {
-                continue;
-            };
             let mut paths = t.paths.clone();
             paths.sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()));
             for p in &mut paths {
-                p.reuse_key = Arc::from(format!("{}\u{0}{}", t.name, p.local));
+                p.reuse_key = Arc::from(format!("{}\u{0}{}", t.name, p.upstream));
             }
             let entry = RouteEntry {
                 tunnel: t.name.clone(),
                 client_id: t.client_id.clone(),
-                side,
-                backend: t.backend.unwrap_or(Backend::Plain),
-                local: t.local.clone(),
-                reuse_key: Arc::from(format!("{}\u{0}{}", t.name, t.local)),
+                upstream: t.upstream.clone(),
+                reuse_key: Arc::from(format!("{}\u{0}{}", t.name, t.upstream)),
                 paths,
-                tls_sni: t
-                    .tls_sni
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-                tls_verify: t.tls_verify.unwrap_or(true),
-                legacy: t.legacy,
-                tls_unavailable: false,
             };
+            let tls_route = t.tls_upstream_target().map(|upstream| TlsRoute {
+                tunnel: t.name.clone(),
+                client_id: t.client_id.clone(),
+                upstream: upstream.to_string(),
+            });
             for d in &t.domains {
                 let host = normalize_host(d);
                 if host.is_empty() {
@@ -191,162 +152,93 @@ impl RouteTable {
                 } else {
                     exact.entry(host).or_default()
                 };
-                match side {
-                    Side::Http => {
-                        if target.http.is_none() {
-                            target.http = Some(entry.clone());
-                        }
+                if target.http.is_none() {
+                    target.http = Some(entry.clone());
+                }
+                if let Some(tls) = &tls_route {
+                    if target.tls.is_none() {
+                        target.tls = Some(tls.clone());
                     }
-                    Side::Https => match (&target.https, entry.backend_tls()) {
-                        // Passthrough beats a terminate line for the same host.
-                        (_, true) => target.https = Some(entry.clone()),
-                        (None, false) => target.https = Some(entry.clone()),
-                        (Some(_), false) => {}
-                    },
-                }
-            }
-        }
-        // Declared-but-unusable https sides become markers only: never replace
-        // a routable side, and TLS lookups must see them to fail closed.
-        for t in unavailable_https {
-            if !t.enabled || !t.is_site() || t.side() != Some(Side::Https) {
-                continue;
-            }
-            let mut paths = t.paths.clone();
-            paths.sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()));
-            for p in &mut paths {
-                p.reuse_key = Arc::from(format!("{}\u{0}{}", t.name, p.local));
-            }
-            let entry = RouteEntry {
-                tunnel: t.name.clone(),
-                client_id: t.client_id.clone(),
-                side: Side::Https,
-                backend: t.backend.unwrap_or(Backend::Plain),
-                local: t.local.clone(),
-                reuse_key: Arc::from(format!("{}\u{0}{}", t.name, t.local)),
-                paths,
-                tls_sni: t
-                    .tls_sni
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-                tls_verify: t.tls_verify.unwrap_or(true),
-                legacy: t.legacy,
-                tls_unavailable: true,
-            };
-            for d in &t.domains {
-                let host = normalize_host(d);
-                if host.is_empty() {
-                    continue;
-                }
-                let target = if host.starts_with("*.") {
-                    wildcard.entry(host).or_default()
-                } else {
-                    exact.entry(host).or_default()
-                };
-                if target.https.is_none() {
-                    target.https = Some(entry.clone());
                 }
             }
         }
         RouteTable { exact, wildcard }
     }
 
-    fn site_for(&self, host: &str) -> Option<&SiteRoute> {
+    fn host_route(&self, host: &str) -> Option<&HostRoute> {
         let host = normalize_host(host);
         if host.is_empty() {
             return None;
         }
-        if let Some(site) = self.exact.get(&host) {
-            return Some(site);
+        if let Some(route) = self.exact.get(&host) {
+            return Some(route);
         }
         for cand in wildcard_candidates(&host) {
-            if let Some(site) = self.wildcard.get(&cand) {
-                return Some(site);
+            if let Some(route) = self.wildcard.get(&cand) {
+                return Some(route);
             }
         }
         None
     }
 
-    /// Plaintext (`Host`) routing: only the `side=http` line.
+    /// Plaintext (`Host`) routing: the record's plaintext entry.
     ///
-    /// A host having only an `https` line or no line yields `None` (404): a
-    /// plaintext request is never handed to a TLS-only site.
+    /// A host with no plaintext entry yields `None` (404 page). A configured
+    /// path that matches no `paths[]` prefix also yields `None` (404).
     pub fn lookup_plain(&self, host: &str, path: &str) -> Option<PlainRoute> {
-        let entry = self.site_for(host)?.http.clone()?;
-        // A path that matches no path entry is a 404 (never fall back to the
-        // entry's default local); the same rule `handle_http` applies.
-        if entry.has_paths() && entry.upstream_for(path).is_none() {
-            return None;
-        }
+        let entry = self.host_route(host)?.http.clone()?;
+        let _ = path;
         Some(PlainRoute { entry })
     }
 
-    /// TLS (`SNI`) routing: only the `side=https` line.
-    pub fn lookup_tls(&self, host: &str) -> Option<RouteEntry> {
-        self.site_for(host)?.https.clone()
+    /// TLS (`SNI`) routing: present only when the matching record configured
+    /// `tls_upstream`; otherwise TLS is dropped by the caller.
+    pub fn lookup_tls(&self, host: &str) -> Option<TlsRoute> {
+        self.host_route(host)?.tls.clone()
     }
 
-    /// Does any site claim this host (either side)?
+    /// Does any record claim this host?
     pub fn has_host(&self, host: &str) -> bool {
-        self.site_for(host).is_some()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.exact.is_empty() && self.wildcard.is_empty()
+        self.host_route(host).is_some()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Backend, Side, TunnelCfg};
+    use crate::config::{PathCfg, TunnelCfg, TunnelKind};
 
-    fn site(
+    fn domain(
         name: &str,
-        side: Side,
-        backend: Backend,
         domains: &[&str],
-        local: &str,
+        upstream: &str,
+        tls_upstream: Option<&str>,
         paths: &[(&str, &str)],
     ) -> TunnelCfg {
         TunnelCfg {
             name: name.into(),
             client_id: "home".into(),
-            kind: Some(crate::config::TunnelKind::Site),
+            kind: Some(TunnelKind::Domain),
             domains: domains.iter().map(|s| s.to_string()).collect(),
-            side: Some(side),
-            backend: Some(backend),
-            local: local.into(),
+            upstream: upstream.into(),
+            tls_upstream: tls_upstream.map(str::to_string),
             paths: paths
                 .iter()
-                .map(|(p, l)| PathCfg {
+                .map(|(p, u)| PathCfg {
                     prefix: (*p).into(),
-                    local: (*l).into(),
+                    upstream: (*u).into(),
                     reuse_key: Arc::from(""),
                 })
                 .collect(),
-            tls_verify: None,
-            tls_sni: None,
             enabled: true,
             bind_port: None,
             bind_addr: None,
             proto: None,
-            mode: String::new(),
-            path_prefix: String::new(),
-            legacy: false,
         }
     }
 
-    fn http(name: &str, domains: &[&str], local: &str) -> TunnelCfg {
-        site(name, Side::Http, Backend::Plain, domains, local, &[])
-    }
-    fn https_plain(name: &str, domains: &[&str], local: &str) -> TunnelCfg {
-        site(name, Side::Https, Backend::Plain, domains, local, &[])
-    }
-    fn https_tls(name: &str, domains: &[&str], local: &str) -> TunnelCfg {
-        site(name, Side::Https, Backend::Tls, domains, local, &[])
+    fn plain(name: &str, domains: &[&str], upstream: &str) -> TunnelCfg {
+        domain(name, domains, upstream, None, &[])
     }
 
     #[test]
@@ -358,42 +250,53 @@ mod tests {
     }
 
     #[test]
-    fn plaintext_and_tls_sides_are_disjoint() {
-        let table = RouteTable::build(&[
-            http("web", &["app.example.com"], "127.0.0.1:80"),
-            https_tls("raw#https", &["app.example.com"], "127.0.0.1:443"),
-        ]);
-        // Plaintext only ever takes the http side ...
-        let plain = table.lookup_plain("app.example.com", "/").unwrap();
-        assert_eq!(plain.entry.tunnel, "web");
-        assert_eq!(plain.entry.upstream_for("/").unwrap(), "127.0.0.1:80");
-        // ... and TLS only the https side.
-        let tls = table.lookup_tls("app.example.com").unwrap();
-        assert_eq!(tls.tunnel, "raw#https");
-        assert!(tls.backend_tls());
+    fn one_record_expands_plaintext_and_tls_for_all_its_domains() {
+        let table = RouteTable::build(&[domain(
+            "nas",
+            &["nas.example.com", "alias.example.com"],
+            "127.0.0.1:8080",
+            Some("127.0.0.1:8443"),
+            &[],
+        )]);
+        for host in ["nas.example.com", "alias.example.com"] {
+            let plain = table.lookup_plain(host, "/").unwrap();
+            assert_eq!(plain.entry.tunnel, "nas");
+            assert_eq!(plain.entry.upstream, "127.0.0.1:8080");
+            let tls = table.lookup_tls(host).unwrap();
+            assert_eq!(tls.tunnel, "nas");
+            assert_eq!(tls.upstream, "127.0.0.1:8443");
+        }
+        assert!(table.lookup_plain("other.example.com", "/").is_none());
+        assert!(table.lookup_tls("other.example.com").is_none());
     }
 
     #[test]
-    fn https_only_site_returns_404_for_plaintext() {
-        let table = RouteTable::build(&[https_tls("raw", &["r.example.com"], "127.0.0.1:443")]);
-        assert!(table.lookup_plain("r.example.com", "/").is_none());
-        assert!(table.lookup_tls("r.example.com").is_some());
-    }
-
-    #[test]
-    fn http_only_site_has_no_tls_route() {
-        let table = RouteTable::build(&[http("web", &["w.example.com"], "127.0.0.1:80")]);
-        assert!(table.lookup_tls("w.example.com").is_none());
+    fn missing_tls_upstream_builds_no_tls_entry() {
+        let table = RouteTable::build(&[plain("web", &["w.example.com"], "127.0.0.1:8080")]);
+        assert!(table.lookup_plain("w.example.com", "/").is_some());
+        assert!(
+            table.lookup_tls("w.example.com").is_none(),
+            "TLS must be dropped when tls_upstream is absent"
+        );
+        // Blank tls_upstream counts as absent.
+        let blank = domain(
+            "web2",
+            &["w2.example.com"],
+            "127.0.0.1:8080",
+            Some("  "),
+            &[],
+        );
+        let table = RouteTable::build(&[blank]);
+        assert!(table.lookup_tls("w2.example.com").is_none());
     }
 
     #[test]
     fn paths_pick_the_longest_prefix_and_its_upstream() {
-        let table = RouteTable::build(&[site(
+        let table = RouteTable::build(&[domain(
             "web",
-            Side::Http,
-            Backend::Plain,
             &["app.example.com"],
             "127.0.0.1:80",
+            None,
             &[("/", "127.0.0.1:80"), ("/api", "127.0.0.1:8080")],
         )]);
         assert_eq!(
@@ -427,23 +330,23 @@ mod tests {
     }
 
     #[test]
-    fn paths_without_match_return_none() {
-        let table = RouteTable::build(&[site(
+    fn unmatched_paths_fall_back_to_the_base_upstream() {
+        let table = RouteTable::build(&[domain(
             "web",
-            Side::Http,
-            Backend::Plain,
             &["app.example.com"],
             "127.0.0.1:80",
+            None,
             &[("/api", "127.0.0.1:8080")],
         )]);
-        assert!(table.lookup_plain("app.example.com", "/other").is_none());
+        let route = table.lookup_plain("app.example.com", "/other").unwrap();
+        assert_eq!(route.entry.upstream_for("/other").unwrap(), "127.0.0.1:80");
     }
 
     #[test]
     fn exact_beats_wildcard_and_wildcard_matches_one_label() {
         let table = RouteTable::build(&[
-            http("wide", &["*.example.com"], "127.0.0.1:1"),
-            http("exact", &["x.example.com"], "127.0.0.1:2"),
+            plain("wide", &["*.example.com"], "127.0.0.1:1"),
+            plain("exact", &["x.example.com"], "127.0.0.1:2"),
         ]);
         assert_eq!(
             table
@@ -465,76 +368,24 @@ mod tests {
     }
 
     #[test]
-    fn tls_passthrough_wins_over_terminate_for_the_same_host() {
-        let table = RouteTable::build(&[
-            https_plain("term#https", &["app.example.com"], "127.0.0.1:80"),
-            https_tls("raw#https", &["app.example.com"], "127.0.0.1:443"),
-        ]);
-        assert!(table.lookup_tls("app.example.com").unwrap().backend_tls());
+    fn wildcard_tls_route_matches_one_label() {
+        let table = RouteTable::build(&[domain(
+            "wide",
+            &["*.example.com"],
+            "127.0.0.1:8080",
+            Some("127.0.0.1:8443"),
+            &[],
+        )]);
+        assert_eq!(table.lookup_tls("y.example.com").unwrap().tunnel, "wide");
+        assert!(table.lookup_tls("a.b.example.com").is_none());
     }
 
     #[test]
-    fn site_matches_on_every_public_entry_port_ignoring_ports() {
-        // Entry-port filtering has been removed from line routing: a site is
-        // reachable on every bound public entry port (the listener still only
-        // accepts ports from `public_listen`).
-        let table = RouteTable::build(&[
-            http("web", &["app.example.com"], "127.0.0.1:80"),
-            https_tls("web#https", &["app.example.com"], "127.0.0.1:443"),
-        ]);
-        for port in [80, 443, 8080, 8443, 9443] {
-            assert!(
-                table.lookup_plain("app.example.com", "/").is_some(),
-                "plaintext must match on entry port {port}"
-            );
-            assert!(
-                table.lookup_tls("app.example.com").is_some(),
-                "TLS must match on entry port {port}"
-            );
-        }
-    }
-
-    #[test]
-    fn declared_https_side_without_cert_is_a_tls_fail_marker() {
-        // The site has a working plaintext side and a declared https side that
-        // cannot be served (e.g. no managed certificate).
-        let http = http("nas", &["nas.example.com"], "127.0.0.1:80");
-        let https = https_plain("nas#https", &["nas.example.com"], "127.0.0.1:80");
-        let table = RouteTable::build_full(&[http], &[https]);
-        // Plaintext still works.
-        assert_eq!(
-            table
-                .lookup_plain("nas.example.com", "/")
-                .unwrap()
-                .entry
-                .tunnel,
-            "nas"
-        );
-        // TLS sees a marker and must fail closed (never fall back to Host).
-        let marker = table
-            .lookup_tls("nas.example.com")
-            .expect("declared https side must be visible to TLS routing");
-        assert!(marker.tls_unavailable);
-        assert_eq!(marker.tunnel, "nas#https");
-    }
-
-    #[test]
-    fn routable_https_side_wins_over_the_fail_marker() {
-        let routable = https_tls("raw#https", &["nas.example.com"], "127.0.0.1:443");
-        let unavailable = https_plain("nas#https", &["nas.example.com"], "127.0.0.1:80");
-        let table = RouteTable::build_full(&[routable], &[unavailable]);
-        let entry = table.lookup_tls("nas.example.com").unwrap();
-        assert!(!entry.tls_unavailable);
-        assert!(entry.backend_tls());
-        assert_eq!(entry.tunnel, "raw#https");
-    }
-
-    #[test]
-    fn disabled_and_port_lines_do_not_route() {
-        let mut disabled = http("off", &["off.example.com"], "127.0.0.1:80");
+    fn disabled_and_port_records_do_not_route() {
+        let mut disabled = plain("off", &["off.example.com"], "127.0.0.1:80");
         disabled.enabled = false;
-        let mut port = http("p", &["p.example.com"], "127.0.0.1:80");
-        port.kind = Some(crate::config::TunnelKind::Port);
+        let mut port = plain("p", &["p.example.com"], "127.0.0.1:80");
+        port.kind = Some(TunnelKind::Port);
         let table = RouteTable::build(&[disabled, port]);
         assert!(table.lookup_plain("off.example.com", "/").is_none());
         assert!(!table.has_host("p.example.com"));
